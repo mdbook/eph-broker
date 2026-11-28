@@ -414,6 +414,7 @@ CC local-thinking and upstream fail-fast switches are per-row booleans in `routi
 | `NATIVE_FALLBACK_MODEL` | `claude-sonnet-5` | Model when the script is unset or fails. Must start with `claude-`. |
 | `SPAWN_MODELS_JSON` | unset | The backend registry file. |
 | `VLLM_CC_ENV` | unset | Env file a `local` backend reads its URL, token and model from, when its entry has no `env`. |
+| `CC_PRELOAD_MCP_TOOLS_NONANTHROPIC` | on | Set `ENABLE_TOOL_SEARCH=false` for resolved non-Anthropic Claude Code turns so configured MCP tools load up front. `0` leaves CLI behavior unchanged. Native and first-party Anthropic turns, Hermes and Codex are unchanged. |
 | `USAGE_CAP_FALLBACK_ENABLED` | off | Retry a worker on other backends when the Claude account hits its usage limit. |
 | `USAGE_CAP_FALLBACK_CHAIN` | unset | Comma list of registry backends to try, in order. |
 | `FLEET_USAGE_FILE` | unset | A JSON usage snapshot (`five_hour_pct`, `seven_day_pct`, ...) you write. At the thresholds below, the Claude attempt is skipped. |

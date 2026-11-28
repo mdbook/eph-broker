@@ -5484,6 +5484,11 @@ class CCAdapter(Adapter):
         # via HOME), so no env token is dropped that a worker needs.
         env = worker_env(os.environ, route, backend_env=backend_env, worker=worker)
         env.update(repo_companions.environment(worker))
+        # Resolved non-Anthropic turns cannot use CC's ToolSearch. Load their configured MCP tools
+        # up front instead, after env layering so a row cannot accidentally re-enable deferral.
+        # The strict MCP config and permission grants above still define the callable surface.
+        if bypass_classifier and _env_flag("CC_PRELOAD_MCP_TOOLS_NONANTHROPIC", "1"):
+            env["ENABLE_TOOL_SEARCH"] = "false"
         # A login profile can replace PATH and silently undo the shared SSH launcher (ticket 2104).
         env["CLAUDE_BASH_NO_LOGIN"] = "1"
         test_environment.apply_tmpdir(env, worker, capability, test_runner)

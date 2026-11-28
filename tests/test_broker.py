@@ -28765,6 +28765,57 @@ def test_inbox_guardrails_do_not_change_other_rows_and_are_configurable():
     ok("inbox-only defaults/overrides and positive ceiling validation; other rows keep their argv and limits")
 
 
+def test_cc_nonanthropic_mcp_tools_load_up_front_on_every_row():
+    from dataclasses import replace
+    with tempfile.TemporaryDirectory(dir=ROOT) as d:
+        a, _, inbox = _inbox_guardrail_setup(d)
+        browser = _write_browser_cfg(d)
+        # Exercise the real inbox-chat merger without depending on the site's account roster.
+        pathlib.Path(d, "test.json").write_text(json.dumps({"mcpServers": {
+            "google-workspace": {"command": "example-mcp"}}}))
+        seen = []
+        class P:
+            returncode = 0
+            def __init__(self, argv, **kwargs): seen.append((argv, kwargs["env"]))
+            def communicate(self, input=None, timeout=None): return _inbox_stream_result(), ""
+        entries = {"local-test": {"kind": "local"}, "cloud-test": {"kind": "cloud"},
+                   "claude-api": {"kind": "cloud", "base_url": "https://api.anthropic.com"}}
+        with patch.object(cc.subprocess, "Popen", P), \
+                patch.object(cc, "_backend_entry", side_effect=entries.get), \
+                patch.object(cc, "load_backend", return_value=("test-model", {}, None)), \
+                patch.dict(ACCOUNTS, {"test": {"email": "test@example.test"}}, clear=True), \
+                _Env(CC_PRELOAD_MCP_TOOLS_NONANTHROPIC=None, CODE_NONCLAUDE_OK="1"):
+            for capability in ("inbox", "inbox-chat", "code", "general", "read"):
+                for backend, override, expected in (
+                        ("local-test", cc._NO_OVERRIDE, "false"),
+                        ("cloud-test", cc._NO_OVERRIDE, "false"),
+                        ("", cc._NO_OVERRIDE, None),
+                        ("claude", cc._NO_OVERRIDE, None),
+                        ("claude-api", cc._NO_OVERRIDE, None),
+                        ("", "local-test", "false"),
+                        ("local-test", "claude", None)):
+                    route = replace(inbox, capability=capability, backend=backend,
+                                    mcp_config_path=os.path.join(d, "test.json"),
+                                    browser_mcp_config=browser if capability == "code" else "")
+                    w = Worker("gmail:test", "run-9654", d)
+                    for resume in (False, True):
+                        assert a._one_turn(w, route, "SYS", "{}", resume, backend_override=override)
+                        argv, env = seen[-1]
+                        assert env.get("ENABLE_TOOL_SEARCH") == expected, (capability, backend, override, env)
+                        if capability != "read":
+                            assert "--strict-mcp-config" in argv and "--mcp-config" in argv
+                        if capability == "code":
+                            assert argv[argv.index("--mcp-config") + 1] == browser
+            # Enabled policy wins over explicit row env; opt-out preserves it, not a forced "true".
+            route = replace(inbox, backend="cloud-test", env={"ENABLE_TOOL_SEARCH": "auto"})
+            for knob, expected in (("1", "false"), ("0", "auto")):
+                with _Env(CC_PRELOAD_MCP_TOOLS_NONANTHROPIC=knob):
+                    assert a._one_turn(Worker("gmail:test", "run-9655", d), route, "SYS", "{}", False)
+                    assert seen[-1][1]["ENABLE_TOOL_SEARCH"] == expected
+    ok("all CC rows preload MCP tools on resolved non-Anthropic fresh/resumed/fallback turns; "
+       "Anthropic defaults, strict configs and opt-out preserved")
+
+
 def test_cc_local_thinking_policy_uses_resolved_backend_and_row_override():
     from dataclasses import replace
     with tempfile.TemporaryDirectory(dir=ROOT) as d:

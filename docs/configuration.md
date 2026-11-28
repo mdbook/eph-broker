@@ -608,6 +608,14 @@ the auto permission mode. That's also the way to run workers on an API key inste
 other backend is non-Anthropic: the code worker refuses it unless `CODE_NONCLAUDE_OK=1`, and the general worker
 loses the auto mode classifier ([security.md](security.md)).
 
+Non-Anthropic Claude Code turns also get `ENABLE_TOOL_SEARCH=false`: their MCP tools must load up front
+because these models cannot use Claude Code's ToolSearch to discover deferred tools. This applies to every
+CC row, including inbox triage, inbox chat and the code browser, using the resolved backend on fresh,
+resumed and fallback turns. Strict MCP configs and tool permissions are unchanged; no ambient connectors
+are enabled. Native Claude and first-party Anthropic API turns keep the CLI's default behavior.
+Set `CC_PRELOAD_MCP_TOOLS_NONANTHROPIC=0` in the broker environment to opt out and leave tool-search behavior
+unchanged. The default is `1`. Hermes and Codex are unaffected.
+
 ### Claude Code compatibility with local backends
 
 For CC turns whose resolved registry backend has `kind: "local"`, the broker sets

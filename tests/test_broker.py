@@ -6202,6 +6202,59 @@ def test_code_floor_guard_denies_before_portcullis_allows():
     ok("floor guard: denies floor commands under any shell syntax, fails closed on error, silent on the rest")
 
 
+def test_code_floor_guard_program_paths_are_data():
+    from hooks.code_floor_guard import violates
+    floor = list(cc._CODE_ADJUDICATED_DENIED)
+    for command in (
+            "git add bots/scripts/mcp.sh", "git add bots/scripts/mcp.sh other.py",
+            "git diff -- bots/scripts/mcp.sh", "git --no-pager diff -- bots/scripts/mcp.sh",
+            "git rm --cached -- bots/scripts/mcp.sh", "git log -- bots/scripts/mcp.sh",
+            "git show HEAD:bots/scripts/mcp.sh", "git blame bots/scripts/mcp.sh",
+            "git mv bots/scripts/mcp.sh bots/scripts/gateway.sh", "git restore -- bots/scripts/mcp.sh",
+            "cat bots/scripts/mcp.sh", "grep -n foo bots/scripts/mcp.sh",
+            "rg -n foo bots/scripts/mcp.sh", "sed -n '1,20p' bots/scripts/mcp.sh",
+            "head -n 20 bots/scripts/mcp.sh", "tail -n 20 bots/scripts/mcp.sh",
+            "wc -l bots/scripts/mcp.sh", "diff bots/scripts/mcp.sh other.sh",
+            "true && git add bots/scripts/mcp.sh", "cat bots/scripts/mcp.sh | head -n 20",
+            "git add scripts/sudo scripts/truncate scripts/rm scripts/mcp-rw.sh",
+            "git add 'bots/scripts/mcp.sh'", 'grep -n "foo" bots/scripts/mcp.sh'):
+        assert not violates(command, floor), command
+    # Recognising a data consumer does not remove an explicit floor on the consumer itself.
+    assert violates("cat bots/scripts/mcp.sh", floor + ["Bash(cat:*)"])
+    # checkout's existing blanket floor is unchanged, even for its non-executing path form.
+    command = "git checkout -- bots/scripts/mcp.sh"
+    assert violates(command, floor)
+    assert not violates(command, ["Bash(mcp.sh:*)", "Bash(*/mcp.sh *)"])
+    ok("floor guard: program paths in known git/reader arguments are data, not invocations")
+
+
+def test_code_floor_guard_program_invocations_still_denied():
+    from hooks.code_floor_guard import violates
+    floor = list(cc._CODE_ADJUDICATED_DENIED)
+    for command in (
+            "mcp.sh x", "bash bots/scripts/mcp.sh", "./mcp.sh x", "./mcp.sh",
+            "echo $(bots/scripts/mcp.sh x)", "xargs mcp.sh", "env X=1 mcp.sh",
+            "git -c alias.run='!mcp.sh x' run", "true && mcp.sh x", "(mcp.sh x)",
+            "sh -c 'mcp.sh x'", "python3 -c 'mcp.sh x'", "echo `mcp.sh x`",
+            "'mcp.sh' x", "mcp.''sh x", "X=1 mcp.sh x", "command mcp.sh x",
+            "git add bots/scripts/mcp.sh && mcp.sh x", "cat bots/scripts/mcp.sh; ./mcp.sh x",
+            "cat $(mcp.sh x)", "git add bots/scripts/mcp.sh $(mcp.sh x)",
+            "rg --pre mcp.sh foo src", "rg --pre=mcp.sh foo src",
+            "sed -n '1e' bots/scripts/mcp.sh", "sed -n -f bots/scripts/mcp.sh",
+            "echo bots/scripts/mcp.sh", "unknown-reader bots/scripts/mcp.sh",
+            "git rm bots/scripts/mcp.sh", "git rm -- --cached bots/scripts/mcp.sh",
+            "git -c core.editor=x add bots/scripts/mcp.sh",
+            "git diff --no-index bots/scripts/mcp.sh other.sh",
+            "git diff --output=out bots/scripts/mcp.sh",
+            "git add --pathspec-from-file=bots/scripts/mcp.sh",
+            "git add bots/scripts/mcp.sh && git push origin HEAD",
+            # Any interpreter anywhere retains the whole raw scan, including quoted data.
+            "cat bots/scripts/mcp.sh && python3 -c 'pass'",
+            "sed -n '1,20p' bots/scripts/mcp.sh && xargs echo"):
+        assert violates(command, floor), command
+    ok("floor guard: real program invocations, interpreters and structural floors remain denied")
+
+
 def test_code_floor_guard_write_grant_lifts_mcp_rw_from_hook_floor():
     """The floor hooks get the SAME floor as --disallowedTools: with a write grant Bash(mcp-rw.sh:*) is lifted
     from the list handed to the guards (so the adjudicated worker may run mcp-rw.sh); without one it is denied."""

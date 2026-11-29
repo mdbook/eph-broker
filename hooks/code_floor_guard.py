@@ -20,6 +20,10 @@ is the accepted cost:
     scan ignores quoted strings that are not in command position, so `git commit -m "drop sudo usage"` and
     `grep -rn "rm" src` are not denied; with an interpreter construct the whole raw text is scanned as above.
     (Piece-start matching still sees quoted words, so `'rm' -rf x` is denied.);
+  * program-name patterns ignore arguments of known non-executing git subcommands and pure readers.
+    Only those patterns get an argument-stripped scan; git subcommand/option and other floors still see
+    the original text. Unknown commands and interpreter constructs keep the over-matching scan (only
+    sed -n with a literal numeric print script is treated as a reader);
   * git global options: `git -c ...`, `-C`, `--git-dir`, `--work-tree` (any `--x`) and a GIT_DIR=/GIT_WORK_TREE=
     assignment anywhere deny; harmless globals (--no-pager, -P, --bare, ...) are skipped before matching the
     floored subcommand, so `git --no-pager push origin HEAD` denies;
@@ -33,6 +37,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import sys
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -164,8 +169,76 @@ def _git_denied(text, floor):
     return False
 
 
+def _data_command(piece):
+    """Return the command word only for a recognisable, non-executing argument consumer.
+
+    This is not an allow rule. It only prevents program-name floors from treating data as execution;
+    all subcommand/option floors still apply. Uncertain shell syntax keeps the original scan.
+    """
+    if re.search(r"[$`<>\\\n\r#]", piece):
+        return None
+    try:
+        toks = shlex.split(piece)
+    except ValueError:
+        return None
+    if not toks:
+        return None
+    head = toks[0]
+    if head in ("cat", "grep", "head", "tail", "wc", "diff"):
+        return head
+    if head == "rg" and not any(t.startswith(("--pre", "--hostname-bin")) for t in toks[1:]):
+        return head
+    if head == "sed" and len(toks) >= 4 and toks[1] == "-n" \
+            and re.fullmatch(r"(?:\d+|\$)?(?:,(?:\d+|\$))?p", toks[2]) \
+            and all(not t.startswith("-") for t in toks[3:]):
+        return head   # no e/r/w commands, script files, extra scripts or options
+    if head == "git":
+        redirect, norm = _git_normalized(" ".join(toks))
+        if redirect or not norm:
+            return None
+        words = norm.split()
+        if len(words) < 2:
+            return None
+        sub, args = words[1], words[2:]
+        options = args[:args.index("--")] if "--" in args else args
+        if sub in ("add", "diff", "log", "show", "blame", "mv", "restore") \
+                or (sub == "rm" and "--cached" in options) or (sub == "checkout" and "--" in args):
+            return head
+    return None
+
+
+def _program_data_scan(cmd):
+    """Strip data arguments only if the WHOLE command is free of interpreter constructs.
+
+    Keep separators so a later invocation cannot disappear along with a reader's arguments. Splitting
+    inside quotes may lose an exemption, never grant one: unbalanced pieces are not recognised.
+    """
+    parts = re.split("(" + _PIECE_SPLIT.pattern + ")", cmd)
+    scan, interp_scan = list(parts), list(parts)
+    for i in range(0, len(parts), 2):
+        head = _data_command(parts[i])
+        if head:
+            scan[i] = head
+            if head == "sed":
+                interp_scan[i] = re.sub(r"^\s*sed\b", "reader", parts[i], count=1)
+    if any(_INTERP.search(f) for f in _forms("".join(interp_scan))):
+        return cmd
+    return "".join(scan)
+
+
 def violates(cmd, floor):
     """True iff `cmd` hits the floor under the over-matching rules in the module docstring."""
+    programs, other = [], []
+    for entry in floor:
+        inner = next(_patterns([entry]), "")
+        # A literal executable name/path (optionally */-prefixed), not a subcommand or an option glob.
+        target = programs if re.fullmatch(r"(?:\*/)?[\w./@+-]+ ?\*", inner) else other
+        target.append(entry)
+    return _violates(cmd, other) or _violates(_program_data_scan(cmd), programs)
+
+
+def _violates(cmd, floor):
+    """Original over-matching scan, shared by the structural and program-name floors."""
     denies = _shaped()._floor_denies
     pats = list(_patterns(floor))
     forms = _forms(cmd)

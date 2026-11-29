@@ -327,6 +327,7 @@ class Coalescer:
         self.row_of = row_of
         self.restore_row = restore_row
         self._row_queued = set()   # keys currently held back by the row cap (logged once per hold)
+        self._followup_held = set()  # same-repo follow-up holds already logged
         self._dispatch_cache = {}  # pending event-list identity + length -> advisory (repo, followup)
         self._dispatch_resolving = {}  # key -> monotonic start; bounded background lookups
         self._lane_served = {}     # fair queue positions for active repo/unknown-subject lanes
@@ -518,8 +519,9 @@ class Coalescer:
                                            or self.recovery)
             if priority and not blocked:
                 self._queue_dispatch_contexts()
-            order, contexts, held = self._dispatch_order() if priority and not blocked else (
-                list(self.pending), {}, set())
+            order, contexts, held_by = self._dispatch_order() if priority and not blocked else (
+                list(self.pending), {}, {})
+            held = set(held_by)
             if priority and not blocked:
                 held.update(self._metadata_held(now, contexts))
             front = self.slots.front if self.slots else None
@@ -532,6 +534,7 @@ class Coalescer:
                     order.remove(front)
                     order.insert(0, front)
                     held.discard(front)  # explicit operator choice supersedes advisory review/fairness hints
+            self._followup_held.intersection_update(held_by.keys() & held)
             for key in order:                            # leading-edge: initial window elapsed -> spawn ONE
                 if self.state_store and (self.state_store.error or self.state_store.get("draining", False)
                                          or self.recovery):
@@ -558,6 +561,10 @@ class Coalescer:
                         log.info("DEDUP-DROP (pending) key=%s: subject already completed a run", key)
                         continue
                     if key in held:              # this repo's pending/live review or fix goes first
+                        if key in held_by and key not in self._followup_held:
+                            self._followup_held.add(key)
+                            log.info("HELD key=%s behind follow-up(s) on repo=%s (%s)",
+                                     key, contexts[key][0], ", ".join(held_by[key]))
                         continue
                     if self._row_capped(key):      # row at its ROW_CONCURRENCY cap: stay queued
                         if self.slots:
@@ -598,6 +605,7 @@ class Coalescer:
                             self.live.pop(key, None)
                             self._checkpoint()
                         raise
+            self._followup_held.intersection_update(self.pending)
             if len(self.pending) != n_pending:
                 self._save_pending()                     # fired/dropped spawns leave the on-disk set
             for key in list(self.live):
@@ -692,6 +700,40 @@ class Coalescer:
                           and now >= self.pending[k]["spawn_at"] and clock - started < wait}
         return {k for k, (_, followup) in contexts.items() if not followup and row(k) in resolving_rows}
 
+    def _dispatch_contexts(self):
+        """Read current burst hints only, without I/O or cache mutation. Caller holds self.lock."""
+        contexts = {}
+        for key, pending in self.pending.items():
+            events = pending["events"]
+            cached = self._dispatch_cache.get(key)
+            contexts[key] = (cached[2] if cached is not None and cached[0] is events
+                             and cached[1] == len(events) else (None, False))
+        return contexts
+
+    def _followup_holds(self, contexts):
+        # Keep blocker identities as well as repos so all operator surfaces explain the same rule.
+        followups = {}
+        for key, (repo, followup) in contexts.items():
+            if repo and followup and key not in self.completed:
+                followups.setdefault(repo, set()).add(key)
+        for key, w in self.live.items():
+            repo, followup = w.get("dispatch") or (None, False)
+            if repo and followup:
+                followups.setdefault(repo, set()).add(key)
+        return {k: sorted(followups[repo]) for k, (repo, followup) in contexts.items()
+                if repo in followups and not followup}
+
+    def pending_held_by(self):
+        """Same-repo follow-up blockers for pending rows. Pure read under self.lock, no resolver I/O."""
+        if not reviews_first():
+            return {}
+        held_by = self._followup_holds(self._dispatch_contexts())
+        front = self.slots.front if self.slots else None
+        if (front in self.pending and time.time() >= self.pending[front]["spawn_at"]
+                and front not in self.live and not self._row_capped(front, log_hold=False)):
+            held_by.pop(front, None)  # the next eligible operator choice supersedes the policy hint
+        return {key: keys for key, keys in held_by.items() if key not in self.completed}
+
     def _dispatch_order(self):
         """Follow-ups first WITHIN a repo; round-robin between repos, skipping blocked lanes.
 
@@ -699,19 +741,11 @@ class Coalescer:
         Read only completed cache entries: no resolver or external I/O runs under this lock.
         Unknown targets have independent FIFO slots, never guessed into another repo's lane.
         """
-        contexts, lanes = {}, {}
+        contexts, lanes = self._dispatch_contexts(), {}
         self._dispatch_cache = {k: v for k, v in self._dispatch_cache.items() if k in self.pending}
-        for key, pending in self.pending.items():
-            events = pending["events"]
-            cached = self._dispatch_cache.get(key)
-            repo, followup = contexts[key] = (cached[2] if cached is not None and
-                                            cached[0] is events and cached[1] == len(events) else (None, False))
+        for key, (repo, followup) in contexts.items():
             lanes.setdefault(("repo", repo) if repo else ("subject", key), []).append(key)
-        followup_repos = {repo for k, (repo, followup) in contexts.items()
-                          if repo and followup and k not in self.completed}
-        followup_repos.update(w["dispatch"][0] for w in self.live.values()
-                              if w.get("dispatch") and w["dispatch"][1] and w["dispatch"][0])
-        held = {k for k, (repo, followup) in contexts.items() if repo in followup_repos and not followup}
+        held = self._followup_holds(contexts)
         # Keep waiting lanes ahead of both recently-served lanes and newly arriving repos. Starting
         # every new repo at zero would let an endless stream of fresh repos starve an older lane.
         self._lane_served = {lane: self._lane_served.get(lane, self._dispatch_sequence) for lane in lanes}
@@ -724,7 +758,7 @@ class Coalescer:
             ready = [lane for lane in ready if lane]
         return order, contexts, held
 
-    def _row_capped(self, key):
+    def _row_capped(self, key, log_hold=True):
         """True iff `key`'s row group already has ROW_CONCURRENCY live workers. Caller holds self.lock.
         A `live` entry counts until finish_close/force_pop pops it (closing workers still hold their slot)."""
         if self.row_of is None:
@@ -737,7 +771,7 @@ class Coalescer:
         n = sum(1 for k in self.live if k != key and _cap_group(self.row_of(k), caps) == group)
         if n < caps[group]:
             return False
-        if key not in self._row_queued:
+        if log_hold and key not in self._row_queued:
             self._row_queued.add(key)
             log.info("ROW-CAP key=%s: row group %r has %d/%d live worker(s) -> queued", key, group, n, caps[group])
         return True

@@ -82,6 +82,131 @@ class DispatchTests(unittest.TestCase):
         b.adapter._ticket_fetcher = lambda tid: ticket().replace('<p>fix</p>', '<p>repo: /srv/git/sample-app</p>')
         return b
 
+    def cached_pending(self, co, evt, repo='/srv/git/sample-app', followup=False):
+        # Publish a known hint deterministically, without a tracker or background lookup.
+        key = C.normalize(evt)
+        events = [evt]
+        co.pending[key] = {'events': events, 'armed_at': time.time() - 60, 'spawn_at': 0}
+        co._dispatch_cache[key] = (events, len(events), (repo, followup))
+        return key
+
+    def test_followup_hold_logs_once_until_release_then_logs_a_new_hold(self):
+        adapter = StubAdapter()
+        co = C.Coalescer(adapter=adapter, row_of=lambda key: 'code', completed_path='')
+        fresh = self.cached_pending(co, event(9870))
+        review = self.cached_pending(co, self.review(70), followup=True)
+        fix = self.cached_pending(co, event(9871), followup=True)
+        with patch.object(C.log, 'info') as info:
+            def holds():
+                return [call.args for call in info.call_args_list if call.args[0].startswith('HELD ')]
+
+            with patch.dict(os.environ, {'ROW_CONCURRENCY': 'code=0'}):
+                for _ in range(3):
+                    co.tick()
+                assert not adapter.spawns
+            assert len(holds()) == 1
+            assert holds()[0][1:] == (fresh, '/srv/git/sample-app', ', '.join(sorted([review, fix])))
+            co.tick()  # pending blockers become live, but this is still the same hold
+            assert [k for k, _ in adapter.spawns] == [review, fix]
+            co.settle_self(review)
+            co.tick()
+            assert co.pending_held_by()[fresh] == [fix]
+            assert len(holds()) == 1, 'changing blockers must not log on every round/tick'
+            co.settle_self(fix)
+            with patch.object(co, '_row_capped', return_value=True):
+                co.tick()  # another constraint keeps fresh pending after the follow-up hold ends
+                assert co.pending_held_by() == {} and not co._followup_held
+                next_review = self.cached_pending(co, self.review(71), followup=True)
+                co.tick()
+                assert len(holds()) == 2 and holds()[-1][-1] == next_review
+                co.pending.pop(next_review)
+                co.tick()
+                assert not co._followup_held
+            co.tick()
+            assert [k for k, _ in adapter.spawns] == [review, fix, fresh]
+            assert not co.pending and not co._followup_held
+
+    def test_pending_hold_views_and_rerun_name_current_cached_blockers_without_io(self):
+        import dash
+
+        b = self.configured_broker()
+        co = b.coalescer
+        fresh = self.cached_pending(co, event(9872))
+        unknown = self.cached_pending(co, event(9873), repo=None)
+        other = self.cached_pending(co, event(9874), repo='/srv/git/other-app')
+        review = self.cached_pending(co, self.review(72), followup=True)
+        co.pending[review]['spawn_at'] = time.time() + 60  # pending, not yet eligible, still blocks
+        fix = self.cached_pending(co, event(9875), followup=True)
+        co.live[fix] = {'state': 'closing', 'dispatch': ('/srv/git/sample-app', True)}
+        finished = self.cached_pending(co, event(9876), followup=True)
+        co.completed[finished] = time.time()
+        expected = sorted([review, fix])  # fix is pending AND live: report its identity only once
+        cache, lanes = dict(co._dispatch_cache), dict(co._lane_served)
+        with patch.object(b.adapter, 'dispatch_context') as resolve, \
+                patch.object(b, '_ticket') as fetch, patch.object(C.log, 'info') as info:
+            for _ in range(2):
+                view = dash.snapshot(b)
+                rows = {p['key']: p for p in view['pending']}
+                assert rows[fresh]['held_by'] == expected and rows[fresh]['spawn_in'] == 0
+                for key in (unknown, other, review, fix, finished):
+                    assert rows[key]['held_by'] == [], (key, rows[key])
+                code, out = dash.run_status(b, fresh)
+                assert code == 200 and out['pending']['held_by'] == expected
+                # Exercise /rerun's non-journal refusal path; durable reruns still queue as before.
+                with patch.object(b, 'state', None):
+                    code, out = b.ops_rerun(9872)
+                    assert code == 409 and out['error'] == (
+                        'pending (held behind same-repo follow-up ' + ', '.join(expected) +
+                        ') on this subject (no double-spawn)')
+                    code, out = b.ops_rerun(9873)
+                    assert code == 409 and out['error'].startswith('a worker is live or pending')
+                    code, out = b.ops_rerun(9875)
+                    assert code == 409 and out['error'].startswith('a worker is live or pending')
+            resolve.assert_not_called()
+            fetch.assert_not_called()
+            assert not any(call.args[0].startswith('HELD ') for call in info.call_args_list)
+        assert co._dispatch_cache == cache and co._lane_served == lanes, 'views must be pure reads'
+        assert not self.calls and fresh in co.pending and fresh not in co.live
+        # Changed bursts must not inherit stale repo hints, and removed blockers must disappear immediately.
+        co.pending[fresh]['events'].append(event(9872))
+        assert fresh not in co.pending_held_by()
+        co.pending[fresh]['events'].pop()
+        co.pending.pop(review)
+        co.pending.pop(fix)
+        assert co.pending_held_by()[fresh] == [fix], 'closing follow-ups still hold the repo'
+        co.live.pop(fix)
+        assert co.pending_held_by() == {}, 'completed pending follow-ups do not block'
+
+    def test_hold_visibility_respects_fifo_and_eligible_operator_override(self):
+        import dash
+
+        b = self.configured_broker()
+        co = b.coalescer
+        fresh = self.cached_pending(co, event(9877))
+        review = self.cached_pending(co, self.review(73), followup=True)
+        b.route_stamps[fresh] = 'code'
+        with patch.dict(os.environ, {'DISPATCH_PRIORITY': 'fifo'}), patch.object(C.log, 'info') as info:
+            assert co.pending_held_by() == {}
+            assert all(p['held_by'] == [] for p in dash.snapshot(b)['pending'])
+            # FIFO does not become reviews-first just because visibility is enabled.
+            co.tick()
+            assert [k for k, _ in self.calls] == [fresh, review]
+            assert not any(call.args[0].startswith('HELD ') for call in info.call_args_list)
+        co.settle_self(fresh)
+        co.completed.pop(fresh)
+        co.live[review]['dispatch'] = ('/srv/git/sample-app', True)  # known hint after switching policy
+        self.cached_pending(co, event(9877))
+        b.route_stamps[fresh] = 'code'  # retirement pruned the previous launch's stamp
+        assert co.pending_held_by()[fresh] == [review]
+        assert b.move_to_front(fresh)[0] == 200
+        assert fresh not in co.pending_held_by()
+        with patch.dict(os.environ, {'ROW_CONCURRENCY': 'code=0'}), patch.object(C.log, 'info') as info:
+            assert co.pending_held_by()[fresh] == [review], 'a capped choice cannot override the hold'
+            info.assert_not_called(), 'reading hold state must not emit ROW-CAP logs'
+        co.tick()
+        assert [k for k, _ in self.calls] == [fresh, review, fresh]
+        assert fresh not in co.pending_held_by()
+
     def check_model_label_dispatch(self, path, label):
         """Exercise intake through first-turn admission, not just apply_model_label (ticket 3062)."""
         import routing_overrides

@@ -643,7 +643,8 @@ def snapshot(broker, cap=None, hist=HISTORY_PAGE):
 
     with broker.coalescer.lock:
         live = [_live_view(key, w, now) for key, w in broker.coalescer.live.items()]
-        pending = [_pending_view(key, p, now) for key, p in broker.coalescer.pending.items()]
+        held_by = broker.coalescer.pending_held_by()
+        pending = [_pending_view(key, p, now, held_by.get(key)) for key, p in broker.coalescer.pending.items()]
 
     workers = [_worker_view(key, wk, now) for key, wk in _worker_items(broker)]
     waiting = _waiting_items(broker)
@@ -743,11 +744,12 @@ def _live_view(key, w, now):
             "expire_in": _round(max(0.0, (w.get("expire") or now) - now))}
 
 
-def _pending_view(key, p, now):
+def _pending_view(key, p, now, held_by=None):
     return {"key": key, "events": len(p.get("events") or []),
             "title": _event_title(p.get("events") or []),
             "arrived_age": _round(max(0.0, now - p["armed_at"])) if p.get("armed_at") is not None else None,
-            "spawn_in": _round(max(0.0, (p.get("spawn_at") or now) - now))}
+            "spawn_in": _round(max(0.0, (p.get("spawn_at") or now) - now)),
+            "held_by": list(held_by or [])}
 
 
 def _worker_items(broker):
@@ -810,7 +812,7 @@ def run_status(broker, key):
     with c.lock:
         w, p, done = c.live.get(key), c.pending.get(key), c.completed.get(key)
         live = _live_view(key, w, now) if w else None
-        pend = _pending_view(key, p, now) if p else None
+        pend = _pending_view(key, p, now, c.pending_held_by().get(key)) if p else None
     worker = next((_worker_view(k, wk, now) for k, wk in _worker_items(broker) if k == key), None)
     if live:
         status = _RUN_STATUS.get(live["state"], live["state"])
@@ -1876,6 +1878,7 @@ function queueWhy(q, d){
   if(d.drain && d.drain.enabled) return 'Paused: broker draining';
   if(q.why) return q.why;
   if(q.spawn_in > 0) return 'Collecting events, ready in ' + dur(q.spawn_in);
+  if((q.held_by || []).length) return 'Held behind same-repo follow-up(s): ' + q.held_by.join(', ');
   return 'Awaiting admission: dispatch policy, group limits and capacity apply';
 }
 function stageRow(x, d, waiting, controls){
@@ -2737,6 +2740,7 @@ def _selftest():
     b.coalescer.live = {"vikunja:task:1": {"state": "open_running", "forwards": 2,
                                            "events": [1, 2, 3], "fwd_buffer": [1], "expire": time.time() + 30}}
     b.coalescer.pending = {"vikunja:task:2": {"events": [1], "spawn_at": time.time() + 5}}
+    b.coalescer.pending_held_by = lambda: {}
     b.echo_guard.dropped = 4
     b.adapter = Ad()
     b.adapter._lock = __import__("threading").Lock()

@@ -44,3 +44,25 @@ and its configured policy, not the operator override. It is displayed as
 `next_subject` in `/state` and **Next eligible** on the Queue tab. The rest of the
 table is a backlog view, not a promise of exact start order (setup, repo locks and
 caps can delay a subject). Detached TFA launches are outside the global turn cap.
+
+## Same-repo follow-up holds
+
+With `DISPATCH_PRIORITY=reviews-first` (the default), a fresh subject waits while
+any known review or fix follow-up on its repo is pending or live. Other repos can
+still dispatch. This rule has no timeout; continuing follow-up rounds can keep
+fresh work waiting even when its debounce countdown has reached zero.
+
+`/dash` and `/state` pending rows include `held_by`, a sorted list of the blocking
+subject keys (empty when no same-repo hold applies). The dashboard shows these
+keys in the Now and Queue views. The same field is available in the pending
+record from `/runs/<key>`. These are cached scheduling hints, not a fresh tracker
+lookup or a promise of start order. Drain, recovery and teardown messages take
+precedence in the dashboard. An eligible **Move to front** choice overrides the
+same-repo hold; `DISPATCH_PRIORITY=fifo` does not apply it.
+
+The broker logs `HELD key=... behind follow-up(s) on repo=... (keys)` once when
+it first skips a ready subject for this reason, not on every tick or dashboard
+poll. A later hold after release gets a new line. If `/rerun` refuses an already
+pending subject with 409, its error names the same-repo follow-up blockers rather
+than implying that a worker is running. Durable reruns that return 202 still use
+the existing intake queue. This visibility does not change admission policy.

@@ -1455,8 +1455,13 @@ class Broker:
         note = str(note or "")[:RERUN_NOTE_MAX]
         with self.coalescer.lock:
             busy = key in self.coalescer.live or key in self.coalescer.pending
+            held_by = (self.coalescer.pending_held_by().get(key)
+                       if key in self.coalescer.pending and key not in self.coalescer.live else None)
         if busy:
             audit("refused-live-worker", key)
+            if held_by:
+                return 409, {"ok": False, "error": "pending (held behind same-repo follow-up " +
+                             ", ".join(held_by) + ") on this subject (no double-spawn)"}
             return 409, {"ok": False, "error": "a worker is live or pending on this subject (no double-spawn)"}
         ticket = self._ticket(tickets.ref_from_key(key))
         if ticket is None or ticket.creator is None:

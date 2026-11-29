@@ -516,6 +516,7 @@ console.log('ok');
 
         class Coalescer:
             lock = threading.Lock(); live = {}; pending = {}; deduped = 0
+            def pending_held_by(self): return {}
 
         class Broker:
             coalescer = Coalescer(); echo_guard = type('E', (), {'dropped': 0})(); rejected = 0

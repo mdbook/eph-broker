@@ -13258,6 +13258,7 @@ class _StreamBroker:
         class _NS: pass
         self.coalescer, self.adapter = _NS(), _NS()
         self.coalescer.lock, self.coalescer.live = threading.Lock(), {}
+        self.coalescer.pending_held_by = lambda: {}
         self.adapter._lock, self.adapter._workers = threading.Lock(), {}
 
     def put(self, key, sid):
@@ -13696,6 +13697,7 @@ class _Fleet:
 def _broker():
     class Co:
         lock = threading.Lock(); live = {}; pending = {}; deduped = 0
+        def pending_held_by(self): return {}
 
     class B:
         coalescer = Co(); echo_guard = type("E", (), {"dropped": 0})(); rejected = 0
@@ -14285,7 +14287,8 @@ const d = {now: 1800000000, workers: [{key: 'vikunja:task:9001', in_turn: true}]
     {key: 'vikunja:task:9002', waiting: 'repo_lock'},
     {key: 'vikunja:task:9003', waiting: 'concurrency'},
     {key: 'vikunja:task:9004', waiting: 'custom_wait'}],
-  pending: [{key: 'vikunja:task:9005', spawn_in: 0}, {key: 'vikunja:task:9006', spawn_in: 30}],
+  pending: [{key: 'vikunja:task:9005', spawn_in: 0, held_by: ['mr:owner/<unsafe>!9007', 'vikunja:task:9008']},
+    {key: 'vikunja:task:9006', spawn_in: 30}],
   concurrency: {cap: 3, in_use: 1}, queue: [], history: [], counters: {}};
 for(const drain of [{enabled: true, durable: true}, {enabled: false, durable: true}, null,
                     undefined, {enabled: true, durable: true}]){
@@ -14296,7 +14299,15 @@ for(const drain of [{enabled: true, durable: true}, {enabled: false, durable: tr
   assert.equal(D.waiting.length, 3);
   assert.deepEqual(D.waiting.slice(0, 3).map(x => x.why), [WAIT_WHY.repo_lock, WAIT_WHY.concurrency, 'custom_wait']);
   assert.equal(D.queue.length, 2, 'pending is not yet admitted');
-  for(const q of D.queue) assert(dom['n-q'].innerHTML.includes(queueWhy(q, d)));
+  for(const q of D.queue){
+    assert(dom['n-q'].innerHTML.includes(esc(queueWhy(q, d))));
+    assert(dom['q-rows'].innerHTML.includes(esc(queueWhy(q, d))));
+  }
+  for(const id of ['n-q', 'q-rows']){
+    assert.equal(dom[id].innerHTML.includes('Held behind same-repo follow-up(s):'), !paused);
+    assert.equal(dom[id].innerHTML.includes('mr:owner/&lt;unsafe&gt;!9007, vikunja:task:9008'), !paused);
+    assert(!dom[id].innerHTML.includes('<unsafe>'));
+  }
   assert(dom['n-wait'].innerHTML.includes(WAIT_WHY.repo_lock));
   assert(dom['n-wait'].innerHTML.includes(WAIT_WHY.concurrency));
   assert.equal(dom['n-q'].innerHTML.includes('Collecting events'), !paused);
@@ -27039,6 +27050,7 @@ def test_repo_lock_cut_excludes_publish_and_dash_reports_waiting():
             assert ("publish", "lock:one") not in git.calls
             broker = SimpleNamespace(adapter=a, echo_guard=SimpleNamespace(dropped=0),
                                      coalescer=SimpleNamespace(lock=threading.Lock(), pending={}, completed={},
+                                                              pending_held_by=lambda: {},
                                                               live={"lock:one": {"state": "open_idle"}}))
             with patch.object(dash, "fleet_snapshot", return_value={}), \
                     patch.object(dash.stream, "enabled", return_value=False):

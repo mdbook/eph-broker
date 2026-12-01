@@ -5,8 +5,14 @@ Decision ladder. Every step has a timeout; any failure
 falls through to ASK, never a silent guess.
 
   1. explicit `repo:` line                    (handled by the caller: adapters/cc.py _code_repo_ladder)
-  2. strong deterministic name/alias match    word-boundary; a single common word (docker/build/wiki/...) or a
-                                              <=3-char name is WEAK only; `ns/name` spelled out is always strong
+  2. strong deterministic name/alias match    a `name:` title prefix that exactly names a catalog repo wins first
+                                              (even a common word); else word-boundary: a single common word
+                                              (docker/build/wiki/...) or a <=3-char name is WEAK only; `ns/name`
+                                              spelled out is always strong
+     2b. unlisted repo                        (only with a `lookup` client) the `name:` title prefix or a spelled-out
+                                              `ns/name` names a project that exists on GitLab but is not in the
+                                              catalog (the broker account is not a member): ask, naming it, so no
+                                              model guesses around it
   3. Laya over a lexical top-8 shortlist      accept iff top >= 0.6 AND top - second >= 0.3
   4. 4B (qwen3-4b-classifier) over the list   accepted ONLY if its pick is in Laya's top-2 (its self-reported
                                               confidence is not trustworthy); skipped when Laya gave nothing
@@ -47,7 +53,7 @@ SHADOW_LOG = os.path.expanduser(os.getenv("REPO_INFER_SHADOW_LOG", "~/.cache/eph
 class Decision:
     action: str                       # "pick" | "ask"
     repo: object = None               # repo_catalog.Repo on pick
-    step: str = ""                    # "token" | "name" | "laya" | "4b" | "ask"
+    step: str = ""                    # "token" | "name" | "laya" | "4b" | "ask" | "unlisted"
     reason: str = ""
     candidates: list = field(default_factory=list)   # repo paths, best first (<=3); shown on ask
 
@@ -97,6 +103,83 @@ def name_hits(text, catalog):
         elif any(_mentions(t, a) for a in r.aliases):
             hits[r.path] = "alias"
     return hits
+
+
+_PREFIX_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._/-]*)\s*:(?!//)")
+
+
+def title_prefix(title):
+    """The `name` of a `name: rest of title` ticket title, lowercased, or "" (a URL scheme is not a prefix)."""
+    m = _PREFIX_RE.match(title or "")
+    return m.group(1).lower().rstrip("/") if m else ""
+
+
+def _prefix_repo(prefix, catalog):
+    """The reachable catalog repo a title prefix names EXACTLY (short name or full path), else None."""
+    if not prefix:
+        return None
+    return next((r for r in catalog.repos if prefix in (r.name.lower(), r.path.lower())), None)
+
+
+def _listed(ref, catalog):
+    """True iff ANY listed repo (denied/archived included) has this short name or full path."""
+    v = (ref or "").lower()
+    return bool(v) and any(v in (r.name.lower(), r.path.lower()) for r in catalog.all)
+
+
+def unlisted_refs(text, catalog):
+    """GitLab paths the ticket names that are NOT in the catalog, best first: the `name:` title prefix (as
+    `<ns>/name`), then each `<ns>/name` spelled out. `<ns>` is the catalog's own namespace, so a file path like
+    `adapters/cc.py` is never a candidate. Pure: whether a candidate exists is the caller's lookup."""
+    namespaces = sorted({r.path.rsplit("/", 1)[0].lower() for r in catalog.repos if "/" in r.path})
+    out = []
+    prefix = title_prefix((text or "").split("\n", 1)[0])
+    if prefix and not _listed(prefix, catalog):
+        if "/" not in prefix:
+            out += [f"{ns}/{prefix}" for ns in namespaces]
+        elif prefix.rsplit("/", 1)[0] in namespaces:
+            out.append(prefix)
+    for ns in namespaces:
+        for m in re.finditer(r"(?<![a-z0-9_./-])" + re.escape(ns) + r"/([a-z0-9][a-z0-9_-]*(?:\.[a-z0-9_-]+)*)",
+                             (text or "").lower()):
+            path = f"{ns}/{m.group(1)}"
+            if path not in out and not _listed(path, catalog):
+                out.append(path)
+    return out
+
+
+def has_repo_signal(text, catalog):
+    """Does the ticket name a repo at all? A `name:` title prefix naming a listed repo, or any strong
+    (name/alias) hit. Weak common words ("docker", "build") are not a signal. The general row uses this to
+    tell "no repo named, use the row default" apart from "a repo is named but the ladder is unsure"."""
+    title = (text or "").split("\n", 1)[0]
+    if _listed(title_prefix(title), catalog):
+        return True
+    hits = list(name_hits(title, catalog).values()) + list(_text_hits(text, catalog).values())
+    return any(k in ("name", "alias") for k in hits)
+
+
+def repo_shaped_signal(text):
+    """Catalog-free version of has_repo_signal, for when the catalog can't be loaded: does the ticket title
+    carry a `name:` prefix (the author naming a repo)? Over-matching only parks; it never guesses a repo."""
+    return bool(title_prefix((text or "").split("\n", 1)[0]))
+
+
+def unlisted_decision(text, catalog, lookup):
+    """Step 2b on its own (no name match, no model): the ask for the first repo the ticket names that `lookup`
+    confirms exists on GitLab but is not in the catalog, else None. The general row runs this when the
+    ticket has no repo signal, so an `app:` prefix outside the catalog still parks naming the membership."""
+    paths = unlisted_refs(text, catalog) if lookup is not None else []
+    return _unlisted_ask(paths, lookup) if paths else None
+
+
+def _text_hits(text, catalog):
+    """name_hits over the whole text, with a tier-B bare name or alias weakened: past the title it is
+    incidental ("the ansible cron ..."); only the spelled-out `ns/name` keeps a tier-B repo strong there."""
+    text_lc = (text or "").lower()
+    return {p: ("weak" if k in ("name", "alias") and catalog.is_tier_b(catalog.by_path[p])
+                and not _mentions(text_lc, p.lower()) else k)
+            for p, k in name_hits(text, catalog).items()}
 
 
 def _strong_pick(hits, catalog):
@@ -185,21 +268,47 @@ def _tier_b_alias_ask(repo, title, catalog, text, hits):
                 f"`repo: {repo.path}` line.", [repo.path] + rest)
 
 
-def infer(text, catalog, laya=None, qwen=None):
-    """Steps 2-5 of the ladder over already-extracted ticket text (see inference_text)."""
+def _unlisted_ask(paths, lookup):
+    """Step 2b: the first candidate `lookup(path)` confirms exists on GitLab gives an ask naming the missing
+    membership. A lookup that raises or answers None/False is no evidence, so the ladder goes on."""
+    for path in paths[:3]:
+        try:
+            exists = lookup(path)
+        except Exception as e:
+            log.warning("repo infer: GitLab lookup of %s failed (%s: %s)", path, type(e).__name__, str(e)[:160])
+            continue
+        if exists:
+            return Decision("ask", None, "unlisted", f"`{path}` exists on GitLab but the broker's account is not "
+                            "a member of it, so it is not in the repo catalog", [path])
+    return None
+
+
+def infer(text, catalog, laya=None, qwen=None, lookup=None):
+    """Steps 2-5 of the ladder over already-extracted ticket text (see inference_text). `lookup(path)`
+    (optional) answers "does this GitLab project exist?" for step 2b; None skips that step."""
     laya = laya_pick if laya is None else laya
     qwen = qwen_pick if qwen is None else qwen
     if not catalog.repos:
         return _ask("repo catalog is empty", [])
+    title = (text or "").split("\n", 1)[0]
+    # A `name:` title prefix is the author saying which repo this is (ticket 3544, "app: add an x"). An exact
+    # catalog name there wins over everything else, a common word or a tier-B name included (it is the title's
+    # bare name, so tier B stays reachable as documented above).
+    prefix = title_prefix(title)
+    repo = _prefix_repo(prefix, catalog)
+    if repo is not None:
+        return Decision("pick", repo, "name", f"ticket title starts with `{prefix}:`")
+    unlisted = unlisted_refs(text, catalog) if lookup is not None else []
+    named = [p for p in unlisted if prefix and p.rsplit("/", 1)[-1] == prefix.rsplit("/", 1)[-1]]
+    if named:                                     # the prefix names a repo outside the catalog: say so first
+        d = _unlisted_ask(named, lookup)
+        if d is not None:
+            return d
     # The TITLE naming exactly one repo wins over incidental description mentions; else the whole text must
     # name exactly one (two different strong names = ambiguous, so the model decides, with both shortlisted).
     # Past the title, a tier-B bare name ("the ansible cron ...") is incidental, so weak; only the
     # spelled-out `ns/name` keeps a tier-B repo strong there.
-    text_lc = (text or "").lower()
-    hits = {p: ("weak" if k in ("name", "alias") and catalog.is_tier_b(catalog.by_path[p])
-                and not _mentions(text_lc, p.lower()) else k)
-            for p, k in name_hits(text, catalog).items()}
-    title = (text or "").split("\n", 1)[0]
+    hits = _text_hits(text, catalog)
     repo, kind = _strong_pick(name_hits(title, catalog), catalog)
     if repo is None:
         repo, kind = _strong_pick(hits, catalog)
@@ -210,6 +319,11 @@ def infer(text, catalog, laya=None, qwen=None):
         # an alias into tier B is not an exact name: never a pick. It is still the best lead (e.g. a
         # /srv/infra subproject named in the title), so ask with it first and a one-line confirm.
         return _tier_b_alias_ask(repo, title, catalog, text, hits)
+    rest = [p for p in unlisted if p not in named]
+    if rest:                                      # a spelled-out `ns/name` outside the catalog, before any model
+        d = _unlisted_ask(rest, lookup)
+        if d is not None:
+            return d
     sl = shortlist(text, catalog, hits=hits)
     ranked = []
     try:

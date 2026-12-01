@@ -18538,6 +18538,55 @@ def test_cc_ladder_enabled():
        "unchanged; unknown abs token / catalog down / denied-or-archived explicit ref -> park")
 
 
+def _laya_never(text, options):
+    raise AssertionError("Laya must not be called here")
+
+
+def test_title_prefix_and_unlisted_repo():
+    """Ticket 3544: a `name:` title prefix exactly naming a catalog repo is a strong pick (even a common word);
+    a prefix or spelled-out `ns/name` naming a GitLab project outside the catalog asks, naming it."""
+    import repo_infer as RI
+    cat = _catalog()
+    assert RI.title_prefix("photo-board: add an x") == "photo-board" and RI.title_prefix("Sample-App : x") == "sample-app"
+    assert RI.title_prefix("https://example.com/x") == "" and RI.title_prefix("add an x") == ""
+    # the reported shape, with the repo in the catalog: picked from the title alone, no description
+    d = RI.infer("music-mcp: add an x", cat, laya=_laya_never, qwen=_qwen_never)
+    assert d.action == "pick" and d.repo.path == "owner/music-mcp" and d.step == "name", d
+    # a common-word name is weak in prose but an exact prefix is the author naming the repo
+    d = RI.infer("widgets: fix the docker build\nsee sample-app", cat, laya=_laya_never, qwen=_qwen_never)
+    assert d.action == "pick" and d.repo.path == "owner/widgets", d
+    d = RI.infer("build: speed up the docker step", cat, laya=_laya_never, qwen=_qwen_never)
+    assert d.action == "pick" and d.repo.path == "owner/build", d
+    # a prefix naming a DENIED repo never picks it
+    d = RI.infer("repo-a-agent: x", cat, laya=_laya_down, qwen=_qwen_never)
+    assert d.repo is None, d
+    # not in the catalog, but on GitLab: ask naming the missing membership; no model is consulted
+    looked = []
+    exists = lambda p: looked.append(p) or p == "owner/photo-board"
+    d = RI.infer("photo-board: add an x", cat, laya=_laya_never, qwen=_qwen_never, lookup=exists)
+    assert d.action == "ask" and d.step == "unlisted" and d.candidates == ["owner/photo-board"], d
+    assert "not a member" in d.reason and looked == ["owner/photo-board"], (d, looked)
+    d = RI.infer("add an x\nthe code is in owner/photo-board, see adapters/cc.py", cat, laya=_laya_never,
+                 qwen=_qwen_never, lookup=exists)
+    assert d.step == "unlisted" and d.candidates == ["owner/photo-board"], d
+    assert RI.unlisted_refs("fix adapters/cc.py and owner/sample-app", cat) == [], "file paths/listed repos skipped"
+    # no project, an unknown answer, or a failing lookup is no evidence: the ladder goes on as before
+    for lookup in (lambda p: False, lambda p: None, lambda p: (_ for _ in ()).throw(OSError("down"))):
+        d = RI.infer("fix: the thing is broken", cat, laya=_laya_down, qwen=_qwen_never, lookup=lookup)
+        assert d.action == "ask" and d.step == "ask", d
+    # without a lookup client (shadow mode, old callers) step 2b is skipped entirely
+    d = RI.infer("photo-board: add an x", cat, laya=_laya_down, qwen=_qwen_never)
+    assert d.step == "ask", d
+    # repo signal: named repos count, weak common words and plain prose do not
+    assert RI.has_repo_signal("music-mcp: add an x", cat) and RI.has_repo_signal("fix it\nin sample-app", cat)
+    assert not RI.has_repo_signal("write a short poem", cat)
+    assert not RI.has_repo_signal("check the docker build logs", cat)
+    assert not RI.has_repo_signal("summarise last night\nthe ansible cron failed", cat), "incidental tier-B name"
+    assert RI.has_repo_signal("summarise last night\nsee owner/ansible", cat)
+    ok("`name:` title prefix = strong exact pick (common words too, denied never); a GitLab repo outside the "
+       "catalog asks naming the missing membership; failed lookups fall through; repo-signal helper")
+
+
 def test_replay_recent_dev_tickets():
     """Synthetic dev code tickets (modelled on real ticket patterns) with their repo: line stripped: the
     deterministic ladder (models down) must either pick the repo the ticket had declared or ask, never a wrong
@@ -18818,6 +18867,68 @@ def test_enable_rerun_requires_dev_assignee_and_clears_marker():
         assert b.adapter.repo_parked(key) is None
     ok("comment-rerun re-checks the ticket at rerun time - unassigned from dev / done -> no rerun "
        "+ park forgotten; unreadable ticket -> no rerun, park kept; a task event dropping dev/done clears it")
+
+
+def test_general_row_park_comment_rerun_and_prune():
+    """Ticket 3544 fix round 1: a general-row (@eph) ladder park is owned by the general row's assignee, so a
+    human comment naming the repo re-arms it and a task event keeping eph keeps the marker."""
+    import app as A, routing
+    assert routing.park_assignees("general") == {routing.FLEET_ASSIGNEE.lower()}
+    assert routing.park_assignees("code") == {routing.DEV_ASSIGNEE.lower()}
+    assert routing.park_assignees("no-such-row") == {routing.DEV_ASSIGNEE.lower()}, "legacy marker -> dev"
+    key = "vikunja:task:9352"
+    eph = routing.FLEET_ASSIGNEE
+    human = {"source": "vikunja", "event_name": "task.comment.created", "task_id": "9352", "doer": "owner",
+             "comment": "<p>it's music-mcp</p>", "comment_id": "9"}
+    with _Env(REPO_INFER_ENABLED="1", REPO_INFER_COMMENT_RERUN_ENABLED="1", REPO_INFER_RERUN_USERS="owner",
+              COMMENT_RESPAWN_ENABLED="0"):
+        b = A.Broker(); armed = []; b.adapter._repo_parked_path = None
+        b.coalescer.on_event = armed.append
+        b.adapter._ticket_fetcher = lambda tid: _rerun_blob(assignees=(eph,))
+        b.adapter._set_repo_parked(key, "general")
+        b.ingest(dict(human))
+        assert [e["event_name"] for e in armed] == ["task.comment.rerun"], armed
+        assert b.route_stamps[key] == "general" and b.adapter._repo_rerun[key] == "<p>it's music-mcp</p>"
+        assert b.adapter.repo_parked(key) == "general", "the marker stays until a ladder run resolves"
+        b.coalescer.on_event = lambda e: None
+        upd = {"source": "vikunja", "event_name": "task.updated", "task_id": "9352", "doer": "owner"}
+        b.ingest(dict(upd, assignees=[eph]))
+        assert b.adapter.repo_parked(key) == "general"
+        b.ingest(dict(upd, assignees=["dev"]))
+        assert b.adapter.repo_parked(key) is None, "reassigned away from the parking row -> forgotten"
+        # a general park on a ticket no longer assigned to eph: no rerun, park forgotten
+        b.adapter._set_repo_parked(key, "general"); armed.clear(); b.coalescer.on_event = armed.append
+        b.adapter._ticket_fetcher = lambda tid: _rerun_blob(assignees=("dev",))
+        b.ingest(dict(human, comment_id="11"))
+        assert armed == [] and b.adapter.repo_parked(key) is None, armed
+    ok("general-row (@eph) ladder park: a human comment re-arms it, a task event keeping eph keeps the "
+       "marker, reassignment away forgets it (park owner derived from the parking row)")
+
+
+def test_general_inferred_repo_gate_is_separate():
+    """Ticket 3544 fix round 1: only the general row's inference path admits catalog repos; the plain
+    general allowlist (routes.json validation, config-row spawn gate) is unchanged and never reads the catalog."""
+    import routing, repo_catalog as RC
+    cat = _catalog()
+    clone = cat.clone_path(cat.by_name["music-mcp"])
+    o = (routing.GENERAL_REPO_ALLOWLIST, RC.get_catalog)
+    try:
+        routing.GENERAL_REPO_ALLOWLIST = {"/srv/git/sample-app"}
+        RC.set_catalog(cat)
+        with _Env(REPO_INFER_ENABLED="1", GENERAL_REPO_INFER_ENABLED=None):
+            assert routing.general_inferred_repo_allowed(clone) and routing.general_inferred_repo_allowed(
+                "/srv/git/sample-app")
+            RC.get_catalog = lambda: (_ for _ in ()).throw(AssertionError("plain gate must not read the catalog"))
+            assert routing.general_repo_allowed("/srv/git/sample-app") and not routing.general_repo_allowed(clone)
+            RC.get_catalog = o[1]
+        with _Env(REPO_INFER_ENABLED="1", GENERAL_REPO_INFER_ENABLED="0"):
+            assert not routing.general_inferred_repo_allowed(clone)
+        assert not routing.general_inferred_repo_allowed("")
+    finally:
+        routing.GENERAL_REPO_ALLOWLIST, RC.get_catalog = o
+        RC.set_catalog(None)
+    ok("general_inferred_repo_allowed admits catalog repos for the inference path only; general_repo_allowed "
+       "stays the exact allowlist")
 
 
 def test_enable_rerun_only_operator_or_creator():
@@ -24228,6 +24339,82 @@ def test_general_ticket_worker_cuts_allowlisted_repo_and_fires_mr_opened_hook():
     assert "make" not in calls and hooked == [] and any("rejected" in m for m in alerts), (calls, alerts)
     ok("general ticket worker cuts ONLY an allowlisted repo (another repo: token rejects), publishes eph/general/*, "
        "and the broker's on_mr_opened hook gets the opened MR")
+
+
+def test_general_row_runs_repo_ladder():
+    """Ticket 3544: a general-row ticket with no `repo:` line runs the repo ladder. A `name:` title prefix
+    naming a catalog repo cuts from that repo; a repo that exists on GitLab but is not in the catalog parks
+    naming the missing membership; no repo named at all keeps the row default; the brief says which and why."""
+    import repo_catalog as RC, repo_infer as RI
+    cat = _catalog()
+    o = (RC.has_push_cred, RC.ensure_clone, RC.gitlab_project_exists, RI.laya_pick, RI.qwen_pick)
+    clones, looked = [], []
+    try:
+        RC.set_catalog(cat)
+        RC.has_push_cred = lambda r: True
+        RC.ensure_clone = lambda c, r: clones.append(r.path) or c.clone_path(r)
+        RC.gitlab_project_exists = lambda p: looked.append(p) or p == "owner/photo-board"
+        RI.laya_pick, RI.qwen_pick = _laya_down, _qwen_never
+        with _Env(REPO_INFER_ENABLED="1", GENERAL_REPO_INFER_ENABLED=None):
+            # (1) the reported shape: "<repo>: ..." title, no description, cuts from that catalog repo
+            briefs = []
+            calls, made, alerts, _ = _run_ticket_worker("**title:** music-mcp: add an x\n**description:** \n",
+                                                        briefs=briefs)
+            assert clones == ["owner/music-mcp"] and made["base_repo"] == cat.clone_path(cat.by_name["music-mcp"]), \
+                (clones, made, alerts)
+            assert briefs and "owner/music-mcp" in briefs[0]["repo_choice"], briefs
+            assert "music-mcp:" in briefs[0]["repo_choice"], briefs[0]["repo_choice"]
+            # (2) a repo on GitLab but outside the catalog (no membership): park naming it, no default cut
+            clones.clear()
+            calls, made, alerts, _ = _run_ticket_worker("**title:** photo-board: add an x\n**description:** \n")
+            assert "make" not in calls and clones == [] and looked[:1] == ["owner/photo-board"], (calls, looked)
+            assert len(alerts) == 1 and "owner/photo-board" in alerts[0] and "not a member" in alerts[0], alerts
+            # (3) no repo named at all: the row default, and the brief says so
+            briefs = []
+            calls, made, alerts, _ = _run_ticket_worker("**title:** write a short poem\n**description:** <p>x</p>\n",
+                                                        briefs=briefs)
+            assert made["base_repo"] == made["_d"] and clones == [], (made, clones, alerts)
+            assert "names no repo" in briefs[0]["repo_choice"] and made["_d"] in briefs[0]["repo_choice"], briefs
+            # (4) a repo IS named but the ladder is unsure (two strong names): park, never the default
+            calls, made, alerts, _ = _run_ticket_worker(
+                "**title:** tidy things\n**description:** <p>sample-app and music-mcp share a util</p>\n")
+            assert "make" not in calls and len(alerts) == 1 and "parked" in alerts[0], (calls, alerts, made)
+            # (4b) fix round 1: no repo signal -> the row default with NO model guess, even when Laya would be
+            # confident about some repo for this prose
+            laya = _laya_fixed({"owner/music-mcp": 0.97, "owner/sample-app": 0.01})
+            RI.laya_pick = laya
+            calls, made, alerts, _ = _run_ticket_worker(
+                "**title:** summarise last night's alerts\n**description:** <p>what broke and why</p>\n")
+            assert made["base_repo"] == made["_d"] and clones == [] and laya.seen == [], (made, clones, laya.seen)
+            RI.laya_pick = _laya_down
+            # (4c) catalog outage: a prose ticket still runs in the row default (noted); a `name:` prefix parks
+            o_get = RC.get_catalog
+            def _down():
+                raise RC.CatalogUnavailable("gitlab down")
+            RC.get_catalog = _down
+            try:
+                briefs = []
+                calls, made, alerts, _ = _run_ticket_worker(
+                    "**title:** summarise last night's alerts\n**description:** \n", briefs=briefs)
+                assert made["base_repo"] == made["_d"] and not any("parked" in x for x in alerts), (made, alerts)
+                assert "catalog is unavailable" in briefs[0]["repo_choice"], briefs
+                calls, made, alerts, _ = _run_ticket_worker("**title:** music-mcp: add an x\n**description:** \n")
+                assert "make" not in calls and len(alerts) == 1 and "catalog unavailable" in alerts[0], \
+                    (calls, alerts)
+            finally:
+                RC.get_catalog = o_get
+        # (5) knob off (or REPO_INFER_ENABLED off): the row default, exactly as before
+        for env in ({"REPO_INFER_ENABLED": "1", "GENERAL_REPO_INFER_ENABLED": "0"}, {"REPO_INFER_ENABLED": None}):
+            clones.clear()
+            with _Env(**env):
+                calls, made, alerts, _ = _run_ticket_worker("**title:** music-mcp: add an x\n**description:** \n")
+            assert made["base_repo"] == made["_d"] and clones == [], (env, made, clones)
+    finally:
+        RC.has_push_cred, RC.ensure_clone, RC.gitlab_project_exists, RI.laya_pick, RI.qwen_pick = o
+        RC.set_catalog(None)
+    ok("general row (ticket 3544): no repo: line runs the ladder - `name:` title prefix cuts that catalog repo, "
+       "a GitLab repo outside the catalog parks naming the membership, no repo named keeps the row default, "
+       "the brief says which repo and why; GENERAL_REPO_INFER_ENABLED=0 restores the old default")
 
 
 def test_publish_block_stamps_head_sha_on_synthetic_mr_opened():

@@ -8,7 +8,8 @@ REPO_INFER_ENABLED=1 the broker instead infers the repo (repo_infer.py) from THI
                 GITLAB_MR_TOKEN (read from the env at RUNTIME by NAME; never logged, never stored). Filtered to
                 `<REPO_CATALOG_NS>/*` (from site.env; unset means the catalog is unavailable). Cached as JSON with
                 a TTL; a failed refresh falls back to the stale cache, and no cache at all raises
-                CatalogUnavailable (the caller asks, never guesses).
+                CatalogUnavailable (the caller asks, never guesses). `gitlab_project_exists` answers the
+                ladder's "named but not listed" check (a project the broker account is not a member of).
   * cards     - one line per repo for the matchers: GitLab description, else the first prose line of a local
                 README.md / AGENTS.md, plus `config/repo-aliases.json` (aliases + card overrides), plus
                 generated aliases for REPO_SUBPROJECT_REPOS subprojects (`_scan_subprojects`).
@@ -25,7 +26,7 @@ this repo path?" It reads the file line-by-line in memory and returns a bool; no
 Stdlib only (py3.9, like the rest of the broker).
 """
 import fcntl, fnmatch, json, logging, os, re, shutil, subprocess, threading, time
-import urllib.parse, urllib.request
+import urllib.error, urllib.parse, urllib.request
 import site_env
 import config_paths
 from dataclasses import dataclass, field
@@ -187,6 +188,30 @@ def ci_config_path(project):
         return value if isinstance(value, str) else None
     except (OSError, ValueError):
         log.warning("ci config: cannot read project metadata -> skip CI")
+        return None
+
+
+def gitlab_project_exists(path):
+    """repo_infer step 2b backing: does GitLab project `ns/name` exist (as seen by the broker's token)? True on
+    a project reply, False on 404, None when unknown (no API URL or token, or any other error). The broker
+    account can only see projects it can read, so a private project it has no access to answers 404 (False)
+    and the ladder simply goes on; the hint never blocks a ticket on a lookup failure."""
+    token = os.getenv(GITLAB_TOKEN_ENV)
+    if not GITLAB_API or not token or not path:
+        return None
+    pid = urllib.parse.quote(path, safe="")
+    req = urllib.request.Request(f"{GITLAB_API}/projects/{pid}", headers={"PRIVATE-TOKEN": token})
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_S) as r:
+            data = json.loads(r.read() or "{}")
+        return isinstance(data, dict) and str(data.get("path_with_namespace", "")).lower() == path.lower()
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return False
+        log.warning("repo lookup: GitLab answered %s for %s", e.code, path)
+        return None
+    except (OSError, ValueError) as e:                        # never log the token/url; type + path only
+        log.warning("repo lookup: %s failed (%s)", path, type(e).__name__)
         return None
 
 
@@ -456,6 +481,8 @@ def refresh_now():
 
 
 def path_allowed(path):
+    if not path:
+        return False
     try:
         return get_catalog().path_allowed(path)
     except Exception as e:

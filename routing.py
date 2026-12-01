@@ -109,6 +109,26 @@ def general_repo_allowed(repo_path):
     return repo_path in GENERAL_REPO_ALLOWLIST
 
 
+def general_inferred_repo_allowed(repo_path):
+    """The general row's gate for a repo the inference ladder resolved (ticket 3544): the general allowlist,
+    plus, while general_repo_infer_enabled, any non-denied repo_catalog repo's local checkout / cache clone
+    (like code_repo_allowed). Used ONLY on that spawn path; routes.json validation and the config-row spawn
+    gate keep general_repo_allowed, so they never widen or fetch the GitLab catalog."""
+    if general_repo_allowed(repo_path):
+        return True
+    if repo_path and general_repo_infer_enabled():
+        import repo_catalog
+        return repo_catalog.path_allowed(repo_path)
+    return False
+
+
+def general_repo_infer_enabled():
+    """The general row runs the repo inference ladder when a ticket has no `repo:` path (ticket 3544): a
+    confident pick cuts from that catalog repo, the row default is used only when the ticket names no repo at
+    all. Needs REPO_INFER_ENABLED; GENERAL_REPO_INFER_ENABLED (default on) opts the general row back out."""
+    return repo_infer_enabled() and _flag("GENERAL_REPO_INFER_ENABLED", "1")
+
+
 # Directories a routes.json "read" row may name as its `workdir` (a persistent cwd that loads its own charter and
 # .claude/ settings, see Route.workdir). Colon list; unset = none, so no row can run outside a worktree.
 # Read at call time so a test or a unit restart sees the current env.
@@ -272,6 +292,17 @@ def comment_respawn_domains():
                 factory is _label_signal_predicates and str(signal).strip().lower().startswith("eph:")):
             domains.add(tmpl.row_key)
     return domains
+
+
+def park_assignees(row_key):
+    """Lowercased assignees whose ticket keeps a repo-ladder park (adapter repo_parked marker = the parking
+    row's key) alive: the trigger assignee(s) of the plain-assignee PROFILES rows for that row (DEV_ASSIGNEE
+    for code, FLEET_ASSIGNEE for general, ticket 3544). An unknown/legacy marker falls back to DEV_ASSIGNEE,
+    the only row that parked before. Derived from PROFILES so the env knobs stay the source of truth."""
+    out = {str(entry[1]).strip().lower() for entry in PROFILES
+           if len(entry) > 3 and entry[3] is _assignee_signal_predicates and entry[2].row_key == row_key
+           and str(entry[1]).strip()}
+    return out or {DEV_ASSIGNEE.lower()}
 
 
 def comment_respawn_domain(assignees, labels, rows=None):

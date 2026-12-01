@@ -3564,7 +3564,7 @@ class CCAdapter(Adapter):
         (a comment-rerun re-park): the first park already sent its DM, so this one is journal-only."""
         self._post_ticket_note(key, (
             f"<p><b>⏳ WAITING ON YOU:</b> {headline}{' (re-checked with your comment)' if quiet else ''} - "
-            f"no code worker was spawned.</p>{detail_html}"
+            f"no worker was spawned.</p>{detail_html}"
             f"<p>Add a bare line <code>repo:{html.escape(os.getenv('REPO_CATALOG_NS', ''), quote=False) or '&lt;namespace&gt;'}/&lt;name&gt;</code> (or <code>repo:&lt;absolute-path&gt;</code>) "
             "to the ticket description, then re-trigger"
             + (" - or just reply here with a comment naming the repo" if routing.repo_infer_comment_rerun_enabled()
@@ -3682,23 +3682,69 @@ class CCAdapter(Adapter):
         return (f'<hr/><p><b>New comment(s) arrived after the worker closed - this run was re-spawned '
                 f'because of them:</b></p>{body}')
 
-    def _code_repo_ladder(self, key, ticket_text, run_id, comment=None):
+    def _ladder_spawn_repo(self, key, ticket_text, run_id, route, default=None):
+        """Run the repo ladder for a spawn (code row, or the general row with `default` = its row repo). Returns
+        (repo_path, note_html|None), or (None, None) after the ladder parked the ticket; a park is remembered so
+        a human comment can re-run it, and a resolved ladder clears that marker."""
+        with (self.coalescer.lock if getattr(self, "state_store", None) else self._parked_lock):
+            # Durable launch context is consumed only at first-turn
+            # admission, so drain can park and replay the whole seed.
+            rerun_comment = (self._repo_rerun.get(key) if getattr(self, "state_store", None)
+                             else self._repo_rerun.pop(key, None))
+        try:
+            if default is None:
+                declared, note = self._code_repo_ladder(key, ticket_text, run_id, comment=rerun_comment)
+            else:
+                declared, note = self._code_repo_ladder(key, ticket_text, run_id, comment=rerun_comment,
+                                                        default=default)
+        except Exception as e:   # an unexpected error still parks visibly
+            log.warning("repo-infer key=%s: ladder raised: %s", key, e)
+            declared, note = self._code_repo_park(
+                key, run_id, "repo inference hit an internal error", "",
+                f"repo inference raised ({type(e).__name__}: {str(e)[:160]})",
+                quiet=bool(rerun_comment))   # a rerun re-park: no 2nd alert DM
+        if not declared:
+            if routing.repo_infer_comment_rerun_enabled():
+                self._set_repo_parked(key, getattr(route, "row_key", None)
+                                      or getattr(route, "domain", None) or "code")
+            return None, None
+        self._set_repo_parked(key, None)
+        return declared, note
+
+    @staticmethod
+    def _row_default_note(default, why):
+        return (f"<p><b>Repo</b> <code>{html.escape(default)}</code>: {html.escape(why)}, so this runs in the "
+                "row's default repo. Wrong one? Add a <code>repo:</code> line and re-trigger.</p>")
+
+    def _code_repo_ladder(self, key, ticket_text, run_id, comment=None, default=None):
         """Repo inference ladder for a Vikunja code ticket. Returns (local_repo_path, note_html|None) to cut from, or
         (None, None) after it has already parked the ticket (comment, waiting-on-operator label and alert DM). Steps:
-        explicit repo: line, strong name match, Laya, 4B-agrees-with-Laya, then ask (top-3). A picked repo
+        explicit repo: line, strong name match (a `name:` title prefix first), a named-but-unlisted GitLab repo
+        (park naming the missing membership), Laya, 4B-agrees-with-Laya, then ask (top-3). A picked repo
         without a stored push credential is parked too (the broker's feature-branch push would fail).
         `comment`: human comment text from a comment rerun; appended to the inference text, but never
-        parsed for routing declarations. A re-park is quiet (no second alert DM)."""
+        parsed for routing declarations. A re-park is quiet (no second alert DM).
+        `default` (general row): the row repo, used ONLY when the ladder is unsure AND the ticket names no repo
+        at all; the note then says so (ticket 3544)."""
         park = self._code_repo_park
         if comment:
             park = lambda *a: self._code_repo_park(*a, quiet=True)
         ref = routing.parse_repo_ref(ticket_text)
-        if ref and ref.startswith("/") and ref in routing.CODE_REPO_ALLOWLIST:
+        legacy = routing.CODE_REPO_ALLOWLIST if default is None else routing.GENERAL_REPO_ALLOWLIST
+        if ref and ref.startswith("/") and ref in legacy:
             return ref, None                                  # legacy explicit path: exactly as before
+        text = repo_infer.inference_text(ticket_text)
+        if comment:
+            text += "\n" + repo_infer.inference_text(comment)
         try:
             cat = repo_catalog.get_catalog()
         except Exception as e:
             log.warning("repo-infer key=%s: catalog unavailable: %s", key, e)
+            if default and not ref and not repo_infer.repo_shaped_signal(text):
+                # General row, nothing repo-shaped in the ticket: an outage must not park the whole row.
+                log.info("repo-infer key=%s: catalog unavailable, no repo named -> row default %s", key, default)
+                return default, self._row_default_note(default, "the repo catalog is unavailable and the "
+                                                       "ticket names no repo")
             return park(key, run_id, "the repo catalog is unavailable, so the target repo "
                         "couldn't be resolved", "", f"repo catalog unavailable ({e})")
         decision = None
@@ -3712,12 +3758,25 @@ class CCAdapter(Adapter):
                     f"declared repo {ref!r} not in the catalog/allowlist (or denied/archived)")
             else:                                             # `repo: <prose>` is not a reference; infer instead
                 log.info("repo-infer key=%s: repo: value %r matches no catalog repo -> inferring", key, ref)
+        if decision is None and default and not ref and not repo_infer.has_repo_signal(text, cat):
+            # General row, no repo named: the row default, with no model guess (Laya/4B never run). Only a
+            # named-but-unlisted GitLab repo (step 2b) still parks, naming the missing membership.
+            decision = repo_infer.unlisted_decision(text, cat, repo_catalog.gitlab_project_exists)
+            if decision is None:
+                log.info("repo-infer key=%s: no repo named -> row default %s", key, default)
+                return default, self._row_default_note(default, "the ticket names no repo")
         if decision is None:
-            text = repo_infer.inference_text(ticket_text)
-            if comment:
-                text += "\n" + repo_infer.inference_text(comment)
-            decision = repo_infer.infer(text, cat)
+            decision = repo_infer.infer(text, cat, lookup=repo_catalog.gitlab_project_exists)
         log.info("repo-infer key=%s: %s", key, json.dumps(decision.summary()))
+        if decision.step == "unlisted":
+            path = decision.candidates[0] if decision.candidates else ""
+            repo_catalog.invalidate()                 # the next run re-lists, so a just-added membership counts
+            return park(
+                key, run_id, f"<code>{html.escape(path)}</code> exists on GitLab but isn't in the broker's repo "
+                "catalog", "<p>The broker's GitLab account is not a member of that project, so no worker can "
+                "cut from it. An operator needs to add the broker account to the project (Developer) and give "
+                "it a push credential; then re-trigger.</p>",
+                f"repo {path} exists on GitLab but the broker account is not a member (not in the catalog)")
         if decision.action != "pick":
             cands = "".join(f"<li><code>{html.escape(c)}</code></li>" for c in decision.candidates)
             return park(
@@ -4123,6 +4182,19 @@ class CCAdapter(Adapter):
                     # non-allowlisted declared OR default means no worktree and no worker (mirrors inbox unknown-acct).
                     declared = routing.parse_repo_token(ticket_text)
                     repo_allowed = routing.general_repo_allowed
+                    # No `repo:` path: run the same repo ladder as the code row (ticket 3544), so a ticket
+                    # naming a repo (e.g. an `app:` title prefix) cuts from that repo instead of silently
+                    # running in the row default. The default is used only when the ticket names no repo at
+                    # all, and the note + brief say which repo and why. A row with its own repo gate (not the
+                    # general allowlist) keeps cutting only from its own repo.
+                    if (not declared and repo_allowed is routing.general_repo_allowed
+                            and routing.general_repo_infer_enabled()):
+                        declared, infer_note = self._ladder_spawn_repo(key, ticket_text, run_id, route,
+                                                                       default=pub["code_repo_path"])
+                        if not declared:
+                            return
+                        # Only this path admits catalog repos; the plain general gate stays the allowlist.
+                        repo_allowed = routing.general_inferred_repo_allowed
                     try:
                         target_repo = routing.resolve_target_repo(
                             declared, pub["code_repo_path"], repo_allowed)
@@ -4178,29 +4250,9 @@ class CCAdapter(Adapter):
                         # unless the opt-in inference ladder resolves a repo.
                         declared = routing.parse_repo_token(ticket_text)
                         if routing.repo_infer_enabled():     # the inference ladder replaces the reject
-                            with (self.coalescer.lock if getattr(self, "state_store", None)
-                                  else self._parked_lock):
-                                # Durable launch context is consumed only at first-turn
-                                # admission, so drain can park and replay the whole seed.
-                                rerun_comment = (self._repo_rerun.get(key) if getattr(self, "state_store", None)
-                                                 else self._repo_rerun.pop(key, None))
-                            try:
-                                declared, infer_note = self._code_repo_ladder(key, ticket_text, run_id,
-                                                                              comment=rerun_comment)
-                            except Exception as e:   # an unexpected error still parks visibly
-                                log.warning("repo-infer key=%s: ladder raised: %s", key, e)
-                                declared, infer_note = self._code_repo_park(
-                                    key, run_id, "repo inference hit an internal error", "",
-                                    f"repo inference raised ({type(e).__name__}: {str(e)[:160]})",
-                                    quiet=bool(rerun_comment))   # a rerun re-park: no 2nd alert DM
-                            # Remember the park so a human comment can re-run the ladder; a
-                            # resolved ladder clears it.
+                            declared, infer_note = self._ladder_spawn_repo(key, ticket_text, run_id, route)
                             if not declared:
-                                if routing.repo_infer_comment_rerun_enabled():
-                                    self._set_repo_parked(key, getattr(route, "row_key", None)
-                                                           or getattr(route, "domain", None) or "code")
                                 return
-                            self._set_repo_parked(key, None)
                         elif routing.repo_infer_shadow():    # shadow mode: log the would-be pick, change nothing
                             repo_infer.shadow_async(key, ticket_text, declared, repo_catalog.get_catalog)
                         # A CODE ticket with NO `repo:` token
@@ -4208,8 +4260,8 @@ class CCAdapter(Adapter):
                         # repo: line once ran in the wrong repo).
                         # Abort (no worktree, no worker), tell the author how to fix it on the ticket, send an alert.
                         # Same fail-closed shape as the inbox unknown-account abort. (CODE ROW ONLY; the general
-                        # row keeps its default-repo behaviour; a declared-but-not-allowlisted repo still rejects
-                        # below. This adds the ABSENT case.)
+                        # row falls back to its default repo when the ticket names none, see the general branch
+                        # above; a declared-but-not-allowlisted repo still rejects below. This adds the ABSENT case.)
                         if not declared:
                             allow = ", ".join(sorted(routing.CODE_REPO_ALLOWLIST)) or "(none configured)"
                             log.warning("code spawn REJECTED key=%s: no repo: token in ticket "
@@ -4271,6 +4323,8 @@ class CCAdapter(Adapter):
                     test_env_error = test_env_error or "configured venv runner unavailable"
                 if test_env_error:
                     brief = {**brief, "verification_environment_error": test_env_error}
+                if infer_note:                            # the worker's first turn says which repo and why
+                    brief = {**brief, "repo_choice": html.unescape(re.sub(r"<[^>]+>", "", infer_note)).strip()}
                 if not target_repo:                       # belt-and-braces, never cut from ""
                     log.warning("%s spawn REJECTED key=%s: row repo unset (site.env; fail-closed, no worker cut)",
                                 getattr(route, "capability", ""), key)

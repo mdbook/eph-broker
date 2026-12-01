@@ -96,8 +96,8 @@ Each class picks its repo differently.
   to start without the MCP config file named by `GENERAL_MCP_CONFIG` (default `~/.config/eph-broker/general-mcp.json`),
   so it never picks up whatever MCP servers the broker user happens to have configured.
 - A GitLab issue uses its project's entry in `ISSUE_REPO_MAP`. An unmapped project is refused.
-- With `REPO_INFER_ENABLED=1` the code worker can also guess the repo from a GitLab catalog. It's
-  experimental; see [repo-push-cred.md](repo-push-cred.md#repo-inference-experimental).
+- With `REPO_INFER_ENABLED=1` the code worker, and the general worker when its ticket names a repo, can also
+  guess the repo from a GitLab catalog. It's experimental; see [repo-push-cred.md](repo-push-cred.md#repo-inference-experimental).
 
 The code worker's test runner is picked per repo from `CODE_REPO_RUNNER_SEEDS` (`pytest`, `npm`, `go`,
 `venv`, `bash-n`, `bash-n+unittest`, `ansible-syntax`, `repo-test`, `none`). It gets permission for that runner's commands and no other shell

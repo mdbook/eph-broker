@@ -1311,15 +1311,16 @@ class Broker:
 
     def _rerun_allowed(self, key, evt):
         """Enable-time review (comment rerun): at rerun time the ticket must still be open and assigned to
-        dev (else the park is forgotten), and the commenter must be the operator (REPO_INFER_RERUN_USERS) or
+        the row that parked it (dev, or eph for a general-row park; else the park is forgotten), and the commenter must be the operator (REPO_INFER_RERUN_USERS) or
         the ticket's creator. Anything unreadable fails closed (marker kept, no rerun)."""
         ticket = self._ticket(tickets.ref_from_key(key))
         assignees, creator = (ticket.assignees, ticket.creator) if ticket is not None else (None, None)
+        owners = routing.park_assignees(self.adapter.repo_parked(key))   # the row that parked (dev or eph)
         if (ticket is not None and ticket.done) or \
-                (assignees is not None and routing.DEV_ASSIGNEE.lower() not in assignees):
+                (assignees is not None and not owners & {str(a).strip().lower() for a in assignees}):
             self.adapter._set_repo_parked(key, None)
             log.info("REPO-RERUN key=%s: ticket is done or no longer assigned to %s -> park forgotten, no rerun",
-                     key, routing.DEV_ASSIGNEE)
+                     key, "/".join(sorted(owners)))
             return False
         doer = str(evt.get("doer") or "").strip().lower()
         if assignees is None or not doer or (doer != creator and doer not in routing.repo_infer_rerun_users()):
@@ -1500,19 +1501,23 @@ class Broker:
         return 200, out
 
     def _repo_parked_prune(self, key, evt):
-        """A ladder park is forgotten once its ticket is unassigned from dev or closed (seen on a Vikunja task
-        event; comments carry no assignees). Never raises."""
+        """A ladder park is forgotten once its ticket is unassigned from the row that parked it (dev for code,
+        eph for general; routing.park_assignees) or closed (seen on a Vikunja task event; comments carry no
+        assignees). Never raises."""
         try:
-            if evt.get("source") != "vikunja" or evt.get("event_name") in NON_TRIGGERING_EVENTS \
-                    or self.adapter.repo_parked(key) is None:
+            if evt.get("source") != "vikunja" or evt.get("event_name") in NON_TRIGGERING_EVENTS:
+                return
+            parked = self.adapter.repo_parked(key)
+            if parked is None:
                 return
             names = evt.get("assignees") or []
             if isinstance(names, str):
                 names = [names]
-            if evt.get("done") is True or routing.DEV_ASSIGNEE.lower() not in [str(a).strip().lower() for a in names]:
+            owners = routing.park_assignees(parked)            # the row that parked (dev or eph)
+            if evt.get("done") is True or not owners & {str(a).strip().lower() for a in names}:
                 self.adapter._set_repo_parked(key, None)
-                log.info("REPO-PARK key=%s: %s -> park forgotten", key,
-                         "ticket done" if evt.get("done") is True else f"no longer assigned to {routing.DEV_ASSIGNEE}")
+                log.info("REPO-PARK key=%s: %s -> park forgotten", key, "ticket done" if evt.get("done") is True
+                         else f"no longer assigned to {'/'.join(sorted(owners))}")
         except Exception as e:
             log.warning("repo-parked prune failed key=%s: %s", key, e)
 

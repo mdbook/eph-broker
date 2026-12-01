@@ -32,14 +32,29 @@ under `REPO_LOCAL_ROOTS` or `REPO_LOCAL_DIRS`, or is cloned into `REPO_CLONE_ROO
 steps:
 
 1. an explicit `repo:` line, which may also name a catalog repo (`repo: group/app`);
-2. a strong match between the ticket text and a repo name;
+2. a strong match between the ticket text and a repo name. A title that starts with `name:` (`app: fix the
+   login`), where `name` is exactly a catalog repo, wins first, even for a common word;
+   - if that title prefix, or a `group/name` spelled out in the ticket, names a GitLab project that exists but
+     is not in the catalog (the broker account is not a member of it), the ticket parks with a comment naming
+     the missing membership. The lookup only sees projects `GITLAB_MR_TOKEN` can read; anything else falls
+     through to the next step. Add the broker account to the project and give it a push credential, then
+     re-trigger;
 3. an optional local classifier, `tools/laya_pick_daemon.py` (a model of about 2.4 GB that the broker asks over a
    unix socket; `packaging/eph-laya-pick.service` is an example unit, not installed by the RPM);
 4. an optional OpenAI-compatible model at `REPO_INFER_4B_URL`, which has to agree with step 3;
 5. otherwise the ticket parks with a comment that suggests the top three repos.
 
 `REPO_DENY` repos are never picked, and `REPO_TIER_B` repos only through an explicit `repo:` line or an exact
-name. Both lists are required when inference is on (empty is allowed). This part was built for the original
+name. Both lists are required when inference is on (empty is allowed).
+
+The general row runs the same ladder when its ticket has no `repo:/absolute/path` line
+(`GENERAL_REPO_INFER_ENABLED`, on by default once `REPO_INFER_ENABLED=1`). A confident pick cuts from that
+catalog repo, which counts as allowlisted for that inference path only (routes.json rows and their spawn gate
+still use `GENERAL_REPO_ALLOWLIST` alone). When the ticket names no repo at all, the row's default repo is used
+straight away and no model is asked; a catalog outage then still runs it in the default. When it names one the
+ladder can't settle on (or a `name:` title prefix while the catalog is down), the ticket parks like a code
+ticket, and with `REPO_INFER_COMMENT_RERUN_ENABLED` a comment naming the repo re-runs it while the ticket stays
+assigned to the general row. Either way the ticket comment and the worker's brief (`repo_choice`) say which repo and why. This part was built for the original
 deployment and is still experimental. [settings.md](settings.md#repo-inference-experimental) lists every
 knob.
 

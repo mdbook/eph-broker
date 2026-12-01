@@ -14,8 +14,8 @@ does not isolate the broker's later git operations, and is not a complete creden
 
 The capability enforcement in `adapters/cc.py` (`_READ_DENIED` / `_WRITE_DENIED` / `_GENERAL_DENIED`) gates the
 worker's **Read/Edit/Write/Bash tool grants**. The Claude Code harness enforces it through its permission flags,
-and the hermes harness through the `eph-gate` plugin, which imports the same lists. It is real and load-bearing
-for the *tool surface*. But the tool gate is **not a sandbox**, on either harness. Without bubblewrap, a worker that runs with
+and the hermes harness through the `eph-gate` plugin, which imports the same lists. It does enforce limits
+on the *tool surface*. But the tool gate is **not a sandbox**, on either harness. Without bubblewrap, a worker that runs with
 `--dangerously-skip-permissions` (the general/bypass tier on a non-Anthropic backend), a hermes worker with the
 `terminal` toolset, or any worker that otherwise gets shell access runs as **the same OS uid as the broker
 process**. The deny floor covers the Read *tool* only; it does nothing about what that uid
@@ -61,13 +61,13 @@ no permission; and the same worker could already edit the other ticket's worktre
 
 1. **Separate-uid worker sandbox.** Run the worker as a *different, unprivileged* uid (or in a container /
    namespace / systemd `DynamicUser=` slice) that has **no read access** to the broker env file,
-   `/proc/<broker>/environ`, the bot env, or the git credential store. This makes file perms actually
-   bite. It's the heaviest option and the only true close of the read vectors.
+   `/proc/<broker>/environ`, the bot env, or the git credential store. Then file permissions
+   stop the reads. It's the heaviest option and the only one that fully closes the read vectors.
 2. **An external policy gate.** Put a policy gate in front of the worker rather than trying to sandbox
    the worker in-process, and don't run untrusted inference next to the secrets at all. The exact shape
    depends on your deployment.
 
-Either is an architecture decision, not a patch, so it is surfaced here rather than attempted in code.
+Either is an architecture decision, not a patch, so it is documented here instead of attempted in code.
 
 ### Same-uid git config the broker still loads
 

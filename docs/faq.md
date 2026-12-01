@@ -35,7 +35,7 @@ doesn't start. The GitLab issue path needs neither.
 Yes, by default: `WORKER_SANDBOX=bwrap` wraps worker launches in bubblewrap. The host filesystem is read-only
 except the worktree, its base repo's `.git` and harness runtime state. A private PID namespace hides the broker's
 process and environment; secret paths are overmounted. Missing bubblewrap refuses startup, never silently
-disables isolation. `WORKER_SANDBOX=off` is an explicit unsafe opt-out, used during canary rollouts.
+disables isolation. `WORKER_SANDBOX=off` is an explicit unsafe opt-out, used during staged rollouts.
 `WORKER_SANDBOX_EXTRA_RO` and `WORKER_SANDBOX_HIDE` are colon-separated absolute path lists.
 This is not complete isolation: egress is unrestricted and writable `.git` permits planted config.
 [security.md](security.md) describes the boundary and residuals.
@@ -73,8 +73,8 @@ non-Anthropic backend with the Claude Code harness, because it loses Claude Code
 
 ## Can I use Codex or another agent CLI?
 
-Not out of the box. Two harnesses ship, Claude Code and hermes-agent. Adding another is a code change at one
-seam: a class that runs one turn and returns the result in the broker's envelope format.
+Not out of the box. Two harnesses ship, Claude Code and hermes-agent. Adding another is a code change in one
+place: a class that runs one turn and returns the result in the broker's envelope format.
 [adapters.md](adapters.md) walks through it, with Codex as the example.
 
 ## Can I add my own kind of worker without writing code?

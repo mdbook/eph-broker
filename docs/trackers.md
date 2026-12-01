@@ -11,13 +11,13 @@ design, not shipped configuration. GitHub PR payloads are explicitly ignored unt
 
 ## Why
 
-Today the broker really knows two trackers. Vikunja tickets arrive through a tap at `POST /event` and every
+Today the broker knows two trackers. Vikunja tickets arrive through a tap at `POST /event` and every
 write goes through one script (`BROKER_MCP_SH`) with Vikunja tool names and integer ids. GitLab issues
 arrive at `POST /webhooks/gitlab`, and the broker only comments on them (`trackers/gitlab.py`). GitHub opened issues arrive at
 `POST /webhooks/github` ([github-issues.md](github-issues.md)). Adding a tracker means touching a dozen files, because
 the ticket id is an `int` almost everywhere.
 
-The fix is one seam: a `Tracker` interface, tickets addressed by a string ref, and a registry of enabled
+The fix has three parts: a `Tracker` interface, tickets addressed by a string ref, and a registry of enabled
 trackers. GitHub is the first new adapter, issues and pull requests both, because its webhooks are signed and
 the code already half-expects it.
 

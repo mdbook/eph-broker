@@ -41,7 +41,7 @@ A warm worker accepts up to `max_forwards` follow-ups (10), and its harness sess
 after 20 turns or when its context reaches 120k tokens (`rotate_turns`, `rotate_tokens` in `config/constraints.json`).
 Context is the last model request's input size (Claude Code: the session transcript; Codex: the rollout's `token_count`
 event), not the summed usage of a turn. Hermes reports no such figure, so it rotates on turns only. A follow-up that
-lands on a fresh session (rotation, usage-cap fallback, or a forward with no learned session id) gets the original
+starts on a fresh session (rotation, usage-cap fallback, or a forward with no learned session id) gets the original
 task brief again, including comments accumulated across earlier forwards, merged with non-None values from the new
 events, plus a short notice. Plain resumed forwards stay deltas. Envelope-only re-prompts never re-seed or rotate
 and do not count toward the rotation turn limit. At most `CONCURRENCY` workers (5) run at once.

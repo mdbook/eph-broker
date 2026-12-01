@@ -8,7 +8,7 @@ no tracker ticket can start a worker: the ticket fetch fails and the spawn is dr
 doesn't use this script. Neither does [native GitHub Issues intake](github-issues.md).
 
 The calls are shaped for [Vikunja](https://vikunja.io), because that's the tracker the broker grew up with.
-Until native tracker adapters land ([trackers.md](trackers.md)), a script for another tracker pretends to be
+Until native tracker adapters ship ([trackers.md](trackers.md)), a script for another tracker pretends to be
 Vikunja: it accepts the same tool names and answers in the same shapes. The tap that sends events in does the
 same, see [Events your tap sends](#events-your-tap-sends).
 

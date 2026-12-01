@@ -147,11 +147,11 @@ timeout and grants; fresh turns/routes use live policy. Routing overrides are th
 above the runtime settings defaults. Reviewer model and backend settings survive full-tier selection.
 
 This is the import/startup `os.getenv` lifecycle inventory,
-rechecked against main rather than the abandoned implementation. Groups list settings with the same
-lifecycle; [the full settings reference](docs/settings.md) lists defaults and dynamic row/module names.
-“On demand” alone previously meant live *environment reads*, not file reloadability.
+checked against main. Each group shares one lifecycle; [the full settings reference](docs/settings.md) lists
+defaults and dynamic row/module names. In the middle column, "On demand" means the code re-reads the environment
+variable when it needs it; it says nothing about whether a file reload applies.
 
-| Settings / owner | On main before this change | Classification after this change |
+| Settings / owner | Before runtime reload | Reload behavior now |
 |---|---|---|
 | `CONCURRENCY` (`app`, `dispatch`) | Fixed gate | **Hot**: in-place resize, next available turn |
 | `BROKER_MAX_BODY`, `TFA_DEDUP_S`, `CD_RETRY_PENDING_TTL_S` (`app`) | Startup snapshots | **Hot** |

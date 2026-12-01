@@ -3,7 +3,7 @@
 A harness is the agent CLI that runs a worker's turns. It takes the signed prompt and the brief, calls a model,
 uses tools inside the worktree and prints a result. Three ship: Claude Code (`cc`, the default), hermes-agent
 (`hermes`, see [hermes.md](hermes.md)) and the Codex CLI (`codex`, see [The Codex harness](#the-codex-harness)).
-This page explains the seam they plug into.
+This page explains the interface they plug into.
 
 This is not the same thing as the tracker adapters in [trackers.md](trackers.md), which are about where tickets
 come from.

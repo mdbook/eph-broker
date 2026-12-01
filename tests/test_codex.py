@@ -129,7 +129,7 @@ if rec:
     cfg = open(os.path.join(home, "config.toml")).read()
     # Apply the generated tool-shell env, not just the fake Codex parent's env.
     # Values in this table are JSON-compatible TOML strings (Python 3.9 has no tomllib).
-    tool_env = {k: v for k, v in os.environ.items() if k != "CODEX_HOME"}
+    tool_env = {k: v for k, v in os.environ.items() if k != "CODEX_HOME" and not k.startswith("GIT_CONFIG_KEY_")}
     section = ""
     for line in cfg.splitlines():
         if line.startswith("["):
@@ -153,6 +153,7 @@ if rec:
             "pythonpath": os.environ.get("PYTHONPATH"),
             "npm_cache": os.environ.get("npm_config_cache"), "tool_npm_cache": tool_env.get("npm_config_cache"),
             "git_identity": {k: v for k, v in os.environ.items() if k.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_"))},
+            "tool_git_config": {k: v for k, v in tool_env.items() if k.startswith("GIT_CONFIG_")},
             "path": os.environ["PATH"], "ssh": shutil.which("ssh"),
             "verdicts": {"push": run_hook("Bash", {"command": "git push origin HEAD"}),
                          "no_prefix": run_hook("Bash", {"command": "git status"}),
@@ -1015,6 +1016,12 @@ def _check_codex_ssh_config(row):
                 assert "/.ssh/cm-" not in r["tool_ssh_config"], r
                 assert "network_access = true" in r["config"], r
                 assert r["git_identity"] == R.worker_git_identity(route)
+                git_config = r["tool_git_config"]
+                count = int(git_config["GIT_CONFIG_COUNT"])
+                assert count == len(X._gate._GIT_HISTORY_CONFIG) + 1
+                assert git_config["GIT_CONFIG_KEY_%s" % (count - 1)] == "safe.directory"
+                assert git_config["GIT_CONFIG_VALUE_%s" % (count - 1)] == os.path.realpath(wt)
+                assert git_config["GIT_CONFIG_KEY_0"] == "log.showSignature"
                 if route.capability == "code":
                     cache = os.path.join(w.test_tmpdir, "npm-cache")
                     assert r["npm_cache"] == r["tool_npm_cache"] == cache

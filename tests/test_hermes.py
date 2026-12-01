@@ -89,6 +89,7 @@ if rec:
                             "npm_cache": os.environ.get("npm_config_cache"),
                             "git_identity": {k: v for k, v in os.environ.items()
                                              if k.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_"))},
+                            "git_config": {k: v for k, v in os.environ.items() if k.startswith("GIT_CONFIG_")},
                             "verdicts": {t: _directive(hooks, t, a)[0] for t, a in (
                                 ("write_file", {"path": "x.txt", "content": "x"}),
                                 ("patch", {"path": "x.txt", "old_string": "a", "new_string": "b"}),
@@ -376,6 +377,13 @@ def _check_hermes_ssh_config(row):
                 assert r["git_identity"] == routing.worker_git_identity(route)
                 assert_ssh_config(env={"PATH": r["path"]})
                 (init,) = json.loads(r["config"])["terminal"]["shell_init_files"]
+                git_config = r["git_config"]
+                count = int(git_config["GIT_CONFIG_COUNT"])
+                assert count == len(H._gate._GIT_HISTORY_CONFIG) + 1
+                assert git_config["GIT_CONFIG_KEY_%s" % (count - 1)] == "safe.directory"
+                assert git_config["GIT_CONFIG_VALUE_%s" % (count - 1)] == os.path.realpath(d)
+                for name, value in git_config.items():
+                    assert f"export {name}={shlex.quote(value)}\n" in pathlib.Path(init).read_text()
                 if route.capability == "code":
                     cache = os.path.join(w.test_tmpdir, "npm-cache")
                     assert r["npm_cache"] == cache

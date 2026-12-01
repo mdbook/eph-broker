@@ -820,6 +820,18 @@ def _worker_ssh(env, base, worker, mcp_granted=False):
     env["ZDOTDIR"] = worker.ssh_tmpdir
 
 
+def _worker_git_trust(env, worker):
+    """Append exact-path trust after env layering, including a harness's history-config reset."""
+    root = getattr(worker, "git_worktree", getattr(worker, "worktree", None))
+    if root:
+        count = int(env.get("GIT_CONFIG_COUNT", "0"))
+        if count < 0:
+            raise ValueError("GIT_CONFIG_COUNT must be nonnegative")
+        env["GIT_CONFIG_KEY_%s" % count] = "safe.directory"
+        env["GIT_CONFIG_VALUE_%s" % count] = os.path.realpath(root)
+        env["GIT_CONFIG_COUNT"] = str(count + 1)
+
+
 def worker_env(base, route, backend_env=None, worker=None):
     """Shared launch env for every row/harness; install the grant pair and managed SSH for worker turns."""
     env = scrub_worker_env(base, route_env=route.env, backend_env=backend_env)
@@ -836,6 +848,7 @@ def worker_env(base, route, backend_env=None, worker=None):
             env.update(BROKER_MAIL_ACCOUNT=account, BROKER_MAIL_TOOL=tool,
                        BROKER_MAIL_ARCHIVE="1" if archive else "0")
     env.update(routing.worker_git_identity(route))
+    _worker_git_trust(env, worker)
     if worker is not None:
         _worker_ssh(env, base, worker, mcp_granted=_worker_mcp_granted(route))
     return env
@@ -2197,6 +2210,7 @@ class Worker:
         self.key = key
         self.run_id = run_id
         self.worktree = worktree
+        self.git_worktree = None if readonly_cwd else worktree  # broker overrides for a subdirectory cwd
         # The cwd the sandbox binds WRITABLE. A routes.json `workdir` row (readonly_cwd) runs in a live agent home
         # that it must never change, so its cwd and any .git there stay under the read-only root bind.
         self.sandbox_cwd = None if readonly_cwd else worktree
@@ -4526,6 +4540,7 @@ class CCAdapter(Adapter):
                     worktree = self.worktree_mgr.make(key)   # charter-free worktree cwd (ansible default)
                 worker_cwd = worktree
             worker = Worker(key, run_id, worker_cwd, readonly_cwd=bool(getattr(route, "workdir", "")))
+            worker.git_worktree = worktree   # None for persistent workdir rows; wiki workers run in content/
             worker.model_reason = selection_source
             steer.clear_inbox(key)                       # a previous run's undelivered message never leaks in
             worker.title = (getattr(ticket, "title", "") or "").strip()[:200] or None

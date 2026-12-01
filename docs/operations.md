@@ -71,6 +71,27 @@ The last two live next to `EVENTS_LOG` when you set `EVENTS_LOG` explicitly, whi
 unit uses `/var/lib/eph-broker/`). Worktrees go under `WORKTREES_ROOT` and per-row directories such as
 `~/.cache/eph-general-worktrees`, and are removed when the worker exits.
 
+### Git ownership and legacy safe-directory cleanup
+
+Every harness receives `safe.directory=<worktree root>` through `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_N`
+and `GIT_CONFIG_VALUE_N`. This command-scope setting trusts only that worker's canonical repository root, including
+on resumed turns, without racing on `~/.gitconfig.lock`. Existing harness history-signature safeguards
+remain in force. The broker neither appends nor removes global entries during spawn or teardown.
+Wiki workers retain trust in their worktree root while running in a content subdirectory. Persistent
+read-only `workdir` rows get no extra Git trust.
+
+After upgrading from global registration, run this one-time cleanup as the broker service user, from the
+installed source directory. Supply all your configured worktree roots, including per-row overrides:
+
+```sh
+python3 worktree.py --prune-safe-directories /var/cache/eph-broker/worktrees /var/cache/eph-broker/reviews
+```
+
+Only nonexistent paths strictly below those roots are removed. Live paths, symlinks, wildcard entries,
+the roots themselves and unrelated settings stay intact. Duplicate stale values are removed together.
+The command honors `GIT_CONFIG_GLOBAL` (and skips `/dev/null`), retries config-lock contention briefly,
+then fails visibly if it cannot update the file. Rerunning it is safe. No cleanup is needed for new workers.
+
 ## Reloading config
 
 `SIGHUP` re-reads every `config/*.json` except the `*.example.json` templates, which the broker never reads.

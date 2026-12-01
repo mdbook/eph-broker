@@ -51,7 +51,7 @@ Removing an entry restores its startup value. Bootstrap paths, ports and identit
 | `TURN_CAPTURE_KEEP` | `200` | Captures kept. |
 | `TURN_CAPTURE_MAX_AGE_S` | 7 days | Captures older than this are removed. |
 | `TURN_CAPTURE_MAX_CHARS` | `65536` | Characters kept per stream. |
-| `GIT_CONFIG_GLOBAL` | Git's default | Ambient global Git config path. Setting it to `/dev/null` skips global safe-directory registration; worktree Git operations disable ambient config separately. |
+| `GIT_CONFIG_GLOBAL` | Git's default | Ambient global Git config path. The explicit legacy safe-directory cleanup honors this path and skips `/dev/null`. Spawns and teardown never write global config; broker worktree Git operations disable ambient config separately. |
 
 ## Batching and limits
 

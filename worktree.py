@@ -274,19 +274,48 @@ def _wt_env(path):
     return env
 
 
-def _update_global_safe_directory(path, *, remove=False):
-    """Best-effort registration, unless global config is explicitly disabled with /dev/null.
+def prune_safe_directories(roots):
+    """One-time, explicit migration of stale global entries below operator-supplied worktree roots.
 
-    Git config writes via lock/rename, not by writing to the device. As root (e.g. in CI),
-    updating GIT_CONFIG_GLOBAL=/dev/null replaces it with a regular file, breaking DEVNULL
-    stdin for later subprocesses. Resolve aliases too, but leave ordinary config updates intact.
+    Never run on spawn/teardown. Git's own config lock preserves unrelated settings; retry lock
+    contention and report errors rather than silently dropping cleanup. Do not edit included files.
     """
     config = os.environ.get("GIT_CONFIG_GLOBAL")
     if config and os.path.realpath(config) == os.path.realpath(os.devnull):
-        return
-    action = ["--unset", "--fixed-value"] if remove else ["--add"]
-    subprocess.run(["git", "config", "--global", *action, "safe.directory", path],
-                   check=False, capture_output=True, text=True)
+        return 0
+    roots = [os.path.abspath(root) for root in roots]
+    result = subprocess.run(["git", "config", "--global", "--null", "--get-all", "safe.directory"],
+                            capture_output=True, text=True)
+    if result.returncode not in (0, 1):
+        raise RuntimeError("safe-directory prune: cannot read global config")
+    removed = 0
+    for path in dict.fromkeys(result.stdout.split("\0")):
+        if not os.path.isabs(path) or "*" in path:
+            continue
+        normalized = os.path.abspath(path)
+        if not any(normalized != root and os.path.commonpath([normalized, root]) == root for root in roots):
+            continue
+        try:
+            os.lstat(path)   # keep live entries, including dangling symlinks; refuse uncertain stat errors
+        except FileNotFoundError:
+            pass
+        except OSError:
+            continue
+        else:
+            continue
+        for delay in (0, 0.05, 0.1, 0.2, 0.4):
+            if delay:
+                time.sleep(delay)
+            result = subprocess.run(["git", "config", "--global", "--unset-all", "--fixed-value",
+                                     "safe.directory", path], capture_output=True, text=True)
+            if result.returncode in (0, 5):   # 5: another cleanup already removed this value
+                removed += result.returncode == 0
+                break
+            if result.returncode != 4:       # 4: cannot lock/write config; bounded retry
+                raise RuntimeError("safe-directory prune: global config update failed")
+        else:
+            raise RuntimeError("safe-directory prune: global config remains locked or unwritable; retry later")
+    return removed
 
 
 def _wt_cred_args(repo):
@@ -549,15 +578,8 @@ class WorktreeManager:
             else:
                 _git(repo, "worktree", "add", "--detach", path)   # fallback: current HEAD (fetch skipped/failed)
                 _cut_desc = "local HEAD"
-        # Mark the fresh worktree safe for the WORKER's own git calls. `_git` above passes
-        # -c safe.directory per call, but the worker runs plain `git` with no such flag, so against a
-        # repo whose .git is owned by another uid (/srv/infra: root-owned, workers run as the invoking user)
-        # EVERY in-worktree git command died with 'detected dubious ownership': the worker could open the
-        # worktree, then could not run git status/add/commit in it at all, and burned its whole wall-clock
-        # producing nothing (the broker's cut succeeded and the worker still made no
-        # commit). Registering the path once, here, is what makes the worktree usable end to end.
-        # SCOPED to this exact path, never a wildcard, never another repo.
-        _update_global_safe_directory(path)
+        # Worker git trust is injected by adapters.cc.worker_env for every harness (ticket 3571).
+        # No shared global config writes here: concurrent spawns must not race on ~/.gitconfig.lock.
         if suppress_hooks:
             # WORKTREE-LOCAL only: `git config core.hooksPath` without --worktree writes the SHARED repo
             # config, which would disable hooks for the base repo AND every standing bridge worktree (the
@@ -585,15 +607,6 @@ class WorktreeManager:
                        capture_output=True, text=True)
         if os.path.exists(path):
             shutil.rmtree(path, ignore_errors=True)
-        # make() registered `git config --global --add safe.directory <path>` for THIS
-        # worktree (so the worker's plain `git` didn't trip dubious-ownership). Worktree paths are ephemeral
-        # (one per subject, removed here), so without an unset these entries accumulate in the global gitconfig
-        # forever. Unset EXACTLY the entry this worktree added: `--fixed-value` matches the value literally
-        # (paths carry regex-special chars) and, unlike a bare `--unset`, handles the multi-valued key without
-        # erroring. Best-effort + idempotent: check=False so a not-present entry / an ancient git lacking
-        # --fixed-value is a harmless no-op that never raises into the remove path. SCOPED to this one path,
-        # never a wildcard, never --unset-all of unrelated entries.
-        _update_global_safe_directory(path, remove=True)
 
     def _checked(self, key):
         """(repo, path, cut_sha) for `key`, but only after verifying the worktree's `.git` pointer is
@@ -1018,3 +1031,12 @@ class WorktreeManager:
         except Exception as e:
             log.warning("mr_diff key=%s base-repo fallback failed: %s", key, e)
             return ""
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description="One-time cleanup of legacy worktree safe.directory entries")
+    parser.add_argument("--prune-safe-directories", nargs="+", required=True, metavar="WORKTREE_ROOT",
+                        help="remove only nonexistent entries below these worktree roots")
+    args = parser.parse_args()
+    print("Removed %s stale safe.directory values" % prune_safe_directories(args.prune_safe_directories))

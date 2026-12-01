@@ -11762,11 +11762,10 @@ def test_worker_raise_settles_and_no_zombie():
        "no open_running leak, no later FORCE-CLOSE")
 
 
-def test_worktree_remove_unsets_safe_directory():
-    """make() registers `git config --global --add safe.directory <path>` per worktree, and
-    ephemeral worktree paths otherwise accumulate in the global gitconfig forever. remove() must UNSET
-    EXACTLY that entry (never a wildcard, never --unset-all) and leave UNRELATED entries intact. Forces all
-    --global ops onto a throwaway config via GIT_CONFIG_GLOBAL so the real user gitconfig is untouched."""
+def test_worktree_worker_git_trust_concurrent():
+    """Every worker gets private command-scope trust, even with a locked global config and foreign owner."""
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
     with tempfile.TemporaryDirectory() as d:
         repo = os.path.join(d, "repo"); os.makedirs(repo)
         subprocess.run(["git", "init", "-q", repo], check=True)
@@ -11777,28 +11776,96 @@ def test_worktree_remove_unsets_safe_directory():
         subprocess.run(["git", "-C", repo, "add", "-A"], check=True)
         subprocess.run(["git", "-C", repo, "commit", "-q", "-m", "i"], check=True)
         gc = os.path.join(d, "global.gitconfig")
-        _old = os.environ.get("GIT_CONFIG_GLOBAL")
-        os.environ["GIT_CONFIG_GLOBAL"] = gc          # make/remove inherit os.environ -> all --global ops land here
-        try:
-            unrelated = "/some/other/repo"
-            subprocess.run(["git", "config", "--global", "--add", "safe.directory", unrelated], check=True)
+        pathlib.Path(gc).write_text("[user]\n\tname = preserved\n")
+        original = pathlib.Path(gc).read_bytes()
+        pathlib.Path(gc + ".lock").touch()
+        with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": gc, "GIT_CONFIG_NOSYSTEM": "1"}):
             mgr = WorktreeManager(repo, os.path.join(d, "wt"))
-            p = mgr.make("vikunja:task:1")
-            got = subprocess.run(["git", "config", "--global", "--get-all", "safe.directory"],
-                                 capture_output=True, text=True).stdout.strip().split("\n")
-            assert p in got, ("make must register the worktree path", got)
-            mgr.remove("vikunja:task:1")
-            got2 = subprocess.run(["git", "config", "--global", "--get-all", "safe.directory"],
-                                  capture_output=True, text=True).stdout.strip().split("\n")
-            assert p not in got2, ("remove must unset the worktree's safe.directory entry", got2)
-            assert unrelated in got2, ("unrelated safe.directory entries must survive remove", got2)
-        finally:
-            if _old is None:
-                os.environ.pop("GIT_CONFIG_GLOBAL", None)
-            else:
-                os.environ["GIT_CONFIG_GLOBAL"] = _old
-    ok("worktree.remove unsets EXACTLY the worktree's global safe.directory entry (added by make); "
-       "unrelated entries survive (never a wildcard / --unset-all)")
+            keys = ["vikunja:task:%s" % n for n in range(9500, 9510)]
+            with ThreadPoolExecutor(max_workers=10) as pool:
+                paths = list(pool.map(mgr.make, keys))
+            # Git's own test knob exercises ownership refusal without needing chown/root in CI.
+            bare_env = {"PATH": os.defpath, "GIT_CONFIG_GLOBAL": gc, "GIT_CONFIG_NOSYSTEM": "1",
+                        "GIT_TEST_ASSUME_DIFFERENT_OWNER": "1"}
+            refused = subprocess.run(["git", "-C", paths[0], "status", "--porcelain"],
+                                     env=bare_env, capture_output=True, text=True)
+            assert refused.returncode != 0 and "dubious ownership" in refused.stderr, refused.stderr
+            route = Route(domain="code", repo=repo, prompt_class="change-proposer", agent="code",
+                          capability="code", env={"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.abbrev",
+                                                  "GIT_CONFIG_VALUE_0": "12"})
+            def usable(path):
+                cwd = os.path.join(path, "content"); os.mkdir(cwd)
+                worker = SimpleNamespace(worktree=cwd, git_worktree=path)
+                env = cc.worker_env(bare_env, route, worker=worker)
+                again = cc.worker_env(bare_env, route, worker=worker)  # warm/resumed turn
+                assert env["GIT_CONFIG_COUNT"] == again["GIT_CONFIG_COUNT"] == "2"
+                assert env["GIT_CONFIG_KEY_1"] == "safe.directory" and env["GIT_CONFIG_VALUE_1"] == path
+                env.update(bare_env)
+                subprocess.run(["git", "-C", cwd, "status", "--porcelain"], env=env,
+                               check=True, capture_output=True, text=True)
+                other = paths[(paths.index(path) + 1) % len(paths)]
+                denied = subprocess.run(["git", "-C", other, "status", "--porcelain"], env=env,
+                                        capture_output=True, text=True)
+                assert denied.returncode != 0 and "dubious ownership" in denied.stderr
+                assert env["GIT_CONFIG_VALUE_0"] == "12"
+            with patch.object(cc, "_worker_ssh"), ThreadPoolExecutor(max_workers=10) as pool:
+                list(pool.map(usable, paths))
+            for key in keys:
+                mgr.remove(key)
+        assert pathlib.Path(gc).read_bytes() == original, "spawn/teardown must never write global config"
+    ok("10 concurrent cuts and worker environments: plain git trusts only its own foreign-owned worktree; "
+       "global config stays unchanged even when locked; warm turns preserve other command settings")
+
+
+def test_worker_git_trust_skips_persistent_workdirs():
+    with patch.object(cc, "_worker_ssh"):
+        worker = Worker("vikunja:task:9510", "read", "/synthetic/agent-home", readonly_cwd=True)
+        env = cc.worker_env({"PATH": os.defpath}, _route(), worker=worker)
+        assert "GIT_CONFIG_COUNT" not in env
+        assert "GIT_CONFIG_COUNT" not in cc.worker_env({"PATH": os.defpath}, _route())
+        worker.git_worktree = "/synthetic/repo"
+        env = cc.worker_env({"PATH": os.defpath}, _route(), worker=worker)
+        assert env["GIT_CONFIG_COUNT"] == "1" and env["GIT_CONFIG_VALUE_0"] == "/synthetic/repo"
+    ok("no extra Git trust without a worktree, including persistent read-only workdir rows")
+
+
+def test_worktree_prune_legacy_safe_directories():
+    import worktree as W
+    with tempfile.TemporaryDirectory() as d:
+        root = pathlib.Path(d, "worktrees"); root.mkdir()
+        live = root / "live"; live.mkdir()
+        link = root / "link"; link.symlink_to(root / "missing-target")
+        dead = str(root / "old.[9500]")
+        # Literal regex-special paths, duplicates, root, wildcards and unrelated missing paths.
+        values = [dead, dead, str(live), str(link), str(root), str(root) + "/*", "*", "",
+                  str(root) + "-other/missing"]
+        gc = pathlib.Path(d, "global.gitconfig")
+        with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(gc)}):
+            for value in values:
+                subprocess.run(["git", "config", "--global", "--add", "safe.directory", value], check=True)
+            subprocess.run(["git", "config", "--global", "user.name", "preserved"], check=True)
+            # A lock collision is retried, not silently ignored.
+            real_run = subprocess.run
+            attempts = []
+            def run(argv, **kwargs):
+                if "--unset-all" in argv:
+                    attempts.append(argv)
+                    if len(attempts) == 1:
+                        return subprocess.CompletedProcess(argv, 4, "", "locked")
+                return real_run(argv, **kwargs)
+            with patch.object(W.subprocess, "run", side_effect=run), patch.object(W.time, "sleep"):
+                assert W.prune_safe_directories([str(root)]) == 1
+            assert len(attempts) == 2
+            got = subprocess.run(["git", "config", "--global", "--null", "--get-all", "safe.directory"],
+                                 check=True, capture_output=True, text=True).stdout.split("\0")[:-1]
+            assert got == values[2:], got
+            assert W.prune_safe_directories([str(root)]) == 0
+            assert "preserved" in gc.read_text()
+        with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull}), patch.object(W.subprocess, "run") as run:
+            assert W.prune_safe_directories([str(root)]) == 0
+            run.assert_not_called()
+    ok("explicit legacy prune removes duplicate missing entries only under chosen roots; keeps live, symlink, "
+       "wildcard and unrelated entries; retries locks, is idempotent and never writes /dev/null")
 
 
 # =====================================================================================

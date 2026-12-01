@@ -874,6 +874,7 @@ class HermesHarness:
         env = _cc.worker_env(os.environ, route, backend_env={KEY_ENV: token}, worker=worker)
         env.update(_cc.repo_companions.environment(worker))
         env.update(_gate.git_history_env())
+        _cc._worker_git_trust(env, worker)  # history hardening resets command config; restore exact-path trust
         test_runner = getattr(worker, "test_runner", None) or getattr(route, "test_runner", "") or None
         _cc.test_environment.apply_tmpdir(env, worker, capability, test_runner)
         init_files = []
@@ -887,7 +888,8 @@ class HermesHarness:
                 shell_init += f'export {name}={shlex.quote(value)}\n'
             shell_init += "".join(f"export {k}={shlex.quote(v)}\n"
                                   for k, v in _cc.repo_companions.environment(worker).items())
-            shell_init += "".join(f"export {k}={shlex.quote(v)}\n" for k, v in _gate.git_history_env().items())
+            shell_init += "".join(f"export {k}={shlex.quote(v)}\n" for k, v in env.items()
+                                  if k.startswith("GIT_CONFIG_"))
             if test_runner == "venv" and os.path.isdir(_wt_src):
                 # N-N3: on the terminal shell only (its login snapshot), NOT the hermes process env
                 shell_init += f'export PYTHONPATH={shlex.quote(_wt_src)}"${{PYTHONPATH:+:$PYTHONPATH}}"\n'

@@ -155,8 +155,8 @@ def test_worktree_preserves_disabled_global_config():
         assert writes == [], writes
 
 
-def test_worktree_updates_private_global_config():
-    """A real global config still registers/unregisters only this worktree's safe.directory."""
+def test_worktree_preserves_private_global_config():
+    """Spawn and teardown leave even a writable global config untouched (trust is per-worker env)."""
     with workspace() as (tmp_path, patches):
         config = tmp_path / "gitconfig"
         config.write_text("[safe]\n\tdirectory = /unrelated/repo\n")
@@ -166,8 +166,7 @@ def test_worktree_updates_private_global_config():
         manager = WorktreeManager(str(base), str(tmp_path / "workers"))
         path = manager.make("sample")
         try:
-            assert git(base, "config", "--global", "--get-all", "safe.directory").splitlines() == [
-                "/unrelated/repo", path]
+            assert git(base, "config", "--global", "--get-all", "safe.directory") == "/unrelated/repo"
         finally:
             manager.remove("sample")
         assert git(base, "config", "--global", "--get-all", "safe.directory") == "/unrelated/repo"

@@ -302,7 +302,7 @@ def git_writable_roots(cwd):
 
 
 def codex_config(model, effort, sandbox, instructions_path, network=False, writable_roots=(), shell_path=None,
-                 companion_env=None, git_identity=None, shell_init_dir=None, npm_cache=None):
+                 companion_env=None, git_identity=None, shell_init_dir=None, npm_cache=None, git_config=None):
     """The private config.toml for one turn (no secrets). Hook trust is appended by the gate install.
     `writable_roots` (workspace-write only): extra absolute dirs, in practice the worktree's git dirs."""
     lines = ["# written by eph-broker adapters/codex.py before every turn; edits are lost",
@@ -344,13 +344,16 @@ def codex_config(model, effort, sandbox, instructions_path, network=False, writa
     if shell_path is not None:
         lines.append(f"PATH = {toml_str(shell_path)}")
         lines += [f"{k} = {toml_str(v)}" for k, v in (git_identity or {}).items()]
+    # Codex's default secret-name filtering can drop GIT_CONFIG_KEY_N. Set the command-scope
+    # config explicitly so tool shells retain the same scoped trust as the parent (ticket 3571).
     if shell_init_dir:
         lines += [f"BASH_ENV = {toml_str(os.path.join(shell_init_dir, '.zshenv'))}",
                   f"ZDOTDIR = {toml_str(shell_init_dir)}"]
     if npm_cache:
         lines.append(f"npm_config_cache = {toml_str(npm_cache)}")
     lines += [f"{k} = {toml_str(v)}" for k, v in (companion_env or {}).items()]
-    lines += [f"{k} = {toml_str(v)}" for k, v in _gate.git_history_env().items()]
+    lines += [f"{k} = {toml_str(v)}" for k, v in
+              (_gate.git_history_env() if git_config is None else git_config).items()]
     return "\n".join(lines) + "\n"
 
 
@@ -1083,6 +1086,7 @@ class CodexHarness:
         env = _cc.worker_env(os.environ, route, worker=worker)
         env.update(_cc.repo_companions.environment(worker))
         env.update(_gate.git_history_env())
+        _cc._worker_git_trust(env, worker)  # history hardening resets command config; restore exact-path trust
         _cc.test_environment.apply_tmpdir(env, worker, capability, test_runner)
         for k in [k for k in env if k.startswith(_POPPED_ENV_PREFIXES)]:
             del env[k]
@@ -1099,7 +1103,8 @@ class CodexHarness:
                                      if sandbox == "workspace-write" else (),
                                      shell_path=env["PATH"], companion_env=_cc.repo_companions.environment(worker),
                                      git_identity=_cc.routing.worker_git_identity(route),
-                                     shell_init_dir=worker.ssh_tmpdir, npm_cache=env.get("npm_config_cache")))
+                                     shell_init_dir=worker.ssh_tmpdir, npm_cache=env.get("npm_config_cache"),
+                                     git_config={k: v for k, v in env.items() if k.startswith("GIT_CONFIG_")}))
         self._install_gate(home, policy, env, cwd,         # CodexRefused unless the hook is proven live
                            steer.hook_command(worker.key) if steer.enabled() else None)
         argv = build_argv(self.codex_bin, model, sandbox, resume_session)

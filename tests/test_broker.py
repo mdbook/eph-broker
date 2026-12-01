@@ -14759,7 +14759,7 @@ def test_dash_navigation_settings_and_hash_tabs():
         assert parsed.owners[id_] == 'v-settings', id_
     for view, tabs in (('now', ('running', 'queue', 'recent')),
                        ('queue', ('waiting', 'next', 'source')),
-                       ('settings', ('workers', 'groups', 'modules'))):
+                       ('settings', ('workers', 'groups', 'modules', 'display'))):
         assert [dash.PAGE.index(f'id="tab-{view}-{tab}"') for tab in tabs] == sorted(
             dash.PAGE.index(f'id="tab-{view}-{tab}"') for tab in tabs)
         assert [dash.PAGE.index(f'id="{view}-{tab}"') for tab in tabs] == sorted(
@@ -14794,7 +14794,7 @@ function syncDetailRoute(){}  // Detail focus/scroll is exercised separately in 
 for(const [hash, view, tab] of [['#settings/groups','settings','groups'], ['#now/queue','now','queue'],
   ['#queue','queue','waiting'], ['#queue/waiting','queue','waiting'], ['#queue/next','queue','next'],
   ['#queue/source','queue','source'], ['#now/recent','now','recent'],
-  ['#settings/modules','settings','modules'], ['#settings','settings','workers'],
+  ['#settings/modules','settings','modules'], ['#settings/display','settings','display'], ['#settings','settings','workers'],
   ['#queue/not-a-tab','queue','waiting'], ['#nonsense','now','running']]){
   location.hash = hash; route();
   assert.equal($(VIEWS[view]).hidden, false);

@@ -1391,6 +1391,7 @@ PAGE = r"""<!DOCTYPE html>
     <a id="tab-settings-workers" role="tab" href="#settings/workers" aria-controls="settings-workers">Workers</a>
     <a id="tab-settings-groups" role="tab" href="#settings/groups" aria-controls="settings-groups">Groups</a>
     <a id="tab-settings-modules" role="tab" href="#settings/modules" aria-controls="settings-modules">Modules</a>
+    <a id="tab-settings-display" role="tab" href="#settings/display" aria-controls="settings-display">Display</a>
   </nav>
   <div class="sec m-only" id="s-look"><h2>Appearance</h2><div class="card qrow"><span>Theme</span><span></span>
     <div class="seg" id="s-theme" role="group" aria-label="Theme"></div></div></div>
@@ -1409,6 +1410,11 @@ PAGE = r"""<!DOCTYPE html>
   </div>
   <div class="sec" id="settings-modules" role="tabpanel" aria-labelledby="tab-settings-modules" hidden>
     <h2>Modules</h2><div class="card rows" id="s-modules"><p class="empty">No viewer modules configured.</p></div>
+  </div>
+  <div class="sec" id="settings-display" role="tabpanel" aria-labelledby="tab-settings-display" hidden>
+    <h2>Display</h2><p class="sub">Saved in this browser only.</p>
+    <div class="card qrow"><span>Channel messages</span><span class="sub">How agent transcripts mark a message that arrived over a chat channel.</span>
+      <div class="seg" id="s-mark" role="group" aria-label="Channel message mark"></div></div>
   </div>
 </section>
 
@@ -1473,6 +1479,16 @@ function applyTheme(t){
   $('s-theme').innerHTML = segHtml('theme', t, [['auto', 'Auto'], ['light', 'Light'], ['dark', 'Dark']]);
 }
 applyTheme(theme);
+// The agent viewer reads this key (viewer/ui.js channelMark); open views follow at once.
+const MARKS = ['rail', 'icon', 'none'];
+function applyMark(v){
+  if(!MARKS.includes(v)) v = 'rail';
+  $('s-mark').innerHTML = segHtml('mark', v, [['rail', 'Dashed rule'], ['icon', 'Icon'], ['none', 'None']]);
+  for(const ov of document.querySelectorAll('.ov')){
+    for(const m of MARKS) ov.classList.toggle('mark-' + m, m === v);
+  }
+}
+try{ applyMark(localStorage.getItem('agentdir.channelMark')); }catch(e){ applyMark('rail'); }
 $('theme').onclick = () => {
   theme = THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length];
   try{ localStorage.setItem('eph-theme', theme); }catch(e){}
@@ -2013,7 +2029,7 @@ function paintQueue(d, D){
 
 // ---- views. Hash routes include sub-tabs; old view-only bookmarks use their default tab.
 const VIEWS = {now: 'v-now', runs: 'v-runs', queue: 'v-queue', fleet: 'fleet-view', settings: 'v-settings', run: 'v-run'};
-const SUBTABS = {now: ['running', 'queue', 'recent'], queue: ['waiting', 'next', 'source'], settings: ['workers', 'groups', 'modules']};
+const SUBTABS = {now: ['running', 'queue', 'recent'], queue: ['waiting', 'next', 'source'], settings: ['workers', 'groups', 'modules', 'display']};
 function showSubtab(view, tab){
   for(const name of SUBTABS[view] || []){
     const active = name === tab, a = $('tab-' + view + '-' + name);
@@ -2332,6 +2348,10 @@ document.addEventListener('click', e => {
     return;
   }
   const s = e.target.closest('[data-seg]');
+  if(s && s.dataset.seg === 'mark'){
+    try{ localStorage.setItem('agentdir.channelMark', s.dataset.v); }catch(e){}
+    return applyMark(s.dataset.v);
+  }
   if(s && s.dataset.seg === 'theme'){
     theme = THEMES.includes(s.dataset.v) ? s.dataset.v : 'auto';
     try{ localStorage.setItem('eph-theme', theme); }catch(e){}

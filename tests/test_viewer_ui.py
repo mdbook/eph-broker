@@ -336,7 +336,7 @@ class UI(ViewerTest):
         # The mockup's layout: a gutter column, a 2px rule in the sender's colour, replies in its reading serif.
         assert '.ov-row{display:grid;grid-template-columns:var(--gut) minmax(0,1fr)' in script
         assert 'border-right:2px solid var(--rail,var(--rule2));text-align:right' in script
-        assert '.ov-reply{font:1.06rem/1.62 var(--serif)' in script and '--gut:5.4rem' in script
+        assert '.ov-reply{font:1.06rem/1.62 var(--serif)' in script and '--gut:6.25rem' in script
         # One control height, raised to the tap target on phones.
         assert '.adir,.aqv{--ctl:36px;' in script and '.adir,.aqv{--ctl:44px}' in script
         assert 'height:var(--ctl);min-height:var(--ctl)' in script and 'width:var(--ctl);height:var(--ctl)' in script
@@ -628,13 +628,151 @@ console.log('ok');
             finally:
                 browser.close()
 
+    def test_claude_code_transcript_in_browser(self):
+        # Ticket 3543: a Claude Code agent's tail records paint through the same rows as hermes. Channel events read as
+        # messages (sender, kind, channel and topic, held batches, attachments), never raw <channel> markup; edits
+        # show as diffs; system events wait behind Everything; the channel mark follows the Display setting.
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self.skipTest('Playwright unavailable; transcript check not run')
+        import dash
+
+        class Coalescer:
+            lock = threading.Lock(); live = {}; pending = {}; deduped = 0
+            def pending_held_by(self): return {}
+
+        class Broker:
+            coalescer = Coalescer(); echo_guard = type('E', (), {'dropped': 0})(); rejected = 0
+        with patch.object(dash, 'fleet_snapshot', return_value={'agents': []}):
+            state = json.dumps(dash.snapshot(Broker()), default=str)
+        page_html = dash.module_page([{'name': 'agents', 'label': 'Agents'}])
+        script = (Path(__file__).parent.parent / 'viewer' / 'ui.js').read_text()
+        agents = {'quick_replies': [], 'agents': [{'name': 'kestrel', 'kind': 'claude-code', 'status': 'busy', 'age': 4,
+                                                   'can_tail': True, 'can_steer_pull': True}]}
+        answers = {'/': (page_html, 'text/html'), '/state': (state, 'application/json'),
+                   '/actions': ('{"allowed": true}', 'application/json'), '/actions/settings': ('{}', 'application/json'),
+                   '/viewer-status': ('{"agents": {"state": "up", "version": "1", "restarts": 0, "since": 1}}',
+                                      'application/json'),
+                   '/viewer/agents/ui.js': (script, 'text/javascript'),
+                   '/viewer/agents/fleet-index': ('["kestrel"]', 'application/json'),
+                   '/viewer/agents/api/agents': (json.dumps(agents), 'application/json')}
+
+        def answer(route):
+            from urllib.parse import urlsplit
+            body, kind = answers.get(urlsplit(route.request.url).path, ('{}', 'application/json'))
+            route.fulfill(body=body, content_type=kind)
+        t = '2026-12-01T14:%02d:00Z'
+        dm = ('<channel source="zulip-channel" msg_id="11" sender="sam@example.test" sender_name="Sam Rivera" kind="dm" '
+              'channel="dm" topic="" time="2026-12-01 09:58:00 EST" image_path="/tmp/in/export-duration.png">'
+              'Can you look at why the nightly export got so slow?</channel>')
+        batch = ('<channel source="zulip-channel" kind="batch" count="2">\n'
+                 '--- [1/2] msg_id="12" kind="stream" sender="deploy-bot@example.test" sender_name="deploy-bot" '
+                 'channel="ops" topic="deploys"\nRelease 2.4 is queued behind the migration.\n'
+                 '--- [2/2] msg_id="13" kind="mention" sender="ana@example.test" sender_name="Ana Ortiz" '
+                 'channel="ops" topic="deploys"\n@kestrel is the export fix in 2.4?\n</channel>')
+        long = ('<channel source="zulip-channel" msg_id="14" sender="sam@example.test" sender_name="Sam Rivera" '
+                'kind="dm" channel="dm">' + '\n'.join('%d. item' % i for i in range(1, 13)) + '</channel>')
+        records = [
+            {'type': 'system', 'subtype': 'hook', 'content': 'SessionStart hook loaded 3 skills', 'timestamp': t % 57},
+            {'type': 'attachment', 'timestamp': t % 58, 'attachment': {'type': 'queued_command', 'prompt': dm,
+                                                                      'origin': {'kind': 'channel'}}},
+            {'type': 'assistant', 'timestamp': t % 58, 'message': {'content': [
+                {'type': 'tool_use', 'id': 'tu1', 'name': 'Bash', 'input': {'command': 'python3 -m export --profile'}}]}},
+            {'type': 'user', 'timestamp': t % 59, 'message': {'content': [
+                {'type': 'tool_result', 'tool_use_id': 'tu1', 'content': 'fetch_rows 18402 calls'}]}},
+            {'type': 'assistant', 'timestamp': t % 59, 'message': {'content': [
+                {'type': 'tool_use', 'id': 'tu2', 'name': 'Edit', 'input': {'file_path': 'export/batch.py',
+                 'old_string': 'for row_id in ids:\n    fetch_rows(row_id)',
+                 'new_string': 'for page in chunks(ids, 500):\n    rows.extend(\n        fetch_rows(page))'}}]}},
+            {'type': 'user', 'timestamp': t % 59, 'message': {'content': [
+                {'type': 'tool_result', 'tool_use_id': 'tu2', 'content': 'ok'}]}},
+            {'type': 'assistant', 'timestamp': t % 59, 'message': {'content': [{'type': 'text', 'text': 'Found it.'}]}},
+            {'type': 'user', 'timestamp': t % 59, 'origin': {'kind': 'channel'}, 'message': {'content': batch}},
+            {'type': 'user', 'timestamp': t % 59, 'origin': {'kind': 'channel'}, 'message': {'content': long}},
+            {'type': 'broker', 'subtype': 'web_message', 'id': 'm1', 'state': 'delivered', 'via': 'tool',
+             'text': 'Pause after this step.', 'timestamp': t % 59}]
+        stream = """window.EventSource = class {
+          constructor() { this.l = {}; setTimeout(() => %s.forEach((r, i) =>
+            this.onmessage && this.onmessage({data: JSON.stringify(r), lastEventId: 'e:' + i})), 10); }
+          addEventListener(k, f) { this.l[k] = f; }
+          close() {}
+        };""" % json.dumps(records)
+        mockups = Path(__file__).parent.parent / 'docs' / 'mockups'
+        measure = """() => {
+          const log = document.querySelector('.adir-detail .log'), ov = document.querySelector('.adir-detail .ov');
+          const all = (s) => [...log.querySelectorAll(s)];
+          const every = document.querySelector('.ov-every');
+          return {raw: log.textContent.includes('<channel'), ext: all('.ov-ext').length,
+            meta: all('.ov-cm').map((e) => e.textContent), who: all('.ov-ext .ov-who').map((e) => e.textContent),
+            batch: all('.ov-bh').map((e) => e.textContent), files: all('.ov-file').map((e) => e.textContent),
+            sys: all('.ov-sys').length, every: every && !every.hidden ? every.textContent : null,
+            chip: all('.ov-rc').map((e) => e.textContent), more: all('.ov-tx + .ov-tgl').map((e) => e.textContent),
+            mark: [...ov.classList].filter((c) => c.startsWith('mark-')),
+            rail: getComputedStyle(log.querySelector('.ov-ext > .ov-gut')).borderRightStyle,
+            edge: getComputedStyle(log.querySelector('.ov-ext')).borderLeftStyle,
+            icon: getComputedStyle(log.querySelector('.ov-ut')).display,
+            doc: document.documentElement.scrollHeight, win: innerHeight, wide: document.documentElement.scrollWidth > innerWidth};
+        }"""
+        with sync_playwright() as playwright:
+            try:
+                browser = playwright.chromium.launch(headless=True)
+            except Exception as exc:
+                self.skipTest('Chromium unavailable: ' + str(exc))
+            try:
+                for width, height in ((1440, 900), (390, 844)):
+                    page = browser.new_page(viewport={'width': width, 'height': height})
+                    page.add_init_script(stream)
+                    page.route('**/*', answer)
+                    page.goto('http://broker.example.test/#module/agents/kestrel')
+                    page.wait_for_selector('.adir-detail .ov-bh')
+                    m = page.evaluate(measure)
+                    print('claude code %sx%s: %s' % (width, height, m))
+                    assert not m['raw'] and m['ext'] == 4 and m['doc'] == m['win'] and not m['wide'], m
+                    assert m['who'] == ['Sam Rivera', 'deploy-bot', 'Ana Ortiz', 'Sam Rivera'], m
+                    assert m['meta'] == ['Direct message', '#ops›deploys', 'Mentioned youin#ops›deploys', 'Direct message'], m
+                    assert m['batch'][0].startswith('2 messages held while kestrel was idle'), m
+                    assert m['files'] == ['export-duration.png'] and m['chip'] == ['Read mid-turn'], m
+                    assert m['more'] == ['Show 4 more lines'] and m['sys'] == 0 and m['every'] == 'Everything 1', m
+                    assert m['mark'] == ['mark-rail'] and m['icon'] == 'none', m
+                    assert (m['rail'] if width > 720 else m['edge']) == 'dashed', m
+                    page.screenshot(path=str(mockups / ('unified-build-%dx%d.png' % (width, height))))
+                    if width > 720:
+                        page.click('.ov-every')
+                        assert page.locator('.adir-detail .ov-sys').count() == 1
+                        page.click('.ov-tally .ov-tgl')
+                        terms = page.locator('.ov-stepsrow:not(.ov-f) .ov-term')
+                        assert terms.count() == 2 and 'fetch_rows 18402 calls' in terms.nth(0).inner_text()
+                        assert page.locator('.ov-stepsrow:not(.ov-f) .ov-del').count() == 2
+                        assert page.locator('.ov-stepsrow:not(.ov-f) .ov-add').count() == 3
+                        assert 'export/batch.py +3 −2' in terms.nth(1).inner_text()
+                        page.click('.ov-tx + .ov-tgl')
+                        assert page.inner_text('.ov-tx + .ov-tgl') == 'Show less'
+                        # The Display setting: a small icon instead of the dashed rule.
+                        page.evaluate("localStorage.setItem('agentdir.channelMark', 'icon')")
+                        page.reload()
+                        page.wait_for_selector('.adir-detail .ov-bh')
+                        m = page.evaluate(measure)
+                        assert m['mark'] == ['mark-icon'] and m['icon'] != 'none' and m['rail'] == 'solid', m
+                    page.close()
+                # The approved mockup at the same sizes, for a side-by-side review.
+                for width, height in ((1440, 900), (390, 844)):
+                    page = browser.new_page(viewport={'width': width, 'height': height})
+                    page.goto((mockups / 'unified-transcript.html').as_uri())
+                    page.wait_for_selector('#view-slot .ov')
+                    page.evaluate("document.getElementById('mock').hidden = true")
+                    page.screenshot(path=str(mockups / ('unified-mockup-%dx%d.png' % (width, height))))
+                    page.close()
+            finally:
+                browser.close()
+
     def test_ui_routes_and_slow_command_status(self):
         node = shutil.which('node')
         if not node:
             self.skipTest('node unavailable')
         script = """
 import {parseRoute, makeRoute, viewFetch, rowSummary, tailRows, plainText, splitNow, describe, toolLine, steerState, steerHint,
-  transcriptLines, rowItems, groupTurns, stepsSummary, workState, sessionList, dur, attachResults, toolResult, dayLabel,
+  recordItems, channelItems, foldResults, attrTime, rowItems, groupTurns, stepsSummary, workState, sessionList, dur, attachResults, toolResult, dayLabel,
   mmss, secs, liveState} from %s;
 const assert = (c, m) => { if (!c) { console.error('FAIL', m); process.exit(1); } };
 assert(steerState('not_delivered', 'agent idle, no wake channel') === 'Not delivered: agent idle, no wake channel', 'failure');
@@ -681,13 +819,48 @@ assert(JSON.stringify(toolLine('Bash', {command: 'ls', description: 'List files'
 assert(JSON.stringify(toolLine('Edit', {file_path: '/a/b/ui.js', old_string: 'secret'})) === '["Edited","ui.js"]', 'edit');
 assert(toolLine('Bash', {command: 'x'.repeat(500)})[1].length === 120 && toolLine('Task', 5)[1] === '', 'short, odd input');
 const rec = (type, content, extra = {}) => ({type, timestamp: '2026-01-01T00:00:00Z', message: {content}, ...extra});
-let ls = transcriptLines(rec('assistant', [{type: 'text', text: '**Done**'}, {type: 'tool_use', name: 'Read',
-  input: {file_path: '/x/y.py'}}]), 'tail');
-assert(ls.length === 2 && ls[0].who === 'tail' && ls[0].text === 'Done' && ls[1].code === 'y.py' && ls[0].ts, 'assistant');
-assert(transcriptLines(rec('user', 'hi'))[0].kind === 'user', 'user text');
-assert(!transcriptLines(rec('user', '<command-name>/clear</command-name>')).length, 'harness tags');
-assert(!transcriptLines(rec('user', [{type: 'tool_result', content: 'x'}])).length, 'tool results');
-assert(!transcriptLines(rec('user', 'x', {isMeta: true})).length && !transcriptLines({type: 'system'}).length, 'meta');
+let its0 = recordItems(rec('assistant', [{type: 'text', text: '**Done**'}, {type: 'tool_use', id: 't1', name: 'Edit',
+  input: {file_path: '/x/y.py', old_string: 'a', new_string: 'b'}}, {type: 'thinking', thinking: 'hm'}]), 'tail', 'r');
+assert(its0.length === 3 && its0[0].kind === 'agent' && its0[0].who === 'tail' && its0[0].text === '**Done**' && its0[0].ts, 'assistant');
+assert(its0[1].verb === 'Edited' && its0[1].code === 'y.py' && its0[1].diff.new === 'b' && its0[2].verb === 'Thought', 'edit, thought');
+assert(recordItems(rec('assistant', [{type: 'tool_use', name: 'mcp__wiki_fs__read', input: {}}]))[0].tool === 'wiki fs › read', 'mcp name');
+assert(recordItems(rec('user', 'hi'))[0].kind === 'user', 'user text');
+assert(recordItems(rec('user', '<command-name>/clear</command-name>'))[0].kind === 'sys', 'harness tags under Everything');
+assert(recordItems(rec('user', 'x', {isMeta: true}))[0].kind === 'sys' && recordItems({type: 'atis-latch'})[0].label === 'atis-latch', 'meta');
+assert(recordItems({type: 'attachment', attachment: {type: 'hook_success'}})[0].label === 'attachment · hook_success', 'nested type');
+assert(recordItems({type: 'system', subtype: 'api_error', content: 'boom'})[0].err, 'errors stay visible');
+// A tool result folds into its call: output, exit, failure and the call-to-result time.
+const folded = foldResults([...recordItems(rec('assistant', [{type: 'tool_use', id: 'c', name: 'Bash', input: {command: 'ls'}}])),
+  ...recordItems({type: 'user', timestamp: '2026-01-01T00:00:02Z', message: {content: [{type: 'tool_result', tool_use_id: 'c',
+    is_error: true, content: [{type: 'text', text: 'nope'}]}]}})]);
+assert(folded.length === 1 && folded[0].cmd === 'ls' && folded[0].out === 'nope' && folded[0].failed && folded[0].ms === 2000, JSON.stringify(folded));
+assert(foldResults(recordItems(rec('user', [{type: 'tool_result', tool_use_id: 'gone', content: 'x'}])))[0].verb === 'Tool result', 'orphan');
+// Channel events: an idle wake (a meta user prompt) and a mid-turn one (a queued command) give the same item, keyed by
+// msg_id so the two copies merge. A batch is a header plus one item per held message, each with its own attributes.
+const tag = '<channel source="zulip-channel" msg_id="7" sender="sam@x" sender_name="Sam &quot;R&quot;" kind="mention" ' +
+  'channel="ops" topic="deploys" time="2026-12-01 11:07:04 EST" image_path="/i/a.png">\\nhey <b>\\n</channel>';
+const idle = recordItems(rec('user', tag, {isMeta: true, origin: {kind: 'channel'}}))[0];
+const mid = recordItems({type: 'attachment', timestamp: '2026-01-01T00:00:00Z',
+  attachment: {type: 'queued_command', prompt: tag, origin: {kind: 'channel'}}})[0];
+assert(idle.kind === 'channel' && idle.key === 'z7' && mid.key === 'z7' && idle.who === 'Sam "R"' && idle.mkind === 'mention', 'channel');
+assert(idle.channel === 'ops' && idle.topic === 'deploys' && idle.text === 'hey <b>' && idle.images[0] === '/i/a.png', 'channel fields');
+assert(idle.ts === Date.parse('2026-12-01T16:07:04Z') && attrTime('2026-12-01 11:07') === null, 'event time');
+const batch = channelItems('<channel source="zulip-channel" kind="batch" count="2" msg_id="9">\\n2 held bus messages (oldest first):\\n\\n' +
+  '--- [1/2] msg_id="8" kind="dm" sender="a@x" sender_name="Ann" channel="dm"\\none\\n\\n--- [2/2] msg_id="9" kind="stream" ' +
+  'sender="b@x" channel="ops" topic="t"\\ntwo\\nlines\\n</channel>', 5, 'k');
+assert(batch.map((i) => i.kind + ':' + (i.key || '')).join() === 'batch:k.0,channel:z8,channel:z9' && batch[0].n === 2, JSON.stringify(batch));
+assert(batch[1].who === 'Ann' && batch[2].text === 'two\\nlines' && batch[2].mkind === 'stream' && batch[2].batch === 'k.0', 'batch items');
+assert(!channelItems('no tags here').length, 'no tag');
+// Broker web messages: one item per id whose state chip moves.
+const web = (state, extra = {}) => recordItems({type: 'broker', subtype: 'web_message', id: 'm1', state, via: 'tool', text: 'stop', ...extra})[0];
+assert(web('queued').stateCls === 'pend' && web('delivered').stateLabel === 'Read mid-turn' && web('reply').reply === 'stop', 'web states');
+assert(web('not_delivered', {reason: 'agent idle'}).stateLabel === 'Not delivered: agent idle' && web('sent').key === 'wm1', 'failure');
+// Codex events become the same items.
+const cx = (ev) => recordItems({type: 'system', subtype: 'codex', content: JSON.stringify(ev)}, 'juniper')[0];
+assert(cx({type: 'item.completed', item_type: 'agent_message', text: 'Hi'}).kind === 'agent', 'codex reply');
+const ran = cx({type: 'item.completed', item_type: 'command_execution', command: 'ls', exit_code: 1, output: 'x'});
+assert(ran.cmd === 'ls' && ran.exit === 1 && ran.failed && ran.out === 'x', 'codex command');
+assert(cx({type: 'turn.started'}).kind === 'sys' && cx({type: 'turn.failed', message: 'm'}).err, 'codex quiet, failed');
 assert(dur(38000) === '38s' && dur(72000) === '1m 12s' && dur(125000) === '2m 05s' && dur(3720000) === '1h 02m', 'durations');
 // Reasoning and tool calls fold into one quiet steps line; replies and user messages stay messages.
 const turn = [{id: 1, role: 'user', content: 'why?', ts: 100}, {id: 2, role: 'assistant', reasoning: 'hm', ts: 100,

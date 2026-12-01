@@ -1,0 +1,1154 @@
+<!DOCTYPE html>
+<!--
+  Mockup for ticket 3543: ONE transcript renderer for every agent in the Agents tab and the Fleet quick view.
+  Static and self-contained; the data is made up and nothing here talks to the broker.
+
+  Base: docs/mockups/agent-view.html (approved 2026-11-25). Its layout, header, composer and phone layout are kept
+  as they are. A transcript, not a chat: every message is a full-width row with a left gutter (name, source, time)
+  and a thin rule in the sender's colour. No bubbles anywhere, channel messages included.
+
+  What this round adds:
+    - A Claude Code agent (kestrel) drawn by the same renderer as the hermes agent (atlas). Its tool calls become
+      the same steps (terminal wells, tally, Show/Hide steps). From the old Claude Code view it keeps: the
+      Everything toggle for system events (with the hidden count), "Ran" / "Explored" / "Edited" step names,
+      output size facts ("42 lines, 3.1 KB"), MCP tool names ("tracker > comment"), delivery chips on messages
+      sent from this page (Queued, Read mid-turn, Delivered) and the Latest button.
+    - Channel messages (Zulip and friends) parsed into normal rows: sender in the gutter, source "zulip", and a
+      quiet line saying where it came from (Direct message / #stream > topic / Mentioned you in ...). Images show
+      inline. A batch (messages held while the agent was idle) becomes a divider and one row per message.
+    - Long messages fold after 8 lines with "Show N more lines" (from the sidecar view).
+    - Quick replies above the composer, in both views.
+    - No page h1. The dashed strip at the top is mockup-only.
+-->
+
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>eph-broker · one transcript for every agent (mockup)</title>
+<style>
+  /* ---- dash tokens (dash.PAGE), unchanged */
+  :root{
+    color-scheme:light;
+    --bg:#f4f5f7; --s1:#ffffff; --s2:#f0f2f5; --s3:#e6e9ee; --line:#dce0e6;
+    --t1:#141920; --t2:#475160; --t3:#626c7b; --brand:#2b57c9; --onbrand:#ffffff;
+    --run:#17734a; --wait:#8a5600; --block:#bb3328; --shadow:0 1px 2px rgba(20,25,32,.05);
+    --r:12px; --pop:0 8px 24px rgba(20,25,32,.12);
+    --well:#1c2027;
+    --ctl:36px;
+  }
+  :root[data-theme=dark]{
+    color-scheme:dark;
+    --bg:#0f1216; --s1:#161a20; --s2:#1d222a; --s3:#262c35; --line:#2b323c;
+    --t1:#e8ecf1; --t2:#aab3bf; --t3:#8a94a2; --brand:#8eabff; --onbrand:#0c1120;
+    --run:#4cc38a; --wait:#e3a63d; --block:#f27c71; --shadow:none; --pop:0 8px 24px rgba(0,0,0,.45);
+    --well:#0a0c10;
+  }
+  @media (prefers-color-scheme:dark){
+    :root:not([data-theme=light]){
+      color-scheme:dark;
+      --bg:#0f1216; --s1:#161a20; --s2:#1d222a; --s3:#262c35; --line:#2b323c;
+      --t1:#e8ecf1; --t2:#aab3bf; --t3:#8a94a2; --brand:#8eabff; --onbrand:#0c1120;
+      --run:#4cc38a; --wait:#e3a63d; --block:#f27c71; --shadow:none; --pop:0 8px 24px rgba(0,0,0,.45);
+      --well:#0a0c10;
+    }
+  }
+  /* Phones: every control grows to the 44px tap target. */
+  @media (max-width:720px){ :root{--ctl:44px} }
+
+  *{box-sizing:border-box}
+  [hidden]{display:none !important}
+  body{margin:0;font:14px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;
+       background:var(--bg);color:var(--t1);-webkit-font-smoothing:antialiased}
+  button{font:inherit;color:inherit}
+  :focus-visible{outline:2px solid var(--brand);outline-offset:2px}
+
+  /* ---- dash chrome (unchanged, here for context) */
+  .top{position:sticky;top:0;z-index:5;background:var(--s1);border-bottom:1px solid var(--line)}
+  .top-in{max-width:1440px;margin:0 auto;padding:0 40px;height:64px;display:flex;align-items:center;gap:28px}
+  .brand{display:flex;align-items:center;gap:10px;font-weight:650;font-size:16px;letter-spacing:-.01em;white-space:nowrap}
+  .logo{width:24px;height:24px;border-radius:7px;background:var(--brand);position:relative;flex:none}
+  .logo::before,.logo::after{content:"";position:absolute;left:22%;height:14%;border-radius:2px;background:var(--onbrand)}
+  .logo::before{top:30%;width:56%} .logo::after{top:56%;width:36%}
+  .inst{font-weight:400;font-size:13px;color:var(--t2)}
+  .dot{width:7px;height:7px;border-radius:50%;background:var(--run)}
+  .nav{display:flex;align-self:stretch;gap:4px}
+  .nav a{display:flex;align-items:center;padding:0 14px;text-decoration:none;color:var(--t2);font-size:14px;border-bottom:3px solid transparent;margin-bottom:-1px}
+  .nav a:hover{color:var(--t1)}
+  .nav a[aria-current=page]{color:var(--t1);font-weight:600;border-bottom-color:var(--brand)}
+  .top-r{margin-left:auto;display:flex;align-items:center;gap:12px}
+  .btn{display:inline-flex;align-items:center;justify-content:center;height:var(--ctl);min-width:var(--ctl);padding:0 16px;border-radius:8px;
+       border:1px solid var(--line);background:var(--s1);color:var(--t1);font-weight:600;font-size:14px;cursor:pointer;white-space:nowrap}
+  .btn.ghost{background:transparent;border-color:transparent}.btn.ghost:hover{background:var(--s2);border-color:var(--line)}
+  .btn.sq{width:var(--ctl);padding:0}
+  .lnk{display:inline-flex;align-items:center;color:var(--brand);font-weight:600;text-decoration:none;background:none;border:0;padding:0;
+       cursor:pointer;font-size:14px;line-height:20px;min-height:var(--ctl);white-space:nowrap;border-radius:4px}
+  .lnk:hover{text-decoration:underline}
+  .page{max-width:1440px;margin:0 auto;padding:32px 40px 32px}
+  .ph h1{margin:0 0 20px;font-size:28px;line-height:1.2;font-weight:650;letter-spacing:-.02em}
+  .seg{display:inline-flex;height:var(--ctl);background:var(--s3);border-radius:9px;padding:3px;gap:2px}
+  .seg button{border:0;background:none;border-radius:7px;padding:0 12px;font-size:13px;font-weight:600;color:var(--t2);cursor:pointer;white-space:nowrap}
+  .seg button[aria-pressed=true]{background:var(--s1);color:var(--t1);box-shadow:var(--shadow)}
+  .card{background:var(--s1);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow);min-width:0}
+
+  /* mockup-only control strip (not part of the design) */
+  .mock{display:flex;align-items:center;gap:8px 12px;flex-wrap:wrap;margin:0 0 16px;padding:8px 16px;border:1px dashed var(--line);
+        border-radius:10px;font-size:13px;color:var(--t2)}
+  .mock b{font-weight:600;color:var(--t1)}
+
+  /* Agents directory (viewer .adir, unchanged) */
+  .adir{display:grid;grid-template-columns:260px minmax(0,1fr);gap:16px;align-items:start}
+  .adir-list{padding:4px 0}
+  .adir-it{display:flex;align-items:center;gap:12px;padding:14px 20px 14px 17px;border-left:3px solid transparent;color:inherit;text-decoration:none}
+  .adir-it:hover{background:var(--s2)}
+  .adir-it[aria-current=true]{background:color-mix(in srgb,var(--brand) 7%,var(--s1));border-left-color:var(--brand)}
+  .adir-it.grey{color:var(--t2)}.adir-grow{flex:1;min-width:0}.adir-nm{font-weight:600}
+  .adir-meta{font-size:13px;color:var(--t2)}
+  .adir-dot{width:8px;height:8px;border-radius:50%;background:var(--brand)}
+  /* The card clips: nothing the view paints (popovers included) can leak past its border. */
+  .adir-detail{position:sticky;top:80px;height:calc(100dvh - 96px);overflow:hidden;display:flex}
+
+  /* status chip (viewer .ad-st) */
+  .ad-st{flex:none;display:inline-flex;align-items:center;gap:8px;height:24px;font:600 13px/20px -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif;
+    padding:0 10px;border-radius:999px;white-space:nowrap;color:var(--t2);background:color-mix(in srgb,currentColor 13%,var(--s1))}
+  .ad-st::before{content:'';flex:none;box-sizing:border-box;width:8px;height:8px;border-radius:50%;border:1.5px solid var(--t3)}
+  .ad-st.run{color:var(--run)}.ad-st.run::before{border:0;background:currentColor}
+
+  /* ======================================================================================================
+     The agent view: the sidecar view, native. the sidecar view's tokens are re-pointed at the dash tokens here, so its rules
+     read as they do upstream and the dash theme button recolors an open view without remounting it.
+     ====================================================================================================== */
+  .ov{
+    --ground:var(--s1); --panel:var(--s2); --rule:var(--line); --rule2:color-mix(in srgb,var(--t1) 16%,var(--line));
+    --ink:var(--t1); --dim:var(--t2); --faint:var(--t3);
+    --iris:var(--brand); --amber:var(--wait); --bad:var(--block);
+    --you:var(--brand); --agent:var(--run);
+    /* code and tool wells follow the theme: GitHub Light colors in light mode, the dark well in dark mode */
+    --well:#f6f8fa; --w-edge:#d1d9e0;
+    --w-ink:#1f2328; --w-term:#424a53; --w-dim:#59636e; --w-amber:#953800; --w-bad:#cf222e; --w-add:#116329; --w-del:#82071e; --w-hunk:#0550ae;
+    --serif:"Iowan Old Style","Charter","Bitstream Charter","Source Serif 4","Sitka Text",Cambria,Georgia,serif;
+    --sans:"Avenir Next","Seravek","Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;
+    --mono:ui-monospace,"SF Mono","Cascadia Mono","JetBrains Mono",Menlo,Consolas,monospace;
+    --gut:5.4rem; --w:76rem; --edge:12px;
+    --ease:cubic-bezier(.2,0,0,1); --q:120ms; --s:220ms;
+    container:ov/inline-size;
+    position:relative;flex:1;min-width:0;height:100%;display:flex;flex-direction:column;
+    background:var(--ground);color:var(--ink);font:15px/1.5 var(--sans);-webkit-text-size-adjust:100%;
+  }
+  :root[data-theme=dark] .ov{--well:#0a0c10; --w-edge:transparent; --w-ink:#eef1f5; --w-term:#c6ccd5; --w-dim:#9aa3af; --w-amber:#e3a63d; --w-bad:#f27c71; --w-add:#5fd19a; --w-del:#f58f85; --w-hunk:#9db6ff}
+  @media (prefers-color-scheme:dark){ :root:not([data-theme=light]) .ov{--well:#0a0c10; --w-edge:transparent; --w-ink:#eef1f5; --w-term:#c6ccd5; --w-dim:#9aa3af; --w-amber:#e3a63d; --w-bad:#f27c71; --w-add:#5fd19a; --w-del:#f58f85; --w-hunk:#9db6ff} }
+  .ov ::selection{background:color-mix(in srgb,var(--iris) 22%,transparent)}
+  .ov svg.i{width:1rem;height:1rem;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;flex:none}
+
+  /* ---- the one header row */
+  .bar{flex:none;position:relative;z-index:3;display:flex;align-items:center;gap:8px 14px;min-width:0;
+       padding:10px var(--edge);border-bottom:1px solid var(--rule);background:var(--ground)}
+  .back{display:none;align-items:center;min-height:var(--ctl);margin-left:-8px;padding:0 8px;border-radius:8px;
+        color:var(--iris);font:600 14px var(--sans);text-decoration:none;white-space:nowrap}
+  .back:hover{background:var(--panel)}
+  .idn{display:flex;align-items:center;gap:10px;min-width:0;flex:0 1 auto}
+  .nm{margin:0;font:600 1.3rem/1.2 var(--serif);letter-spacing:.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+  .hz{color:var(--dim);font-size:.84rem;white-space:nowrap}
+  .sesswrap{flex:0 1 auto;min-width:0}
+  .sess{display:block;max-width:16rem;width:100%;height:var(--ctl);background-color:transparent;color:var(--ink);border:1px solid transparent;border-radius:8px;
+    padding:0 1.5rem 0 .5rem;font:500 .9rem var(--sans);cursor:pointer;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+    background-image:linear-gradient(45deg,transparent 50%,var(--dim) 50%),linear-gradient(-45deg,transparent 50%,var(--dim) 50%);
+    background-size:4px 4px;background-position:calc(100% - .75rem) 55%,calc(100% - .5rem) 55%;background-repeat:no-repeat;
+    transition:background-color var(--q) var(--ease)}
+  .sess:hover,.sess[aria-expanded=true]{background-color:var(--panel)}
+  .state{color:var(--dim);font-size:.84rem;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+  .ov.busy .state{color:var(--amber)}
+  .grow{flex:1 1 0}
+  .brk{display:none}
+  .tools{display:flex;align-items:center;gap:4px;flex:none}
+  /* header buttons: quiet until hovered, one control tall */
+  .hb{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:var(--ctl);min-width:var(--ctl);padding:0 10px;flex:none;
+      background:none;border:1px solid transparent;border-radius:8px;color:var(--dim);font:.8rem var(--sans);cursor:pointer;white-space:nowrap;
+      transition:color var(--q) var(--ease),background var(--q) var(--ease),border-color var(--q) var(--ease)}
+  .hb:hover,.hb[aria-expanded=true]{color:var(--ink);background:var(--panel)}
+  .hb.ic{padding:0}
+  .hb .lb{display:none}
+  .stats{color:var(--faint);font-variant-numeric:tabular-nums}.stats b{font-weight:500;color:var(--dim)}
+  .hb.steps[aria-pressed=true]{color:var(--ink);border-color:var(--rule2)}
+  .more,.close{display:none}
+
+  /* popovers (session list, context, files) hang from the header and stay inside the card */
+  .pop{position:absolute;z-index:8;top:calc(100% - 4px);right:var(--edge);width:min(24rem,calc(100% - 2 * var(--edge)));max-height:60vh;overflow:auto;
+       background:var(--ground);border:1px solid var(--rule2);border-radius:10px;box-shadow:var(--pop);padding:6px}
+  .pop.left{left:var(--edge);right:auto}
+  .pop h3{margin:6px 8px 8px;font:600 1.05rem var(--serif)}
+  .pop .k{margin:10px 8px 4px;font:600 .7rem var(--sans);letter-spacing:.06em;text-transform:uppercase;color:var(--faint)}
+  .pop p{margin:4px 8px;font-size:.86rem;color:var(--dim)}
+  .so{display:block;width:100%;text-align:left;background:none;border:0;padding:8px 10px;min-height:var(--ctl);border-radius:6px;color:var(--ink);cursor:pointer}
+  .so:hover,.so[aria-selected=true]{background:var(--panel)}
+  .so .sn{display:block;font-size:.88rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .so .sm{display:block;font-size:.74rem;color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .so.on .sn::before{content:"";display:inline-block;width:.4rem;height:.4rem;border-radius:50%;background:var(--agent);margin-right:.45rem;vertical-align:.1em}
+  .cbar{display:flex;height:.6rem;margin:6px 8px;border-radius:99px;background:var(--panel);box-shadow:inset 0 0 0 1px var(--rule);overflow:hidden}
+  .cbar i{display:block;background:var(--c)}
+  .legend{display:grid;gap:2px;list-style:none;margin:6px 8px;padding:0;font-size:.8rem;color:var(--dim)}
+  .legend li{display:flex;align-items:center;gap:8px}.legend li::before{content:"";width:.55rem;height:.55rem;border-radius:2px;background:var(--c)}
+  .legend .n{margin-left:auto;color:var(--ink);font-variant-numeric:tabular-nums}
+  .chips{display:flex;flex-wrap:wrap;gap:6px;margin:4px 8px 8px}
+  .chips button{font:.8rem var(--sans);min-height:32px;background:var(--panel);border:1px solid var(--rule2);border-radius:99px;padding:0 12px;color:var(--ink);cursor:pointer}
+  .chips button[aria-pressed=true]{border-color:var(--iris);color:var(--iris)}
+  .ent{border-top:1px solid var(--rule);padding:8px;font-size:.86rem;overflow-wrap:anywhere}
+
+  /* search row, under the header (the sidecar view #search) */
+  /* lines up with the transcript column, which is centered once the view is wider than --w */
+  .search{flex:none;display:flex;align-items:center;gap:8px;border-bottom:1px solid var(--rule);
+    padding:8px max(var(--edge),calc((100% - var(--w)) / 2 + var(--edge))) 10px max(calc(var(--edge) + var(--gut) + .75rem),calc((100% - var(--w)) / 2 + var(--edge) + var(--gut) + .75rem))}
+  .search input{flex:1;min-width:0;height:var(--ctl);background:var(--panel);color:var(--ink);border:1px solid var(--rule2);border-radius:8px;padding:0 10px;font:.92rem var(--sans)}
+  .search input:focus{outline:none;border-color:var(--iris)}
+  .qn{color:var(--dim);font-size:.8rem;font-variant-numeric:tabular-nums;white-space:nowrap}
+
+  /* ---- the transcript */
+  .log{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding:4px 0 24px}
+  .lw{max-width:var(--w);margin:0 auto;padding:0 var(--edge)}
+  .earlier{display:grid;grid-template-columns:var(--gut) minmax(0,1fr);column-gap:.75rem;margin:4px 0 0}
+  .tgl{background:none;border:0;padding:0;color:var(--dim);font:.76rem var(--sans);cursor:pointer;text-decoration:underline dotted;text-underline-offset:3px;
+       min-height:28px;white-space:nowrap}
+  .tgl:hover{color:var(--ink)}
+  .earlier .tgl{grid-column:2;justify-self:start;color:var(--faint);font-size:.8rem}
+  .row{display:grid;grid-template-columns:var(--gut) minmax(0,1fr);column-gap:.75rem}
+  .gut{padding:.6rem .8rem .5rem 0;border-right:2px solid var(--rail,var(--rule2));text-align:right;
+       font-size:.72rem;line-height:1.35;color:var(--faint);font-variant-numeric:tabular-nums}
+  .who{display:block;font-size:.8rem;font-weight:600;color:var(--dim);margin-bottom:.05rem}
+  .ch{display:block;font-size:.68rem;font-weight:500;letter-spacing:.02em;color:var(--faint);margin-bottom:.1rem}
+  .bd{padding:.5rem 0;min-width:0;position:relative}
+  .ag{--rail:color-mix(in srgb,var(--agent) 45%,var(--rule))}
+  .ag .who{color:var(--agent)}
+  .in{margin-top:1.4rem;--rail:var(--you)}
+  .in .who{color:var(--you)}
+  .in .bd{font-size:1rem;line-height:1.55;max-width:72ch;overflow-wrap:anywhere}
+  .day{margin-top:2.2rem}
+  .day .gut{border-right-color:transparent}
+  .day .bd{display:flex;align-items:center;gap:.8rem;padding:.1rem 0;color:var(--dim);font:600 .82rem var(--sans)}
+  .day .bd::after{content:"";flex:1;border-top:1px solid var(--rule)}
+
+  /* the agent's prose */
+  .think{color:var(--dim);font-size:.85rem;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;max-width:76ch;margin:.05rem 0 .4rem;
+         padding-left:.7rem;border-left:1px solid var(--rule2);font-style:italic}
+  .reply{font:1.06rem/1.62 var(--serif);max-width:68ch;overflow-wrap:anywhere;margin:.1rem 0;color:var(--ink)}
+  .md>:first-child{margin-top:0}.md>:last-child{margin-bottom:0}
+  .md p{margin:.5em 0}.md ul,.md ol{margin:.45em 0;padding-left:1.4em}.md li{margin:.2em 0}
+  .md strong{font-weight:650}
+  .md code{font:.8em var(--mono);background:var(--panel);border:1px solid var(--rule);padding:.05em .32em;border-radius:3px}
+  .md pre{position:relative;font:12.5px/1.55 var(--mono);background:var(--well);color:var(--w-term);border:1px solid var(--w-edge);padding:.6rem .8rem;border-radius:4px;
+          white-space:pre-wrap;overflow-wrap:anywhere;margin:.6em 0}
+  .md pre[data-lang]::before{content:attr(data-lang);float:right;margin:0 0 .2rem .8rem;font:10.5px/1.9 var(--sans);letter-spacing:.06em;text-transform:uppercase;color:var(--w-dim)}
+  .md .tbl{overflow-x:auto}
+  .md table{border-collapse:collapse;font:.88em/1.45 var(--sans);margin:.6em 0}
+  .md th,.md td{border:1px solid var(--rule2);padding:.25em .6em;text-align:left;vertical-align:top}
+  .md th{font-weight:650;background:var(--panel)}
+  .add{color:var(--w-add)}.del{color:var(--w-del)}.hunk{color:var(--w-hunk)}
+
+  /* tool wells: dark terminal blocks with the command, its output, exit code and duration */
+  .term{position:relative;background:var(--well);border-radius:4px;padding:.55rem .8rem;margin:.35rem 0 .5rem;
+        font:12.5px/1.55 var(--mono);color:var(--w-term);overflow-wrap:anywhere;border:1px solid var(--w-edge);border-left-width:2px}
+  .term.failed{border-left-color:var(--w-bad)}
+  .term pre{margin:0;font:inherit;white-space:pre-wrap;overflow-wrap:anywhere}
+  .cmd{color:var(--w-ink)}
+  .ps{color:var(--w-amber);user-select:none}
+  .tool{color:var(--w-amber);font-weight:600}
+  .dpath{color:var(--w-dim);margin:.1rem 0 .3rem}
+  .out{margin-top:.45rem;padding-top:.45rem;border-top:1px dashed color-mix(in srgb,var(--w-dim) 35%,transparent)}
+  .term dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:.05rem 1rem;margin:.2rem 0 0}
+  .term dt{color:var(--w-dim)}.term dd{margin:0;color:var(--w-ink);min-width:0}
+  .meta{display:flex;flex-wrap:wrap;gap:.2rem 1.2rem;margin-top:.45rem;color:var(--w-dim);font:11.5px var(--sans);font-variant-numeric:tabular-nums}
+  .meta .bad{color:var(--w-bad);font-weight:600}
+  .running{display:flex;align-items:center;gap:.5em;margin-top:.35rem;color:var(--w-amber);font:.78rem var(--sans)}
+  .running::before,.tail .bd::before{content:"";flex:none;width:8px;height:8px;border-radius:50%;background:currentColor;animation:pulse 1.4s ease-in-out infinite}
+  @keyframes pulse{50%{opacity:.3}}
+
+  /* copy: there on hover, a little on touch */
+  .cp{position:absolute;top:.3rem;right:.35rem;z-index:1;background:var(--ground);border:1px solid var(--rule2);border-radius:5px;color:var(--dim);
+      font:.7rem var(--sans);padding:.2rem .4rem;cursor:pointer;opacity:0;transition:opacity var(--q) var(--ease)}
+  .term .cp{background:var(--well);color:var(--w-dim);border-color:color-mix(in srgb,var(--w-dim) 40%,transparent)}
+  .term:hover>.cp,.bd:hover>.cp,.cp:focus-visible{opacity:1}
+  .bd>.cp{top:.45rem;right:0}
+  @media (hover:none){.cp{opacity:.55}}
+
+  /* turn tally: one tick per tool call, height = how long it ran, red = failed. The quiet "N tool calls" line. */
+  .tally .gut{padding-top:0;padding-bottom:0}
+  .tally .bd{display:flex;align-items:center;flex-wrap:wrap;gap:.35rem .9rem;padding:.05rem 0 .35rem}
+  .tape{display:flex;align-items:flex-end;gap:2px;height:1rem;flex-wrap:wrap;max-width:min(100%,38rem)}
+  .tick{width:5px;height:calc(.25rem + var(--d,.3) * .75rem);border-radius:1px;background:color-mix(in srgb,var(--amber) 70%,var(--ground))}
+  .tick.fail{background:var(--bad)}
+  .tick.go{background:var(--amber);animation:pulse 1.2s ease-in-out infinite}
+  .sum{color:var(--faint);font-size:.76rem;font-variant-numeric:tabular-nums}
+  .sum .bad{color:var(--bad)}
+  .tsep{color:var(--faint);font-size:.76rem;margin:0 -.45rem}
+  .tacts{display:inline-flex;opacity:0;transition:opacity var(--q) var(--ease)}
+  .tlist{display:inline-flex;gap:.8rem}
+  .tmore{display:none}
+  .tally:hover .tacts,.tacts:focus-within{opacity:1}
+  @media (hover:none){.tacts{opacity:.6}}
+  .row.f{display:none}
+  .row.hit>.bd{background:linear-gradient(90deg,color-mix(in srgb,var(--amber) 16%,transparent),transparent 70%)}
+
+  /* the live tail: the one moving line in the body */
+  .tail .bd{display:flex;align-items:center;gap:.55rem;color:var(--amber);font-size:.85rem;font-variant-numeric:tabular-nums;padding:.45rem 0}
+
+  /* ---- composer: a solid strip pinned to the bottom of the card. No gradient, no shadow spilling upward. */
+  .compose{flex:none;position:relative;z-index:2;border-top:1px solid var(--rule);background:var(--ground);
+           padding:10px 0 calc(10px + env(safe-area-inset-bottom))}
+  /* the compose column sits under the transcript column, as in the sidecar view: same width and edges as .lw */
+  .cin{max-width:var(--w);margin:0 auto;padding:0 var(--edge) 0 calc(var(--edge) + var(--gut) + .75rem);display:grid;gap:8px}
+  .queue{display:grid;gap:4px;margin:0;padding:0;list-style:none}
+  .queue li{display:flex;align-items:center;gap:10px;min-width:0;padding:4px 4px 4px 10px;border:1px dashed var(--rule2);border-radius:8px;font-size:.86rem}
+  .queue .qt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .queue .qs{flex:none;color:var(--amber);font-size:.76rem}
+  .slash{background:var(--ground);border:1px solid var(--rule2);border-radius:8px;box-shadow:var(--pop);max-height:min(18rem,40vh);overflow:auto;padding:4px}
+  .opt{display:grid;grid-template-columns:auto minmax(0,1fr);gap:.8rem;align-items:baseline;padding:0 .55rem;min-height:var(--ctl);align-content:center;border-radius:5px;cursor:pointer}
+  .opt[aria-selected=true],.opt:hover{background:var(--panel)}
+  .opt .n{font:600 .86rem var(--mono);white-space:nowrap}
+  .opt .d{color:var(--dim);font-size:.82rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .box{display:flex;align-items:flex-end;gap:6px;min-width:0;background:var(--ground);border:1px solid var(--rule2);border-radius:10px;padding:4px;
+       transition:border-color var(--q) var(--ease)}
+  .box:focus-within{border-color:color-mix(in srgb,var(--iris) 60%,var(--rule2))}
+  .attach{flex:none;width:var(--ctl);height:var(--ctl);display:grid;place-items:center;background:none;border:0;border-radius:6px;color:var(--faint);cursor:pointer}
+  .attach:hover{color:var(--ink);background:var(--panel)}
+  .msg{flex:1;min-width:0;resize:none;display:block;margin:0;height:var(--ctl);min-height:var(--ctl);max-height:40vh;overflow-y:auto;
+       background:transparent;color:var(--ink);border:0;outline:0;padding:calc((var(--ctl) - 1.45rem) / 2) 4px;font:1rem/1.45 var(--sans)}
+  .msg::placeholder{color:var(--faint);opacity:1}
+  .acts{display:flex;gap:6px;flex:none}
+  .cb{height:var(--ctl);border-radius:7px;padding:0 .95rem;font:600 .84rem var(--sans);cursor:pointer;border:1px solid transparent;white-space:nowrap}
+  .cb:active{transform:scale(.97)}
+  .send{background:var(--iris);color:var(--onbrand)}
+  .send:hover{background:color-mix(in srgb,var(--iris) 85%,var(--ink))}
+  .stop{background:transparent;color:var(--bad);border-color:color-mix(in srgb,var(--bad) 50%,transparent)}
+  .stop:hover{background:color-mix(in srgb,var(--bad) 10%,transparent)}
+  .force{background:color-mix(in srgb,var(--bad) 14%,transparent);color:var(--bad);border-color:color-mix(in srgb,var(--bad) 60%,transparent)}
+  .force:hover{background:color-mix(in srgb,var(--bad) 22%,transparent)}
+  .cnotes{margin:0;min-height:1.1em;padding:0 .2rem;color:var(--dim);font-size:.78rem}
+
+  /* broker's "what it is doing" line, quick view only */
+  .qnow{flex:none;margin:0;padding:8px var(--edge);border-bottom:1px solid var(--rule);font-size:.86rem;color:var(--dim);overflow-wrap:anywhere}
+  .qnow b{color:var(--ink);font-weight:600;margin-right:6px}.qnow .w{color:var(--amber);font-weight:600}
+
+  /* ---- compact view: under 720px of VIEW width (phone, quick view, narrow window). the sidecar view's phone layout. */
+  @container ov (max-width:720px){
+    .bar{flex-wrap:wrap;--edge:16px;padding:6px 16px 8px;row-gap:2px}
+    .back{display:inline-flex;order:0}
+    .idn{order:1;flex:1 1 0}
+    .nm{font-size:1.15rem}
+    .more,.close{display:inline-flex;order:2}
+    .brk{display:block;order:3;flex-basis:100%;height:0}
+    .hz{order:4}.sesswrap{order:5}.state{order:6;flex:0 1 auto;font-size:.8rem}
+    .grow{display:none}
+    .sess{max-width:11rem;padding-left:.35rem;margin-left:-.35rem}
+    /* header tools fold behind ··· as a menu of labelled rows */
+    .tools{display:none;order:7;position:absolute;z-index:8;top:calc(100% - 4px);right:16px;flex-direction:column;align-items:stretch;gap:0;
+           min-width:15rem;padding:4px;background:var(--ground);border:1px solid var(--rule2);border-radius:10px;box-shadow:var(--pop)}
+    .bar.open .tools{display:flex}
+    .tools .hb{justify-content:flex-start;padding:0 10px;font-size:.88rem;color:var(--ink)}
+    .tools .hb .lb{display:inline}
+    .tools .stats{color:var(--dim)}
+    .pop{right:16px;width:calc(100% - 32px)}.pop.left{left:16px}
+    .search{padding:8px 16px 10px}
+    .log{padding-bottom:16px}
+    .lw{padding:0 16px}
+    .row{display:block;border-left:2px solid var(--rail,var(--rule2));padding-left:.7rem}
+    .gut{border:0;text-align:left;padding:.55rem 0 0;display:flex;gap:.6rem;align-items:baseline}
+    .who,.ch{display:inline;margin:0}.ch::before{content:'· '}
+    .bd{padding-top:.15rem}
+    .day{border-left-color:transparent;padding-left:0}.day .gut{display:none}
+    .tally{border-left-color:transparent}.tally .gut{display:none}
+    .earlier{display:block}
+    .term{margin-left:-.35rem;margin-right:-.35rem}
+    .compose{padding:8px 0 calc(8px + env(safe-area-inset-bottom))}
+    .cin{padding:0 12px}
+    /* busy: Stop, Interrupt and Queue do not fit beside the text at 390px, so the text box takes its own line */
+    .ov.busy .box{flex-wrap:wrap}
+    .ov.busy .msg{order:-1;flex-basis:100%}
+    .ov.busy .acts{margin-left:auto}
+    .qnow{padding:8px 16px}
+  }
+  /* Phones: iOS does not zoom a 16px field on focus; the small text toggles and chips grow to 44px targets. */
+  @media (max-width:720px){
+    .msg{font-size:16px}
+    .tgl,.chips button{min-height:var(--ctl)}
+    .seg{height:calc(var(--ctl) + 6px)}
+    /* header: the harness drops under the name, so the session picker and the live state share a line in full */
+    .hz{flex-basis:100%;font-size:.8rem}
+    .sesswrap{flex:none}
+    .sess{width:auto;max-width:14rem}
+    /* turn actions: one 44px "···" at the end of the tally, opening a menu of full-height rows */
+    .tacts{position:relative;margin-left:auto;opacity:1}
+    .tmore{display:inline-flex;align-items:center;justify-content:center;min-width:var(--ctl);border-radius:8px;text-decoration:none;
+           font-size:1rem;letter-spacing:.08em;color:var(--faint)}
+    .tmore[aria-expanded=true]{background:var(--panel);color:var(--ink)}
+    .tlist{display:none;position:absolute;z-index:4;top:100%;right:0;flex-direction:column;gap:0;min-width:10rem;padding:4px;
+           background:var(--ground);border:1px solid var(--rule2);border-radius:10px;box-shadow:var(--pop)}
+    .tacts.open .tlist{display:flex}
+    .tlist .tgl{display:flex;align-items:center;padding:0 10px;border-radius:6px;text-decoration:none;font-size:.9rem;color:var(--ink)}
+    .tlist .tgl:hover{background:var(--panel)}
+    /* copy sits on its own line under the reply or tool output, never over the text, at full tap size */
+    .cp{position:static;display:inline-flex;align-items:center;justify-content:center;min-height:var(--ctl);min-width:var(--ctl);
+        margin:.15rem 0 0 -.5rem;padding:0 .5rem;background:none;border-color:transparent;opacity:1;font-size:.8rem;color:var(--faint)}
+    .term .cp{background:none;border-color:transparent;color:var(--w-dim)}
+  }
+
+  /* ---- Fleet quick view: the dash detail sheet holding the same view */
+  .detail-sheet{padding:0;color:var(--t1);width:min(640px,calc(100% - 32px));height:min(720px,calc(100dvh - 32px));
+                background:var(--s1);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+  .detail-sheet[open]{display:flex}
+  .detail-sheet::backdrop{background:color-mix(in srgb,var(--t1) 35%,transparent)}
+
+  @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+
+  /* ---- page at phone width */
+  @media (max-width:820px){
+    .adir{grid-template-columns:minmax(0,1fr)}.adir-listcard{display:none}
+    .adir-detail{position:static;height:calc(100dvh - 64px - 32px)}
+  }
+  @media (max-width:720px){
+    .top-in{padding:0 16px;gap:12px}.nav,.inst{display:none}
+    .page{padding:16px}.ph{display:none}
+    .mock{margin-bottom:12px}
+    .adir-detail{height:calc(100dvh - 64px - 24px);border-radius:10px}
+    .detail-sheet{width:100%;max-width:100%;margin:auto 0 0;height:calc(100dvh - 48px);border-radius:16px 16px 0 0;border-bottom:0}
+  }
+
+  /* ======================================================================================================
+     Ticket 3543 additions. Everything above this line is the approved mockup, unchanged except the removed h1.
+     ====================================================================================================== */
+  /* prototype options: a panel hanging from the top bar, so the page below is laid out as it ships */
+  .top{position:sticky}
+  .mock{position:absolute;z-index:20;top:calc(100% + 8px);right:40px;width:min(560px,calc(100vw - 32px));margin:0;display:grid;
+        grid-template-columns:auto 1fr;align-items:center;gap:10px 12px;padding:14px 16px;background:var(--s1);border:1px solid var(--line);
+        border-radius:12px;box-shadow:var(--pop)}
+  .mock>b{grid-column:1/-1}
+  .mock .seg{justify-self:start}
+  .mock .lnk{grid-column:1/-1;justify-self:start}
+  @container ov (min-width:721px){.idn{flex:none}}
+  .sesswrap:has(.static){flex:none}
+  .sess.static{display:inline-flex;align-items:center;width:auto}
+  .page{padding-top:16px;padding-bottom:16px}
+  .adir-detail{top:81px;height:calc(100dvh - 65px - 32px)}
+  .cmw{display:none;position:relative}
+  .cmenu{position:absolute;right:0;bottom:calc(100% + 6px);z-index:9;min-width:14rem;padding:4px;background:var(--ground);border:1px solid var(--rule2);
+         border-radius:10px;box-shadow:var(--pop);display:flex;flex-direction:column}
+  .cmenu[hidden]{display:none}
+  .cmenu button{display:flex;align-items:center;min-height:var(--ctl);padding:0 12px;border:0;background:none;border-radius:6px;font:500 .9rem var(--sans);
+                color:var(--ink);text-align:left;cursor:pointer;white-space:nowrap}
+  .cmenu button:hover{background:var(--panel)}
+  .cmenu .bad{color:var(--bad)}
+  .cmenu hr{border:0;border-top:1px solid var(--rule);margin:4px}
+  .cmenu .lbl{padding:6px 12px 2px;font:600 .7rem var(--sans);letter-spacing:.05em;text-transform:uppercase;color:var(--faint)}
+  .hb .hn{display:inline-grid;place-items:center;min-width:18px;height:18px;padding:0 5px;border-radius:99px;background:var(--panel);
+          border:1px solid var(--rule);font-size:.7rem;color:var(--dim)}
+  /* one send button only (steer-pull agents): the text box keeps its line even while busy */
+  .ov.busy .box:not(:has(.stop)){flex-wrap:nowrap}
+  .ov.busy .box:not(:has(.stop)) .msg{order:0;flex-basis:auto}
+  .adir-it{cursor:pointer}
+
+  /* channel messages: a normal row, plus where it came from. External rows (anything that did not come from this page)
+     get a dashed rule, so it reads as relayed data rather than something typed here. */
+  .cm{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 .45rem;margin:0 0 .2rem;font:500 .78rem/1.4 var(--sans);color:var(--faint)}
+  .cm .kd{color:var(--dim);font-weight:600}
+  .cm .sep{color:var(--faint)}
+  .cm svg.ut{display:none;width:.9rem;height:.9rem;align-self:center;color:var(--amber)}
+  .ov.mark-rail .ext .gut{border-right-style:dashed}
+  .ov.mark-icon .ext .cm .ut{display:inline-block}
+  .ext{--rail:color-mix(in srgb,var(--you) 70%,var(--rule))}
+  .ext.bot{--rail:color-mix(in srgb,var(--dim) 45%,var(--rule))}
+  .ext.bot .who{color:var(--dim)}
+  .tx{white-space:pre-wrap}
+  /* full names in the gutter: a little wider than the base, one line, the rest in the tooltip */
+  .ov{--gut:6.25rem}
+  .gut .who{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .imgs{display:flex;flex-wrap:wrap;gap:8px;margin:.5rem 0 .1rem}
+  .im{display:block;padding:0;border:1px solid var(--rule);border-radius:6px;overflow:hidden;background:var(--panel);cursor:zoom-in}
+  .im img{display:block;width:180px;height:112px;object-fit:cover}
+  .im:hover{border-color:var(--rule2)}
+  /* batch: one divider, then a row per held message */
+  .bh{margin-top:1.4rem}
+  .bh .gut{border-right-color:transparent}
+  .bh .bd{display:flex;align-items:center;gap:.7rem;padding:.1rem 0;color:var(--faint);font:500 .76rem var(--sans)}
+  .bh .bd::after{content:"";flex:1;border-top:1px dashed var(--rule2)}
+  .bh + .row.in{margin-top:.4rem}
+  .row.in.bi{margin-top:.2rem}
+
+  /* long text folds after 8 lines (the sidecar view's "Show N more lines") */
+  .clamp{max-height:calc(1.55em * 8);overflow:hidden;-webkit-mask-image:linear-gradient(black 70%,transparent);mask-image:linear-gradient(black 70%,transparent)}
+  .reply.clamp{max-height:calc(1.62em * 8)}
+  .unclamp{margin-top:.15rem}
+
+  /* delivery chip on a message sent from this page */
+  .rc{display:inline-flex;align-items:center;gap:.35rem;margin-left:.5rem;vertical-align:.1em;font:600 .7rem/1.5 var(--sans);color:var(--dim);
+      padding:0 .45rem;border-radius:99px;background:var(--panel);border:1px solid var(--rule)}
+  .rc.wait{color:var(--amber)}.rc.ok{color:var(--agent)}
+
+  /* tool steps from Claude Code / Codex, in the same wells */
+  .tool .nt{font-weight:400;color:var(--w-dim);margin-left:.5rem}
+  .xl{color:var(--w-term)}
+  .more-out{display:inline-block;margin-top:.3rem;background:none;border:0;padding:0;color:var(--w-dim);font:11.5px var(--sans);cursor:pointer;
+            text-decoration:underline dotted;text-underline-offset:3px;min-height:24px}
+  .more-out:hover{color:var(--w-ink)}
+
+  /* system events (hooks, compaction, harness records): only with Everything on */
+  .sys{display:none}
+  .ov.every .sys{display:grid}
+  .sys .gut{font-size:.68rem}
+  .sys .who{font-size:.72rem;font-weight:500;color:var(--faint)}
+  .sys .bd{padding:.3rem 0;font:12px/1.5 var(--mono);color:var(--faint);overflow-wrap:anywhere}
+  .sys .bd b{font-weight:600;color:var(--dim)}
+  .hb.every[aria-pressed=true]{color:var(--ink);border-color:var(--rule2)}
+  .hb .hn{font-variant-numeric:tabular-nums;color:var(--faint)}
+
+  /* the Latest button rides the bottom of the transcript while you read older turns */
+  .latest{position:sticky;bottom:10px;display:flex;margin:8px 0 0 auto;align-items:center;gap:6px;height:32px;padding:0 12px;border-radius:99px;
+          border:1px solid var(--rule2);background:var(--ground);color:var(--ink);font:600 .8rem var(--sans);box-shadow:var(--pop);cursor:pointer}
+
+  /* quick replies, above the message box */
+  .qr{display:flex;flex-wrap:wrap;gap:6px}
+  .qr button{height:32px;padding:0 12px;border-radius:99px;border:1px solid var(--rule2);background:var(--ground);color:var(--ink);
+             font:500 .82rem var(--sans);cursor:pointer;white-space:nowrap}
+  .qr button:hover{background:var(--panel)}
+  .sess.static{background-image:none;padding-right:.5rem;cursor:default}
+  .sess.static:hover{background-color:transparent}
+
+  /* image preview */
+  .lightbox{padding:0;border:0;background:transparent;max-width:min(92vw,960px)}
+  .lightbox::backdrop{background:rgba(10,12,16,.72)}
+  .lightbox img{display:block;max-width:100%;max-height:86vh;border-radius:8px}
+
+  @container ov (max-width:720px){
+    .ext{border-left-style:solid}
+    .ov.mark-rail .ext{border-left-style:dashed}
+    .bh{border-left-color:transparent;padding-left:0}.bh .gut{display:none}
+    .sys{border-left-color:transparent}
+    .ov.every .sys{display:block}
+    .im img{width:140px;height:88px}
+  }
+  @media (max-width:720px){
+    .mock{right:16px;grid-template-columns:1fr}
+    /* phone: the shipped compact layout. Edge-to-edge card, one header line plus one quiet subrow, one-row composer
+       with Stop, Interrupt and the quick replies behind its ··· */
+    .top-in{height:48px}
+    .page{padding:0}
+    .adir-detail{height:calc(100dvh - 49px);border-radius:0;border-width:0}
+    .idn .ad-st{font-size:0;gap:0;padding:0;background:none;height:auto}
+    .hz{flex-basis:auto}
+    .hz::after,.sesswrap::after{content:'·';margin-left:.45rem;color:var(--faint)}
+    .sesswrap{display:flex;align-items:center}
+    .sess{height:auto;min-height:24px;padding:0;margin:0;font-size:.8rem;background-image:none;max-width:9rem}
+    .bar{row-gap:0;column-gap:6px}
+    .hz .host{display:none}
+    .hz,.sess,.state{font-size:.8rem}
+    .qr,.cnotes,.acts .stop,.acts .force{display:none}
+    .cmw{display:block}
+    .cmore{background:var(--ground);border-color:var(--rule2);color:var(--dim);padding:0;width:var(--ctl);letter-spacing:.08em}
+    .ov.busy .box{flex-wrap:nowrap}
+    .ov.busy .msg{order:0;flex-basis:auto}
+    #m-open{padding:0 10px;font-size:13px}
+    .qr{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;margin:0 -12px;padding:0 12px}
+    .qr button{height:var(--ctl);flex:none}
+    .more-out{min-height:var(--ctl)}
+    .latest{height:var(--ctl)}
+  }
+</style>
+</head>
+<body>
+<header class="top"><div class="top-in">
+  <div class="brand"><span class="logo" aria-hidden="true"></span>eph-broker <span class="inst">demo</span><span class="dot" aria-hidden="true"></span></div>
+  <nav class="nav" aria-label="Views">
+    <a href="#">Now</a><a href="#">Runs</a><a href="#">Queue</a>
+    <a href="#" id="nav-fleet">Fleet</a><a href="#" aria-current="page">Agents</a>
+  </nav>
+  <div class="top-r">
+    <button class="btn" type="button" id="m-open" aria-expanded="true" aria-controls="mock">Prototype options</button>
+    <button class="btn ghost sq" id="theme" type="button" aria-label="Theme: auto" title="Theme: auto">◐</button>
+  </div>
+</div>
+  <div class="mock" role="group" aria-label="Prototype options" id="mock" hidden>
+    <b>Prototype options</b>
+    <span>Agent</span>
+    <div class="seg" id="m-agent">
+      <button type="button" aria-pressed="false" data-v="atlas">atlas · Hermes</button>
+      <button type="button" aria-pressed="true" data-v="kestrel">kestrel · Claude Code</button>
+    </div>
+    <span>State</span>
+    <div class="seg" id="m-state">
+      <button type="button" aria-pressed="true" data-v="busy">Working</button>
+      <button type="button" aria-pressed="false" data-v="idle">Idle</button>
+    </div>
+    <span title="Per browser, in Settings › Display">Channel mark</span>
+    <div class="seg" id="m-mark">
+      <button type="button" aria-pressed="true" data-v="rail">Dashed rule</button>
+      <button type="button" aria-pressed="false" data-v="icon">Icon</button>
+      <button type="button" aria-pressed="false" data-v="none">None</button>
+    </div>
+    <button class="lnk" type="button" id="m-quick">Open the Fleet quick view</button>
+  </div>
+</header>
+
+<main class="page">
+
+  <div class="adir">
+    <div class="card adir-listcard">
+      <nav class="adir-list" aria-label="Agents">
+        <a class="adir-it" href="#" data-agent="atlas"><span class="adir-grow"><div class="adir-nm">atlas</div>
+          <div class="adir-meta" data-list-meta>Working · Hermes · 12s ago</div></span></a>
+        <a class="adir-it" href="#" data-agent="kestrel" aria-current="true"><span class="adir-grow"><div class="adir-nm">kestrel</div>
+          <div class="adir-meta" data-list-meta>Working · Claude Code · 4s ago</div></span></a>
+        <a class="adir-it" href="#"><span class="adir-grow"><div class="adir-nm">juniper</div>
+          <div class="adir-meta">Idle · Codex · 41m ago</div></span></a>
+        <a class="adir-it grey" href="#"><span class="adir-grow"><div class="adir-nm">harbor</div>
+          <div class="adir-meta">Offline · Hermes · 6h ago</div></span></a>
+      </nav>
+    </div>
+    <section class="card adir-detail" aria-label="Agent" id="view-slot"></section>
+  </div>
+</main>
+
+<dialog class="detail-sheet" id="quick" aria-label="Quick view"></dialog>
+<dialog class="lightbox" id="lightbox" aria-label="Image"><img alt=""></dialog>
+
+<!-- One view, used by the Agents detail and the Fleet quick view, for every agent kind. -->
+<template id="t-view">
+<div class="ov busy mark-rail">
+  <header class="bar">
+    <a class="back" href="#">‹ Agents</a>
+    <div class="idn"><h2 class="nm" data-name>atlas</h2><span class="ad-st run" data-status>Working</span></div>
+    <span class="hz" data-hz>Hermes · local</span>
+    <div class="sesswrap">
+      <button class="sess" type="button" aria-haspopup="listbox" aria-expanded="false" data-pop="sess" title="Switch session" data-sess>main</button>
+    </div>
+    <span class="state" data-state aria-live="off">thinking for 0:31</span>
+    <span class="grow"></span>
+    <button class="hb ic more" type="button" aria-label="More actions" title="More actions" aria-expanded="false" data-overflow>···</button>
+    <button class="hb ic close" type="button" aria-label="Close" title="Close" data-close hidden>✕</button>
+    <span class="brk"></span>
+    <div class="tools">
+      <button class="hb" type="button" data-qv-only hidden data-full>Open full view</button>
+      <button class="hb stats" type="button" aria-haspopup="dialog" data-pop="ctx" title="Where the context goes (t)" data-stats>sonnet-4.5, <b>61k</b> tokens</button>
+      <button class="hb ic" type="button" aria-label="Files and memory" title="Memory, skills, cron, and writes waiting on you (b)" data-pop="keeps" data-only="atlas">
+        <svg class="i" viewBox="0 0 16 16"><path d="M2.5 3.5h4l1.5 1.5h5.5v7.5h-11ZM2.5 7h11"/></svg><span class="lb">Files and memory</span></button>
+      <button class="hb ic" type="button" aria-label="Search" title="Search this session (/)" data-find>
+        <svg class="i" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.6"/><path d="M10.4 10.4 14 14"/></svg><span class="lb">Search</span></button>
+      <button class="hb every" type="button" aria-pressed="false" title="Also show system events: hooks, compaction and harness records. 4 hidden. (e)" data-every data-only="kestrel">Everything <span class="hn">4</span></button>
+      <button class="hb steps" type="button" aria-pressed="false" title="Show or hide tool steps in every turn (s)" data-steps>Hide steps</button>
+    </div>
+
+    <div class="pop left" role="listbox" aria-label="Sessions" data-popbox="sess" hidden>
+      <button class="so on" type="button" role="option" aria-selected="true"><span class="sn">main</span><span class="sm">live now · 214 messages</span></button>
+      <button class="so" type="button" role="option" aria-selected="false"><span class="sn">fix-composer</span><span class="sm">2h ago · 38 messages</span></button>
+      <button class="so" type="button" role="option" aria-selected="false"><span class="sn">nightly-backup</span><span class="sm">yesterday · 12 messages</span></button>
+    </div>
+    <div class="pop" role="dialog" aria-label="Context" data-popbox="ctx" hidden>
+      <h3 data-ctx-h>61k of 200k context</h3>
+      <div class="cbar"><i style="--c:var(--iris);width:14%"></i><i style="--c:var(--amber);width:9%"></i><i style="--c:var(--agent);width:8%"></i></div>
+      <ul class="legend">
+        <li style="--c:var(--iris)">Conversation <span class="n">28k</span></li>
+        <li style="--c:var(--amber)">Tool output <span class="n">18k</span></li>
+        <li style="--c:var(--agent)">System and skills <span class="n">15k</span></li>
+      </ul>
+      <p data-ctx-p>sonnet-4.5 · 41k in, 20k out, $0.38</p>
+    </div>
+    <div class="pop" role="dialog" aria-label="What atlas keeps" data-popbox="keeps" hidden>
+      <h3>What atlas keeps</h3>
+      <div class="chips"><button type="button" aria-pressed="true">Memory</button><button type="button" aria-pressed="false">Skills</button>
+        <button type="button" aria-pressed="false">Cron</button><button type="button" aria-pressed="false">Waiting on you</button></div>
+      <div class="ent"><b>viewer conventions</b><br>Composer controls share one height. Phones get 44px targets.</div>
+      <div class="ent"><b>repo layout</b><br>viewer/ui.js mounts the Agents tab. Tests in tests/test_viewer_ui.py.</div>
+    </div>
+  </header>
+
+  <form class="search" role="search" onsubmit="return false" hidden>
+    <input type="search" placeholder="Search everything this agent has said or run" aria-label="Search this session" autocomplete="off">
+    <span class="qn"></span>
+    <button class="hb" type="button" data-find-close aria-label="Close search">Esc</button>
+  </form>
+
+  <p class="qnow" data-qv-only hidden data-now></p>
+
+  <div class="log" aria-live="polite"><div class="lw"></div></div>
+
+  <form class="compose" onsubmit="return false">
+    <div class="cin">
+      <ul class="queue" aria-label="Queued messages" aria-live="polite" data-busy data-only="atlas">
+        <li><span class="qt">Also check the Fleet quick view at 390 px.</span><span class="qs">Queued</span>
+          <button class="hb" type="button" data-unqueue aria-label="Remove from the queue">Remove</button></li>
+      </ul>
+      <div class="slash" role="listbox" aria-label="Commands" hidden>
+        <div class="opt" role="option" aria-selected="true"><span class="n">/retry</span><span class="d">Run the last message again</span></div>
+        <div class="opt" role="option" aria-selected="false"><span class="n">/model</span><span class="d">Switch the model for this session</span></div>
+        <div class="opt" role="option" aria-selected="false"><span class="n">/compact</span><span class="d">Summarise earlier turns to free context</span></div>
+        <div class="opt" role="option" aria-selected="false"><span class="n">/new</span><span class="d">Start a new session</span></div>
+      </div>
+      <div class="qr" role="group" aria-label="Quick replies">
+        <button type="button" data-qr="Reply with a short status: what you are doing now and what you are waiting on.">Ask for status</button>
+        <button type="button" data-qr="Wrap up: finish the current step, write your notes, and stop.">Wrap up</button>
+        <button type="button" data-qr="Pause after the current step and wait for my next message.">Pause after this step</button>
+      </div>
+      <div class="box">
+        <button class="attach" type="button" aria-label="Attach images" title="Attach images (or paste / drop them)" data-only="atlas">
+          <svg class="i" viewBox="0 0 16 16"><path d="M10.5 4.5 5.4 9.6a1.4 1.4 0 0 0 2 2l5.3-5.3a2.8 2.8 0 0 0-4-4L3.4 7.6a4.2 4.2 0 0 0 6 6l4.1-4.1"/></svg></button>
+        <textarea class="msg" rows="1" placeholder="Message atlas, or / for commands" aria-label="Message" enterkeyhint="send"></textarea>
+        <div class="acts">
+          <button class="cb stop" type="button" data-busy data-stop data-only="atlas" title="Stop the current turn (Esc Esc)">Stop</button>
+          <button class="cb force" type="button" data-busy data-stop data-only="atlas" title="Interrupt the current turn now, whichever way it can be reached (Ctrl+Esc Esc)">Interrupt</button>
+          <button class="cb send" type="submit" data-send>Queue</button>
+          <div class="cmw"><button class="cb cmore" type="button" aria-label="More: stop, interrupt, quick replies" aria-haspopup="menu" aria-expanded="false" data-cmenu>···</button>
+            <div class="cmenu" role="menu" hidden></div></div>
+        </div>
+      </div>
+      <p class="cnotes" data-cnote></p>
+    </div>
+  </form>
+</div>
+</template>
+<template id="log-atlas">
+      <div class="earlier"><button class="tgl" type="button">Load earlier</button></div>
+
+      <div class="row day"><div class="gut"></div><div class="bd">Yesterday</div></div>
+
+      <div class="row in ext"><div class="gut"><span class="who">Sam Rivera</span><span class="ch">zulip</span>9:12 PM</div>
+        <div class="bd"><div class="cm"><span class="kd">Direct message</span><svg class="i ut" viewBox="0 0 24 24" role="img" aria-label="From a channel"><title>From a channel</title><path d="M4.9 16.1C1 12.2 1 5.8 4.9 1.9"/><path d="M7.8 4.7a6.14 6.14 0 0 0-.8 7.5"/><circle cx="12" cy="9" r="2"/><path d="M16.2 4.8c2 2 2.26 5.11.8 7.47"/><path d="M19.1 1.9a9.96 9.96 0 0 1 0 14.1"/><path d="M9.5 18h5"/><path d="m8 22 4-11 4 11"/></svg></div><div class="tx">Is the nightly backup green?</div></div></div>
+      <div class="row tally" style="--rail:var(--you)" data-turn="y1"><div class="gut"></div><div class="bd">
+        <div class="tape"><i class="tick" style="--d:.2"></i><i class="tick" style="--d:.5"></i></div>
+        <span class="sum">2 tool calls, 4s</span><span class="tsep" aria-hidden="true">·</span><button class="tgl" type="button" data-fold>Show 2 steps</button>
+        <span class="tacts"><button class="tgl tmore" type="button" aria-label="Turn actions" aria-haspopup="menu" aria-expanded="false" data-tmenu>···</button><span class="tlist"><button class="tgl" type="button">link</button><button class="tgl" type="button">copy md</button><button class="tgl" type="button">save .md</button></span></span>
+      </div></div>
+      <div class="row ag f" data-step="y1"><div class="gut"></div><div class="bd">
+        <div class="term"><pre class="cmd"><span class="ps">$ </span>systemctl --user status restic-nightly --no-pager</pre>
+          <div class="out"><pre>Active: inactive (dead) since Tue 03:14
+Main PID: 81822 (code=exited, status=0/SUCCESS)</pre></div>
+          <div class="meta"><span>exit 0</span><span>0.3s</span></div></div>
+        <div class="term"><pre class="cmd"><span class="ps">$ </span>restic snapshots --latest 1 --compact</pre>
+          <div class="out"><pre>ID        Time                 Host   Size
+4e1c09a2  2026-11-24 03:14:07  forest 412.8 GiB</pre></div>
+          <div class="meta"><span>exit 0</span><span>3.6s</span></div></div>
+      </div></div>
+      <div class="row ag"><div class="gut"><span class="who">atlas</span>9:12 PM</div>
+        <div class="bd"><div class="reply md"><p>Green. Last night's run finished at 3:14 AM with exit 0 and the newest snapshot is <code>4e1c09a2</code>, 412.8 GiB.</p></div>
+          <button class="cp" type="button" title="Copy the reply">copy</button></div></div>
+
+      <div class="row day"><div class="gut"></div><div class="bd">Today</div></div>
+
+      <div class="row in"><div class="gut"><span class="who">you</span><span class="ch">web</span>10:41 AM</div>
+        <div class="bd">Can you check why the composer loses focus after sending on a phone?</div></div>
+      <div class="row tally" style="--rail:var(--you)" data-turn="t1"><div class="gut"></div><div class="bd">
+        <div class="tape"><i class="tick" style="--d:.1"></i><i class="tick" style="--d:.1"></i><i class="tick" style="--d:.2"></i><i class="tick" style="--d:.7"></i><i class="tick fail" style="--d:.4"></i></div>
+        <span class="sum">5 tool calls, 38s, <span class="bad">1 failed</span></span><span class="tsep" aria-hidden="true">·</span><button class="tgl" type="button" data-fold>Show 5 steps</button>
+        <span class="tacts"><button class="tgl tmore" type="button" aria-label="Turn actions" aria-haspopup="menu" aria-expanded="false" data-tmenu>···</button><span class="tlist"><button class="tgl" type="button">link</button><button class="tgl" type="button">copy md</button><button class="tgl" type="button">save .md</button></span></span>
+      </div></div>
+      <div class="row ag f" data-step="t1"><div class="gut"><span class="who">atlas</span>10:41 AM</div><div class="bd">
+        <div class="think">The form resets the textarea height after submit, which re-renders the row. Focus probably drops there. Check where grow() runs.</div>
+        <div class="term"><pre class="cmd"><span class="ps">$ </span>rg -n "grow\(" viewer/ui.js</pre>
+          <div class="out"><pre>296:  function grow() { input.style.height = 'auto'; ... }
+329:    if (await submit(input.value)) { input.value = ''; grow(); }
+331:  input.addEventListener('input', grow);</pre></div>
+          <div class="meta"><span>exit 0</span><span>0.1s</span></div><button class="cp" type="button">copy</button></div>
+        <div class="term"><div class="tool">read_file</div>
+          <dl><dt>path</dt><dd>viewer/ui.js</dd><dt>lines</dt><dd>276-363</dd></dl>
+          <div class="out"><pre>88 lines</pre></div>
+          <div class="meta"><span>0.1s</span></div></div>
+        <div class="term failed"><pre class="cmd"><span class="ps">$ </span>python3 tests/test_viewer_phone.py</pre>
+          <div class="out"><pre>python3: can't open file 'tests/test_viewer_phone.py': [Errno 2] No such file or directory</pre></div>
+          <div class="meta"><span class="bad">exit 2</span><span>0.2s</span></div></div>
+        <div class="term"><pre class="cmd"><span class="ps">$ </span>python3 tests/test_viewer_ui.py</pre>
+          <div class="out"><pre>48 checks passed</pre></div>
+          <div class="meta"><span>exit 0</span><span>27.4s</span></div></div>
+      </div></div>
+      <div class="row ag"><div class="gut"><span class="who">atlas</span>10:42 AM</div>
+        <div class="bd"><div class="reply md">
+          <p>Found it. <code>grow()</code> runs after the submit handler rebuilds the quick-reply buttons, and on iOS that rebuild blurs the text box. Two small changes keep focus:</p>
+          <ol><li>call <code>input.focus()</code> after a successful send</li><li>skip the quick-reply rebuild when the list did not change</li></ol>
+          <div class="tbl"><table><thead><tr><th>Case</th><th>Before</th><th>After</th></tr></thead>
+            <tbody><tr><td>Send on iPhone</td><td>keyboard closes</td><td>keyboard stays</td></tr>
+            <tr><td>Quick reply tap</td><td>keyboard closes</td><td>unchanged, by design</td></tr></tbody></table></div>
+          <pre data-lang="js">  if (await submit(input.value)) {
+    input.value = ''; grow();
+<span class="add">+   input.focus();</span>
+  }</pre>
+          <p>Want me to make it?</p></div>
+          <button class="cp" type="button" title="Copy the reply">copy</button></div></div>
+
+      <div class="row in"><div class="gut"><span class="who">you</span><span class="ch">web</span>10:44 AM</div>
+        <div class="bd">Yes, and add a test.</div></div>
+      <div class="row tally" style="--rail:var(--you)" data-turn="t2"><div class="gut"></div><div class="bd">
+        <div class="tape"><i class="tick" style="--d:.1"></i><i class="tick" style="--d:.3"></i><i class="tick go" style="--d:.9" data-busy></i><i class="tick" style="--d:.9" data-idle hidden></i></div>
+        <span class="sum" data-busy>3 tool calls, 1m 12s</span><span class="sum" data-idle hidden>3 tool calls, 1m 53s</span>
+        <span class="tsep" aria-hidden="true">·</span><button class="tgl" type="button" data-fold>Hide steps</button>
+        <span class="tacts"><button class="tgl tmore" type="button" aria-label="Turn actions" aria-haspopup="menu" aria-expanded="false" data-tmenu>···</button><span class="tlist"><button class="tgl" type="button">link</button><button class="tgl" type="button">copy md</button><button class="tgl" type="button">save .md</button></span></span>
+      </div></div>
+      <div class="row ag" data-step="t2"><div class="gut"><span class="who">atlas</span>10:44 AM</div><div class="bd">
+        <div class="term"><div class="tool">patch</div><div class="dpath">viewer/ui.js <span>+2 −0</span></div>
+          <pre><span class="hunk">@@ -327,6 +327,7 @@ function composer(opts)</span>
+   form.onsubmit = async (e) =&gt; {
+     e.preventDefault();
+<span class="add">+    if (await submit(input.value)) { input.value = ''; grow(); input.focus(); }</span>
+<span class="del">-    if (await submit(input.value)) { input.value = ''; grow(); }</span></pre>
+          <div class="meta"><span>0.1s</span></div><button class="cp" type="button">copy</button></div>
+        <div class="term"><div class="tool">patch</div><div class="dpath">tests/test_viewer_ui.py <span>+14 −0</span></div>
+          <div class="meta"><span>0.1s</span></div></div>
+        <div class="term"><pre class="cmd"><span class="ps">$ </span>sh tools/check.sh</pre>
+          <div class="out"><pre>coalescer selftest ok
+tests/test_viewer_ui.py: 49 checks passed<span data-idle hidden>
+render-prompts --check: ok
+all suites passed</span></pre></div>
+          <div class="running" data-busy>running for 0:31</div>
+          <div class="meta" data-idle hidden><span>exit 0</span><span>41.2s</span></div></div>
+      </div></div>
+      <div class="row ag" data-idle hidden><div class="gut"><span class="who">atlas</span>10:46 AM</div>
+        <div class="bd"><div class="reply md"><p>Done. The composer keeps focus after a send, and <code>tests/test_viewer_ui.py</code> has a check for it. <code>sh tools/check.sh</code> passes.</p></div>
+          <button class="cp" type="button" title="Copy the reply">copy</button></div></div>
+
+      <div class="row tail" data-busy><div class="gut"></div><div class="bd" data-tail data-tail-what="running sh tools/check.sh">running sh tools/check.sh for 0:31</div></div>
+</template>
+<template id="log-kestrel">
+      <div class="earlier"><button class="tgl" type="button">Load earlier</button></div>
+
+      <div class="row day"><div class="gut"></div><div class="bd">Today</div></div>
+
+      <div class="row sys"><div class="gut"><span class="who">system</span>9:57 AM</div>
+        <div class="bd"><b>SessionStart hook</b> · loaded 3 skills, 2 MCP servers</div></div>
+
+      <div class="row in ext"><div class="gut"><span class="who">Sam Rivera</span><span class="ch">zulip</span>9:58 AM</div>
+        <div class="bd"><div class="cm"><span class="kd">Direct message</span><svg class="i ut" viewBox="0 0 24 24" role="img" aria-label="From a channel"><title>From a channel</title><path d="M4.9 16.1C1 12.2 1 5.8 4.9 1.9"/><path d="M7.8 4.7a6.14 6.14 0 0 0-.8 7.5"/><circle cx="12" cy="9" r="2"/><path d="M16.2 4.8c2 2 2.26 5.11.8 7.47"/><path d="M19.1 1.9a9.96 9.96 0 0 1 0 14.1"/><path d="M9.5 18h5"/><path d="m8 22 4-11 4 11"/></svg></div>
+          <div class="tx">Can you look at why the nightly export got so slow? Graph from this morning attached.</div>
+          <div class="imgs"><button class="im" type="button" aria-label="Open image: export-duration.png"><img data-fake="chart" alt="export-duration.png"></button></div></div></div>
+      <div class="row tally" style="--rail:var(--you)" data-turn="k1"><div class="gut"></div><div class="bd">
+        <div class="tape"><i class="tick" style="--d:.1"></i><i class="tick" style="--d:.9"></i><i class="tick" style="--d:.1"></i><i class="tick" style="--d:.4"></i><i class="tick" style="--d:.1"></i></div>
+        <span class="sum">5 tool calls, 1m 4s</span><span class="tsep" aria-hidden="true">·</span><button class="tgl" type="button" data-fold>Show 5 steps</button>
+        <span class="tacts"><button class="tgl tmore" type="button" aria-label="Turn actions" aria-haspopup="menu" aria-expanded="false" data-tmenu>···</button><span class="tlist"><button class="tgl" type="button">link</button><button class="tgl" type="button">copy md</button><button class="tgl" type="button">save .md</button></span></span>
+      </div></div>
+      <div class="row ag f" data-step="k1"><div class="gut"><span class="who">kestrel</span>9:58 AM</div><div class="bd">
+        <div class="think">The graph jumps on the 26th. Check what changed in export/ around then, then profile one run.</div>
+        <div class="term"><div class="tool">Explored<span class="nt">4 files</span></div>
+          <pre class="xl">export/batch.py
+export/writer.py
+grep "fetch_rows(" export/  · 6 matches
+git log --oneline -3 export/  · 3 commits</pre>
+          <div class="meta"><span>0.6s</span></div></div>
+        <div class="term"><pre class="cmd"><span class="ps">$ </span>python3 -m export --profile --since 2026-11-30</pre>
+          <div class="out"><pre>   ncalls  tottime  cumtime  filename:lineno(function)
+    18402   41.902   48.311  batch.py:88(fetch_rows)
+        1    0.210   49.020  writer.py:12(write_all)
+    18402    3.004    3.004  {method 'execute' of 'Cursor'}</pre>
+            <button class="more-out" type="button" data-more="38">Show 38 more lines</button></div>
+          <div class="meta"><span>exit 0</span><span>49.6s</span><span>42 lines, 3.1 KB</span></div><button class="cp" type="button">copy</button></div>
+        <div class="term"><div class="tool">Edited</div><div class="dpath">export/batch.py <span>+6 −2</span></div>
+          <pre><span class="hunk">@@ -84,9 +84,13 @@ def export_day(day):</span>
+<span class="del">-    for row_id in ids:</span>
+<span class="del">-        rows.append(fetch_rows(conn, row_id))</span>
+<span class="add">+    # one query per page of ids, not one per id</span>
+<span class="add">+    for page in chunks(ids, 500):</span>
+<span class="add">+        rows.extend(fetch_rows(conn, page))</span></pre>
+          <div class="meta"><span>0.1s</span></div></div>
+        <div class="term"><pre class="cmd"><span class="ps">$ </span>python3 -m pytest tests/test_export.py -q</pre>
+          <div class="out"><pre>............                                   [100%]
+12 passed in 4.1s</pre></div>
+          <div class="meta"><span>exit 0</span><span>5.2s</span><span>2 lines, 61 B</span></div></div>
+        <div class="term"><div class="tool">tracker › comment</div>
+          <dl><dt>issue</dt><dd>418</dd><dt>body</dt><dd>Nightly export: fetch_rows ran once per id (18k queries). Batched in pages of 500. Profile 49s to 6s.</dd></dl>
+          <div class="out"><pre>comment 2291 created</pre></div>
+          <div class="meta"><span>0.4s</span></div></div>
+      </div></div>
+      <div class="row ag"><div class="gut"><span class="who">kestrel</span>9:59 AM</div>
+        <div class="bd"><div class="reply md"><p>Found it. Since the 26th <code>fetch_rows</code> runs once per id, so a night is about 18,000 queries. I batched it in pages of 500: one profile run went from 49s to 6s, and the export tests pass.</p>
+          <p>I put the numbers on issue 418. Want it in today's release?</p></div>
+          <button class="cp" type="button" title="Copy the reply">copy</button></div></div>
+
+      <div class="row sys"><div class="gut"><span class="who">system</span>10:31 AM</div>
+        <div class="bd"><b>Context compacted</b> · 151k to 38k tokens</div></div>
+      <div class="row sys"><div class="gut"><span class="who">system</span>10:31 AM</div>
+        <div class="bd"><b>Stop hook</b> · idle, waiting for messages</div></div>
+
+      <div class="row bh"><div class="gut"></div><div class="bd">3 messages held while kestrel was idle · 11:20 AM</div></div>
+      <div class="row in ext bot bi"><div class="gut"><span class="who">deploy-bot</span><span class="ch">zulip</span>10:52 AM</div>
+        <div class="bd"><div class="cm"><span class="kd">#ops</span><span class="sep">›</span><span>deploys</span><svg class="i ut" viewBox="0 0 24 24" role="img" aria-label="From a channel"><title>From a channel</title><path d="M4.9 16.1C1 12.2 1 5.8 4.9 1.9"/><path d="M7.8 4.7a6.14 6.14 0 0 0-.8 7.5"/><circle cx="12" cy="9" r="2"/><path d="M16.2 4.8c2 2 2.26 5.11.8 7.47"/><path d="M19.1 1.9a9.96 9.96 0 0 1 0 14.1"/><path d="M9.5 18h5"/><path d="m8 22 4-11 4 11"/></svg></div>
+          <div class="tx">Release 2.4 is queued behind the database migration. ETA 11:40 AM.</div></div></div>
+      <div class="row in ext bi"><div class="gut"><span class="who">Ana Ortiz</span><span class="ch">zulip</span>11:05 AM</div>
+        <div class="bd"><div class="cm"><span class="kd">Mentioned you</span><span>in</span><span class="kd">#ops</span><span class="sep">›</span><span>deploys</span><svg class="i ut" viewBox="0 0 24 24" role="img" aria-label="From a channel"><title>From a channel</title><path d="M4.9 16.1C1 12.2 1 5.8 4.9 1.9"/><path d="M7.8 4.7a6.14 6.14 0 0 0-.8 7.5"/><circle cx="12" cy="9" r="2"/><path d="M16.2 4.8c2 2 2.26 5.11.8 7.47"/><path d="M19.1 1.9a9.96 9.96 0 0 1 0 14.1"/><path d="M9.5 18h5"/><path d="m8 22 4-11 4 11"/></svg></div>
+          <div class="tx">@kestrel is the export fix in 2.4, or does it need its own release?</div></div></div>
+      <div class="row in ext bi"><div class="gut"><span class="who">Sam Rivera</span><span class="ch">zulip</span>11:18 AM</div>
+        <div class="bd"><div class="cm"><span class="kd">Direct message</span><svg class="i ut" viewBox="0 0 24 24" role="img" aria-label="From a channel"><title>From a channel</title><path d="M4.9 16.1C1 12.2 1 5.8 4.9 1.9"/><path d="M7.8 4.7a6.14 6.14 0 0 0-.8 7.5"/><circle cx="12" cy="9" r="2"/><path d="M16.2 4.8c2 2 2.26 5.11.8 7.47"/><path d="M19.1 1.9a9.96 9.96 0 0 1 0 14.1"/><path d="M9.5 18h5"/><path d="m8 22 4-11 4 11"/></svg></div>
+          <div class="tx clamp" data-clamp>Yes, ship it with 2.4. A few things while you're in there:
+
+1. Keep the page size configurable. 500 is fine as the default, but the big tenant will want 2000.
+2. Add a line to the changelog under Performance.
+3. The export tests take 4s now; if the new test makes that much worse, mark it slow.
+4. Check the writer too. I think it has the same one-per-id pattern for attachments.
+5. Don't touch the scheduler, Ana is changing it this week.
+6. After it ships, post the before and after numbers in #ops.
+7. If the migration is still running at noon, hold the release and tell me.
+8. Screenshot of the slow-query log from last night attached, in case it helps.
+9. Thanks!</div>
+          <button class="tgl unclamp" type="button" data-unclamp>Show 3 more lines</button>
+          <div class="imgs"><button class="im" type="button" aria-label="Open image: slow-queries.png"><img data-fake="log" alt="slow-queries.png"></button></div></div></div>
+      <div class="row tally" style="--rail:var(--you)" data-turn="k2"><div class="gut"></div><div class="bd">
+        <div class="tape"><i class="tick" style="--d:.1"></i><i class="tick" style="--d:.2"></i><i class="tick go" style="--d:.8" data-busy></i><i class="tick" style="--d:.8" data-idle hidden></i></div>
+        <span class="sum" data-busy>3 tool calls, 52s</span><span class="sum" data-idle hidden>3 tool calls, 1m 30s</span>
+        <span class="tsep" aria-hidden="true">·</span><button class="tgl" type="button" data-fold>Hide steps</button>
+        <span class="tacts"><button class="tgl tmore" type="button" aria-label="Turn actions" aria-haspopup="menu" aria-expanded="false" data-tmenu>···</button><span class="tlist"><button class="tgl" type="button">link</button><button class="tgl" type="button">copy md</button><button class="tgl" type="button">save .md</button></span></span>
+      </div></div>
+      <div class="row ag" data-step="k2"><div class="gut"><span class="who">kestrel</span>11:20 AM</div><div class="bd">
+        <div class="term"><div class="tool">Edited</div><div class="dpath">export/config.py <span>+3 −0</span></div>
+          <pre><span class="add">+    page_size: int = field(default=500, metadata={"env": "EXPORT_PAGE_SIZE"})</span></pre>
+          <div class="meta"><span>0.1s</span></div></div>
+        <div class="term"><div class="tool">Edited</div><div class="dpath">CHANGELOG.md <span>+1 −0</span></div>
+          <div class="meta"><span>0.1s</span></div></div>
+        <div class="term"><pre class="cmd"><span class="ps">$ </span>python3 -m pytest tests/ -q</pre>
+          <div class="out"><pre>........................................<span data-idle hidden>
+212 passed in 38.0s</span></pre></div>
+          <div class="running" data-busy>running for 0:31</div>
+          <div class="meta" data-idle hidden><span>exit 0</span><span>38.4s</span><span>3 lines, 120 B</span></div></div>
+      </div></div>
+      <div class="row in"><div class="gut"><span class="who">you</span><span class="ch">web</span>11:21 AM</div>
+        <div class="bd">Pause after this step.<span class="rc ok" data-busy>Read mid-turn</span><span class="rc" data-idle hidden>Delivered</span></div></div>
+      <div class="row ag" data-idle hidden><div class="gut"><span class="who">kestrel</span>11:22 AM</div>
+        <div class="bd"><div class="reply md"><p>Paused. Page size is configurable (<code>EXPORT_PAGE_SIZE</code>, default 500), the changelog has a line, and all 212 tests pass. I have not looked at the writer yet.</p></div>
+          <button class="cp" type="button" title="Copy the reply">copy</button></div></div>
+
+      <div class="row tail" data-busy><div class="gut"></div><div class="bd" data-tail data-tail-what="running pytest">running pytest for 0:31</div></div>
+      <button class="latest" type="button" data-latest hidden>Latest ↓</button>
+</template>
+
+<script>
+// Mockup behavior only. Nothing talks to the broker.
+const root = document.documentElement, themes = ['auto', 'light', 'dark'], glyph = {auto: '◐', light: '☀', dark: '☾'};
+let theme = 'auto';
+document.getElementById('theme').onclick = (e) => {
+  theme = themes[(themes.indexOf(theme) + 1) % 3];
+  if (theme === 'auto') root.removeAttribute('data-theme'); else root.dataset.theme = theme;
+  e.currentTarget.textContent = glyph[theme];
+  e.currentTarget.title = e.currentTarget.ariaLabel = 'Theme: ' + theme;
+};
+
+// What differs per agent is data, not a second renderer: header facts and which controls its runtime supports.
+const AGENTS = {
+  atlas: {hz: 'Hermes<span class="host"> · local</span>', sess: 'main', picker: true, stats: 'sonnet-4.5, <b>61k</b> tokens', ctx: ['61k of 200k context', 'sonnet-4.5 · 41k in, 20k out, $0.38'],
+    harness: 'Hermes', now: '<b>Now</b>Running the viewer checks for the composer fix. <span class="w">Waiting on review from kestrel.</span>',
+    ph: ['Message atlas, or / for commands', 'Message atlas'], busyNote: 'atlas is busy. Queue waits for this turn to end; Stop or Interrupt ends it now.',
+    idleNote: 'Enter sends. Shift+Enter for a new line.', busySend: 'Queue', slash: true},
+  kestrel: {hz: 'Claude Code<span class="host"> · build-01</span>', sess: 'export-fix', picker: false, stats: 'opus-5, <b>74k</b> tokens', ctx: ['74k of 200k context', 'opus-5 · 52k in, 22k out'],
+    harness: 'Claude Code', now: '<b>Now</b>Fixing the slow nightly export. <span class="w">Waiting on Sam to confirm the 2.4 release.</span>',
+    ph: ['Message kestrel', 'Message kestrel'], busyNote: 'Arrives at kestrel\'s next tool call.', idleNote: 'Arrives when kestrel next wakes. Enter sends.',
+    busySend: 'Send', slash: false},
+};
+let current = 'kestrel', state = 'busy', mark = 'rail';
+
+// Fake screenshots for the image attachments.
+const FAKE = {
+  chart: '<svg xmlns="http://www.w3.org/2000/svg" width="360" height="224"><rect width="360" height="224" fill="#fbfbfc"/><text x="16" y="26" font-family="sans-serif" font-size="13" fill="slategray">export duration (min)</text><line x1="16" y1="190" x2="344" y2="190" stroke="#dce0e6"/><polyline fill="none" stroke="#2b57c9" stroke-width="3" points="16,170 60,168 104,171 148,166 192,169 236,90 280,72 324,64 344,60"/></svg>',
+  log: '<svg xmlns="http://www.w3.org/2000/svg" width="360" height="224"><rect width="360" height="224" fill="#1c2027"/>' +
+    [0, 1, 2, 3, 4, 5, 6, 7].map((i) => '<rect x="16" y="' + (20 + i * 24) + '" width="' + (180 + (i * 37) % 140) + '" height="9" rx="2" fill="' + (i % 3 ? '#9aa3af' : '#e3a63d') + '" opacity=".8"/>').join('') + '</svg>',
+};
+
+const tpl = document.getElementById('t-view');
+function build(slot, quick) {
+  const a = AGENTS[current], v = tpl.content.firstElementChild.cloneNode(true);
+  const q = (s) => v.querySelector(s);
+  q('[data-name]').textContent = current;
+  q('[data-hz]').innerHTML = a.hz;
+  const sess = q('[data-sess]'); sess.textContent = a.sess;
+  if (!a.picker) { const sp = Object.assign(document.createElement('span'), {className: 'sess static', textContent: a.sess, title: 'This transcript'}); sess.replaceWith(sp); }
+  q('[data-stats]').innerHTML = a.stats;
+  q('[data-ctx-h]').textContent = a.ctx[0]; q('[data-ctx-p]').textContent = a.ctx[1];
+  q('[data-now]').innerHTML = a.now;
+  v.querySelectorAll('[data-only]').forEach((n) => { if (n.dataset.only !== current) n.remove(); });
+  if (!a.slash) q('.slash').remove();
+  // phone ··· menu: the controls that do not fit in one row
+  const menu = q('.cmenu');
+  v.querySelectorAll('.acts .stop, .acts .force').forEach((s) => {
+    const m = document.createElement('button'); m.type = 'button'; m.setAttribute('role', 'menuitem'); m.className = 'bad'; m.dataset.busy = '';
+    if (s.dataset.stop !== undefined) m.dataset.stop = ''; m.textContent = s.textContent + ' ' + current; menu.append(m);
+  });
+  if (menu.children.length) menu.append(Object.assign(document.createElement('hr'), {}));
+  menu.append(Object.assign(document.createElement('div'), {className: 'lbl', textContent: 'Quick replies'}));
+  v.querySelectorAll('.qr button').forEach((r) => { const m = r.cloneNode(true); m.setAttribute('role', 'menuitem'); menu.append(m); });
+  q('.lw').append(document.getElementById('log-' + current).content.cloneNode(true));
+  v.querySelectorAll('img[data-fake]').forEach((i) => { i.src = 'data:image/svg+xml,' + encodeURIComponent(FAKE[i.dataset.fake]); });
+  if (quick) {
+    // The quick view is the same view: the newest turns, the broker's "Now" line, Close, and Open full view.
+    v.querySelectorAll('[data-qv-only]').forEach((n) => { n.hidden = false; });
+    q('[data-close]').hidden = false;
+    q('.back').remove();
+    const lw = q('.lw'), turns = lw.querySelectorAll('[data-turn]'), keep = turns[turns.length - 1].previousElementSibling;
+    let first = keep;
+    while (first.previousElementSibling && (first.previousElementSibling.matches('.bi, .bh'))) first = first.previousElementSibling;
+    while (lw.firstElementChild !== first) lw.firstElementChild.remove();
+    lw.prepend(Object.assign(document.createElement('div'), {className: 'earlier', innerHTML: '<button class="tgl" type="button">Load earlier</button>'}));
+  }
+  const s = document.getElementById(slot); s.replaceChildren(v);
+}
+function rebuild() {
+  build('view-slot', false); build('quick', true);
+  document.querySelectorAll('.adir-it[data-agent]').forEach((i) => i.setAttribute('aria-current', String(i.dataset.agent === current)));
+  document.getElementById('view-slot').setAttribute('aria-label', current);
+  all('#m-agent button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.v === current)));
+  setMark(mark); setState(state);
+  all('.log').forEach((l) => { l.scrollTop = l.scrollHeight; l.addEventListener('scroll', latest); });
+}
+function latest(e) {
+  const l = e.currentTarget, b = l.querySelector('[data-latest]');
+  if (b) b.hidden = l.scrollHeight - l.scrollTop - l.clientHeight < 200;
+}
+
+const all = (sel) => document.querySelectorAll(sel);
+function closePops() {
+  all('[data-popbox]').forEach((p) => { p.hidden = true; });
+  all('[data-pop],[data-overflow]').forEach((b) => b.setAttribute('aria-expanded', 'false'));
+  all('.bar.open').forEach((b) => b.classList.remove('open'));
+  all('.cmenu').forEach((m) => { m.hidden = true; }); all('[data-cmenu]').forEach((b) => b.setAttribute('aria-expanded', 'false'));
+  all('.tacts.open').forEach((t) => { t.classList.remove('open'); t.querySelector('[data-tmenu]').setAttribute('aria-expanded', 'false'); });
+}
+function foldTurn(ov, id, fold) {
+  const steps = ov.querySelectorAll('[data-step="' + id + '"]');
+  steps.forEach((r) => r.classList.toggle('f', fold));
+  const n = ov.querySelectorAll('[data-step="' + id + '"] .term, [data-step="' + id + '"] .think').length;
+  const b = ov.querySelector('[data-turn="' + id + '"] [data-fold]');
+  if (b) b.textContent = fold ? 'Show ' + n + (n > 1 ? ' steps' : ' step') : 'Hide steps';
+}
+
+document.addEventListener('click', (e) => {
+  const ov = e.target.closest('.ov');
+  const pop = e.target.closest('[data-pop]'), over = e.target.closest('[data-overflow]');
+  if (pop) {
+    const box = pop.closest('.bar').querySelector('[data-popbox="' + pop.dataset.pop + '"]'), show = box.hidden;
+    closePops(); box.hidden = !show; pop.setAttribute('aria-expanded', String(show)); return;
+  }
+  if (over) {
+    const bar = over.closest('.bar'), open = !bar.classList.contains('open');
+    closePops(); bar.classList.toggle('open', open); over.setAttribute('aria-expanded', String(open)); return;
+  }
+  const tmenu = e.target.closest('[data-tmenu]');
+  if (tmenu) {
+    const t = tmenu.closest('.tacts'), open = !t.classList.contains('open');
+    closePops(); t.classList.toggle('open', open); tmenu.setAttribute('aria-expanded', String(open)); return;
+  }
+  const cm = e.target.closest('[data-cmenu]');
+  if (cm) { const box = cm.nextElementSibling, show = box.hidden; closePops(); box.hidden = !show; cm.setAttribute('aria-expanded', String(show)); return; }
+  if (!e.target.closest('[data-popbox]')) closePops();
+  const pick = e.target.closest('.adir-it[data-agent], #m-agent button');
+  if (pick) { e.preventDefault(); current = pick.dataset.agent || pick.dataset.v; rebuild(); return; }
+  if (!ov) return;
+  const so = e.target.closest('.so');
+  if (so) { ov.querySelector('.sess').textContent = so.querySelector('.sn').textContent; closePops(); }
+  const fold = e.target.closest('[data-fold]');
+  if (fold) { const id = fold.closest('[data-turn]').dataset.turn; foldTurn(ov, id, !ov.querySelector('[data-step="' + id + '"]').classList.contains('f')); }
+  const steps = e.target.closest('[data-steps]');
+  if (steps) {
+    const hide = steps.getAttribute('aria-pressed') !== 'true';
+    steps.setAttribute('aria-pressed', String(hide)); steps.textContent = hide ? 'Show steps' : 'Hide steps';
+    ov.querySelectorAll('[data-turn]').forEach((t) => foldTurn(ov, t.dataset.turn, hide));
+  }
+  const every = e.target.closest('[data-every]');
+  if (every) {
+    const on = every.getAttribute('aria-pressed') !== 'true';
+    every.setAttribute('aria-pressed', String(on)); ov.classList.toggle('every', on);
+    every.querySelector('.hn').hidden = on;
+  }
+  const unc = e.target.closest('[data-unclamp]');
+  if (unc) { const t = unc.parentElement.querySelector('[data-clamp]'); const open = t.classList.toggle('clamp'); unc.textContent = open ? 'Show 3 more lines' : 'Show less'; }
+  const more = e.target.closest('[data-more]');
+  if (more) { more.previousElementSibling.textContent += '\n    ...\n    (' + more.dataset.more + ' more lines of profile output)'; more.remove(); }
+  const im = e.target.closest('.im');
+  if (im) { const lb = document.getElementById('lightbox'); lb.querySelector('img').src = im.querySelector('img').src; lb.showModal(); }
+  const qr = e.target.closest('[data-qr]');
+  if (qr) { const ta = ov.querySelector('.msg'); ta.value = qr.dataset.qr; send(ov); }
+  if (e.target.closest('[data-latest]')) { const l = ov.querySelector('.log'); l.scrollTo({top: l.scrollHeight, behavior: 'smooth'}); }
+  if (e.target.closest('[data-find]')) { const s = ov.querySelector('.search'); s.hidden = false; s.querySelector('input').focus(); closePops(); }
+  if (e.target.closest('[data-find-close]')) closeSearch(ov);
+  if (e.target.closest('[data-stop]')) setState('idle');
+  if (e.target.closest('[data-unqueue]')) e.target.closest('li').remove();
+  if (e.target.closest('[data-close]')) document.getElementById('quick').close();
+  const opt = e.target.closest('.opt');
+  if (opt) { const ta = ov.querySelector('.msg'); ta.value = opt.querySelector('.n').textContent + ' '; ta.focus(); ov.querySelector('.slash').hidden = true; }
+  if (e.target.closest('.cp')) { const b = e.target.closest('.cp'); b.textContent = 'copied'; setTimeout(() => { b.textContent = 'copy'; }, 1200); }
+  if (e.target.closest('[data-send]')) send(ov);
+});
+document.getElementById('lightbox').addEventListener('click', (e) => e.currentTarget.close());
+
+function closeSearch(ov) {
+  const s = ov.querySelector('.search'); s.hidden = true; s.querySelector('input').value = '';
+  ov.querySelectorAll('.row.hit').forEach((r) => r.classList.remove('hit')); s.querySelector('.qn').textContent = '';
+}
+function send(ov) {
+  const ta = ov.querySelector('.msg'), text = ta.value.trim();
+  if (!text) return;
+  const queue = ov.querySelector('.queue');
+  if (ov.classList.contains('busy') && queue) {
+    const li = document.createElement('li');
+    li.innerHTML = '<span class="qt"></span><span class="qs">Queued</span><button class="hb" type="button" data-unqueue aria-label="Remove from the queue">Remove</button>';
+    li.firstChild.textContent = text; queue.append(li);
+  } else {
+    const row = document.createElement('div'); row.className = 'row in';
+    row.innerHTML = '<div class="gut"><span class="who">you</span><span class="ch">web</span>11:23 AM</div><div class="bd"><span></span><span class="rc wait">Queued</span></div>';
+    row.querySelector('.bd span').textContent = text;
+    const lw = ov.querySelector('.lw'), tail = lw.querySelector('.tail'); lw.insertBefore(row, tail && !tail.hidden ? tail : lw.querySelector('[data-latest]'));
+    ov.querySelector('.log').scrollTop = 1e9;
+  }
+  ta.value = ''; grow(ta); const sl = ov.querySelector('.slash'); if (sl) sl.hidden = true; ta.focus();
+}
+function grow(ta) {
+  ta.style.height = '';
+  if (ta.scrollHeight > ta.clientHeight) ta.style.height = (ta.scrollHeight + ta.offsetHeight - ta.clientHeight) + 'px';
+}
+document.addEventListener('input', (e) => {
+  const ov = e.target.closest('.ov');
+  if (e.target.matches('.msg')) { grow(e.target); const sl = ov.querySelector('.slash'); if (sl) sl.hidden = !e.target.value.startsWith('/') || e.target.value.includes(' '); }
+  if (e.target.matches('.search input')) {
+    const q = e.target.value.trim().toLowerCase(); let n = 0;
+    ov.querySelectorAll('.lw > .row.in, .lw > .row.ag').forEach((r) => {
+      const hit = !!q && r.textContent.toLowerCase().includes(q); r.classList.toggle('hit', hit); n += hit;
+    });
+    ov.querySelector('.qn').textContent = q ? n + (n === 1 ? ' match' : ' matches') : '';
+  }
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { closePops(); all('.ov').forEach((ov) => { if (!ov.querySelector('.search').hidden) closeSearch(ov); }); }
+  if (e.key === 'Enter' && !e.shiftKey && e.target.matches('.msg') && !matchMedia('(pointer:coarse)').matches) { e.preventDefault(); send(e.target.closest('.ov')); }
+});
+
+// Busy and idle, as the live state would drive them.
+let secs = 31, timer = null;
+const mmss = (s) => Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+function paintClock() {
+  all('[data-state]').forEach((n) => { n.textContent = (current === 'atlas' ? 'thinking' : 'running pytest') + ' for ' + mmss(secs); });
+  all('[data-tail]').forEach((n) => { n.textContent = n.dataset.tailWhat + ' for ' + mmss(secs); });
+  all('.running').forEach((n) => { n.textContent = 'running for ' + mmss(secs); });
+}
+function setState(v) {
+  state = v;
+  const busy = v === 'busy', a = AGENTS[current];
+  all('#m-state button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.v === v)));
+  all('.ov').forEach((ov) => ov.classList.toggle('busy', busy));
+  all('[data-busy]').forEach((n) => { n.hidden = !busy; });
+  all('[data-idle]').forEach((n) => { n.hidden = busy; });
+  all('[data-status]').forEach((c) => { c.className = 'ad-st ' + (busy ? 'run' : 'idle'); c.textContent = busy ? 'Working' : 'Idle'; });
+  all('[data-send]').forEach((b) => { b.textContent = busy ? a.busySend : 'Send'; });
+  all('[data-cnote]').forEach((n) => { n.textContent = busy ? a.busyNote : a.idleNote; });
+  all('.adir-it[data-agent="' + current + '"] [data-list-meta]').forEach((m) => { m.textContent = (busy ? 'Working' : 'Idle') + ' · ' + a.harness + ' · 4s ago'; });
+  clearInterval(timer);
+  if (busy) { secs = 31; paintClock(); timer = setInterval(() => { secs++; paintClock(); }, 1000); }
+  else all('[data-state]').forEach((n) => { n.textContent = current === 'atlas' ? 'idle, last step 10:46' : 'idle, last step 11:22'; });
+  placeholders();
+}
+function setMark(v) {
+  mark = v;
+  all('#m-mark button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.v === v)));
+  all('.ov').forEach((ov) => { ov.classList.toggle('mark-rail', v === 'rail'); ov.classList.toggle('mark-icon', v === 'icon'); });
+}
+document.getElementById('m-state').onclick = (e) => { const b = e.target.closest('button'); if (b) setState(b.dataset.v); };
+document.getElementById('m-mark').onclick = (e) => { const b = e.target.closest('button'); if (b) setMark(b.dataset.v); };
+const openQuick = (e) => { if (e) e.preventDefault(); mockBox.hidden = true; mockBtn.setAttribute('aria-expanded', 'false'); document.getElementById('quick').showModal(); const l = document.querySelector('#quick .log'); l.scrollTop = l.scrollHeight; };
+document.getElementById('m-quick').onclick = () => openQuick();
+document.getElementById('nav-fleet').onclick = openQuick;
+// Phones get a placeholder short enough for one line beside Send; the slash hint stays in the full one.
+const phone = matchMedia('(max-width:720px)');
+function placeholders() { all('.msg').forEach((t) => { t.placeholder = AGENTS[current].ph[phone.matches ? 1 : 0]; }); }
+phone.addEventListener('change', placeholders);
+const mockBox = document.getElementById('mock'), mockBtn = document.getElementById('m-open');
+mockBtn.onclick = () => { mockBox.hidden = !mockBox.hidden; mockBtn.setAttribute('aria-expanded', String(!mockBox.hidden)); };
+mockBox.hidden = false;
+rebuild();
+</script>
+</body>
+</html>

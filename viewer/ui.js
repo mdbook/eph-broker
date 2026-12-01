@@ -6,7 +6,9 @@
 // are set in the mockup's reading serif; a turn's tool steps fold behind one tally line. One header row for every
 // agent kind. A hermes agent with a view streams its sidecar's rows through this module's re-typed JSON/SSE proxy
 // (api/a/NAME/...); no sidecar page, script or stylesheet is loaded. A claude-code or codex agent with the tail cap
-// shows its transcript (transcript.js) and, with steer-pull, a composer under it.
+// streams its transcript records (api/agents/NAME/transcript) into the same rows (tailView), with steer-pull a
+// composer under it. Inbound channel events (<channel ...> prompts, held batches) read as messages with their sender,
+// kind, channel and topic, never as raw markup (ticket 3543).
 // The optional host hook ctx.agentSummary(name) adds what the host knows (what it is doing, model, context).
 const DIR_STATE = {busy: ['run', 'Working'], idle: ['idle', 'Idle'], live: ['run', 'Online'], grey: ['off', 'Offline']};
 const STATES = new Set(['run', 'wait', 'idle', 'block', 'off']);
@@ -16,9 +18,9 @@ const KIND = {'claude-code': 'Claude Code', codex: 'Codex', hermes: 'Hermes', ge
 // takes its height from --ctl (36px, the 44px tap target on phones), so a text box and the buttons beside it line up
 // by construction. The dash defines --ctl too; these are scoped to the views.
 const BASE_CSS = `
-.adir,.aqv{--ctl:36px;--pop:0 8px 24px rgba(20,25,32,.12);--well:#1c2027;color:var(--t1,inherit)}
-:root[data-theme=dark] :is(.adir,.aqv){--pop:0 8px 24px rgba(0,0,0,.45);--well:#0a0c10}
-@media (prefers-color-scheme:dark){:root:not([data-theme=light]) :is(.adir,.aqv){--pop:0 8px 24px rgba(0,0,0,.45);--well:#0a0c10}}
+.adir,.aqv{--ctl:36px;--pop:0 8px 24px rgba(20,25,32,.12);color:var(--t1,inherit)}
+:root[data-theme=dark] :is(.adir,.aqv){--pop:0 8px 24px rgba(0,0,0,.45)}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]) :is(.adir,.aqv){--pop:0 8px 24px rgba(0,0,0,.45)}}
 :is(.adir,.aqv) [hidden]{display:none!important}
 :is(.adir,.aqv) :focus-visible{outline:2px solid var(--brand);outline-offset:2px}
 .ad-st{flex:none;display:inline-flex;align-items:center;gap:8px;height:24px;font:600 13px/20px -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif;
@@ -55,16 +57,19 @@ const BASE_CSS = `
   --ground:var(--s1);--panel:var(--s2);--rule:var(--line);--rule2:color-mix(in srgb,var(--t1) 16%,var(--line));
   --ink:var(--t1);--dim:var(--t2);--faint:var(--t3);--iris:var(--brand);--amber:var(--wait);--bad:var(--block);
   --you:var(--brand);--agent:var(--run);
-  /* the terminal wells stay dark in both themes */
-  --w-ink:#eef1f5;--w-term:#c6ccd5;--w-dim:#9aa3af;--w-amber:#e3a63d;--w-bad:#f27c71;
+  /* code and tool wells follow the theme: GitHub Light colors in light mode, a near-black well in dark mode */
+  --well:#f6f8fa;--w-edge:#d1d9e0;
+  --w-ink:#1f2328;--w-term:#424a53;--w-dim:#59636e;--w-amber:#953800;--w-bad:#cf222e;--w-add:#116329;--w-del:#82071e;--w-hunk:#0550ae;
   --serif:"Iowan Old Style","Charter","Bitstream Charter","Source Serif 4","Sitka Text",Cambria,Georgia,serif;
   --sans:"Avenir Next","Seravek","Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;
   --mono:ui-monospace,"SF Mono","Cascadia Mono","JetBrains Mono",Menlo,Consolas,monospace;
-  --gut:5.4rem;--w:64rem;--edge:20px;--ease:cubic-bezier(.2,0,0,1);--q:120ms;
+  --gut:6.25rem;--w:76rem;--edge:12px;--ease:cubic-bezier(.2,0,0,1);--q:120ms;
   container:ov/inline-size;
   position:relative;flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;
   background:var(--ground);color:var(--ink);font:15px/1.5 var(--sans);-webkit-text-size-adjust:100%;
 }
+:root[data-theme=dark] .ov{--well:#0a0c10;--w-edge:transparent;--w-ink:#eef1f5;--w-term:#c6ccd5;--w-dim:#9aa3af;--w-amber:#e3a63d;--w-bad:#f27c71;--w-add:#5fd19a;--w-del:#f58f85;--w-hunk:#9db6ff}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]) .ov{--well:#0a0c10;--w-edge:transparent;--w-ink:#eef1f5;--w-term:#c6ccd5;--w-dim:#9aa3af;--w-amber:#e3a63d;--w-bad:#f27c71;--w-add:#5fd19a;--w-del:#f58f85;--w-hunk:#9db6ff}}
 .ov ::selection{background:color-mix(in srgb,var(--iris) 22%,transparent)}
 .ov svg.ov-i{width:1rem;height:1rem;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;flex:none}
 
@@ -101,7 +106,7 @@ const BASE_CSS = `
 
 /* search row, under the header; lines up with the transcript column */
 .ov-search{flex:none;display:flex;align-items:center;gap:8px;border-bottom:1px solid var(--rule);
-  padding:8px max(var(--edge),calc((100% - var(--w)) / 2 + var(--edge))) 10px max(calc(var(--edge) + var(--gut) + 1rem),calc((100% - var(--w)) / 2 + var(--edge) + var(--gut) + 1rem))}
+  padding:8px max(var(--edge),calc((100% - var(--w)) / 2 + var(--edge))) 10px max(calc(var(--edge) + var(--gut) + .75rem),calc((100% - var(--w)) / 2 + var(--edge) + var(--gut) + .75rem))}
 .ov-search input{flex:1;min-width:0;height:var(--ctl);background:var(--panel);color:var(--ink);border:1px solid var(--rule2);border-radius:8px;padding:0 10px;font:.92rem var(--sans)}
 .ov-search input:focus{outline:none;border-color:var(--iris)}
 .ov-qn{color:var(--dim);font-size:.8rem;font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -114,15 +119,15 @@ const BASE_CSS = `
 .ov .log{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding:4px 0 24px}
 .ov .log:focus-visible{outline-offset:-2px}
 .ov-lw{max-width:var(--w);margin:0 auto;padding:0 var(--edge)}
-.ov-earlier{display:grid;grid-template-columns:var(--gut) minmax(0,1fr);column-gap:1rem;margin:4px 0 0}
+.ov-earlier{display:grid;grid-template-columns:var(--gut) minmax(0,1fr);column-gap:.75rem;margin:4px 0 0}
 .ov-tgl{background:none;border:0;padding:0;color:var(--dim);font:.76rem var(--sans);cursor:pointer;text-decoration:underline dotted;text-underline-offset:3px;
   min-height:28px;white-space:nowrap}
 .ov-tgl:hover{color:var(--ink)}
 .ov-earlier .ov-tgl{grid-column:2;justify-self:start;color:var(--faint);font-size:.8rem}
-.ov-row{display:grid;grid-template-columns:var(--gut) minmax(0,1fr);column-gap:1rem}
+.ov-row{display:grid;grid-template-columns:var(--gut) minmax(0,1fr);column-gap:.75rem}
 .ov-gut{padding:.6rem .8rem .5rem 0;border-right:2px solid var(--rail,var(--rule2));text-align:right;
   font-size:.72rem;line-height:1.35;color:var(--faint);font-variant-numeric:tabular-nums;min-width:0;overflow-wrap:anywhere}
-.ov-who{display:block;font-size:.8rem;font-weight:600;color:var(--dim);margin-bottom:.05rem}
+.ov-who{display:block;font-size:.8rem;font-weight:600;color:var(--dim);margin-bottom:.05rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ov-ch{display:block;font-size:.68rem;font-weight:500;letter-spacing:.02em;color:var(--faint);margin-bottom:.1rem}
 .ov-bd{padding:.5rem 0;min-width:0;position:relative}
 .ov-ag{--rail:color-mix(in srgb,var(--agent) 45%,var(--rule))}
@@ -145,18 +150,21 @@ const BASE_CSS = `
 .ov-md strong{font-weight:650}
 .ov-md a{color:var(--iris)}
 .ov-md code{font:.8em var(--mono);background:var(--panel);border:1px solid var(--rule);padding:.05em .32em;border-radius:3px}
-.ov-md pre{position:relative;font:12.5px/1.55 var(--mono);background:var(--well);color:var(--w-term);padding:.6rem .8rem;border-radius:4px;
+.ov-md pre{position:relative;font:12.5px/1.55 var(--mono);background:var(--well);color:var(--w-term);border:1px solid var(--w-edge);padding:.6rem .8rem;border-radius:4px;
   white-space:pre-wrap;overflow-wrap:anywhere;margin:.6em 0}
 .ov-md pre code{font:inherit;background:none;border:0;padding:0;color:inherit}
 
-/* tool wells: dark terminal blocks with the command, its output, exit code and duration */
-.ov-term{position:relative;background:var(--well);border-radius:4px;padding:.55rem .8rem;margin:.35rem 0 .5rem;max-width:52rem;
-  font:12.5px/1.55 var(--mono);color:var(--w-term);overflow-wrap:anywhere;border-left:2px solid transparent}
+/* tool wells: terminal blocks with the command, its output, exit code and duration */
+.ov-term{position:relative;background:var(--well);border-radius:4px;padding:.55rem .8rem;margin:.35rem 0 .5rem;
+  font:12.5px/1.55 var(--mono);color:var(--w-term);overflow-wrap:anywhere;border:1px solid var(--w-edge);border-left-width:2px}
 .ov-term.failed{border-left-color:var(--w-bad)}
 .ov-term pre{margin:0;font:inherit;white-space:pre-wrap;overflow-wrap:anywhere}
 .ov-cmd{color:var(--w-ink)}
 .ov-ps{color:var(--w-amber);user-select:none}
 .ov-tool{color:var(--w-amber);font-weight:600}
+.ov-tool .ov-nt{font-weight:400;color:var(--w-dim);margin-left:.5rem}
+.ov-dpath{color:var(--w-dim);margin:.1rem 0 .3rem}
+.ov-add{color:var(--w-add)}.ov-del{color:var(--w-del)}.ov-hunk{color:var(--w-hunk)}
 .ov-out{margin-top:.45rem;padding-top:.45rem;border-top:1px dashed color-mix(in srgb,var(--w-dim) 35%,transparent)}
 .ov-term dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:.05rem 1rem;margin:.2rem 0 0}
 .ov-term dt{color:var(--w-dim)}.ov-term dd{margin:0;color:var(--w-ink);min-width:0}
@@ -184,7 +192,7 @@ const BASE_CSS = `
 /* ---- composer: a solid strip pinned to the bottom of the card, under the transcript column */
 .ov-compose{flex:none;position:relative;z-index:2;border-top:1px solid var(--rule);background:var(--ground);
   padding:10px 0 calc(10px + env(safe-area-inset-bottom))}
-.ov-cin{max-width:var(--w);margin:0 auto;padding:0 var(--edge) 0 calc(var(--edge) + var(--gut) + 1rem);display:grid;grid-template-columns:minmax(0,1fr);gap:8px}
+.ov-cin{max-width:var(--w);margin:0 auto;padding:0 var(--edge) 0 calc(var(--edge) + var(--gut) + .75rem);display:grid;grid-template-columns:minmax(0,1fr);gap:8px}
 .ov-queue{display:grid;gap:4px;margin:0;padding:0;list-style:none}
 .ov-queue li{display:flex;align-items:center;gap:10px;min-width:0;padding:4px 4px 4px 10px;border:1px dashed var(--rule2);border-radius:8px;font-size:.86rem}
 .ov-qt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -221,6 +229,49 @@ const BASE_CSS = `
 .ov-cnotes{margin:0;min-height:1.1em;padding:0 .2rem;color:var(--dim);font-size:.78rem}
 .ov-cnotes.ov-err{color:var(--bad)}
 
+/* ---- channel messages (ticket 3543): a normal row plus where it came from. External rows (anything that did not
+   come from this page) get a dashed rule by default, or a small icon, per the viewer's Display setting. */
+.ov-cm{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 .45rem;margin:0 0 .2rem;font:500 .78rem/1.4 var(--sans);color:var(--faint)}
+.ov-kd{color:var(--dim);font-weight:600}
+.ov-cm svg.ov-ut{display:none;width:.9rem;height:.9rem;align-self:center;color:var(--amber)}
+.ov.mark-rail .ov-ext .ov-gut{border-right-style:dashed}
+.ov.mark-icon .ov-ext .ov-cm .ov-ut{display:inline-block}
+.ov-ext{--rail:color-mix(in srgb,var(--you) 70%,var(--rule))}
+.ov-ext.ov-bot{--rail:color-mix(in srgb,var(--dim) 45%,var(--rule))}
+.ov-ext.ov-bot .ov-who{color:var(--dim)}
+.ov-tx{white-space:pre-wrap}
+.ov-imgs{display:flex;flex-wrap:wrap;gap:6px;margin:.45rem 0 .1rem}
+.ov-file{display:inline-flex;align-items:center;gap:6px;max-width:100%;min-height:28px;padding:0 10px;border:1px solid var(--rule);border-radius:6px;
+  background:var(--panel);color:var(--dim);font:.78rem var(--sans);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* batch: one divider, then a row per held message */
+.ov-bh{margin-top:1.4rem}
+.ov-bh .ov-gut{border-right-color:transparent}
+.ov-bh .ov-bd{display:flex;align-items:center;gap:.7rem;padding:.1rem 0;color:var(--faint);font:500 .76rem var(--sans)}
+.ov-bh .ov-bd::after{content:"";flex:1;border-top:1px dashed var(--rule2)}
+.ov-bh + .ov-row.ov-in{margin-top:.4rem}
+.ov-row.ov-in.ov-bi{margin-top:.2rem}
+/* long text folds after 8 lines */
+.ov-clamp{max-height:calc(1.55em * 8);overflow:hidden}
+.ov-reply.ov-clamp{max-height:calc(1.62em * 8)}
+.ov-bd > .ov-tgl{display:block;margin-top:.15rem}
+/* delivery state of a message sent from this page */
+.ov-rc{display:inline-flex;align-items:center;margin-left:.5rem;vertical-align:.1em;font:600 .7rem/1.5 var(--sans);color:var(--dim);white-space:nowrap;
+  padding:0 .45rem;border-radius:99px;background:var(--panel);border:1px solid var(--rule)}
+.ov-rc.pend{color:var(--amber)}.ov-rc.ok{color:var(--agent)}.ov-rc.bad{color:var(--bad)}
+/* system events (hooks, compaction, harness records): only with Everything on; errors always */
+.ov-sys .ov-gut{font-size:.68rem}
+.ov-sys .ov-who{font-size:.72rem;font-weight:500;color:var(--faint)}
+.ov-sys .ov-bd{padding:.3rem 0;font:12px/1.5 var(--mono);color:var(--faint);overflow-wrap:anywhere;white-space:pre-wrap}
+.ov-sys .ov-bd b{font-weight:600;color:var(--dim)}
+.ov-sys.ov-err .ov-bd,.ov-sys.ov-err .ov-bd b{color:var(--bad)}
+.ov-ag.ov-failed .ov-reply{color:var(--bad)}
+.ov-every[aria-pressed=true]{color:var(--ink);border-color:var(--rule2)}
+.ov-hn{display:inline-grid;place-items:center;min-width:18px;height:18px;padding:0 5px;border-radius:99px;background:var(--panel);
+  border:1px solid var(--rule);font-size:.7rem;color:var(--faint);font-variant-numeric:tabular-nums}
+/* the Latest button rides the bottom of the transcript while you read older turns */
+.ov-latest{position:sticky;bottom:10px;display:flex;margin:8px 0 0 auto;align-items:center;gap:6px;height:32px;padding:0 12px;border-radius:99px;
+  border:1px solid var(--rule2);background:var(--ground);color:var(--ink);font:600 .8rem var(--sans);box-shadow:var(--pop);cursor:pointer}
+
 /* ---- compact view: under 720px of VIEW width (phone, quick view, narrow window). The gutter folds inline, the
    header is one row (back, name, status dot, ···) over one truncated line (harness, host, session, live state). */
 @container ov (max-width:720px){
@@ -252,6 +303,9 @@ const BASE_CSS = `
   .ov-tail{border-left-color:transparent}.ov-tail .ov-gut{display:none}
   .ov-earlier{display:block}
   .ov-term{margin-left:-.35rem;margin-right:-.35rem}
+  .ov.mark-rail .ov-ext{border-left-style:dashed}
+  .ov-bh{border-left-color:transparent;padding-left:0}.ov-bh .ov-gut{display:none}
+  .ov-sys{border-left-color:transparent}
   .ov-compose{padding:8px 0 calc(8px + env(safe-area-inset-bottom))}
   .ov-cin{padding:0 12px}
 }
@@ -262,6 +316,7 @@ const BASE_CSS = `
   .ov-msg{font-size:16px}
   .ov-reply{font-size:16px}
   .ov-tgl{min-height:var(--ctl)}
+  .ov-latest{height:var(--ctl)}
   .ov-cnotes:not(.ov-err){display:none}
   .ov-qr,.ov-stop,.ov-force{display:none}
   .ov-acts > .ad-menu-w{display:flex}
@@ -347,10 +402,14 @@ const ICONS = {
   folder: [['path', {d: 'M2.5 3.5h4l1.5 1.5h5.5v7.5h-11ZM2.5 7h11'}]],
   search: [['circle', {cx: '7', cy: '7', r: '4.6'}], ['path', {d: 'M10.4 10.4 14 14'}]],
   attach: [['path', {d: 'M10.5 4.5 5.4 9.6a1.4 1.4 0 0 0 2 2l5.3-5.3a2.8 2.8 0 0 0-4-4L3.4 7.6a4.2 4.2 0 0 0 6 6l4.1-4.1'}]],
+  // lucide radio-tower (24px grid): marks a message that arrived over a channel
+  tower: [['path', {d: 'M4.9 16.1C1 12.2 1 5.8 4.9 1.9'}], ['path', {d: 'M7.8 4.7a6.14 6.14 0 0 0-.8 7.5'}], ['circle', {cx: '12', cy: '9', r: '2'}],
+    ['path', {d: 'M16.2 4.8c2 2 2.26 5.11.8 7.47'}], ['path', {d: 'M19.1 1.9a9.96 9.96 0 0 1 0 14.1'}], ['path', {d: 'M9.5 18h5'}],
+    ['path', {d: 'm8 22 4-11 4 11'}]],
 };
-function icon(name) {
+function icon(name, cls = 'ov-i') {
   const ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns, 'svg');
-  svg.setAttribute('class', 'ov-i'); svg.setAttribute('viewBox', '0 0 16 16'); svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('class', cls); svg.setAttribute('viewBox', name === 'tower' ? '0 0 24 24' : '0 0 16 16'); svg.setAttribute('aria-hidden', 'true');
   for (const [tag, attrs] of ICONS[name]) {
     const n = document.createElementNS(ns, tag);
     for (const k of Object.keys(attrs)) n.setAttribute(k, attrs[k]);
@@ -743,6 +802,10 @@ export function rowItems(row, agentName) {
   const images = Array.isArray(row.images) ? row.images.length : 0;
   const source = text0(row.source) || text0(row.channel) || text0(row.platform);
   if (row.role === 'user') {
+    if (typeof row.content === 'string' && /<channel\s/.test(row.content)) {
+      const got = channelItems(row.content, ts, key);
+      if (got.length) return got;
+    }
     const text = row.content || (images ? '[image]' : '');
     return text ? [{kind: 'user', key, id: row.id, who: String(row.sender || 'you'), text: String(text), ts, source}] : [];
   }
@@ -947,17 +1010,96 @@ function rowEl(cls, gut, body) {
   return r;
 }
 
-function messageRow(g) {
-  const user = g.kind === 'user', bd = el('div', 'ov-bd');
-  if (user) bd.textContent = g.text;
-  else {
-    const reply = el('div', 'ov-reply ov-md');
-    reply.append(...mdNodes(g.text));
-    bd.append(reply);
+// Long text folds after 8 lines behind "Show N more lines".
+const CLAMP = 8;
+function clamped(node, text, bd) {
+  const lines = String(text || '').split('\n').length, long = lines > CLAMP || String(text || '').length > 1200;
+  bd.append(node);
+  if (!long) return;
+  const more = lines > CLAMP ? 'Show ' + (lines - CLAMP) + ' more lines' : 'Show more', b = el('button', 'ov-tgl', more);
+  b.type = 'button'; b.setAttribute('aria-expanded', 'false');
+  node.classList.add('ov-clamp');
+  b.onclick = () => {
+    const open = node.classList.toggle('ov-clamp');
+    b.textContent = open ? more : 'Show less'; b.setAttribute('aria-expanded', String(!open));
+  };
+  bd.append(b);
+}
+
+function replyNode(text) {
+  const reply = el('div', 'ov-reply ov-md');
+  reply.append(...mdNodes(text));
+  return reply;
+}
+
+// Where a channel message came from: "Direct message", "#chan › topic", "Mentioned you in #chan › topic".
+function channelMeta(g) {
+  const cm = el('div', 'ov-cm'), where = [];
+  if (g.channel && g.mkind !== 'dm' && g.channel !== 'dm') {
+    where.push(el('span', 'ov-kd', g.channel.startsWith('#') ? g.channel : '#' + g.channel));
+    if (g.topic) where.push(el('span', null, '›'), el('span', null, g.topic));
   }
+  if (g.mkind === 'dm') cm.append(el('span', 'ov-kd', 'Direct message'));
+  else if (g.mkind === 'mention') cm.append(el('span', 'ov-kd', 'Mentioned you'), ...(where.length ? [el('span', null, 'in')] : []));
+  cm.append(...where);
+  const mark = icon('tower', 'ov-i ov-ut');
+  mark.setAttribute('aria-hidden', 'false'); mark.setAttribute('role', 'img'); mark.setAttribute('aria-label', 'From a channel');
+  cm.append(mark);
+  return cm;
+}
+
+// Attachments an event names by local path: the browser cannot load those, so they show as named chips.
+function fileChips(paths) {
+  const box = el('div', 'ov-imgs');
+  for (const p of paths) {
+    const c = el('span', 'ov-file', base0(p) || p);
+    c.title = p;
+    box.append(c);
+  }
+  return box;
+}
+
+const isBot = (g) => /(^|[-_.])bot@/i.test(g.sender || '');
+
+// One non-step item as transcript rows: a message, a channel message, a batch divider or a system event.
+function messageRows(g, o = {}) {
+  if (g.kind === 'batch') {
+    const what = g.n + (g.n === 1 ? ' message' : ' messages') + ' held while ' + (o.name || 'the agent') + ' was idle';
+    return [rowEl('ov-bh', null, el('div', 'ov-bd', what + (Number.isFinite(g.ts) ? ' · ' + clock(g.ts) : '')))];
+  }
+  if (g.kind === 'sys') {
+    const bd = el('div', 'ov-bd');
+    bd.append(el('b', null, g.label || 'system'), g.text ? ' · ' + g.text : '');
+    return [rowEl('ov-sys' + (g.err ? ' ov-err' : ''), gutter('system', null, g.ts), bd)];
+  }
+  const bd = el('div', 'ov-bd'), rows = [];
+  if (g.kind === 'channel') {
+    bd.append(channelMeta(g));
+    clamped(el('div', 'ov-tx', g.text), g.text, bd);
+    if (g.images && g.images.length) bd.append(fileChips(g.images));
+    const r = rowEl('ov-in ov-ext' + (isBot(g) ? ' ov-bot' : '') + (g.batch ? ' ov-bi' : ''), gutter(g.who, g.via, g.ts), bd);
+    if (g.id != null) r.dataset.mid = String(g.id);
+    return [r];
+  }
+  const user = g.kind === 'user';
+  if (user) {
+    if (g.text) clamped(el('span', 'ov-tx', g.text), g.text, bd);
+    if (g.stateLabel) {
+      const chip = el('span', 'ov-rc ' + (g.stateCls || ''), g.stateLabel);
+      if (bd.lastChild && bd.lastChild.classList.contains('ov-tgl')) bd.insertBefore(chip, bd.lastChild);
+      else bd.append(chip);
+    }
+  } else clamped(replyNode(g.text), g.text, bd);
   const r = rowEl(user ? 'ov-in' : 'ov-ag', gutter(g.who, g.source, g.ts), bd);
   if (g.id != null) r.dataset.mid = String(g.id);
-  return r;
+  if (g.err) r.classList.add('ov-failed');
+  if (!user || g.text || g.stateLabel) rows.push(r);
+  if (user && g.reply) {
+    const rb = el('div', 'ov-bd');
+    clamped(replyNode(g.reply), g.reply, rb);
+    rows.push(rowEl('ov-ag', gutter(o.name || 'agent', null, g.ts), rb));
+  }
+  return rows;
 }
 
 // One step in its expanded form: thinking as a quiet aside, a tool call as a dark well with its command (or name and
@@ -968,6 +1110,19 @@ function stepNode(s) {
   if (s.cmd) {
     const pre = el('pre', 'ov-cmd');
     pre.append(el('span', 'ov-ps', '$ '), s.cmd);
+    t.append(pre);
+  } else if (s.diff) {
+    const path = (s.args && s.args.find((a) => a[0] === 'path') || [])[1] || s.code || '';
+    const del = s.diff.old ? s.diff.old.split('\n') : [], add = s.diff.new ? s.diff.new.split('\n') : [];
+    const dp = el('div', 'ov-dpath', path);
+    dp.append(' ', el('span', null, '+' + add.length + ' −' + del.length));
+    t.append(el('div', 'ov-tool', s.verb || 'Edited'), dp);
+    const pre = el('pre'), cap = 40;
+    del.slice(0, cap).forEach((l) => pre.append(el('span', 'ov-del', '- ' + l), '\n'));
+    add.slice(0, cap).forEach((l) => pre.append(el('span', 'ov-add', '+ ' + l), '\n'));
+    const cut = Math.max(0, del.length - cap) + Math.max(0, add.length - cap);
+    if (cut) pre.append(el('span', 'ov-hunk', '… ' + cut + ' more lines'));
+    else if (pre.lastChild) pre.lastChild.remove();
     t.append(pre);
   } else {
     t.append(el('div', 'ov-tool', s.tool || s.verb));
@@ -996,7 +1151,7 @@ function stepNode(s) {
 function stepsRows(g, prev, openKeys, allOpen, o, last) {
   let open = allOpen || openKeys.has(g.key);
   const n = g.steps.length, bd = el('div', 'ov-bd'), tally = rowEl('ov-tally', null, bd);
-  tally.style.setProperty('--rail', prev && prev.kind === 'user' ? 'var(--you)' : 'color-mix(in srgb,var(--agent) 45%,var(--rule))');
+  tally.style.setProperty('--rail', prev && (prev.kind === 'user' || prev.kind === 'channel') ? 'var(--you)' : 'color-mix(in srgb,var(--agent) 45%,var(--rule))');
   const calls = g.steps.filter((s) => s.verb !== 'Thought');
   if (calls.length) {
     const tape = el('div', 'ov-tape'), longest = Math.max(1, ...calls.map((s) => s.ms || 0));
@@ -1040,7 +1195,7 @@ function turnNodes(groups, openKeys, allOpen, o = {}) {
       if (label !== day) { day = label; out.push(rowEl('ov-day', null, el('div', 'ov-bd', label))); }
     }
     if (g.type === 'steps') out.push(...stepsRows(g, prev, openKeys, allOpen, o, i === groups.length - 1));
-    else out.push(messageRow(g));
+    else out.push(...messageRows(g, o));
     prev = g;
   });
   return out;
@@ -1057,6 +1212,7 @@ function liveView(log, o) {
   const tailText = el('div', 'ov-bd'), tail = rowEl('ov-tail', null, tailText);
   loadBtn.type = 'button'; earlier.append(loadBtn);
   tail.setAttribute('role', 'status');
+  const latest = latestButton(log, () => { follow = true; });
   log.replaceChildren(lw);
   const lastTs = () => {
     for (let i = rows.length - 1; i >= 0; i--) if (Number.isFinite(rows[i].ts)) return rows[i].ts * 1000;
@@ -1079,7 +1235,7 @@ function liveView(log, o) {
     if (!nodes.length && !work) nodes.push(el('p', 'ov-empty', o.empty || 'No messages in this session yet.'));
     earlier.hidden = !more;
     paintWork();
-    lw.replaceChildren(earlier, ...nodes, tail);
+    lw.replaceChildren(earlier, ...nodes, tail, latest);
     if (follow && o.scroll) log.scrollTop = log.scrollHeight;
     if (o.onPaint) o.onPaint();
   }
@@ -1147,6 +1303,99 @@ function liveView(log, o) {
   };
 }
 
+// The Latest button: shown while the reader is more than a screen from the end; it jumps back and resumes following.
+function latestButton(log, onJump) {
+  const b = el('button', 'ov-latest', 'Latest ↓');
+  b.type = 'button'; b.hidden = true;
+  b.onclick = () => { log.scrollTop = log.scrollHeight; b.hidden = true; if (onJump) onJump(); };
+  log.addEventListener('scroll', () => { b.hidden = log.scrollHeight - log.scrollTop - log.clientHeight < 200; }, {passive: true});
+  return b;
+}
+
+// The newest `n` messages and everything after the first of them (steps, system events), for the quick view.
+function newest(items, n) {
+  let seen = 0;
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (['user', 'agent', 'channel'].includes(items[i].kind) && ++seen === n) {
+      while (i > 0 && items[i - 1].batch) i--;
+      if (i > 0 && items[i - 1].kind === 'batch') i--;
+      return items.slice(i);
+    }
+  }
+  return items;
+}
+
+// A Claude Code or Codex agent, live: tail records from the broker's transcript stream painted into `log` with the
+// same rows as a hermes session. Records are keyed by their stream id, so a reconnect that replays them merges
+// instead of doubling. System events (hooks, compaction, harness records) show only under Everything; errors always.
+// o: {name, url, limit, scroll, empty, onNote(text), onPaint(), onCount(hidden)}.
+const TAIL_CAP = 1000;
+function tailView(log, o) {
+  const items = new Map(), openKeys = new Set();
+  let es = null, retry = null, stopped = false, follow = true, allOpen = false, every = false, seq = 0, frame = 0;
+  const lw = el('div', 'ov-lw'), latest = latestButton(log, () => { follow = true; });
+  log.replaceChildren(lw);
+  function put(list) {
+    for (const it of list) {
+      const old = items.get(it.key);
+      // a web message moves through states (queued, delivered, reply) under one key; keep what earlier states said
+      items.set(it.key, old && it.web ? {...old, ...it, text: it.text || old.text} : old && it.kind === 'channel' ? old : it);
+    }
+    while (items.size > TAIL_CAP) items.delete(items.keys().next().value);
+  }
+  function paint() {
+    frame = 0;
+    let list = foldResults([...items.values()]);
+    const hidden = list.filter((it) => it.kind === 'sys' && !it.err).length;
+    if (!every) list = list.filter((it) => it.kind !== 'sys' || it.err);
+    if (o.limit) list = newest(list, o.limit);
+    const nodes = turnNodes(groupTurns(list), openKeys, allOpen, {name: o.name});
+    if (!nodes.length) nodes.push(el('p', 'ov-empty', o.empty || 'Nothing said yet.'));
+    lw.replaceChildren(...nodes, latest);
+    if (follow && o.scroll !== false) log.scrollTop = log.scrollHeight;
+    if (o.onCount) o.onCount(hidden);
+    if (o.onPaint) o.onPaint();
+  }
+  // Records arrive in bursts on connect: paint once per animation frame, not once per record.
+  const schedule = () => { if (!frame) frame = requestAnimationFrame(paint); };
+  function connect() {
+    if (stopped) return;
+    if (es) es.close();
+    const current = es = new EventSource(o.url);
+    current.onopen = () => o.onNote && o.onNote('');
+    current.onmessage = (m) => {
+      let r; try { r = JSON.parse(m.data); } catch (e) { return; }
+      put(recordItems(r, o.name, 'k' + (m.lastEventId || 'n' + seq++)));
+      schedule();
+    };
+    current.addEventListener('reset', () => { items.clear(); schedule(); });
+    current.addEventListener('end', () => {
+      current.close();
+      if (o.onNote) o.onNote(o.name + ' is not sharing its transcript right now. Retrying…');
+      if (retry === null) retry = setTimeout(() => { retry = null; connect(); }, 2000);
+    });
+    current.onerror = () => {
+      if (stopped) return;
+      if (o.onNote) o.onNote('Reconnecting to ' + o.name + '…');
+      // An HTTP error closes an EventSource for good; retry it.
+      if (current.readyState === EventSource.CLOSED && retry === null) retry = setTimeout(() => { retry = null; connect(); }, 2000);
+    };
+  }
+  if (o.scroll !== false) {
+    log.addEventListener('scroll', () => { follow = log.scrollTop + log.clientHeight >= log.scrollHeight - 40; }, {passive: true});
+  }
+  paint();
+  connect();
+  return {
+    destroy() { stopped = true; clearTimeout(retry); cancelAnimationFrame(frame); if (es) es.close(); },
+    seek() {},
+    // A web message this page just sent (the composer's receipt), shown at once and updated by the stream.
+    note(rec) { put(recordItems(rec, o.name)); schedule(); },
+    toggleSteps() { allOpen = !allOpen; openKeys.clear(); paint(); return allOpen; },
+    toggleEvery() { every = !every; paint(); return every; },
+  };
+}
+
 // Normalized session list from the sidecar's cfg: strings or {id|name, title, ts} objects, newest few.
 export function sessionList(cfg) {
   const raw = cfg && Array.isArray(cfg.sessions) ? cfg.sessions : [];
@@ -1159,11 +1408,21 @@ export function sessionList(cfg) {
   }).filter(Boolean).slice(0, 8);
 }
 
+// How a message that arrived over a channel is marked: a dashed rule (rail, the default), a small icon, or nothing.
+// A per-browser Display setting (the dash's Settings tab writes the same key).
+export const CHANNEL_MARK_KEY = 'agentdir.channelMark';
+export function channelMark() {
+  let v = null;
+  try { v = localStorage.getItem(CHANNEL_MARK_KEY); } catch (e) { v = null; }
+  return ['rail', 'icon', 'none'].includes(v) ? v : 'rail';
+}
+
 // The view's frame, shared by the Agents tab and the Fleet quick view: the one header row, the search row, the
-// quick view's "Now" line, a note line, and the transcript (.log). o: {name, quick, back, onSteps(), onSession(id)}.
+// quick view's "Now" line, a note line, and the transcript (.log). o: {name, quick, back, onSteps(), onEvery(),
+// onSession(id)}.
 // On a compact view the header tools and the session list move into the ··· menu (the ov-c items).
 function viewShell(o) {
-  const ov = el('div', 'ov'), bar = el('header', 'ov-bar'), idn = el('div', 'ov-idn'), status = el('span');
+  const ov = el('div', 'ov mark-' + channelMark()), bar = el('header', 'ov-bar'), idn = el('div', 'ov-idn'), status = el('span');
   if (o.back != null) {
     const back = el('a', 'ov-back', '‹ Agents');
     back.href = o.back; back.setAttribute('aria-label', 'Back to agents');
@@ -1184,8 +1443,12 @@ function viewShell(o) {
   const steps = el('button', 'ov-hb ov-steps', 'Show steps');
   steps.type = 'button'; steps.setAttribute('aria-pressed', 'false'); steps.title = 'Show or hide the tool steps in every turn';
   steps.hidden = !o.onSteps;
+  const every = el('button', 'ov-hb ov-every', 'Everything'), hn = el('span', 'ov-hn');
+  every.type = 'button'; every.setAttribute('aria-pressed', 'false'); every.hidden = true;
+  every.title = 'Also show system events: hooks, compaction and harness records';
+  hn.hidden = true; every.append(' ', hn);
   const tools = el('div', 'ov-tools');
-  tools.append(statsMenu.wrap, files.wrap, find, steps);
+  tools.append(statsMenu.wrap, files.wrap, find, every, steps);
   const moreBtn = el('button', 'ov-hb ov-ic', '···');
   moreBtn.setAttribute('aria-label', 'More actions'); moreBtn.title = 'More actions';
   const actions = popMenu(moreBtn, []);
@@ -1224,6 +1487,13 @@ function viewShell(o) {
     paintActions();
   }
   steps.onclick = toggleSteps;
+  let everyOn = false;
+  function toggleEvery() {
+    everyOn = !!o.onEvery();
+    every.setAttribute('aria-pressed', String(everyOn)); hn.hidden = everyOn || !Number(hn.textContent);
+    paintActions();
+  }
+  every.onclick = toggleEvery;
   const sessionItems = (cls) => sessions.map((s) => ({label: s.label, cls,
     note: s.id === session ? 'current' : s.ts ? ago(Date.now() / 1000 - s.ts) : '',
     run: () => { if (s.id !== session && o.onSession) o.onSession(s.id); }}));
@@ -1232,6 +1502,7 @@ function viewShell(o) {
     if (sessions.length > 1) items.push({heading: 'Session', cls: c}, ...sessionItems(c), {hr: c});
     if (ctxItems.length) items.push(...ctxItems.map((it) => ({...it, cls: c})));
     items.push({label: 'Search', cls: c, run: openFind});
+    if (o.onEvery && !every.hidden) items.push({label: everyOn ? 'Hide system events' : 'Show system events', cls: c, run: toggleEvery});
     if (o.onSteps) items.push({label: stepsOn ? 'Hide steps' : 'Show steps', cls: c, run: toggleSteps});
     if (extra.length) items.push({hr: c}, ...extra);
     actions.set(items);
@@ -1265,6 +1536,11 @@ function viewShell(o) {
       qnow.replaceChildren(el('b', null, 'Now'), doing + (doing && waiting ? ' ' : ''), el('span', 'w', waiting));
     },
     setNote(text) { note.textContent = text || ''; note.hidden = !text; },
+    // How many system events Everything would add.
+    setHidden(n) {
+      hn.textContent = String(n || 0); hn.hidden = everyOn || !n;
+      if (o.onEvery && every.hidden) { every.hidden = false; paintActions(); }
+    },
     setActions(items) { extra = items || []; paintActions(); },
     refind: hits,
   };
@@ -1349,9 +1625,10 @@ export function mount(el0, ctx = {}) {
   async function showAgent(agent) {
     shown = agent.name;
     comp = null; viewStatus = null; session = null; working = false; hermesComp = false; sessions = []; cfgInfo = {};
-    const hermes = agent.can_view && !agent.can_tail;
+    const live = agent.can_tail || agent.can_view;
     shell = viewShell({name: agent.name, back: standalone ? '#' : location.hash.split('/').slice(0, 2).join('/'),
-      onSteps: hermes ? () => !!(view && view.toggleSteps && view.toggleSteps()) : null,
+      onSteps: live ? () => !!(view && view.toggleSteps()) : null,
+      onEvery: agent.can_tail ? () => !!(view && view.toggleEvery()) : null,
       onSession: (id) => navigate(makeRoute(agent.name, id))});
     shell.setActions([{label: 'Copy link', run: () => copyLink(agent.name)}]);
     detail.classList.add('full');
@@ -1363,18 +1640,9 @@ export function mount(el0, ctx = {}) {
     }
     if (agent.can_tail) {
       updateHead(agent);
-      const host = el('div', 'adir-view');
-      shell.log.hidden = true;
-      shell.ov.insertBefore(host, shell.log);
       if (comp) shell.ov.append(comp.form);
-      try {
-        const mod = await import(base + 'transcript.js');
-        if (shown !== agent.name || stopped) return;
-        view = mod.mount(host, {url: base + 'api/agents/' + encodeURIComponent(agent.name) + '/transcript',
-          css: base + 'transcript.css'});
-      } catch (err) {
-        if (shown === agent.name && !stopped) host.append(el('p', 'adir-note', 'Transcript unavailable: ' + err.message));
-      }
+      view = tailView(shell.log, {name: agent.name, url: base + 'api/agents/' + encodeURIComponent(agent.name) + '/transcript',
+        onNote: (text) => shell.setNote(text), onPaint: () => shell.refind(), onCount: (n) => shell.setHidden(n)});
       return;
     }
     if (!agent.can_view) {
@@ -1518,44 +1786,218 @@ export function toolLine(name, input) {
   return [String(name), ''];
 }
 
-// Quick-view lines from one Claude Code transcript record: {kind: agent|tool|user, who, text, code, ts}[].
-// Bookkeeping, tool results, meta prompts and harness tags are not conversation and give no line.
-export function transcriptLines(record, agentName) {
-  if (!record || typeof record !== 'object' || record.isMeta || record.isSidechain) return [];
-  const m = record.message, ts = Date.parse(record.timestamp || '') || null;
-  if (!m || typeof m !== 'object') return [];
-  const blocks = typeof m.content === 'string' ? [{type: 'text', text: m.content}] : Array.isArray(m.content) ? m.content : [];
+// ---- Claude Code and Codex tail records as transcript items: the same {kind, key, who, text, ts} items hermes rows
+// give, so both kinds of agent paint through one renderer. Kinds beyond user/agent/step: channel (an inbound channel
+// event), batch (the header of several held channel messages), result (a tool result, folded into its call by
+// foldResults) and sys (harness bookkeeping, shown only under Everything unless it is an error).
+
+const ENTITIES = {amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", '#39': "'"};
+const unescapeAttr = (s) => String(s).replace(/&(amp|lt|gt|quot|apos|#39);/g, (m, k) => ENTITIES[k]);
+function tagAttrs(s) {
+  const out = {}, re = /([\w-]+)="([^"]*)"/g;
+  let m;
+  while ((m = re.exec(s))) out[m[1]] = unescapeAttr(m[2]);
+  return out;
+}
+const CHANNEL_RE = /<channel\s([^>]*)>([\s\S]*?)<\/channel>/g;
+const BATCH_LINE = /^--- \[(\d+)\/(\d+)\] (.*)$/;
+
+// A channel event's time attribute ("2026-12-01 11:07:04 EST") as ms, or null when its zone is not one we know.
+const ZONES = {UTC: 'Z', GMT: 'Z', EST: '-05:00', EDT: '-04:00', CST: '-06:00', CDT: '-05:00', MST: '-07:00', MDT: '-06:00',
+  PST: '-08:00', PDT: '-07:00'};
+export function attrTime(s) {
+  const m = /^(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d(?::\d\d)?) ?([A-Z]{1,4}|[+-]\d\d:?\d\d)?$/.exec(String(s || '').trim());
+  const zone = m && m[3] ? ZONES[m[3]] || (/^[+-]/.test(m[3]) ? m[3] : null) : null;
+  return zone ? Date.parse(m[1] + 'T' + m[2] + zone) || null : null;
+}
+
+// One channel message as an item. a: the event's (or batch line's) attributes.
+function channelItem(a, body, ts, key) {
+  const t = attrTime(a.time);
+  const images = String(a.image_path || '').split(',').map((p) => p.trim()).filter(Boolean);
+  return {kind: 'channel', key: a.msg_id ? 'z' + a.msg_id : key, id: a.msg_id || null,
+    who: String(a.sender_name || a.sender || a.source || 'channel'), sender: String(a.sender || ''),
+    via: String(a.source || '').replace(/-channel$/, ''), mkind: String(a.kind || ''), channel: String(a.channel || ''), topic: String(a.topic || ''),
+    text: String(body || '').trim(), images, ts: t || ts};
+}
+
+// Every <channel ...>BODY</channel> in a prompt as items, a batch split into a header plus one item per message.
+// Empty when the text holds no channel tag.
+export function channelItems(text, ts, key = 'c') {
   const out = [];
-  for (const b of blocks) {
-    if (!b || typeof b !== 'object') continue;
-    if (record.type === 'assistant' && b.type === 'text' && b.text && b.text.trim())
-      out.push({kind: 'agent', who: agentName || 'agent', text: plainText(b.text.trim()), ts});
-    else if (record.type === 'assistant' && b.type === 'tool_use') {
-      const [verb, code] = toolLine(b.name || 'tool', b.input);
-      out.push({kind: 'tool', who: 'tool', text: verb, code, ts});
-    } else if (record.type === 'user' && b.type === 'text' && b.text && !/^\s*</.test(b.text) && b.text.trim())
-      out.push({kind: 'user', who: 'user', text: plainText(b.text.trim()), ts});
+  let m, n = 0;
+  CHANNEL_RE.lastIndex = 0;
+  while ((m = CHANNEL_RE.exec(String(text || '')))) {
+    const a = tagAttrs(m[1]), k = key + '.' + n++;
+    if (a.kind !== 'batch') { out.push(channelItem(a, m[2], ts, k)); continue; }
+    const parts = [];
+    for (const line of m[2].split('\n')) {
+      const b = BATCH_LINE.exec(line);
+      if (b) parts.push({a: {source: a.source, ...tagAttrs(b[3])}, body: []});
+      else if (parts.length) parts[parts.length - 1].body.push(line);
+    }
+    out.push({kind: 'batch', key: k, n: parts.length || Number(a.count) || 0, via: String(a.source || '').replace(/-channel$/, ''), ts});
+    parts.forEach((p, i) => out.push({...channelItem(p.a, p.body.join('\n'), ts, k + '.' + i), batch: k}));
   }
   return out;
 }
 
-// A tail line as a turn item: tool lines become steps.
-const lineItem = (it, i) => it.kind === 'tool' ? {kind: 'step', key: 'l' + i, verb: it.text, code: it.code, ts: it.ts}
-  : {...it, key: 'l' + i, who: it.kind === 'user' ? 'you' : it.who};
+// A web message the broker relayed (steer.py's broker/web_message records): one user item whose state chip moves
+// from queued to delivered (or not delivered), and a reply when the worker answers.
+const WEB_STATE = {
+  queued: (via) => via === 'wake' ? 'Sent, awaiting consumption' : via === 'tool' ? 'Queued for its next tool call'
+    : 'Queued for the end of this turn',
+  delivered: (via) => via === 'wake' ? 'Delivered' : via === 'tool' ? 'Read mid-turn' : 'Read at its next turn',
+  not_delivered: (via, why) => 'Not delivered: ' + (why || 'wake channel failed'),
+  reply: () => 'Replied',
+};
+function webItem(o, ts) {
+  const state = ['sent', 'waking'].includes(o.state) ? 'queued' : String(o.state || 'queued');
+  const label = (WEB_STATE[state] || WEB_STATE.queued)(o.via, o.reason);
+  const item = {kind: 'user', key: 'w' + o.id, web: true, who: 'you', source: 'web', ts, state,
+    stateLabel: label, stateCls: state === 'not_delivered' ? 'bad' : state === 'queued' ? 'pend' : 'ok'};
+  if (state === 'reply') item.reply = String(o.text || '');
+  else if (o.text) item.text = String(o.text);
+  return item;
+}
+
+const toolTitle = (n) => {
+  const p = String(n || 'tool').split('__');   // mcp__server__tool -> "server › tool"
+  return p[0] === 'mcp' && p.length >= 3 ? p[1].replace(/_/g, ' ') + ' › ' + p.slice(2).join('__') : p.join('__');
+};
+const clipText = (s, n) => { s = String(s == null ? '' : s); return s.length > n ? s.slice(0, n) + '…' : s; };
+
+// A Claude Code tool_use block as a step.
+function useStep(b, key, ts) {
+  const input = b.input && typeof b.input === 'object' ? b.input : {}, name = String(b.name || 'tool');
+  const [verb, code] = toolLine(toolTitle(name), input);
+  const step = {kind: 'step', key, verb, code, ts, callId: b.id != null ? String(b.id) : null, tool: toolTitle(name),
+    cmd: typeof input.command === 'string' ? input.command.slice(0, 2000) : '', args: stepArgs(input)};
+  if (typeof input.old_string === 'string' || typeof input.new_string === 'string') {
+    step.diff = {old: clipText(input.old_string, 4000), new: clipText(input.new_string, 4000)};
+  } else if (typeof input.content === 'string' && /^(Write|write_file)$/.test(name)) step.diff = {old: '', new: clipText(input.content, 4000)};
+  return step;
+}
+
+function blockText(c) {
+  if (typeof c === 'string') return c;
+  if (!Array.isArray(c)) return '';
+  return c.map((x) => x && x.type === 'text' ? String(x.text || '') : x && x.type === 'image' ? '[image]' : '').filter(Boolean).join('\n');
+}
+
+// Codex events (adapters/codex.py writes {"type":"system","subtype":"codex","content":"<event json>"}).
+const CODEX_QUIET = {'thread.started': 'Session started', 'turn.started': 'Turn started', 'item.started': 'Step started',
+  'item.updated': 'Step updated'};
+const CODEX_VERB = {command_execution: 'Ran', file_change: 'Edited', mcp_tool_call: 'Used', web_search: 'Searched the web',
+  todo_list: 'Plan', reasoning: 'Thought'};
+function codexItems(ev, key, ts, agentName) {
+  if (CODEX_QUIET[ev.type]) return [{kind: 'sys', key, label: CODEX_QUIET[ev.type], text: String(ev.item_type || ''), ts}];
+  if (ev.type === 'turn.completed') {
+    const u = ev.usage || {}, bits = [];
+    if (Number.isFinite(u.input_tokens)) bits.push(kTok(u.input_tokens) + ' tokens read');
+    if (Number.isFinite(u.output_tokens)) bits.push(kTok(u.output_tokens) + ' written');
+    return [{kind: 'sys', key, label: 'Turn finished', text: bits.join(', '), ts}];
+  }
+  if (ev.type === 'turn.failed' || ev.type === 'error') {
+    return [{kind: 'sys', key, err: true, label: ev.type === 'error' ? 'Codex error' : 'Turn failed',
+      text: String(ev.message || 'No details recorded'), ts}];
+  }
+  if (ev.type !== 'item.completed') return [{kind: 'sys', key, label: 'codex', text: String(ev.type), ts}];
+  const t = String(ev.item_type || ''), s = (v) => typeof v === 'string' && v.trim() ? v.trim() : '';
+  if (t === 'agent_message' && s(ev.text)) return [{kind: 'agent', key, who: agentName || 'agent', text: s(ev.text), ts}];
+  const step = {kind: 'step', key, ts, verb: CODEX_VERB[t] || 'Finished a step', code: ''};
+  if (t === 'reasoning') step.text = s(ev.text);
+  else if (t === 'command_execution') {
+    Object.assign(step, {cmd: s(ev.command).slice(0, 2000), code: s(ev.command).split('\n')[0].slice(0, 120),
+      out: clip(s(ev.output)), exit: Number.isInteger(ev.exit_code) ? ev.exit_code : null});
+    step.failed = !!step.exit;
+  } else if (t === 'file_change') {
+    const files = (Array.isArray(ev.files) ? ev.files.map((f) => f && (f.path || f.file)) : ev.paths || []).filter(Boolean);
+    step.code = files.map((f) => base0(f)).join(', ');
+    step.args = files.slice(0, 4).map((f) => ['path', String(f).slice(0, 200)]);
+  } else if (t === 'todo_list' && Array.isArray(ev.todo)) {
+    step.code = ev.todo.filter((i) => i && i.done).length + ' of ' + ev.todo.length + ' done';
+    step.out = ev.todo.map((i) => (i && i.done ? '✓ ' : '○ ') + String(i && i.text || '')).join('\n');
+  } else if (t === 'mcp_tool_call') step.code = s(ev.tool);
+  else if (t === 'web_search') step.code = s(ev.query);
+  return [step];
+}
+
+// One tail record (a Claude Code jsonl line, a projected Codex event, or a broker web message) as items. key
+// prefixes the items' keys; the view passes the record's position.
+export function recordItems(o, agentName, key = 'k') {
+  if (!o || typeof o !== 'object' || o.isSidechain) return [];
+  const ts = Date.parse(o.timestamp || '') || null, type = typeof o.type === 'string' ? o.type : '';
+  if (type === 'broker' && o.subtype === 'web_message' && typeof o.id === 'string') return [webItem(o, ts)];
+  if (type === 'system' && o.subtype === 'codex') {
+    let ev = null;
+    try { ev = JSON.parse(o.content); } catch (e) { ev = null; }
+    if (ev && typeof ev === 'object' && typeof ev.type === 'string') return codexItems(ev, key, ts, agentName);
+  }
+  const att = o.attachment && typeof o.attachment === 'object' ? o.attachment : null;
+  if (type === 'attachment' && att && att.type === 'queued_command' && typeof att.prompt === 'string') {
+    const origin = att.origin && att.origin.kind;
+    if (origin === 'channel') return channelItems(att.prompt, ts, key);
+    if (origin === 'human' || att.commandMode === 'prompt') return [{kind: 'user', key, who: 'you', text: att.prompt.trim(), ts}];
+  }
+  if (type === 'user' || type === 'assistant') {
+    const m = o.message && typeof o.message === 'object' ? o.message : {};
+    const blocks = typeof m.content === 'string' ? [{type: 'text', text: m.content}] : Array.isArray(m.content) ? m.content : [];
+    const err = !!(o.isApiErrorMessage || o.error), out = [];
+    blocks.forEach((b, i) => {
+      if (!b || typeof b !== 'object') return;
+      const k = key + '.' + i, text = typeof b.text === 'string' ? b.text.trim() : '';
+      if (b.type === 'text' && text) {
+        if (type === 'assistant') out.push({kind: 'agent', key: k, who: agentName || 'agent', text, ts, err});
+        else if (/^<channel\s/.test(text) || (o.origin && o.origin.kind === 'channel')) out.push(...channelItems(text, ts, k));
+        else if (o.isMeta || /^</.test(text)) out.push({kind: 'sys', key: k, label: 'harness', text: clipText(text, 400), ts});
+        else out.push({kind: 'user', key: k, who: 'you', text, ts});
+      } else if (b.type === 'tool_use') out.push(useStep(b, k, ts));
+      else if (b.type === 'tool_result') {
+        out.push({kind: 'result', key: k, callId: b.tool_use_id != null ? String(b.tool_use_id) : null, ts,
+          ...toolResult({content: blockText(b.content), is_error: b.is_error === true})});
+      } else if (b.type === 'thinking' || b.type === 'redacted_thinking') {
+        out.push({kind: 'step', key: k, verb: 'Thought', text: String(b.thinking || ''), ts});
+      } else if (b.type !== 'text') out.push({kind: 'sys', key: k, label: type + ' · ' + String(b.type || '?'), text: '', ts});
+    });
+    return out;
+  }
+  if (type === 'system' || type === 'summary') {
+    const text = typeof o.content === 'string' ? o.content : String(o.summary || o.subtype || '');
+    return [{kind: 'sys', key, label: o.subtype ? type + ' · ' + o.subtype : type, text: clipText(text, 400), ts,
+      err: o.level === 'error' || /error/i.test(String(o.subtype || ''))}];
+  }
+  const nested = o[type] && typeof o[type] === 'object' && typeof o[type].type === 'string' ? ' · ' + o[type].type : '';
+  return [{kind: 'sys', key, label: (type || 'record') + nested, text: '', ts}];
+}
+
+// Fold result items into the step whose call they answer (adds out, exit, failed and ms), and drop them. A result
+// with no matching call stays as a step of its own.
+export function foldResults(items) {
+  const calls = new Map(), out = [];
+  for (const it of items || []) {
+    if (!it) continue;
+    if (it.kind === 'step' && it.callId) calls.set(it.callId, it);
+    if (it.kind !== 'result') { out.push(it); continue; }
+    const step = it.callId && calls.get(it.callId);
+    const res = {out: it.out, exit: it.exit, failed: it.failed};
+    if (step) Object.assign(step, res, {ms: Number.isFinite(it.ts) && Number.isFinite(step.ts) ? Math.max(0, it.ts - step.ts) : null});
+    else out.push({kind: 'step', key: it.key, verb: 'Tool result', code: '', ts: it.ts, ...res});
+  }
+  return out;
+}
 
 export function quickView(el0, agentName, ctx = {}) {
   const base = ctx.baseUrl || '/';
   const api = base + 'api/a/' + encodeURIComponent(agentName) + '/';
   const summaryOf = () => { try { return ctx.agentSummary ? ctx.agentSummary(agentName) : null; } catch (e) { return null; } };
-  let stopped = false, started = false, es = null, session = null, lines = [], running = false, agent = null,
-    replies = [], comp = null, mode = null, feed = null, tailOpen = false, cfgInfo = {};
-  const controller = new AbortController(), openKeys = new Set();
+  let stopped = false, started = false, session = null, running = false, agent = null,
+    replies = [], comp = null, mode = null, feed = null, cfgInfo = {};
+  const controller = new AbortController();
   const acts = viewActions(api, () => session, controller.signal);
   const shell = viewShell({name: agentName, quick: true,
-    onSteps: () => {
-      if (feed) return feed.toggleSteps();
-      tailOpen = !tailOpen; openKeys.clear(); paintLines(); return tailOpen;
-    }});
+    onSteps: () => !!(feed && feed.toggleSteps()),
+    onEvery: () => !!(feed && feed.toggleEvery && feed.toggleEvery())});
   const wrap = el('div', 'aqv');
   // Presence errors (the poller clears its own on every success) stay apart from stream notes.
   const error = el('p', 'aqv-sub');
@@ -1563,7 +2005,6 @@ export function quickView(el0, agentName, ctx = {}) {
   shell.ov.insertBefore(error, shell.log);
   wrap.append(shell.ov);
   el0.replaceChildren(el('style', null, QUICK_CSS), wrap);
-  const lw = el('div', 'ov-lw');
 
   function paintSummary() {
     const info = describe(agent, summaryOf());
@@ -1576,15 +2017,6 @@ export function quickView(el0, agentName, ctx = {}) {
     if (mode !== 'view') shell.setClock(agent && agent.age != null ? 'last seen ' + ago(agent.age) : '', false);
   }
 
-  function paintLines() {
-    if (mode !== 'tail') return;
-    const nodes = turnNodes(groupTurns(lines.map(lineItem)), openKeys, tailOpen, {name: agentName});
-    if (!nodes.length) nodes.push(el('p', 'ov-empty', 'Nothing said yet.'));
-    lw.replaceChildren(...nodes);
-    shell.log.scrollTop = shell.log.scrollHeight;
-    shell.refind();
-  }
-
   function paintComposer() {
     if (!comp || !agent) return;
     const ok = !!ctx.canAct && (mode === 'tail' ? agent.can_steer_pull : agent.can_steer);
@@ -1593,30 +2025,11 @@ export function quickView(el0, agentName, ctx = {}) {
     comp.working(mode === 'view' && running);
   }
 
-  // Claude Code / Codex: the tail stream. Keep the newest few conversation lines.
+  // Claude Code / Codex: the tail stream, the newest few turns.
   function startTail() {
     mode = 'tail';
-    shell.log.replaceChildren(lw);
-    let retry = null;
-    const connect = () => {
-      if (stopped) return;
-      es = new EventSource(base + 'api/agents/' + encodeURIComponent(agentName) + '/transcript');
-      es.onopen = () => { shell.setNote(''); };
-      es.onmessage = (m) => {
-        let r; try { r = JSON.parse(m.data); } catch (e) { return; }
-        const more = transcriptLines(r, agentName);
-        if (more.length) { lines = lines.concat(more).slice(-QUICK_ROWS); paintLines(); }
-      };
-      es.addEventListener('reset', () => { lines = []; paintLines(); });
-      es.addEventListener('end', () => { es.close(); retry = setTimeout(connect, 2000); });
-      es.onerror = () => {
-        if (!stopped) shell.setNote('Reconnecting to ' + agentName + '…');
-        if (es.readyState === EventSource.CLOSED && !retry) retry = setTimeout(() => { retry = null; connect(); }, 2000);
-      };
-    };
-    controller.signal.addEventListener('abort', () => clearTimeout(retry));
-    paintLines();
-    connect();
+    feed = tailView(shell.log, {name: agentName, url: base + 'api/agents/' + encodeURIComponent(agentName) + '/transcript',
+      limit: QUICK_ROWS, onNote: (text) => shell.setNote(text), onPaint: () => shell.refind(), onCount: (n) => shell.setHidden(n)});
   }
 
   // hermes: the sidecar's event stream, through this module's proxy, in the tab's own renderer.
@@ -1655,7 +2068,7 @@ export function quickView(el0, agentName, ctx = {}) {
       else shell.setNote(agentName + ' does not share its transcript, so only its presence shows here.');
       if (agent.can_steer_pull && mode === 'tail') {
         comp = composer({name: agentName, send: steerSend(base, agentName, controller.signal), signal: controller.signal,
-          hint: steerHint(agent)});
+          hint: steerHint(agent), sink: () => feed && feed.note});
       } else if (mode === 'view') {
         comp = composer({name: agentName, max: 8000, slash: true, signal: controller.signal,
           send: acts.say, interrupt: acts.interrupt, stop: acts.stop});
@@ -1669,7 +2082,6 @@ export function quickView(el0, agentName, ctx = {}) {
   const cleanup = () => {
     if (stopped) return;
     stopped = true; stopPoll(); controller.abort();
-    if (es) { es.close(); es = null; }
     if (feed) { feed.destroy(); feed = null; }
   };
   if (ctx.signal) ctx.signal.addEventListener('abort', cleanup);

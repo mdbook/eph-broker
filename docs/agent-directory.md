@@ -79,13 +79,25 @@ state; the header tools and the session list move into `⋯`.
 Status, the doing-now line, model and context come from the Fleet view when it lists the agent
 (see `agentSummary` in [modules](modules.md)); otherwise the header shows directory presence only.
 The page follows the dashboard theme and type scale; the design reference is
-[docs/mockups/agent-view.html](mockups/agent-view.html). In the dashboard the tab fills the
+[docs/mockups/agent-view.html](mockups/agent-view.html), and for the shared transcript rows
+[docs/mockups/unified-transcript.html](mockups/unified-transcript.html). In the dashboard the tab fills the
 window exactly: the page never scrolls and has no title (the tab names it), only the transcript
-and a long agent list scroll, and the header and message box always stay on screen. Below it, a tailing agent's transcript fills the page with a
-**Conversation** / **Everything** switch: Conversation hides harness records and routine system
-rows and says how many it hid. The log follows the newest line until you scroll up; **Latest**
-jumps back. A message box is docked at the bottom for agents that registered `steer`; sent
-messages appear in the transcript as queued, then delivered.
+and a long agent list scroll, and the header and message box always stay on screen.
+
+Every agent kind uses the same transcript rows: a `hermes` session from its view sidecar, a
+Claude Code or Codex session from its tail. Messages that arrived over a chat channel (a
+`<channel ...>` prompt, as the Zulip channel plugin writes them) show as messages from their
+sender, with where they came from ("Direct message", "#channel › topic", "Mentioned you in
+#channel › topic"), not as raw markup. Several messages held while the agent was idle show under
+one "N messages held" divider, one row each. Attachments the event names by local path show as
+file name chips, since the browser cannot load the agent's files. Text longer than eight lines
+folds behind **Show N more lines**. A channel message is marked with a dashed rule by default;
+**Settings › Display** switches that to a small icon or nothing, per browser. For a tailing agent,
+**Everything** in the header also shows harness records and routine system events (hooks,
+compaction) and says how many are hidden; errors always show. File edits show as a diff in their
+tool well. The log follows the newest line until you scroll up; **Latest** jumps back. A message
+box is docked at the bottom for agents that registered `steer`; sent messages appear in the
+transcript as queued, then delivered.
 
 On the Fleet page, **Quick view** on a listed agent opens a card (a bottom sheet on a phone). The
 card's own header names the agent; under it sit the view's compact header row (status, kind,
@@ -504,7 +516,11 @@ Send clears 4.5:1 contrast. A second check loads the real dashboard page with th
 1440x900, 1366x650 and 390x844 and checks that the page height equals the window height, that
 only the transcript scrolls, that the card header and composer stay on screen, that there is no
 page title and that every phone tap target is at least 44px. Screenshots from that run are in
-`docs/mockups/agents-tab-*.png`.
+`docs/mockups/agents-tab-*.png`. A third check streams Claude Code tail records (channel messages,
+a held batch, an edit, a web message, a hook record) into the tab at 1440x900 and 390x844 and
+checks that no raw channel markup shows, the sender, kind and topic lines, the batch divider,
+Everything, long-text folding and the channel mark setting. Its screenshots sit beside the
+mockup's at the same sizes: `docs/mockups/unified-build-*.png` and `unified-mockup-*.png`.
 
 Trust boundaries worth knowing before you enable it:
 

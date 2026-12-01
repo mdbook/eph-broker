@@ -329,7 +329,7 @@ class Tail(ViewerTest):
         assert assets.transcript_text().strip() in dash.PAGE
         assert assets.transcript_css().strip() in dash.PAGE
         ui = (Path(__file__).parents[1] / 'viewer/ui.js').read_text()
-        assert "import(base + 'transcript.js')" in ui
+        assert "import(base + 'transcript.js')" not in ui and 'function tailView(' in ui
         node = shutil.which('node')
         if not node:
             self.skipTest('node unavailable; shared source identity checked')

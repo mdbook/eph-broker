@@ -20,10 +20,10 @@ Removing an entry restores its startup value. Bootstrap paths, ports and identit
 |---|---|---|
 | `PORT` | `8787` | Port on 127.0.0.1 the broker listens on. |
 | `CONCURRENCY` | `5` | Most active turns at once. Positive integer; SIGHUP resizes the existing gate. Growth wakes waiters immediately; shrink never kills holders. |
-| `BROKER_CONFIG_DIR` | unset in source; `/etc/eph-broker` in the RPM service | Bootstrap root for site JSON, broker config, `site.env`, `prompts/` and `approved-prompts.json`. Set in the process environment, not in the file it selects. Existing sites are never overwritten or filled in by upgrades. No runtime fallback to packaged files. |
+| `BROKER_CONFIG_DIR` | unset in source; `/etc/eph-broker` in the RPM service | Bootstrap root for site JSON, broker config and `site.env`, not prompts or approvals. Set in the process environment, not in the file it selects. Existing sites are never overwritten or filled in by upgrades. |
 | `CONFIG_DIR` | `BROKER_CONFIG_DIR`, else `config/` next to `app.py` | Legacy override for site JSON, broker config and `site.env`; does not move prompts or approvals. |
-| `PROMPTS_DIR` | `BROKER_CONFIG_DIR/prompts`, else in-repo `prompts/` | Override for rendered worker prompts. |
-| `APPROVED_PROMPTS` | `BROKER_CONFIG_DIR/approved-prompts.json`, else in-repo `approved-prompts.json` | Override for signed prompt hashes. |
+| `PROMPTS_DIR` | `prompts/` next to `app.py` | Explicit override for rendered worker prompts, independent of site config. Missing override files never fall back to the package. |
+| `APPROVED_PROMPTS` | `approved-prompts.json` next to `app.py` | Explicit override for signed prompt hashes. Startup warns once with keys whose override hashes differ from the package (including missing or extra keys). The sha256 gate still refuses missing or mismatched approvals. |
 | `BROKER_CONFIG` | `CONFIG_DIR/broker.yaml`, else `CONFIG_DIR/broker.json` if it exists | The optional single config file. YAML takes precedence when both exist. An explicit path that doesn't exist stops the broker. |
 | `BROKER_SITE_ENV` | `CONFIG_DIR/site.env` | The settings file. An explicit path that doesn't exist stops the broker. |
 | `BROKER_PROVENANCE_PATH` | `CONFIG_DIR/provenance.json` | Which accounts are agents ([configuration.md](configuration.md#who-counts-as-an-agent)). |

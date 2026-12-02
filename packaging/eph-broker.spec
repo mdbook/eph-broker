@@ -95,8 +95,6 @@ copy_missing() {
 if [ ! -e /etc/eph-broker/.eph-config-initialized ] && [ ! -L /etc/eph-broker/.eph-config-initialized ] && [ -d /opt/eph-broker/config ]; then
     [ ! -L /etc/eph-broker ] || exit 1
     copy_missing /opt/eph-broker/config /etc/eph-broker
-    copy_missing /opt/eph-broker/prompts /etc/eph-broker/prompts
-    copy_missing /opt/eph-broker/approved-prompts.json /etc/eph-broker/approved-prompts.json
     touch /etc/eph-broker/.eph-config-initialized || exit 1
 fi
 # END site config migration

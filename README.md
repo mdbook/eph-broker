@@ -81,9 +81,10 @@ The [first merge request checklist](docs/first-merge-request.md) walks through e
 Settings are environment variables plus a few JSON files in `config/`. Start from the examples (`config/site.example.env`, `config/provenance.example.json`) and keep secrets out of `site.env` and git.
 
 **Operator config is separate from code.** The RPM sets `BROKER_CONFIG_DIR=/etc/eph-broker` in the service.
-That directory holds `broker.yaml` or `broker.json`, `site.env`, all site JSON files (including constraints
-and routes), `prompts/<domain>/<class>.md` and `approved-prompts.json`. The first upgrade from an older RPM
-copies the existing `/opt/eph-broker/config`, prompts and approvals there **before** replacing packaged files.
+That directory holds `broker.yaml` or `broker.json`, `site.env` and all site JSON files (including constraints
+and routes). The first upgrade from an older RPM copies the existing `/opt/eph-broker/config` there
+**before** replacing packaged files. Signed prompts and `approved-prompts.json` stay with the package,
+so prompt releases take effect without copying files into site config. Old seeded prompt copies are ignored.
 New installs copy shipped defaults once. Initialization merges only missing paths, preserving existing operator
 files and their modes/ownership, including an EnvironmentFile already in that directory. The completion marker
 `.eph-config-initialized` prevents later upgrades from writing config, even if a file has been removed. Keep this
@@ -98,12 +99,13 @@ BROKER_CONFIG_DIR=/path/to/site-config python3 app.py
 ```
 
 Set the directory in the process environment (a systemd drop-in for RPM installs), not inside its own config.
-Existing individual path overrides still win; remove old overrides pointing into `/opt/eph-broker` when migrating.
-No fallback to packaged prompts or signatures occurs for an external config directory. Keep it writable only by
-trusted operators; grant the broker write access to `routing-overrides.json` and its parent only if dashboard
-editing is enabled. To change a prompt, render/review it, copy the rendered file into this directory and update
-its approved SHA256 there after operator sign-off. Both are read on every launch, so no RPM or restart is needed
-for built-in rows. Routes are validated at startup, so restart after changing prompts used by site-defined routes.
+Keep it writable only by trusted operators; grant the broker write access to `routing-overrides.json` and its
+parent only if dashboard editing is enabled. For custom prompts, explicitly set `PROMPTS_DIR` to your rendered
+prompt directory and `APPROVED_PROMPTS` to your operator-approved SHA256 list. These independent overrides
+never fall back to package files when missing. At startup, one warning lists override approval keys that differ
+from the package, so stale overrides are visible. Unset both settings to follow package releases again.
+Both files are read on every launch, so content edits need no restart for built-in rows. Routes are validated
+at startup, so restart after changing prompts used by site-defined routes.
 Unsigned or changed prompts still refuse to run. JSON policies reload on SIGHUP; `site.env` and bootstrap paths
 require restart. See [installation](docs/install.md) and [prompts](docs/prompts.md).
 

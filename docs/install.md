@@ -77,12 +77,14 @@ sudo -u eph-broker -H git config --global user.name "eph-broker"
 sudo -u eph-broker -H git config --global user.email "eph-broker@example.com"
 ```
 
-The service reads `/etc/eph-broker/`, not the packaged defaults under `/opt/eph-broker/`. A new install seeds
-this directory once. The first upgrade migrates the old config, prompts and approvals before replacing code,
+The service reads site config from `/etc/eph-broker/`, not the packaged config defaults under `/opt/eph-broker/`.
+Signed prompts and approvals load from the package unless explicitly overridden with `PROMPTS_DIR` and
+`APPROVED_PROMPTS` (see [prompts](prompts.md)). Old seeded prompt copies are ignored by default.
+A new install seeds only site config once. The first upgrade migrates the old config before replacing code,
 even if the directory already holds the service EnvironmentFile. Only missing paths are copied; existing files,
 symlinks, directory modes and ownership are preserved. Initialization writes `.eph-config-initialized` only after
-all copies succeed. Keep this marker: later upgrades leave config untouched, including removed approvals. Back it up
-as operator data. Old path overrides still win: remove overrides pointing into `/opt/eph-broker` after migration.
+all copies succeed. Keep this marker: later upgrades leave config untouched, including removed files. Back it up
+as operator data. Explicit path overrides still win; unset prompt overrides to follow package releases.
 For a different location, seed it with `python3 /opt/eph-broker/config_paths.py /path/to/site-config` and set
 `Environment=BROKER_CONFIG_DIR=/path/to/site-config` in a systemd drop-in. The RPM initializes only the default
 `/etc/eph-broker` location. Keep configuration operator-owned and broker-readable. Dashboard edits additionally

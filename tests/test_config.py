@@ -261,11 +261,35 @@ def test_external_config_is_authoritative_and_prompt_edits_remain_gated():
                    "assert inbox_accounts.ACCOUNTS_PATH == app.CONFIG_DIR + '/inbox-accounts.json'\n"
                    "assert provenance._OVERRIDE_PATH == app.CONFIG_DIR + '/provenance.json'\n"
                    "assert RoutingOverrides().path == app.CONFIG_DIR + '/routing-overrides.json'\n"
-                   "assert app.PROMPTS_DIR == app.CONFIG_DIR + '/prompts'\n"
-                   "assert app.APPROVED_PROMPTS == app.CONFIG_DIR + '/approved-prompts.json'\n"
+                   "assert app.PROMPTS_DIR == os.path.join(app.config_paths.HERE, 'prompts')\n"
+                   "assert app.APPROVED_PROMPTS == os.path.join(app.config_paths.HERE, 'approved-prompts.json')\n"
                    "print(os.getenv('CONCURRENCY'), os.getenv('PORT'))")
         assert p.returncode == 0 and p.stdout.strip() == "7 9898", (p.stdout, p.stderr)
+        package = Path(d, "package")
+        (package / "prompts" / "code").mkdir(parents=True)
+        (package / "prompts" / "code" / "change-proposer.md").write_text("packaged prompt")
+        (package / "approved-prompts.json").write_text(json.dumps({
+            "code/change-proposer": hashlib.sha256(b"packaged prompt").hexdigest()}))
         with patch.dict(os.environ, {"BROKER_CONFIG_DIR": d}):
+            os.environ.pop("PROMPTS_DIR", None)
+            os.environ.pop("APPROVED_PROMPTS", None)
+            with patch.object(config_paths, "HERE", str(package)):
+                loader = PromptLoader(config_paths.prompts_dir(), config_paths.approved_path())
+                assert loader.load("change-proposer", "code") == "packaged prompt"
+                # Changing release content is visible despite the old, still-signed site copy.
+                (package / "prompts" / "code" / "change-proposer.md").write_text("new packaged prompt")
+                (package / "approved-prompts.json").write_text(json.dumps({
+                    "code/change-proposer": hashlib.sha256(b"new packaged prompt").hexdigest()}))
+                assert loader.load("change-proposer", "code") == "new packaged prompt"
+                os.environ["PROMPTS_DIR"] = os.path.join(d, "prompts")
+                assert config_paths.prompts_dir() == os.path.join(d, "prompts")
+                assert config_paths.approved_path() == str(package / "approved-prompts.json")
+                os.environ.pop("PROMPTS_DIR")
+                os.environ["APPROVED_PROMPTS"] = approved
+                assert config_paths.prompts_dir() == str(package / "prompts")
+                assert config_paths.approved_path() == approved
+            os.environ["PROMPTS_DIR"] = os.path.join(d, "prompts")
+            os.environ["APPROVED_PROMPTS"] = approved
             loader = PromptLoader(config_paths.prompts_dir(), config_paths.approved_path())
             assert loader.load("change-proposer", "code") == "site prompt"
             Path(prompt).write_text("changed site prompt")
@@ -295,7 +319,83 @@ def test_external_config_is_authoritative_and_prompt_edits_remain_gated():
             assert config_paths.config_dir() == "/custom/json"
             assert config_paths.prompts_dir() == "/custom/prompts"
             assert config_paths.approved_path() == "/custom/approved"
-    ok("external config wins for every reader; prompt edits and signatures reload per launch, unsigned refuses")
+    ok("site config stays separate from package prompts; explicit overrides win and unsigned edits refuse")
+
+
+def test_packaged_prompts_match_approved_hashes():
+    """Release prompts must all be signed before they become the runtime defaults."""
+    prompts = Path(ROOT, "prompts")
+    approved = json.loads(Path(ROOT, "approved-prompts.json").read_text(encoding="utf-8"))
+    files = sorted(prompts.rglob("*.md"))
+    assert files, "package has no prompts"
+    for path in files:
+        key = path.relative_to(prompts).with_suffix("").as_posix()
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        assert approved.get(key) == digest, (key, digest, approved.get(key))
+    ok("every packaged prompt matches its package approval digest")
+
+
+def test_missing_explicit_prompt_paths_refuse_without_package_fallback():
+    import config_paths
+    from prompts import PromptLoader, PromptNotApproved
+    with tempfile.TemporaryDirectory(dir=ROOT) as d:
+        package = Path(d, "package")
+        (package / "prompts" / "code").mkdir(parents=True)
+        (package / "prompts" / "code" / "agent.md").write_text("signed package prompt")
+        (package / "approved-prompts.json").write_text(json.dumps({
+            "code/agent": hashlib.sha256(b"signed package prompt").hexdigest()}))
+        with patch.dict(os.environ, {"BROKER_CONFIG_DIR": d}), \
+                patch.object(config_paths, "HERE", str(package)):
+            os.environ.pop("PROMPTS_DIR", None)
+            os.environ.pop("APPROVED_PROMPTS", None)
+            assert PromptLoader(config_paths.prompts_dir(), config_paths.approved_path()).load(
+                "agent", "code") == "signed package prompt"
+            for setting, error in (("PROMPTS_DIR", FileNotFoundError), ("APPROVED_PROMPTS", PromptNotApproved)):
+                missing = str(Path(d, "missing-" + setting.lower()))
+                with patch.dict(os.environ, {setting: missing}):
+                    loader = PromptLoader(config_paths.prompts_dir(), config_paths.approved_path())
+                    assert (loader.prompts_dir if setting == "PROMPTS_DIR" else loader.approved_path) == missing
+                    try:
+                        loader.load("agent", "code")
+                        raise AssertionError(setting + " fell back to package content")
+                    except error:
+                        pass
+    ok("missing explicit PROMPTS_DIR and APPROVED_PROMPTS each refuse despite valid package content")
+
+
+def test_prompt_override_drift_warns_once_at_startup():
+    import app
+    import config_paths
+    from prompts import PromptLoader
+    with tempfile.TemporaryDirectory(dir=ROOT) as d:
+        package = Path(d, "package")
+        package.mkdir()
+        packaged = _write(str(package), "approved-prompts.json", json.dumps({
+            "code/agent": "new", "inbox/triage": "new", "general/agent": "same", "removed/agent": "old"}))
+        approved = _write(d, "approved-prompts.json", json.dumps({
+            "code/agent": "old", "inbox/triage": "old", "general/agent": "same", "custom/agent": "site"}))
+        # Stop at the next startup step, before any threads, sockets or broker state writes.
+        with patch.object(app, "APPROVED_PROMPTS", approved), \
+             patch.object(config_paths, "HERE", str(package)), \
+             patch.object(app.sandbox, "check"), \
+             patch.object(app.modhost, "Host", side_effect=RuntimeError("startup boundary")), \
+             patch("prompts.log.warning") as warning:
+            try:
+                app.main()
+                raise AssertionError("startup boundary not reached")
+            except RuntimeError as e:
+                assert str(e) == "startup boundary"
+            warning.assert_called_once()
+            assert warning.call_args.args[1] == "code/agent, custom/agent, inbox/triage, removed/agent"
+            # Per-launch checks do not repeat the startup warning or rewrite approvals.
+            assert PromptLoader("unused", approved)._read_approved()["code/agent"] == "old"
+            warning.assert_called_once()
+        with patch("prompts.log.warning") as warning:
+            PromptLoader("unused", packaged).warn_override_drift(packaged)
+            Path(approved).write_text(Path(packaged).read_text())
+            PromptLoader("unused", approved).warn_override_drift(packaged)
+            warning.assert_not_called()
+    ok("startup logs one sorted warning for differing, missing and extra override hashes; matching hashes are quiet")
 
 
 def test_rpm_migrates_before_upgrade_and_never_clobbers_site_config():
@@ -354,8 +454,8 @@ def _check_rpm_migration(existing):
             dst_stat = (target / "constraints.json").stat()
             assert (src_stat.st_mode, src_stat.st_uid, src_stat.st_gid) == (
                 dst_stat.st_mode, dst_stat.st_uid, dst_stat.st_gid)
-            assert (target / "prompts" / "code" / "change-proposer.md").read_text() == "old signed prompt"
-            assert (target / "approved-prompts.json").read_text() == '{"old": "signature"}'
+            assert not (target / "prompts").exists()
+            assert not (target / "approved-prompts.json").exists()
         before = {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()}
         # RPM now replaces its own files, then %post skips the completed migration.
         (package / "config" / "constraints.json").write_text('{"max_turns": 99}')
@@ -365,7 +465,8 @@ def _check_rpm_migration(existing):
         p = subprocess.run(["sh", "-c", migration], capture_output=True, text=True)
         assert p.returncode == 0, p.stderr
         assert before == {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()}
-        (target / "approved-prompts.json").unlink()
+        if (target / "approved-prompts.json").is_symlink():
+            (target / "approved-prompts.json").unlink()
         config_paths.seed_site_config(str(package), str(target))
         p = subprocess.run(["sh", "-c", migration], capture_output=True, text=True)
         assert p.returncode == 0, p.stderr
@@ -374,7 +475,8 @@ def _check_rpm_migration(existing):
         config_paths.seed_site_config(str(package), str(fresh))
         assert (fresh / "config").exists() is False
         assert (fresh / "constraints.json").read_text() == '{"max_turns": 99}'
-        assert (fresh / "prompts" / "code" / "change-proposer.md").read_text() == "new packaged prompt"
+        assert not (fresh / "prompts").exists()
+        assert not (fresh / "approved-prompts.json").exists()
         assert spec.index("# BEGIN site config migration") < spec.index("%post\n")
         assert "/usr/bin/python3 /opt/eph-broker/config_paths.py /etc/eph-broker" in spec
         assert "Environment=BROKER_CONFIG_DIR=/etc/eph-broker" in Path(
@@ -413,11 +515,13 @@ def test_config_seed_merges_once_without_changing_existing_metadata():
                                                                else '{"max_turns": 99}')
             assert (target / "nested" / "new.json").read_text() == "{}"
             assert (target / config_paths.SEED_MARKER).is_file()
-            (target / "approved-prompts.json").unlink()
+            assert not (target / "approved-prompts.json").exists()
             config_paths.seed_site_config(str(source), str(target))
             assert not (target / "approved-prompts.json").exists()
             if existing == "operator":
                 assert os.readlink(target / "prompts") == "operator-prompts"
+            else:
+                assert not (target / "prompts").exists()
     ok("seeding merges missing paths once, preserving the EnvironmentFile, existing config and directory metadata")
 
 

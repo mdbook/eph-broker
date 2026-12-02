@@ -93,9 +93,10 @@ master flag or authorize any new creator/assigner.
 ## The config file
 
 Paths below use the source checkout layout. The RPM service instead uses `BROKER_CONFIG_DIR=/etc/eph-broker`:
-replace `config/` with that directory. It also contains `prompts/` and `approved-prompts.json`. Shipped files
-remain defaults/examples, never a runtime fallback for an external directory. Individual path settings take
-precedence. See [installation](install.md) for first-upgrade migration and permissions.
+replace `config/` with that directory. Signed prompts and `approved-prompts.json` remain release content next
+to `app.py`; site config does not shadow them. Set `PROMPTS_DIR` and/or `APPROVED_PROMPTS` explicitly for
+[custom prompt overrides](prompts.md). Individual path settings take precedence.
+See [installation](install.md) for first-upgrade migration and permissions.
 
 The config file is optional. Without it the broker reads `config/site.env` and the json files in `config/`, which
 is all the quick start needs. `config/broker.yaml` (start from `config/broker.example.yaml`, which starts the

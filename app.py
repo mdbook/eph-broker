@@ -2006,6 +2006,8 @@ def _reload_on_hup():
 def main():
     global BROKER
     sandbox.check()                         # fail closed before any broker threads or HTTP listener start
+    PromptLoader(PROMPTS_DIR, APPROVED_PROMPTS).warn_override_drift(
+        os.path.join(config_paths.HERE, "approved-prompts.json"))
     host = modhost.Host()   # validate optional module config before dispatch threads start
     BROKER = Broker()
     # item N1: sweep stale inbox-chat-mcp-*.json ONCE, here at real process startup,

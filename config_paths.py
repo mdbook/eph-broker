@@ -1,8 +1,9 @@
 """config_paths.py: locate operator config independently of the installed code.
 
-BROKER_CONFIG_DIR is a bootstrap setting, supplied by the service environment, not by a
-file inside the directory it selects. Source checkouts retain their in-tree defaults.
-An external directory is authoritative: never fall back to packaged prompts or signatures.
+BROKER_CONFIG_DIR selects operator config, not signed release content. It is a bootstrap
+setting supplied by the service environment, not by a file inside the directory it selects.
+Prompts and approvals default to the package; only PROMPTS_DIR and APPROVED_PROMPTS replace
+those paths. Source checkouts retain their in-tree config defaults.
 """
 import os
 import subprocess
@@ -17,12 +18,11 @@ def config_dir():
 
 
 def prompts_dir():
-    return os.getenv("PROMPTS_DIR") or os.path.join(os.getenv("BROKER_CONFIG_DIR") or HERE, "prompts")
+    return os.getenv("PROMPTS_DIR") or os.path.join(HERE, "prompts")
 
 
 def approved_path():
-    return os.getenv("APPROVED_PROMPTS") or os.path.join(
-        os.getenv("BROKER_CONFIG_DIR") or HERE, "approved-prompts.json")
+    return os.getenv("APPROVED_PROMPTS") or os.path.join(HERE, "approved-prompts.json")
 
 
 def _copy_missing(source, target):
@@ -41,6 +41,7 @@ def seed_site_config(source, target):
 
     The RPM migrates an old installation before replacing its packaged files. This also lets
     source installs explicitly copy defaults once without making runtime readers write config.
+    Prompts and approvals stay with the package, not in the site config seed.
     The parent may already hold an EnvironmentFile, so only the completion marker gates seeding.
     """
     marker = os.path.join(target, SEED_MARKER)
@@ -49,8 +50,6 @@ def seed_site_config(source, target):
     if os.path.islink(target):
         raise ValueError("config target must not be a symlink")
     _copy_missing(os.path.join(source, "config"), target)
-    _copy_missing(os.path.join(source, "prompts"), os.path.join(target, "prompts"))
-    _copy_missing(os.path.join(source, "approved-prompts.json"), os.path.join(target, "approved-prompts.json"))
     with open(marker, "x"):
         pass
 

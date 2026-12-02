@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""prompts.py: load a worker system prompt and hash-gate it against approved-prompts.json.
+"""prompts.py: hash-gate packaged prompts or explicitly configured overrides.
+
+config_paths selects package prompts and approved-prompts.json by default, independently of
+the site config directory. Explicit overrides use the same gate, with no package fallback.
 
 MECHANISM ONLY. The prompt CONTENT needs the owner's sign-off: a prompt file only RUNS if its
 sha256 matches the approved digest in approved-prompts.json. A missing entry or a mismatch raises
@@ -29,6 +32,20 @@ class PromptLoader:
                 return json.load(f)          # {"<domain>/<class>": "<sha256>"}
         except (OSError, ValueError):
             return {}
+
+    def warn_override_drift(self, packaged_approved_path):
+        """Startup diagnostic only; never alter approvals or relax the per-launch gate."""
+        if os.path.realpath(self.approved_path) == os.path.realpath(packaged_approved_path):
+            return
+        packaged = PromptLoader(self.prompts_dir, packaged_approved_path)._read_approved()
+        override = self._read_approved()
+        if not isinstance(packaged, dict) or not isinstance(override, dict):
+            return
+        drifted = sorted(key for key in packaged.keys() | override.keys()
+                         if packaged.get(key) != override.get(key))
+        if drifted:
+            log.warning("prompt override: approved hashes differ from package for %s; "
+                        "review override for stale prompts", ", ".join(drifted))
 
     def sha256(self, prompt_class, domain=None):
         d = domain or self.domain

@@ -8,14 +8,23 @@ hash you signed.
 
 This page describes exactly what ships in this repo and how the pieces fit.
 
-Runtime storage is independent of the renderer's source tree. With `BROKER_CONFIG_DIR` set (the RPM service
-uses `/etc/eph-broker`), the broker reads `<dir>/prompts/` and `<dir>/approved-prompts.json`. Render in a source
-checkout, review the result, then copy the rendered file and its operator-approved hash into that directory.
-Do not change packaged files to update the live prompt. The hash gate reads both files on every launch; a changed
-or unsigned prompt refuses, and a missing site file never falls back to packaged approval. No release is needed.
-Built-in rows need no reload; restart for site-defined routes, whose prompts are also checked at startup.
-Existing `PROMPTS_DIR` and `APPROVED_PROMPTS` overrides still win. Upgrades never update existing site prompts
-or signatures, so review and adopt new shipped defaults explicitly.
+Signed prompts are release content. By default the broker reads `prompts/` and `approved-prompts.json` next to
+`app.py`, even when `BROKER_CONFIG_DIR` selects a separate site config directory. Seeding site config no longer
+copies prompts or approvals. Old seeded copies can remain on disk but are ignored, so releases use the new
+packaged prompts and signatures.
+
+To maintain custom prompts, render in a source checkout, review the result, then copy the rendered prompts and
+operator-approved hashes outside the package. Explicitly set `PROMPTS_DIR` to that prompt directory and
+`APPROVED_PROMPTS` to that approval file in the environment or broker settings. Each setting overrides only its
+own path; unset paths still use the package. For example, to keep using an existing site prompt tree, set
+`PROMPTS_DIR=/path/to/site-config/prompts` and `APPROVED_PROMPTS=/path/to/site-config/approved-prompts.json`.
+Keep these files operator-owned. Unset both settings to follow package releases again.
+
+At startup one warning lists keys whose override approval hashes differ from the package, including missing
+or extra keys. Review those overrides for stale content after upgrades. This diagnostic does not approve
+anything or weaken the hash gate: both files are read on every launch, a changed or unsigned prompt refuses,
+and missing override files never fall back to package content. Built-in rows need no reload for content edits;
+restart for changed path settings or site-defined routes, whose prompts are also checked at startup.
 
 ## What ships
 

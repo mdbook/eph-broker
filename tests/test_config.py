@@ -386,7 +386,8 @@ def test_prompt_override_drift_warns_once_at_startup():
             except RuntimeError as e:
                 assert str(e) == "startup boundary"
             warning.assert_called_once()
-            assert warning.call_args.args[1] == "code/agent, custom/agent, inbox/triage, removed/agent"
+            assert warning.call_args.args[1] == approved
+            assert warning.call_args.args[2] == "code/agent, custom/agent, inbox/triage, removed/agent"
             # Per-launch checks do not repeat the startup warning or rewrite approvals.
             assert PromptLoader("unused", approved)._read_approved()["code/agent"] == "old"
             warning.assert_called_once()
@@ -396,6 +397,60 @@ def test_prompt_override_drift_warns_once_at_startup():
             PromptLoader("unused", approved).warn_override_drift(packaged)
             warning.assert_not_called()
     ok("startup logs one sorted warning for differing, missing and extra override hashes; matching hashes are quiet")
+
+
+def test_stale_site_prompt_copies_warn_once_at_startup():
+    import app
+    import config_paths
+    with tempfile.TemporaryDirectory(dir=ROOT) as d:
+        package = Path(d, "package")
+        package.mkdir()
+        _write(str(package), "approved-prompts.json", "{}")
+        site = Path(d, "site")
+        site.mkdir()
+
+        def start(env):
+            # Stop at the next startup step, before any threads, sockets or broker state writes.
+            clean = {k: v for k, v in os.environ.items()
+                     if k not in ("CONFIG_DIR", "BROKER_CONFIG_DIR", "PROMPTS_DIR", "APPROVED_PROMPTS")}
+            clean.update(env)
+            packaged = str(package / "approved-prompts.json")
+            with patch.dict(os.environ, clean, clear=True), \
+                 patch.object(app, "APPROVED_PROMPTS", packaged), \
+                 patch.object(config_paths, "HERE", str(package)), \
+                 patch.object(app.sandbox, "check"), \
+                 patch.object(app.modhost, "Host", side_effect=RuntimeError("startup boundary")), \
+                 patch("prompts.log.warning") as warning:
+                try:
+                    app.main()
+                    raise AssertionError("startup boundary not reached")
+                except RuntimeError as e:
+                    assert str(e) == "startup boundary"
+            return warning
+
+        # Nothing stale in the site config directory: quiet.
+        start({"BROKER_CONFIG_DIR": str(site)}).assert_not_called()
+        # A seeded prompts dir and approvals file with no override: one warning naming both and the opt-in.
+        (site / "prompts" / "code").mkdir(parents=True)
+        (site / "prompts" / "code" / "change-proposer.md").write_text("operator prompt")
+        (site / "approved-prompts.json").write_text("{}")
+        warning = start({"BROKER_CONFIG_DIR": str(site)})
+        warning.assert_called_once()
+        message = warning.call_args.args[0] % warning.call_args.args[1:]
+        assert "stale site prompt copy ignored" in message and "override" not in message
+        assert str(site / "prompts") in message and str(site / "approved-prompts.json") in message
+        assert "PROMPTS_DIR=" + str(site / "prompts") in message
+        assert "APPROVED_PROMPTS=" + str(site / "approved-prompts.json") in message
+        # Only the path without an override is reported.
+        warning = start({"BROKER_CONFIG_DIR": str(site), "PROMPTS_DIR": str(site / "prompts")})
+        warning.assert_called_once()
+        message = warning.call_args.args[0] % warning.call_args.args[1:]
+        assert "APPROVED_PROMPTS=" in message and "PROMPTS_DIR=" not in message.replace("APPROVED_PROMPTS=", "")
+        # Both overrides set: the site copies are in use, nothing is ignored.
+        with patch.dict(os.environ, {"BROKER_CONFIG_DIR": str(site), "PROMPTS_DIR": str(site / "prompts"),
+                                     "APPROVED_PROMPTS": str(site / "approved-prompts.json")}):
+            assert config_paths.ignored_site_prompt_copies() == []
+    ok("startup warns once naming stale site prompts/approvals ignored without an override; quiet when none exist")
 
 
 def test_rpm_migrates_before_upgrade_and_never_clobbers_site_config():

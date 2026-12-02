@@ -28,7 +28,7 @@ from dispatch import PrioritySlots
 from echo_guard import EchoGuard, RunRegistry
 from routing import Router, NON_TRIGGERING_EVENTS
 import routing
-from prompts import PromptLoader
+from prompts import PromptLoader, warn_ignored_site_copies
 from envelope import EnvelopeParser
 from worktree import WorktreeManager
 from adapters.cc import (CCAdapter, scrub_worker_env, _sweep_stale_inbox_chat_mcp_configs,
@@ -2008,6 +2008,8 @@ def main():
     sandbox.check()                         # fail closed before any broker threads or HTTP listener start
     PromptLoader(PROMPTS_DIR, APPROVED_PROMPTS).warn_override_drift(
         os.path.join(config_paths.HERE, "approved-prompts.json"))
+    warn_ignored_site_copies(config_paths.ignored_site_prompt_copies(),
+                             os.path.join(config_paths.HERE, "prompts"))
     host = modhost.Host()   # validate optional module config before dispatch threads start
     BROKER = Broker()
     # item N1: sweep stale inbox-chat-mcp-*.json ONCE, here at real process startup,

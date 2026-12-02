@@ -25,6 +25,22 @@ def approved_path():
     return os.getenv("APPROVED_PROMPTS") or os.path.join(HERE, "approved-prompts.json")
 
 
+def ignored_site_prompt_copies():
+    """Return (path, setting) for site prompt copies that exist but are not read.
+
+    Older releases seeded prompts/ and approved-prompts.json into the site config directory.
+    Those copies are ignored unless PROMPTS_DIR or APPROVED_PROMPTS points at them, so an
+    operator edit made there silently stops applying after an upgrade.
+    """
+    site = config_dir()
+    ignored = []
+    for name, setting in (("prompts", "PROMPTS_DIR"), ("approved-prompts.json", "APPROVED_PROMPTS")):
+        path = os.path.join(site, name)
+        if not os.getenv(setting) and os.path.lexists(path):
+            ignored.append((path, setting))
+    return ignored
+
+
 def _copy_missing(source, target):
     if not os.path.lexists(target):
         # Preserve ownership as well as modes, including symlinks. Never copy onto an

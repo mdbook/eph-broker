@@ -20,11 +20,28 @@ own path; unset paths still use the package. For example, to keep using an exist
 `PROMPTS_DIR=/path/to/site-config/prompts` and `APPROVED_PROMPTS=/path/to/site-config/approved-prompts.json`.
 Keep these files operator-owned. Unset both settings to follow package releases again.
 
-At startup one warning lists keys whose override approval hashes differ from the package, including missing
-or extra keys. Review those overrides for stale content after upgrades. This diagnostic does not approve
+When `APPROVED_PROMPTS` is set, one startup warning lists keys whose approval hashes differ from the package,
+including missing or extra keys. Review those overrides for stale content after upgrades. This diagnostic does not approve
 anything or weaken the hash gate: both files are read on every launch, a changed or unsigned prompt refuses,
 and missing override files never fall back to package content. Built-in rows need no reload for content edits;
 restart for changed path settings or site-defined routes, whose prompts are also checked at startup.
+
+### Upgrading from prompts in the site config directory
+
+Older releases seeded `prompts/` and `approved-prompts.json` into the site config directory, and the documented
+way to customize a prompt was to edit and sign it there. After the upgrade those copies are ignored unless
+`PROMPTS_DIR` or `APPROVED_PROMPTS` points at them, so an edit made there quietly reverts to the package version.
+At startup the broker logs one warning naming each site copy it ignores and the setting that would select it.
+
+Before you upgrade, compare the site copy with the prompts the package ships, for example:
+
+```sh
+diff -ru /path/to/site-config/prompts /path/to/package/prompts
+diff -u /path/to/site-config/approved-prompts.json /path/to/package/approved-prompts.json
+```
+
+No differences means you can delete the site copies. If you changed a prompt and want to keep it, set
+`PROMPTS_DIR` and `APPROVED_PROMPTS` as described above before restarting.
 
 ## What ships
 

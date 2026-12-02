@@ -20,6 +20,16 @@ class PromptNotApproved(Exception):
     pass
 
 
+def warn_ignored_site_copies(ignored, packaged_prompts_dir):
+    """Startup diagnostic only: name stale site prompt copies the broker does not read."""
+    if not ignored:
+        return
+    log.warning("stale site prompt copy ignored: %s; the broker reads the packaged prompts in %s. "
+                "Diff the site copy against the package; to keep running it, set %s",
+                ", ".join(path for path, _ in ignored), packaged_prompts_dir,
+                " and ".join(f"{setting}={path}" for path, setting in ignored))
+
+
 class PromptLoader:
     def __init__(self, prompts_dir, approved_path, domain="ansible"):
         self.prompts_dir = prompts_dir
@@ -44,8 +54,9 @@ class PromptLoader:
         drifted = sorted(key for key in packaged.keys() | override.keys()
                          if packaged.get(key) != override.get(key))
         if drifted:
-            log.warning("prompt override: approved hashes differ from package for %s; "
-                        "review override for stale prompts", ", ".join(drifted))
+            log.warning("APPROVED_PROMPTS %s: approved hashes differ from the package for %s; "
+                        "diff the configured prompts against the package for stale copies",
+                        self.approved_path, ", ".join(drifted))
 
     def sha256(self, prompt_class, domain=None):
         d = domain or self.domain

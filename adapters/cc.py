@@ -1542,6 +1542,8 @@ _ATTRIBUTION_OFF_SETTINGS = {"attribution": False}
 
 _INBOX_TRASH_GUARD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                   "hooks", "inbox_trash_guard.py")
+_INBOX_HINDSIGHT_GUARD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                   "hooks", "inbox_hindsight_guard.py")
 _INBOX_HOOK_SETTINGS = {
     "hooks": {
         "PreToolUse": [
@@ -1549,7 +1551,12 @@ _INBOX_HOOK_SETTINGS = {
                 "matcher": "mcp__google-workspace__(modify_gmail_message_labels|"
                            "batch_modify_gmail_message_labels)",
                 "hooks": [{"type": "command", "command": _INBOX_TRASH_GUARD}],
-            }
+            },
+            {
+                "matcher": "Bash",
+                "hooks": [{"type": "command", "command": " ".join(shlex.quote(a) for a in
+                           (sys.executable, "-I", _INBOX_HINDSIGHT_GUARD))}],
+            },
         ]
     }
 }
@@ -1571,7 +1578,8 @@ _GMAIL_WRITE_SAFE = ["mcp__google-workspace__manage_gmail_label",
                      "mcp__google-workspace__draft_gmail_message"]
 # Hindsight: reached via the read-only mcp-ro.sh wrapper (mirrors _CODE_MEMORY / _MCP_RO),
 # NOT the per-account --mcp-config (that config only names `google-workspace`; see the HINDSIGHT note
-# above). recall-before-retain (receipts) per modules/capabilities/inbox-triage.md.
+# above). The inbox Bash hook additionally refuses job-alert retains; receipts still pass through.
+# recall-before-retain (receipts) per modules/capabilities/inbox-triage.md.
 _HINDSIGHT = _MCP_RO
 # zbus escalation/report/digest: CLI over ZBUS_ENV, not an MCP server.
 _ZBUS = ["Bash(zbus:*)"] + ([f"Bash({_ZBUS_BIN}:*)"] if os.path.isabs(_ZBUS_BIN) else [])   # NOTIFY_ZBUS

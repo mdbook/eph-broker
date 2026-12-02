@@ -7654,7 +7654,7 @@ def test_inbox_build_argv_wires_trash_guard_hook_inbox_only():
     assert "--settings" in argv, argv
     settings_json = json.loads(argv[argv.index("--settings") + 1])
     hooks = settings_json["hooks"]["PreToolUse"]
-    assert len(hooks) == 2 and "zbus_guard.py" in hooks[1]["hooks"][0]["command"], hooks
+    assert len(hooks) == 3 and "zbus_guard.py" in hooks[2]["hooks"][0]["command"], hooks
     matcher = hooks[0]["matcher"]
     assert re.match(matcher, "mcp__google-workspace__modify_gmail_message_labels")
     assert re.match(matcher, "mcp__google-workspace__batch_modify_gmail_message_labels")
@@ -7677,6 +7677,79 @@ def test_inbox_build_argv_wires_trash_guard_hook_inbox_only():
     ok("build_argv(capability='inbox') wires --settings with the TRASH PreToolUse hook (matches "
        "modify/batch_modify_gmail_message_labels, not draft); non-inbox capabilities get --settings too "
        "(attribution-off) but never this hook")
+
+
+@_needs("hooks/inbox_hindsight_guard.py")
+def test_inbox_hindsight_guard_blocks_alerts_but_keeps_receipts():
+    """Exercise the wired hook as CC does, without contacting Hindsight or changing any memories."""
+    import shlex
+    a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=None)
+    with tempfile.TemporaryDirectory(dir=ROOT) as d:
+        config = pathlib.Path(d, "mail.json")
+        config.write_text("{}")
+        argv = a.build_argv("P", "m", "SYS", capability="inbox", mcp_config_path=str(config))
+    settings = json.loads(argv[argv.index("--settings") + 1])
+    hook = next(h for h in settings["hooks"]["PreToolUse"]
+                if "inbox_hindsight_guard.py" in h["hooks"][0]["command"])
+    assert hook["matcher"] == "Bash"
+    guard = shlex.split(hook["hooks"][0]["command"])
+    assert guard[1] == "-I", guard
+
+    def run(command):
+        event = {"tool_name": "Bash", "tool_input": {"command": command}}
+        result = subprocess.run(guard, input=json.dumps(event), capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result.stderr
+        if result.stdout:
+            decision = json.loads(result.stdout)["hookSpecificOutput"]
+            assert decision["permissionDecision"] == "deny", decision
+            assert decision["hookEventName"] == "PreToolUse", decision
+            return decision["permissionDecisionReason"]
+        return None
+
+    def call(arguments, name="retain", wrapper="mcp-ro.sh"):
+        return shlex.join([wrapper, "hindsight", "tools/call",
+                           json.dumps({"name": name, "arguments": arguments})])
+
+    receipt = {"content": "Amazon order 9001 shipped; $25; Gmail ID m1 https://mail.example.test/m1",
+               "tags": ["source:claude", "domain:amazon-orders", "agent:eph-inbox"]}
+    assert run(call(receipt)) is None
+    assert run(call({"content": "Hardware store receipt, $50, order 9002, Gmail ID m2",
+                     "tags": ["source:claude", "domain:personal", "agent:eph-inbox"]})) is None
+    # Vendor names are not alert signals, even on subscription receipts tagged with the jobs domain.
+    for vendor in ("LinkedIn Premium", "Indeed", "Glassdoor", "Wellfound", "ZipRecruiter", "Job board"):
+        assert run(call({"content": vendor + " subscription receipt; $39.99; order 9003",
+                         "tags": ["domain:jobs", "source:claude", "agent:eph-inbox"]})) is None
+    assert run(call({"content": "The hardware store receipt is indeed paid; order 9004"})) is None
+    assert run(call({"content": "The migration is indeed complete and the service is healthy."})) is None
+    assert run(call({"content": "LinkedIn account security notification"})) is None
+    for alert in ("Indeed job digest captured and archived", "LinkedIn recommended jobs",
+                  "Wellfound: new jobs", "Receipt: Glassdoor job alert; $39.99; order 9003",
+                  "ZipRecruiter jobs matching your preferences", "New board JOB-ALERT captured",
+                  "weekly job listings", "employment alert from an unknown board",
+                  "17 new remote systems engineer jobs", "Job-board notification",
+                  "Systems Engineer at Example Corp; Security Analyst at Other Corp",
+                  "Receipt: Developer at Example Corp; Administrator at Other Corp"):
+        assert "ticket 3598" in run(call({"content": alert})), alert
+        assert run(call({"content": alert}, wrapper="/opt/site/bin/mcp-ro.sh")), alert
+    # Tags/context alone count; batch items cannot hide an alert behind a valid receipt.
+    for args in ({"content": "Captured six roles", "tags": ["Claude-Job-Alert"]},
+                 {"content": "Captured", "context": "job-alert capture"},
+                 {"items": [receipt, {"content": "New jobs", "tags": ["domain:jobs"]}]},
+                 {"items": [{"content": "Engineer at Example Corp"},
+                            {"content": "Analyst at Other Corp"}]},
+                 {"content": "New digest", "metadata": {"label": "Claude-Job-Alert"}}):
+        assert run(call(args)), args
+    assert run(call({"query": "Indeed job alerts"}, name="recall")) is None
+    assert run(call({"query": "job alert policy"}, name="reflect")) is None
+    assert run("git status --short") is None
+    assert run("mcp-ro.sh hindsight tools/call '{broken'")
+    assert run(call([]))
+    assert run(call(receipt) + "; git status")
+    assert run('mcp-ro.sh hindsight tools/call "$(echo unsafe)"')
+    # The chat worker has a fixed recall-only wrapper, not this triage retain path.
+    from adapters.cc import _INBOX_CHAT_DENIED
+    assert "Bash(mcp-ro.sh:*)" in _INBOX_CHAT_DENIED
+    ok("inbox Bash guard refuses job-alert retains (content/tags/context/batches), keeps receipts and recalls")
 
 
 def test_g8_build_argv_attribution_off_every_capability():
@@ -26857,7 +26930,10 @@ def test_shared_fleet_rules_cover_every_worker_manifest():
         ui_module = "scopes/mr-review-ui" if manifest["domain"] == "mr-review" else "scopes/ui-controls"
         assert sections.count(ui_module) == 1, key
         ui_body = (root / "modules" / (ui_module + ".md")).read_text(encoding="utf-8").rstrip("\n")
-        committed = loader.load(manifest["class"], manifest["domain"])
+        # The changed triage prompt awaits human re-signing. Still prove the runtime gate fails
+        # closed and a fixture approval loads the exact text, without changing real approvals.
+        committed = (_assert_prompt_hash_gate("triage", "inbox") if key == "inbox/triage"
+                     else loader.load(manifest["class"], manifest["domain"]))
         assert committed.count(body) == 1 and committed.count(ui_body) == 1, key
         with tempfile.TemporaryDirectory(dir=ROOT) as d:
             public = pathlib.Path(d)

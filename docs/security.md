@@ -220,6 +220,7 @@ The broker's own git calls inside worker worktrees ignore global and system git 
 fsmonitor, skip external diff and textconv drivers, and stop if the worktree's `.git` pointer has changed
 since it was created.
 
+
 ## Where it leaks
 
 For evaluation, prefer the [non-root Docker preview](docker.md), which mounts no host credentials.

@@ -412,10 +412,12 @@ POST one JSON object per newly observed message to `/event`, signed like every o
 | `received_at` | yes | Receipt time, ISO 8601 recommended (`2026-11-24T16:00:00Z`). |
 | `snippet` | no | A short preview of the body. |
 
-Every present field must be a JSON string. Any other key is discarded at admission, so a producer cannot set
+Every present field must be a JSON string; a present `message_id` must not be empty or whitespace-only.
+Any other key is discarded at admission, so a producer cannot set
 ticket ids, doers or event names. The reply is `{"ok": true, "subject_key": "mail:<account>", "dropped": false}`
 on acceptance and `"dropped": true` with a null `subject_key` on a fail-closed drop. All fields reach the
-worker fenced as UNTRUSTED data and are redacted from `events.jsonl` and spawn logs.
+worker fenced as UNTRUSTED data, with CR and LF escaped as literal `\r` and `\n` inside each value so text
+cannot forge another field line. They are redacted from `events.jsonl` and spawn logs.
 
 ### Adding a mail source, step by step
 

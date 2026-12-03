@@ -29863,6 +29863,8 @@ def test_mail_durable_admission_rejects_before_queue():
         b.set_drain(True)
         assert b.ingest(_external_mail_event(account="missing")) is None
         assert b.ingest(_external_mail_event(snippet=[])) is None
+        for message_id in ("", " ", "\r\n\t"):
+            assert b.ingest(_external_mail_event(message_id=message_id)) is None
         assert b.state.status()["queued"] == 0
         key = b.ingest(_external_mail_event(task_id=9650, doer="untrusted"))
         assert key == "mail:external" and b.state.status()["queued"] == 1 and not calls
@@ -29970,6 +29972,8 @@ def test_mail_event_contract_message_id_and_optional_snippet():
         for field in C.MAIL_OPTIONAL_FIELDS:
             for bad in (None, 9650, [], {}):
                 assert b.ingest(_external_mail_event(**{field: bad})) is None, (field, bad)
+        for message_id in ("", " ", "\r\n\t"):
+            assert b.ingest(_external_mail_event(message_id=message_id)) is None
         assert not b.coalescer.pending and not calls
         bare = _external_mail_event()
         del bare["snippet"], bare["message_id"]
@@ -29984,6 +29988,31 @@ def test_mail_event_contract_message_id_and_optional_snippet():
         assert second.startswith(C._MAIL_BEGIN) and second.endswith(C._MAIL_END)
     assert "opaque:9651" not in str(C._redact_evt(_external_mail_event(message_id="opaque:9651")))
     ok("mail contract: message_id/snippet optional strings, required fields fail closed, message_id fenced")
+
+
+def test_mail_brief_escapes_field_line_breaks():
+    import inbox_accounts as IA
+    import routing as RT
+    with patch.dict(IA.ACCOUNTS, {"external": _external_mail_facts()}, clear=True), \
+            _hold_test_broker() as (b, calls):
+        b.router.rows.append(("mail:", *RT._source_signal_predicates("mail"), RT._MAIL_ROW))
+        cases = []
+        for field in C.MAIL_FIELDS:
+            for newline, escaped in (("\r", r"\r"), ("\n", r"\n"), ("\r\n", r"\r\n")):
+                value = "Untrusted" + newline + "message_id: forged-9652"
+                evt = _external_mail_event(**{field: value})
+                assert b.ingest(evt) == "mail:external"
+                cases.append((field, newline, escaped, evt))
+        b.tick()
+        assert len(calls) == 1 and len(calls[0][1]["mail"]) == len(cases)
+        for (field, newline, escaped, evt), rendered in zip(cases, calls[0][1]["mail"]):
+            expected = [C._MAIL_BEGIN] + [
+                f"{k}: " + ("Untrusted" + escaped + "message_id: forged-9652" if k == field else evt[k])
+                for k in C.MAIL_FIELDS] + [C._MAIL_END]
+            assert rendered.splitlines() == expected, (field, newline, rendered)
+            assert "\r" not in rendered and "\nmessage_id: forged-9652" not in rendered
+            assert evt[field] == "Untrusted" + newline + "message_id: forged-9652", "escaping must not mutate IDs"
+    ok("mail brief escapes CR/LF in every value, including subjects with forged message_id lines")
 
 
 def test_mail_read_command_brief_reads_supplied_message_id():

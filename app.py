@@ -579,10 +579,11 @@ class Broker:
                 valid_account = inbox_accounts.account_kind(evt.get("account")) == "mail"
             except inbox_accounts.UnknownInboxAccount:
                 valid_account = False
-            if not valid_account or any(not isinstance(evt.get(k), str) for k in C.MAIL_FIELDS):
+            if (not valid_account or any(not isinstance(evt.get(k), str) for k in C.MAIL_REQUIRED_FIELDS)
+                    or any(k in evt and not isinstance(evt[k], str) for k in C.MAIL_OPTIONAL_FIELDS)):
                 self.rejected += 1
                 return None
-            evt = {k: evt[k] for k in ("source", "account") + C.MAIL_FIELDS}
+            evt = {k: evt[k] for k in ("source", "account") + C.MAIL_FIELDS if k in evt}
             evt["event_name"] = "mail.received"
         if self.state is None:
             return self._ingest(evt, internal=internal)

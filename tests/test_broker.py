@@ -29631,7 +29631,7 @@ def test_hold_fifo_queued_update_cannot_cross_ambiguous_intake():
 
 
 def _external_mail_event(**extra):
-    return {"source": "mail", "account": "external", "from": "sender@example.test",
+    return {"source": "mail", "account": "external", "message_id": "msg-9650", "from": "sender@example.test",
             "subject": "Review requested", "received_at": "2026-11-24T16:00:00Z",
             "snippet": "Please review the proposal.", **extra}
 
@@ -29770,10 +29770,14 @@ def test_mail_argv_has_no_mailbox_tools_or_ambient_mcp():
                   "Unset `mail_tool`: classify/recommend only",
                   "ONLY exact-path standalone Bash `list`/`read <id>`",
                   "`archive <id>` iff `allow_archive=true` AND posture/bucket/prerequisites permit",
-                  "List to match supplied mail unambiguously; read if fields cannot classify",
+                  "message_id given: read/archive it directly, list exit 2 no stop; "
+                  "else list to match unambiguously; read if fields can't classify",
                   "No guessed IDs/backlog, extra args, shell syntax, label/compose/draft/reply/send/delete",
                   "Quote one non-option ID", "Exit 2/3: stop + surface", "Keep buckets/output/security"):
         assert token in branch, token
+    # A supplied message_id is read directly; list-first wording contradicts the read-by-id brief.
+    assert "List to match supplied mail" not in branch
+    assert branch.index("list exit 2 no stop") < branch.index("Exit 2/3: stop + surface")
     assert "Search `in:inbox`" in gmail and "**After EACH batch**, append" in gmail
     with tempfile.TemporaryDirectory(dir=ROOT) as d:
         a, w, _ = _inbox_guardrail_setup(d)
@@ -29950,6 +29954,117 @@ def test_mail_tool_grant_and_hook_isolation():
             except IA.UnknownInboxAccount:
                 pass
     ok("mail grant is exactly list/read plus posture-enabled archive; unset adds nothing, hooks/steer stay isolated")
+
+
+def test_mail_event_contract_message_id_and_optional_snippet():
+    # The signed POST /event contract: account, message_id, from, subject, received_at, optional snippet.
+    import inbox_accounts as IA
+    import routing as RT
+    with patch.dict(IA.ACCOUNTS, {"external": _external_mail_facts()}, clear=True), \
+            _hold_test_broker() as (b, calls):
+        b.router.rows.append(("mail:", *RT._source_signal_predicates("mail"), RT._MAIL_ROW))
+        for field in C.MAIL_REQUIRED_FIELDS:
+            evt = _external_mail_event()
+            del evt[field]
+            assert b.ingest(evt) is None, f"missing required {field} must fail closed"
+        for field in C.MAIL_OPTIONAL_FIELDS:
+            for bad in (None, 9650, [], {}):
+                assert b.ingest(_external_mail_event(**{field: bad})) is None, (field, bad)
+        assert not b.coalescer.pending and not calls
+        bare = _external_mail_event()
+        del bare["snippet"], bare["message_id"]
+        assert b.ingest(bare) == "mail:external", "older producers without message_id/snippet stay admitted"
+        assert b.ingest(_external_mail_event(message_id="opaque:9651@example.test")) == "mail:external"
+        b.tick()
+        assert len(calls) == 1
+        first, second = calls[0][1]["mail"]
+        assert "message_id:" not in first and "snippet:" not in first, "omitted fields never render as empty"
+        assert "from: sender@example.test" in first
+        assert "message_id: opaque:9651@example.test" in second and "snippet: " in second
+        assert second.startswith(C._MAIL_BEGIN) and second.endswith(C._MAIL_END)
+    assert "opaque:9651" not in str(C._redact_evt(_external_mail_event(message_id="opaque:9651")))
+    ok("mail contract: message_id/snippet optional strings, required fields fail closed, message_id fenced")
+
+
+def test_mail_read_command_brief_reads_supplied_message_id():
+    # A read-only operator command (slow, for example OCR based) works from the event's message_id, no list.
+    import inbox_accounts as IA
+    facts = {**_external_mail_facts(), "mail_tool": "/usr/local/bin/school-mail"}
+    with patch.dict(IA.ACCOUNTS, {"school": facts}, clear=True):
+        command = IA.mail_tool_command("school")
+        brief = IA.inbox_fact_block("school", kind="mail")
+    assert "/usr/local/bin/school-mail" not in brief and command in brief
+    assert "message_id is this tool's opaque ID" in brief and "without listing" in brief
+    assert "list only to match a supplied event that has no message_id" in brief
+    assert f"`{command} archive <id>`" not in brief and "allow_archive: false" in brief
+    assert "No Gmail or ledger access" in brief and "never" in brief.lower()
+    ok("mail read-command brief reads the supplied message_id directly and keeps list as a fallback")
+
+
+def test_mail_read_only_command_list_exit2_still_reaches_read_by_message_id():
+    # A read-only operator command answers exit 2 (unknown verb) to `list`. With a supplied message_id
+    # that must not stop the pass: the signed scope and the runtime brief both carve it out, and the
+    # granted wrapper still runs `read <message_id>` against the same command.
+    import shlex
+    import inbox_accounts as IA
+    message_id = _external_mail_event()["message_id"]
+    system = _assert_prompt_hash_gate("triage", "inbox")
+    branch = system.split("**Event-only mail (", 1)[1].split("**Gmail wakes only", 1)[0]
+    assert "message_id given: read/archive it directly, list exit 2 no stop; else list" in branch
+    with tempfile.TemporaryDirectory(dir=ROOT) as d:
+        stub = pathlib.Path(d, "read-only-mail")
+        calls = pathlib.Path(d, "calls.jsonl")
+        stub.write_text("#!" + sys.executable + "\nimport json, pathlib, sys\n"
+                        f"with pathlib.Path({str(calls)!r}).open('a') as f: f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                        "if sys.argv[1:2] != ['read']:\n    print('unknown verb', file=sys.stderr)\n    sys.exit(2)\n"
+                        "print(json.dumps({'id': sys.argv[2], 'body': 'Field trip form due Friday.'}))\n")
+        stub.chmod(0o700)
+        env = {"PATH": os.defpath, "BROKER_MAIL_ACCOUNT": "school", "BROKER_MAIL_TOOL": str(stub),
+               "BROKER_MAIL_ARCHIVE": "0", "BROKER_INBOX_ACCOUNTS": "/does-not-exist/accounts.json"}
+        # Config names the operator path; the broker resolves it into BROKER_MAIL_TOOL (the stub here).
+        facts = {**_external_mail_facts(), "mail_tool": "/usr/local/bin/school-mail"}
+        with patch.dict(IA.ACCOUNTS, {"school": facts}, clear=True):
+            command = IA.mail_tool_command("school")
+            brief = IA.inbox_fact_block("school", kind="mail")
+        assert "`list` exit 2 for an event with a message_id is not a stop" in brief
+        assert f"`{command} read <id>`" in brief
+
+        def invoke(args):
+            out = subprocess.run(shlex.split(command) + args, env=env, cwd=ROOT,
+                                 capture_output=True, text=True, timeout=10)
+            payload = json.loads(out.stdout[len(C._MAIL_BEGIN) + 1:-len(C._MAIL_END) - 2])
+            assert payload["exit_code"] == out.returncode
+            return payload
+
+        listed = invoke(["list"])
+        assert listed["exit_code"] == 2 and "unknown verb" in listed["stderr"]
+        read = invoke(["read", message_id])
+        assert read["exit_code"] == 0 and json.loads(read["stdout"])["id"] == message_id
+        assert [json.loads(line) for line in calls.read_text().splitlines()] == [["list"], ["read", message_id]]
+    ok("read-only mail command: list exit 2 is not a stop with a supplied message_id; read <id> still runs")
+
+
+def test_mail_read_command_path_keeps_inbox_deny_floor():
+    import inbox_accounts as IA
+    from adapters.hermes_gate.gate import split_rules
+    a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=None)
+    floor = cc._INBOX_DENIED + ["mcp__*"]
+    for must in ("mcp__*__send_gmail_message", "Bash(rm:*)", "Bash(sudo:*)", "Bash(curl:*)", "Bash(wget:*)",
+                 "Bash(ssh:*)", "Bash(git push:*)", "WebFetch", "WebSearch"):
+        assert must in floor, must
+    for extra in ({}, {"mail_tool": "/usr/local/bin/school-mail"},
+                  {"mail_tool": "/usr/local/bin/school-mail", "allow_archive": True}):
+        with patch.dict(IA.ACCOUNTS, {"school": {**_external_mail_facts(), **extra}}, clear=True):
+            argv = a.build_argv("{}", "model", "SYS", capability="inbox", mail_event_only=True,
+                                mail_account="school", bus_enabled=False)
+        allowed = split_rules(argv[argv.index("--allowedTools") + 1])
+        denied = split_rules(argv[argv.index("--disallowedTools") + 1])
+        assert set(floor) <= set(denied), sorted(set(floor) - set(denied))
+        assert not any(t in allowed for t in cc._GMAIL_READ + cc._GMAIL_WRITE_SAFE)
+        assert not any(r.startswith(("WebFetch", "WebSearch", "Bash(rm", "Bash(curl", "Bash(wget", "Bash(ssh",
+                                     "Bash(sudo", "Bash(git push", "mcp__")) for r in allowed), allowed
+        assert not any(verb in r for r in allowed for verb in (" send", " delete", " reply", " compose"))
+    ok("mail read-command path keeps the inbox deny floor: no send, destructive shell, web fetch or Gmail tools")
 
 
 def test_mail_tool_worker_env_is_broker_resolved():

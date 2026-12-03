@@ -388,12 +388,57 @@ An existing tap can still send a signed normalized `POST /event` like this one:
 
 ## non-Gmail mail sources
 
-A poller for Outlook, IMAP, or another mailbox can send `source: "mail"` to the existing signed `/event`.
-Add its account key with `"kind": "mail"` and a posture in `config/inbox-accounts.json` (see the
-[example](../config/inbox-accounts.example.json)); omitted `kind` still means Gmail. Use the existing inbox
-repo, notification identity and model settings. No mailbox credentials or MCP config are needed for a mail
-account, and it is excluded from Gmail chat access. Unknown accounts, wrong kinds and non-string fields are
-dropped, fail closed (`dropped: true` in the response).
+A poller for Outlook, IMAP, a school or work portal, or another mailbox can send `source: "mail"` to the
+existing signed `/event`. Add its account key with `"kind": "mail"` and a posture in
+`config/inbox-accounts.json` (see the [example](../config/inbox-accounts.example.json)); omitted `kind` still
+means Gmail. Use the existing inbox repo, notification identity and model settings. No mailbox credentials or
+MCP config are needed for a mail account, and it is excluded from Gmail chat access. Unknown accounts, wrong
+kinds, missing required fields and non-string fields are dropped, fail closed (`dropped: true` in the
+response).
+
+### Mail event contract
+
+POST one JSON object per newly observed message to `/event`, signed like every other event: the header
+`X-Broker-HMAC` carries the hex HMAC-SHA256 of the exact raw body under `BROKER_HMAC_SECRET`, bare or with a
+`sha256=` prefix. A bad or missing signature gets `401`.
+
+| Field | Required | Value |
+|---|---|---|
+| `source` | yes | Always `"mail"`. |
+| `account` | yes | An account key from `inbox-accounts.json` whose `kind` is `mail`. |
+| `message_id` | yes for new producers | The source's opaque message ID, the exact argument the account's `mail_tool read <id>` takes. Accepted as optional only so older producers keep working; without it the worker cannot read the body directly. |
+| `from` | yes | Sender, as text. |
+| `subject` | yes | Subject line, as text. |
+| `received_at` | yes | Receipt time, ISO 8601 recommended (`2026-11-24T16:00:00Z`). |
+| `snippet` | no | A short preview of the body. |
+
+Every present field must be a JSON string. Any other key is discarded at admission, so a producer cannot set
+ticket ids, doers or event names. The reply is `{"ok": true, "subject_key": "mail:<account>", "dropped": false}`
+on acceptance and `"dropped": true` with a null `subject_key` on a fail-closed drop. All fields reach the
+worker fenced as UNTRUSTED data and are redacted from `events.jsonl` and spawn logs.
+
+### Adding a mail source, step by step
+
+1. Add the account to `config/inbox-accounts.json` with `"kind": "mail"`, an `email`, a `ledger` path (kept
+   for schema symmetry, unused by mail wakes) and a `posture`. For a source with a slow read command, keep
+   `allow_archive` off:
+
+   ```json
+   "school": {
+     "kind": "mail",
+     "email": "student@school.example.test",
+     "ledger": "/var/lib/eph-broker/inbox/seen-ledger-school.jsonl",
+     "mail_tool": "/usr/local/bin/school-mail",
+     "posture": "School mail. Surface anything from teachers or about grades, schedules or deadlines; digest newsletters. Recommend actions only."
+   }
+   ```
+
+2. Install the read command (here `/usr/local/bin/school-mail`) outside broker config and secret paths. It
+   needs only `read <id>` for this path; see `mail_tool` below for the full verb contract.
+3. Restart the broker. Inbox accounts are bootstrap config, and the `mail` row turns on once any account has
+   `kind: mail`.
+4. Point the poller at `/event` with the contract above and send one event per new message, then check
+   `/health` and the broker log for `mail:<account>` spawns.
 
 By default the inbox/triage worker classifies only the supplied sender, subject, receipt time and snippet,
 all fenced as UNTRUSTED data. It cannot read back or change this mailbox. It recommends actions and notifies according to the
@@ -404,10 +449,12 @@ only newly observed mail, not replay its backlog on every poll.
 A `kind: mail` account may optionally set `mail_tool` to a normalized absolute path such as
 `/usr/local/bin/mail-tool` (letters, digits, `_`, `.`, `-`, `/` only). The operator installs and trusts this
 command; no device-specific adapter or credentials belong in the broker. Its contract is exactly `list`,
-`read <id>`, `archive <id>`, JSON on stdout, exit 2 for unknown verbs and exit 3 when busy. List results must
-provide opaque IDs and enough metadata to match an event unambiguously. The worker lists to match supplied
-messages for authorized reads/archives, reads bodies only when fields cannot classify, and leaves ambiguous
-matches untouched. Grants name only the broker-owned `hooks/mail_tool_fence.py` wrapper, run with the
+`read <id>`, `archive <id>`, JSON on stdout, exit 2 for unknown verbs and exit 3 when busy. When an event
+carries `message_id`, the worker reads that ID directly and does not list, so a read-only command (for
+example a slow, OCR based reader) can implement just `read <id>` and answer exit 2 to the rest. List results,
+where supported, must provide opaque IDs and enough metadata to match an event without `message_id`
+unambiguously. The worker reads bodies only when fields cannot classify, reads each message at most once,
+and leaves ambiguous matches untouched. Grants name only the broker-owned `hooks/mail_tool_fence.py` wrapper, run with the
 broker's Python interpreter in isolated mode and a fixed account, never the raw configured command.
 The broker resolves the account, command and posture before sandbox launch and passes only those facts
 in the run's environment. The wrapper never loads operator config; broker config and secret paths stay
@@ -429,7 +476,7 @@ and ops re-signing `approved-prompts.json`.
 With `BROKER_HMAC_SECRET` already provisioned in the sender's environment, sign the exact bytes sent by curl:
 
 ```sh
-body='{"source":"mail","account":"external","from":"sender@example.test","subject":"Review requested","received_at":"2026-11-24T16:00:00Z","snippet":"Please review the attached proposal."}'
+body='{"source":"mail","account":"external","message_id":"msg-9001","from":"sender@example.test","subject":"Review requested","received_at":"2026-11-24T16:00:00Z","snippet":"Please review the attached proposal."}'
 signature=$(printf '%s' "$body" | python3 -c 'import hashlib,hmac,os,sys; print(hmac.new(os.environ["BROKER_HMAC_SECRET"].encode(),sys.stdin.buffer.read(),hashlib.sha256).hexdigest())')
 curl --fail-with-body http://127.0.0.1:8787/event \
   -H 'Content-Type: application/json' -H "X-Broker-HMAC: sha256=$signature" --data-binary "$body"

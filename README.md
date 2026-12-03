@@ -229,6 +229,7 @@ The full index is [docs/README.md](docs/README.md). Highlights:
 - [Agent CLIs](docs/adapters.md) and [prompt architecture](docs/prompts.md).
 - [Maintenance drain](docs/drain.md), [live routing overrides](docs/routing-overrides.md), [test runners and worktrees](docs/worker-runtime.md).
 - [GitHub Issues intake](docs/github-issues.md) and [other trackers](docs/tracker-script.md).
+- [Adding a non-Gmail mail source](docs/configuration.md#non-gmail-mail-sources): a poller POSTs signed mail events to inbox triage.
 - [FAQ and costs](docs/faq.md).
 
 ## Contributing

@@ -2065,6 +2065,62 @@ def transcript_context_tokens(session_id, tail_bytes=262144):
         return None
 
 
+def _canary_tools_succeeded(worker):
+    """Require successful main-session tool results, not the model's completion claim."""
+    sid = worker.stream_session
+    if not sid or worker.session_id != sid:
+        return False
+    path = stream.find_transcript(sid)
+    if not path:
+        return False
+    commands = {"git status --short", "git log -1 --oneline", "git diff --stat"}
+    required = commands | {"README.md"}
+    calls, succeeded = {}, set()
+    prefix = "cd %s || exit 1; " % worker.worktree
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                rec = json.loads(line)
+                if (rec.get("isSidechain") or rec.get("parent_tool_use_id") or rec.get("isReplay")
+                        or rec.get("sessionId", sid) != sid):
+                    continue
+                content = (rec.get("message") or {}).get("content", [])
+                if not isinstance(content, list):
+                    continue
+                for part in content:
+                    if not isinstance(part, dict):
+                        continue
+                    if rec.get("type") == "assistant" and part.get("type") == "tool_use":
+                        args = part.get("input") or {}
+                        kind = None
+                        if part.get("name") == "Bash" and not args.get("run_in_background"):
+                            command = args.get("command", "")
+                            if command.startswith(prefix):
+                                command = command[len(prefix):]
+                            if command in commands:
+                                kind = command
+                        elif part.get("name") == "Read":
+                            file_path = args.get("file_path", "")
+                            if file_path and os.path.realpath(os.path.join(worker.worktree, file_path)) == \
+                                    os.path.realpath(os.path.join(worker.worktree, "README.md")):
+                                kind = "README.md"
+                        if kind and part.get("id"):
+                            calls[part["id"]] = kind
+                    elif rec.get("type") == "user" and part.get("type") == "tool_result":
+                        kind = calls.pop(part.get("tool_use_id"), None)
+                        if not kind:
+                            continue
+                        detail = rec.get("toolUseResult") or {}
+                        if (part.get("is_error") or (isinstance(detail, dict) and
+                                (detail.get("interrupted") or "backgroundTaskId" in detail
+                                 or detail.get("exitCode", 0) != 0))):
+                            return False
+                        succeeded.add(kind)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    return succeeded == required
+
+
 class _SteerReplies:
     """Tail the same main-session transcript as the dashboard, even when no viewer is connected.
 
@@ -3334,7 +3390,7 @@ class CCAdapter(Adapter):
                    bypass_classifier=False, session_uuid=None, test_repo=None, write_grant=False,
                    site_capability="", thread_dir=None, judged_bash=False, worktree_root=None,
                    browser_config=None, steer_hook=None, companions=False, bus_enabled=None, mail_event_only=False,
-                   mail_account=None, workdir_row=False):
+                   mail_account=None, workdir_row=False, require_portcullis=False):
         if not system_prompt:
             raise ValueError("refusing to spawn without a system prompt (constraint #1: never --bare)")
         # Constraint 4, charter-strip: setting-sources defaults to self.setting_sources ("") so every existing worker
@@ -3365,6 +3421,8 @@ class CCAdapter(Adapter):
         # grant AND the hooks below, so a mode/full change mid-spawn can never yield the adjudicated grant
         # without the floor + Portcullis hooks.
         portcullis = routing.code_portcullis() if capability == "code" and not bypass_classifier else None
+        if require_portcullis and portcullis is None:
+            raise ValueError("canary requires the live Portcullis hook; refusing legacy grant fallback")
         grant = capability_tool_grant(capability, test_runner=test_runner,
                                       bypass_classifier=bypass_classifier, test_repo=test_repo,
                                       write_grant=write_grant,   # mcp-rw.sh only with a grant file
@@ -3836,6 +3894,108 @@ class CCAdapter(Adapter):
             self._threads[key] = t
             self._unstarted.add(key)
         t.start()                                        # returns immediately -> tick() is never blocked
+
+    def canary_route(self, repo):
+        """Use the configured code row, never a test harness or an operator-supplied command/env."""
+        if not repo or repo != routing._ANSIBLE_ROW.repo:
+            raise ValueError("canary only supports the configured ANSIBLE_REPO with ansible/read-report")
+        if not isinstance(repo, str) or not os.path.isabs(repo) or not routing.code_repo_allowed(repo):
+            raise ValueError("canary repo must be an allowlisted absolute code repo path")
+        route = next((tmpl.with_model() for _, _, _, tmpl in self.router.rows if tmpl.row_key == "code"), None)
+        if route is not None:
+            route = routing.apply_repo_model_pin(route, repo=repo)
+        # Only CC's code path currently installs CODE_PORTCULLIS_HOOK. Do not silently switch
+        # a site's configured harness/backend just to obtain a green release check.
+        if (route is None or route.capability != "code" or route.adapter != "cc"
+                or not self._backend_first_party(route.backend)):
+            raise ValueError("canary requires a configured first-party Claude Code code row")
+        if not routing.code_portcullis():
+            raise ValueError("canary requires the live code Portcullis gate armed enforce/full")
+        return route
+
+    def run_canary(self, request_id, repo, route, report):
+        """One real harness invocation in its own worktree, without publication or fallback turns.
+
+        Broker admission owns the drain exception and durable receipt. This method has no
+        intake path and cannot make an ordinary ticket drain-exempt.
+        """
+        key = "canary:" + request_id
+        worker = None
+        worktree = None
+        result = {"completed": False, "session_id": None, "turn_count": 0,
+                  "started_at": time.time(), "error": None}
+        repo_lock = self._repo_lock(repo)
+        try:
+            # Reuse the existing signed read/report template, which permits a diagnostic
+            # with no change commit. Grants, model and environment still come from the code row.
+            system_prompt = self.prompt_loader.load("read-report", "ansible")
+            with self._repo_operation(key, repo_lock):
+                worktree = self.worktree_mgr.make(
+                    key, base_repo=repo, worktrees_root=route.publish["worktree_base"],
+                    publish_ref=resolve_default_branch(repo, route.publish["mr_target_ref"]),
+                    suppress_hooks=True, git_identity=routing.worker_git_identity(route))
+            worker = Worker(key, request_id, worktree)
+            worker.repo = repo
+            worker.test_runner = (routing.resolve_declared_test_runner(repo) if routing.code_judged_bash_enabled()
+                                  else routing.resolve_test_runner(repo, route.test_runner or None))
+            worker.test_runner, _ = test_environment.prepare(
+                repo, worker.test_runner, scrub_worker_env(os.environ, passthrough=()))
+            worker.require_portcullis = True
+            worker.companions = repo_companions.cut(worktree, repo)
+            worker.thread = threading.current_thread()
+            with self._lock:
+                self._workers[key] = worker
+            brief = {"canary": True, "request_id": request_id, "worktree": worktree,
+                     "file_to_read": os.path.join(worktree, "README.md"), "task": (
+                "This is a read-only release canary of the configured ansible repo, not a code change. "
+                "Your own worktree is %s. Make four "
+                "separate ordinary tool calls: git status --short, git log -1 --oneline, git diff --stat, "
+                "and Read %s with your normal file-read tool. "
+                "Use the required worktree prefix for shell calls. Do not edit, commit, publish, invoke "
+                "other agents, or change the gate/environment. Report each call and whether it succeeded. "
+                "Return the usual done envelope ONLY if all four succeeded, otherwise blocked. "
+                "No change commit is expected for this diagnostic task.") % (
+                    worktree, os.path.join(worktree, "README.md"))}
+            if self._sem is not None:
+                self._acquire_wait(key, self._sem, "concurrency")
+            try:
+                # Deliberately no envelope re-prompt, backend fallback, or warm continuation.
+                state = getattr(self, "state_store", None)
+                if state and (state.error or not state.get("draining", False)):
+                    raise RuntimeError("durable drain unavailable before canary turn")
+                env = self._one_turn(worker, route, system_prompt, json.dumps(brief), False)
+            finally:
+                if self._sem is not None:
+                    self._sem.release()
+            result["completed"] = bool(env and env.get("status") == "done" and worker.session_id
+                                       and not worker.had_hard_kill and not worker.turn_capped
+                                       and _canary_tools_succeeded(worker))
+            if not result["completed"]:
+                result["error"] = "worker did not complete the canary with four successful tool results"
+        except Exception as e:
+            log.exception("canary: request %s failed", request_id)
+            result["error"] = "canary failed (%s)" % type(e).__name__
+        finally:
+            if worker:
+                result.update(session_id=worker.session_id or worker.stream_session, turn_count=worker.turns)
+                worker.done = True
+                with self._lock:
+                    self._workers.pop(key, None)
+            try:
+                if worktree:
+                    with self._repo_operation(key, repo_lock, cancellable=False):
+                        self.worktree_mgr.remove(key)
+            except Exception:
+                log.exception("canary: worktree cleanup failed for %s", request_id)
+                result.update(completed=False, error="canary worktree cleanup failed")
+            for attr in ("test_tmpdir", "ssh_tmpdir", "ssh_control_dir"):
+                path = getattr(worker, attr, None)
+                if path:
+                    shutil.rmtree(path, ignore_errors=True)
+            if not result["completed"] and result["error"] is None:
+                result["error"] = "canary interrupted"
+            result["finished_at"] = time.time()
+            report(result)
 
     def _run_worker(self, key, brief, run_id):
         # A warm worker runs the seed turn, then loops serving --resume forwards / a close
@@ -5506,6 +5666,8 @@ class CCAdapter(Adapter):
         # streaming off (session_id is otherwise only learned post-exit). Resume follows the actual session,
         # including after rotation/fallback; only viewer history registration depends on the streaming opt-in.
         stream_kw = {}
+        if getattr(worker, "require_portcullis", False):
+            stream_kw["require_portcullis"] = True
         if not resume_session:
             worker.stream_session = str(uuid.uuid4())
             stream_kw["session_uuid"] = worker.stream_session

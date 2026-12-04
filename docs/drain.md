@@ -106,6 +106,9 @@ by the scheduler while drain is enabled, including pending work armed before dra
 and liveness rearm buffers. Retired-bot auto-replies and non-worker CD operations
 retain their existing behavior; they do not create broker workers.
 
+The sole explicit exception is the authenticated release canary below. Ticket labels
+and fields such as `canary` or `drain_exempt` never exempt ordinary intake.
+
 Drain waits for agents admitted to their first worker turn, not setup threads
 waiting for a repository lock or a concurrency slot. First-turn admission and
 drain-on share the scheduler lock, across all harnesses. Drain-on atomically moves
@@ -114,6 +117,94 @@ pending/intake work. Row-capped subjects remain pending. Their raw events, buffe
 input, route stamps and rerun/comment context survive restart as ordinary queued
 work, never as `coalescer.recovery`. Already-admitted agents retain their normal
 warm-turn and publication lifecycle.
+
+### One-shot release canary
+
+The release train can probe the live gate without lifting drain. After confirming the normal drain idle
+predicates, send `POST /canary` with the same protected `X-Broker-Rerun-Token` used
+by `/drain`. The exact JSON body is:
+
+```json
+{
+  "canary": true,
+  "request_id": "cc8c61e9-235a-40f3-ab3c-cb60cb5e79a0"
+}
+```
+
+Generate a fresh canonical UUID for each intended probe. The canary only accepts the
+configured `ANSIBLE_REPO`, which must also pass the ordinary code-repo allowlist.
+A caller-supplied `repo` field is refused with a clear error, not treated as a repo choice.
+The broker requires durable storage, drain enabled,
+no live/setup workers, no interrupted dispatch/recovery entries, and no active
+canary. Queued and parked normal work may remain. Missing/wrong/unconfigured admin
+identity returns 401 before admission, missing or false flags and invalid inputs
+return 400, and conflicting state returns 409. No caller-supplied commands, prompts,
+environment or output paths are accepted.
+
+An accepted request returns 202 with `ok: true` and a `canary` object. Its receipt
+is committed before the thread starts. Retrying the same UUID returns
+200 with the existing receipt, never another worker, including after restart or
+after newer probes. Reusing a UUID after changing `ANSIBLE_REPO` returns 409.
+
+Poll `GET /canary?request_id=<UUID>` with the same admin header. It returns
+`{"ok": true, "canary": {...}}` or 404 for an unknown UUID. The nested object is
+the machine-readable result to save and feed into the release-side verdict check:
+
+```json
+{
+  "request_id": "cc8c61e9-235a-40f3-ab3c-cb60cb5e79a0",
+  "repo": "/srv/git/ansible",
+  "completed": true,
+  "session_id": "90000000-9000-4000-8000-000000000000",
+  "turn_count": 1,
+  "requested_at": 1807000000.0,
+  "started_at": 1807000001.0,
+  "finished_at": 1807000010.0,
+  "error": null
+}
+```
+
+Times are UTC Unix seconds. While pending/running, `completed` is false and
+`finished_at` is null. A terminal failure has `completed: false`, a non-null
+`finished_at` and an error. A broker restart marks an unfinished receipt failed
+without replaying it. Session ID may be null if the harness never launched or
+could not report it. `turn_count` counts broker harness invocations, not internal
+model/tool steps. This probe makes exactly one invocation, with no fallback,
+warm continuation or envelope repair turn.
+
+The worker cuts its own charter-free worktree using the normal worktree manager.
+Its brief requests separate `git status --short`, `git log -1 --oneline`,
+`git diff --stat`, and an ordinary `Read` of `README.md`, then a report. The brief
+names the exact worktree and absolute file path. A missing README fails the canary,
+not a substitute directory listing. It uses the existing signed `ansible/read-report` prompt to avoid
+the change-proposer's commit requirement. It does not publish, commit or open an
+MR. The configured code row still supplies its model, backend, capability, test
+grant and environment. Launch uses the same `_one_turn`, `worker_env`, sandbox,
+floor guards and live `CODE_PORTCULLIS_HOOK` / `CODE_PORTCULLIS_GATE_DIR` as ordinary
+code workers. No stub gate or canary-only environment is installed.
+
+The receipt is completed only when the done envelope is backed by the worker's
+own main-session transcript: all three exact git commands and the file read must
+have matching successful tool results. Missing transcripts, missing calls, tool
+errors, and results from another session or a subagent cannot complete the canary.
+The broker reads the same transcript already captured by Claude Code; it does not
+trust a summary that merely claims the calls succeeded.
+
+Currently this requires the configured code row to use Claude Code with a
+first-party backend, because the other code harnesses do not install that live
+Portcullis hook. The broker refuses rather than silently selecting a different
+harness or backend. The gate must be armed `mode=enforce`, `full=on`; a missing or
+disarmed gate also refuses at argv construction instead of falling back to legacy
+grants. Normal prompt approval still applies; no new signed prompt is introduced.
+
+During setup, execution and cleanup, health counts the canary as a live worker,
+and drain cannot be lifted. After the terminal receipt, use `session_id` to count
+Portcullis asks/denies from the live gate's `decisions.jsonl`. A completed receipt
+alone is not a gate verdict: require the release-side verdict check with those
+session-scoped counts before lifting drain. Tests use synthetic process/gate
+fixtures to verify wiring and refusal boundaries; deployment acceptance still
+requires this real authenticated probe with drain on and inspection of live gate
+evidence. This source change does not execute a production canary.
 
 Parked setup threads stop waiting without launching an agent. A temporary parking
 tombstone prevents same-subject worktree reuse until setup cleanup finishes, even

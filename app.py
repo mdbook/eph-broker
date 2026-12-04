@@ -395,6 +395,17 @@ class Broker:
         if drain_on_create and not path:
             raise StateError("initial drain requires a durable broker state path")
         self.state = BrokerState(path, drain_on_create=drain_on_create) if path else None
+        self._canary_active = False
+        if self.state:
+            # An interrupted release probe is evidence of failure, never an intent to replay.
+            results = self.state.get("canary_results", {})
+            interrupted = False
+            for result in results.values():
+                if result["finished_at"] is None:
+                    result.update(completed=False, finished_at=time.time(), error="broker restarted during canary")
+                    interrupted = True
+            if interrupted:
+                self.state.put("canary_results", results)
         self._held_tickets = set(self.state.get("held_tickets", []) if self.state else [])
         self._mr_iterations = {}             # legacy in-memory mode; journal mode reads receipts atomically
         self._mr_tasks = {}                  # project/MR -> originating ticket; journal mode is durable
@@ -610,11 +621,77 @@ class Broker:
             raise StateError("configure BROKER_STATE_PATH or COMPLETED_PATH for durable drain")
         with self.coalescer.lock:
             self._state_ready()
+            if not enabled and self._canary_active:
+                raise StateError("cannot lift drain while a release canary is active")
             self.coalescer.set_drain(enabled, self.adapter.unstarted_keys())
             if enabled:
                 self.semaphore.defer(self.semaphore.front)
             log.info("DRAIN enabled=%s", enabled)
             return self.drain_status()
+
+    def start_canary(self, body):
+        """Operator-only one-shot admission. No event fields or ticket labels grant this exception."""
+        if isinstance(body, dict) and "repo" in body:
+            return 400, {"ok": False, "error": "canary uses configured ANSIBLE_REPO only; do not supply repo"}
+        if (not isinstance(body, dict) or set(body) != {"canary", "request_id"}
+                or body.get("canary") is not True):
+            return 400, {"ok": False, "error": "expected only canary=true and request_id UUID"}
+        repo = routing._ANSIBLE_ROW.repo
+        request_id = body["request_id"]
+        try:
+            valid_id = isinstance(request_id, str) and str(uuid.UUID(request_id)) == request_id
+        except ValueError:
+            valid_id = False
+        if not valid_id:
+            return 400, {"ok": False, "error": "request_id must be a canonical UUID"}
+        if self.state is None:
+            return 503, {"ok": False, "error": "canary requires a durable broker journal"}
+        with self.coalescer.lock:
+            self._state_ready()
+            results = self.state.get("canary_results", {})
+            if request_id in results:
+                if results[request_id]["repo"] != repo:
+                    return 409, {"ok": False, "error": "request_id already belongs to a different repo"}
+                return 200, {"ok": True, "canary": results[request_id]}
+            if (not self.state.get("draining", False) or self._canary_active or self.coalescer.live
+                    or self.adapter.unstarted_keys() or self.coalescer.recovery or self.state.status()["dispatching"]):
+                return 409, {"ok": False, "error": "canary requires drain on and no live, starting or recovery work"}
+            try:
+                route = self.adapter.canary_route(repo)
+            except ValueError as e:
+                return 400, {"ok": False, "error": str(e)}
+            result = {"request_id": request_id, "repo": repo, "completed": False,
+                      "session_id": None, "turn_count": 0, "requested_at": time.time(),
+                      "started_at": None, "finished_at": None, "error": None}
+            results[request_id] = result
+            self.state.put("canary_results", results)  # commit BEFORE a thread can launch anything
+            self._canary_active = True
+
+            def report(out):
+                with self.coalescer.lock:
+                    saved = self.state.get("canary_results", {})
+                    saved[request_id] = {**result, **out}
+                    self.state.put("canary_results", saved)
+                    self._canary_active = False
+
+            thread = threading.Thread(target=self.adapter.run_canary,
+                                      args=(request_id, repo, route, report),
+                                      name="release-canary", daemon=True)
+            try:
+                thread.start()
+            except RuntimeError:
+                report({"finished_at": time.time(), "error": "canary thread could not start"})
+                return 503, {"ok": False, "error": "canary thread could not start"}
+            log.info("canary: admitted request=%s caller=%s", request_id, _safe(RERUN_CALLER))
+            return 202, {"ok": True, "canary": result}
+
+    def canary_result(self, request_id):
+        with self.coalescer.lock:
+            self._state_ready()
+            result = self.state.get("canary_results", {}).get(request_id) if self.state else None
+            if result is None:
+                return 404, {"ok": False, "error": "unknown canary request_id"}
+            return 200, {"ok": True, "canary": result}
 
     @staticmethod
     def _intake_subject(kind, payload):
@@ -649,7 +726,7 @@ class Broker:
             unstarted = self.adapter.unstarted_keys() & self.coalescer.live.keys()
             starting = sum(self.coalescer.live[k]["state"] != "parking" for k in unstarted)
             parking = sum(w["state"] == "parking" for w in self.coalescer.live.values())
-            running = len(self.coalescer.live) - starting - parking
+            running = len(self.coalescer.live) - starting - parking + int(self._canary_active)
             out = self.state.status() if self.state else {"enabled": False, "durable": False,
                                                          "queued": 0, "dispatching": 0, "error": None}
             return {**out, "recovery_required": len(self.coalescer.recovery),
@@ -1684,6 +1761,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._forge_github()
         if path == "/drain":
             return self._drain()
+        if path == "/canary":
+            return self._canary()
         if path == "/forge/gitlab":
             # Deprecated alias, kept for one release so an existing webhook or forwarder keeps working.
             log.warning("DEPRECATED POST /forge/gitlab: point the webhook at /webhooks/gitlab, the old path goes away "
@@ -1802,6 +1881,26 @@ class Handler(BaseHTTPRequestHandler):
             return self._reply(400, {"ok": False, "error": "expected only a boolean enabled"})
         return self._reply(200, {"ok": True, "drain": BROKER.set_drain(body["enabled"])})
 
+    def _canary(self, read=False):
+        if not verify_rerun_token(self.headers.get("X-Broker-Rerun-Token")):
+            return self._reply(401, {"ok": False, "error": "bad or missing X-Broker-Rerun-Token"})
+        if read:
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            ids = query.get("request_id", [])
+            if set(query) != {"request_id"} or len(ids) != 1:
+                return self._reply(400, {"ok": False, "error": "expected one request_id query parameter"})
+            code, out = BROKER.canary_result(ids[0])
+        else:
+            raw = self._body()
+            if raw is None:
+                return
+            try:
+                body = json.loads(raw)
+            except (ValueError, TypeError):
+                body = None
+            code, out = BROKER.start_canary(body)
+        return self._reply(code, out)
+
     def _catalog_refresh(self):
         """ops-only POST /catalog/refresh (see the CATALOG_REFRESH_TOKEN_ENV block). Auth first,
         fail-closed; no body expected. Synchronous: invalidates + re-lists from GitLab right now and
@@ -1881,6 +1980,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.rstrip("/")
+        if path.split("?", 1)[0] == "/canary":
+            try:
+                return self._canary(read=True)
+            except StateError:
+                return self._reply(503, {"ok": False, "error": "durable state unavailable"})
         host = getattr(BROKER, "module_host", None)
         if host and path.split("?", 1)[0] == "/viewer-status":
             return self._reply(200, host.status(self.headers))

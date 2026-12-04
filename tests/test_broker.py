@@ -6,7 +6,7 @@ Covers: the coalescer's verbatim self-test; seam swap fires adapter.spawn; argv 
 echo-filter; envelope parse and escalation; prompt sha256 hash-gate mechanism; concurrency cap; worktree
 charter-strip; the HELD guard; and one full spawn end-to-end through the seam with a FAKE claude CLI.
 """
-import hashlib, json, os, pathlib, re, stat, subprocess, sys, tempfile, threading, time, shutil, importlib
+import hashlib, json, os, pathlib, re, stat, subprocess, sys, tempfile, threading, time, shutil, importlib, uuid
 
 # Fake CLI tests verify harness behavior, not the host's namespace support (test_sandbox.py does).
 os.environ.setdefault("WORKER_SANDBOX", "off")
@@ -30794,6 +30794,248 @@ def test_wall_clock_salvage_defers_cc_kill_alert():
         assert a._turn(w, route, "SYS", "P", resume=False, run_id="killed") is None
         assert w.hard_killed and w.done and w.turns == 1 and not alerts
     ok("CC salvage skips the warm re-prompt and defers the initial kill alert to the combined recovery receipt")
+
+
+def _canary_transcript(worktree, sid, mode='success'):
+    records = []
+    for i, (name, args) in enumerate([
+            ('Bash', {'command': 'git status --short'}),
+            ('Bash', {'command': 'git log -1 --oneline'}),
+            ('Bash', {'command': 'cd %s || exit 1; git diff --stat' % worktree}),
+            ('Read', {'file_path': os.path.join(worktree, 'README.md')})]):
+        if mode == 'no-tools' or (mode == 'missing' and i == 3):
+            continue
+        if mode == 'wrong-worktree' and i == 3:
+            args = {'file_path': '/other/worktree/README.md'}
+        if mode == 'background-input' and i == 1:
+            args['run_in_background'] = True
+        records.extend([
+            {'type': 'assistant', 'sessionId': sid, 'message': {'content': [
+                {'type': 'tool_use', 'id': str(i), 'name': name, 'input': args}]}},
+            {'type': 'user', 'sessionId': sid, 'message': {'content': [
+                {'type': 'tool_result', 'tool_use_id': str(i), 'content': 'synthetic output',
+                 'is_error': mode == 'failed' and i == 1}]}}])
+        if name == 'Bash':
+            records[-1]['toolUseResult'] = {
+                'stdout': '', 'stderr': '', 'interrupted': False, 'isImage': False, 'noOutputExpected': False}
+        if mode == 'background-result' and i == 1:
+            records[-1]['toolUseResult']['backgroundTaskId'] = 'background-task'
+        if mode == 'missing-bash-result' and i == 1:
+            records.pop()
+    if mode in ('sidechain', 'wrong-session'):
+        for rec in records:
+            if mode == 'sidechain':
+                rec['isSidechain'] = True
+            else:
+                rec['sessionId'] = 'another-session'
+    if mode == 'no-results':
+        records = [rec for rec in records if rec['type'] == 'assistant']
+    path = os.path.join(worktree, 'canary-transcript.jsonl')
+    pathlib.Path(path).write_text(''.join(json.dumps(rec) + '\n' for rec in records))
+    return path
+
+
+def test_release_canary_uses_real_code_launch_policy_and_env():
+    """Exercise the real launch builder with only Popen and worktree I/O replaced, not a live gate run."""
+    from unittest.mock import Mock
+    import routing
+    with tempfile.TemporaryDirectory(dir=ROOT) as d, \
+            _PortcullisEnv(hook="python3 /opt/gate/gate-hook.py") as gate, \
+            patch.dict(os.environ, {"WORKER_SANDBOX": "off", "CODE_TEST_DEPS_CONFIG": ""}):
+        route = Route(domain="code", repo="", prompt_class="change-proposer", agent="code",
+                      capability="code", read_only=False, model_pin="test-model", env={},
+                      publish={"worktree_base": d, "mr_target_ref": "main"})
+        router = Router(rows=[('vikunja:task:', None, None, route)])
+        wm = Mock()
+        loader = Mock(wraps=PromptLoader(os.path.join(ROOT, 'prompts'), os.path.join(ROOT, 'approved-prompts.json')))
+        wm.make.return_value = d
+        a = CCAdapter(router=router, worktree_mgr=wm, prompt_loader=loader, envelope_parser=EnvelopeParser())
+        request_id = '90000000-9000-4000-8000-000000000000'
+        launch, receipts = [], []
+
+        class Proc:
+            returncode = 0
+
+            def __init__(self, argv, **kwargs):
+                launch.append((argv, kwargs))
+                self.sid = argv[argv.index('--session-id') + 1]
+                assert argv[argv.index('--system-prompt') + 1] == loader.load('read-report', 'ansible')
+
+            def communicate(self, text=None, **kwargs):
+                brief = json.loads(text)
+                for command in ('git status', 'git log', 'git diff', 'README.md'):
+                    assert command in brief['task']
+                assert brief['worktree'] == d and d in brief['task']
+                assert brief['file_to_read'] == os.path.join(d, 'README.md')
+                _canary_transcript(d, self.sid)
+                return json.dumps({'session_id': self.sid, 'result': json.dumps(
+                    {'status': 'done', 'summary': 'all four calls succeeded', 'wake': []})}), ''
+
+        with patch.object(routing, 'code_repo_allowed', side_effect=lambda p: p == d), \
+                patch.object(routing._ANSIBLE_ROW, 'repo', d), \
+                patch.object(cc.stream, 'find_transcript', return_value=os.path.join(d, 'canary-transcript.jsonl')), \
+                patch.object(cc, 'resolve_default_branch', return_value='main'), \
+                patch.object(cc.repo_companions, 'cut', return_value=[]), \
+                patch.object(cc.subprocess, 'Popen', Proc), \
+                patch.object(cc, 'transcript_context_tokens', return_value=None), \
+                patch.object(cc, 'worker_env', wraps=cc.worker_env) as real_env, \
+                patch.object(cc.sandbox, 'wrap', wraps=cc.sandbox.wrap) as real_sandbox:
+            selected = a.canary_route(d)
+            a.run_canary(request_id, d, selected, receipts.append)
+            assert real_env.call_count == real_sandbox.call_count == 1
+            assert real_env.call_args.args[1] is selected
+        assert len(launch) == len(receipts) == 1
+        argv, kwargs = launch[0]
+        assert kwargs['cwd'] == d
+        assert argv[argv.index('--permission-mode') + 1] == 'auto'
+        hooks = json.loads(argv[argv.index('--settings') + 1])['hooks']['PreToolUse']
+        assert any('env PORTCULLIS_GATE_DIR=' + gate.gate in h['hooks'][0]['command'] for h in hooks)
+        assert any('/opt/gate/gate-hook.py' in h['hooks'][0]['command'] for h in hooks)
+        assert not any('CANARY' in name for name in kwargs['env'])
+        assert not any(name in kwargs['env'] for name in ('BROKER_RERUN_TOKEN', 'GITLAB_MR_TOKEN'))
+        result = receipts[0]
+        assert result['completed'] and result['session_id'] == argv[argv.index('--session-id') + 1]
+        assert result['turn_count'] == 1
+        assert result['started_at'] <= result['finished_at'] and result['error'] is None
+        assert all(call.args == ('read-report', 'ansible') for call in loader.load.call_args_list)
+        wm.make.assert_called_once()
+        assert wm.make.call_args.kwargs['base_repo'] == d
+        wm.remove.assert_called_once_with('canary:' + request_id)
+        assert not wm.publish.called and not wm.publish_mr.called and not a._workers
+    ok('release canary uses normal code argv, Portcullis hook, worker env, sandbox and signed prompt loader')
+
+
+def test_release_canary_done_requires_successful_own_tool_results():
+    from unittest.mock import Mock
+    with tempfile.TemporaryDirectory(dir=ROOT) as d, \
+            patch.dict(os.environ, {'WORKER_SANDBOX': 'off', 'CODE_TEST_DEPS_CONFIG': ''}), \
+            patch.object(cc, 'resolve_default_branch', return_value='main'), \
+            patch.object(cc.repo_companions, 'cut', return_value=[]), \
+            patch.object(cc.stream, 'find_transcript', return_value=os.path.join(d, 'canary-transcript.jsonl')):
+        route = Route(domain='code', repo='', prompt_class='change-proposer', agent='code', capability='code',
+                      publish={'worktree_base': d, 'mr_target_ref': 'main'})
+        loader = PromptLoader(os.path.join(ROOT, 'prompts'), os.path.join(ROOT, 'approved-prompts.json'))
+        for mode in ('success', 'background-input', 'background-result', 'missing-bash-result',
+                     'no-tools', 'missing', 'failed', 'no-results', 'sidechain',
+                     'wrong-session', 'wrong-worktree', 'missing-transcript'):
+            wm, receipts = Mock(), []
+            wm.make.return_value = d
+            a = CCAdapter(router=None, worktree_mgr=wm, prompt_loader=loader, envelope_parser=EnvelopeParser())
+
+            def turn(worker, selected, system_prompt, brief, resume):
+                assert system_prompt == loader.load('read-report', 'ansible')
+                assert 'strictly READ + REPORT' in system_prompt
+                assert json.loads(brief)['file_to_read'] == os.path.join(d, 'README.md')
+                worker.turns = 1
+                worker.session_id = worker.stream_session = str(uuid.uuid4())
+                path = _canary_transcript(d, worker.session_id, mode)
+                if mode == 'missing-transcript':
+                    os.unlink(path)
+                return {'status': 'done', 'summary': 'all four succeeded', 'wake': []}
+
+            with patch.object(a, '_one_turn', side_effect=turn) as invocation:
+                a.run_canary('test-canary', d, route, receipts.append)
+            assert receipts[0]['completed'] == (mode == 'success'), (mode, receipts)
+            assert invocation.call_count == 1
+            assert bool(receipts[0]['error']) == (mode != 'success')
+            wm.remove.assert_called_once_with('canary:test-canary')
+    ok('canary done claims require all four successful own-session tool results')
+
+
+def test_release_canary_failure_receipts_never_retry_or_publish():
+    from unittest.mock import Mock
+    with tempfile.TemporaryDirectory(dir=ROOT) as d, \
+            patch.dict(os.environ, {'WORKER_SANDBOX': 'off', 'CODE_TEST_DEPS_CONFIG': ''}), \
+            patch.object(cc, 'resolve_default_branch', return_value='main'), \
+            patch.object(cc.repo_companions, 'cut', return_value=[]):
+        route = Route(domain='code', repo='', prompt_class='change-proposer', agent='code', capability='code',
+                      publish={'worktree_base': d, 'mr_target_ref': 'main'})
+        for failure in ('blocked', 'parse', 'session', 'cap', 'kill', 'exception', 'journal', 'cleanup'):
+            wm, receipts = Mock(), []
+            loader = PromptLoader(os.path.join(ROOT, 'prompts'), os.path.join(ROOT, 'approved-prompts.json'))
+            wm.make.return_value = d
+            a = CCAdapter(router=None, worktree_mgr=wm, prompt_loader=loader, envelope_parser=EnvelopeParser())
+
+            def turn(worker, *args):
+                worker.turns = 1
+                worker.stream_session = 'session-attempt'
+                worker.session_id = None if failure == 'session' else 'session-result'
+                worker.turn_capped = failure == 'cap'
+                worker.had_hard_kill = failure == 'kill'
+                if failure == 'exception':
+                    raise RuntimeError('synthetic process failure')
+                return None if failure == 'parse' else {'status': 'blocked' if failure == 'blocked' else 'done'}
+
+            if failure == 'journal':
+                a.state_store = Mock(error='synthetic journal failure')
+            if failure == 'cleanup':
+                wm.remove.side_effect = RuntimeError('synthetic cleanup failure')
+            with patch.object(a, '_one_turn', side_effect=turn) as invocation:
+                a.run_canary('test-canary', d, route, receipts.append)
+                assert invocation.call_count == (0 if failure == 'journal' else 1)
+            result = receipts[0]
+            assert not result['completed'] and result['error'] and result['finished_at'] >= result['started_at']
+            assert result['turn_count'] == (0 if failure == 'journal' else 1)
+            wm.remove.assert_called_once_with('canary:test-canary')
+            assert not wm.publish.called and not wm.publish_mr.called and not a._workers
+    ok('canary failure, cap, timeout, journal and cleanup receipts stay false with no retries or publication')
+
+
+def test_release_canary_refuses_unarmed_gate_unapproved_prompt_and_wrong_route():
+    from unittest.mock import Mock
+    from dataclasses import replace
+    import routing
+    route = Route(domain='code', repo='', prompt_class='change-proposer', agent='code',
+                  capability='code', model_pin='test-model')
+    router = Router(rows=[('vikunja:task:', None, None, route)])
+    loader, wm = Mock(), Mock()
+    a = CCAdapter(router=router, worktree_mgr=wm, prompt_loader=loader, envelope_parser=EnvelopeParser())
+    with patch.object(routing, 'code_repo_allowed', return_value=True), \
+            patch.object(routing._ANSIBLE_ROW, 'repo', '/example/repo'), \
+            _PortcullisEnv(hook='python3 /opt/gate/gate-hook.py'):
+        for repo in ('/other/repo', '', None):
+            try:
+                a.canary_route(repo)
+                raise AssertionError('non-ansible repo admitted')
+            except ValueError as e:
+                assert 'ANSIBLE_REPO' in str(e)
+        for bad in (replace(route, adapter='codex'), replace(route, backend='untrusted'),
+                    replace(route, capability='read')):
+            router.rows = [('vikunja:task:', None, None, bad)]
+            try:
+                a.canary_route('/example/repo')
+                raise AssertionError('wrong route admitted')
+            except ValueError:
+                pass
+        router.rows = [('vikunja:task:', None, None, route)]
+        selected = a.canary_route('/example/repo')
+        loader.load.side_effect = PromptNotApproved('not approved')
+        receipts = []
+        a.run_canary('test-canary', '/example/repo', selected, receipts.append)
+        assert not receipts[0]['completed'] and receipts[0]['turn_count'] == 0
+        assert not wm.make.called
+    with _PortcullisEnv(hook='', gate=''), patch.object(cc.subprocess, 'Popen') as launch:
+        try:
+            a.build_argv('P', 'm', 'SYS', capability='code', require_portcullis=True)
+            raise AssertionError('legacy fallback admitted')
+        except ValueError:
+            pass
+        assert not launch.called
+        with patch.object(routing, 'code_repo_allowed', return_value=True), \
+                patch.object(routing._ANSIBLE_ROW, 'repo', '/example/repo'):
+            try:
+                a.canary_route('/example/repo')
+                raise AssertionError('unarmed gate admitted')
+            except ValueError:
+                pass
+    with patch.object(routing, 'code_repo_allowed', return_value=False), \
+            patch.object(routing._ANSIBLE_ROW, 'repo', '/example/repo'):
+        try:
+            a.canary_route('/example/repo')
+            raise AssertionError('unlisted repo admitted')
+        except ValueError:
+            pass
+    ok('release canary refuses wrong route/backend, unlisted repo, unapproved prompt and legacy gate fallback')
 
 
 if __name__ == "__main__":

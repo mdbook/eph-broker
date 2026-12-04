@@ -9,6 +9,8 @@ import sys
 import tempfile
 import threading
 import time
+import unittest
+import uuid
 from contextlib import contextmanager
 from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
@@ -490,6 +492,126 @@ class DrainTests:
             assert body['live_workers'] == 0
             assert not body['drain']['detached_tfas_tracked']
 
+class CanaryTests(unittest.TestCase):
+    setUp = DrainTests.setUp
+    tearDown = DrainTests.tearDown
+    broker = DrainTests.broker
+    restart = DrainTests.restart
+    pump = DrainTests.pump
+    handler = DrainTests.handler
+
+    def request(self, **extra):
+        return {'canary': True, 'request_id': str(uuid.uuid4()), **extra}
+
+    def test_canary_auth_and_explicit_flag_are_required(self):
+        b = self.broker()
+        b.set_drain(True)
+        with patch.dict(os.environ, {app.RERUN_TOKEN_ENV: 'synthetic-admin'}), \
+                patch.object(b.adapter, 'run_canary') as run:
+            for headers in ({}, {'X-Broker-Rerun-Token': 'wrong'}):
+                assert self.handler(b, '/canary', self.request(), headers).do_POST()[0] == 401
+                assert self.handler(b, '/canary?request_id=x', headers=headers).do_GET()[0] == 401
+            hdr = {'X-Broker-Rerun-Token': 'synthetic-admin'}
+            for body in ({}, [], self.request(canary=False), self.request(canary=1),
+                         self.request(request_id='invalid'), self.request(env={}),
+                         {'request_id': str(uuid.uuid4()), 'repo': '/example/repo'}):
+                assert self.handler(b, '/canary', body, hdr).do_POST()[0] == 400
+            assert not run.called
+            assert b.state.get('canary_results', {}) == {}
+
+    def test_canary_one_shot_with_drain_normal_work_stays_held(self):
+        b = self.broker()
+        request = self.request()
+        entered, finish = threading.Event(), threading.Event()
+        threads = []
+
+        def run(request_id, repo, route, report):
+            threads.append(threading.current_thread())
+            entered.set()
+            assert finish.wait(5)
+            report({'completed': True, 'session_id': 'synthetic-session', 'turn_count': 1,
+                    'started_at': time.time(), 'finished_at': time.time(), 'error': None})
+
+        with patch.dict(os.environ, {app.RERUN_TOKEN_ENV: 'synthetic-admin'}), \
+                patch.object(b.adapter, 'canary_route', return_value='configured-route'), \
+                patch.object(b.adapter, 'run_canary', side_effect=run) as launch:
+            assert b.start_canary(request)[0] == 409  # flag never bypasses drain-off admission
+            b.set_drain(True)
+            b.ingest(event(9810, canary=True, drain_exempt=True, labels=['canary']))
+            try:
+                hdr = {'X-Broker-Rerun-Token': 'synthetic-admin'}
+                assert self.handler(b, '/canary', request, hdr).do_POST()[0] == 202
+                assert entered.wait(5)
+                assert b.drain_status()['live_workers'] == 1 and not b.drain_status()['idle']
+                assert b.start_canary(request)[0] == 200  # retries cannot spawn a second turn
+                assert b.start_canary(self.request())[0] == 409
+                code, error = b.start_canary({**request, 'repo': '/other/repo'})
+                assert code == 400 and 'ANSIBLE_REPO' in error['error']
+                with raises(StateError):
+                    b.set_drain(False)
+                self.pump(b)
+                assert self.calls == [] and b.drain_status()['queued'] == 1
+            finally:
+                finish.set()
+                for thread in threads:
+                    thread.join(5)
+            assert launch.call_count == 1
+        code, receipt = b.canary_result(request['request_id'])
+        result = receipt['canary']
+        assert code == 200 and result['completed'] is True
+        assert result['session_id'] == 'synthetic-session' and result['turn_count'] == 1
+        assert result['requested_at'] <= result['started_at'] <= result['finished_at']
+        assert b.drain_status()['enabled'] and b.drain_status()['idle']
+        b = self.restart(b)
+        assert b.start_canary(request) == (200, receipt)
+        with patch.dict(os.environ, {app.RERUN_TOKEN_ENV: 'synthetic-admin'}):
+            hdr = {'X-Broker-Rerun-Token': 'synthetic-admin'}
+            path = '/canary?request_id=' + request['request_id']
+            assert self.handler(b, path, headers=hdr).do_GET() == (200, receipt)
+            assert self.handler(b, '/canary?request_id=unknown', headers=hdr).do_GET()[0] == 404
+        self.pump(b)
+        assert self.calls == []
+
+    def test_canary_restart_failure_and_durable_intent(self):
+        b = self.broker()
+        b.set_drain(True)
+        request = self.request()
+        with patch.object(b.adapter, 'canary_route', return_value='configured-route'), \
+                patch.object(app.threading.Thread, 'start') as launch:
+            assert b.start_canary(request)[0] == 202
+            assert launch.call_count == 1
+        b = self.restart(b)
+        result = b.canary_result(request['request_id'])[1]['canary']
+        assert not result['completed'] and result['finished_at'] and result['error']
+        assert b.start_canary(request)[0] == 200
+        assert b.drain_status()['enabled'] and b.drain_status()['idle']
+        with patch.object(b.adapter, 'canary_route', return_value='configured-route'), \
+                patch.object(app.threading.Thread, 'start', side_effect=RuntimeError('no thread')):
+            request = self.request()
+            assert b.start_canary(request)[0] == 503
+            assert b.canary_result(request['request_id'])[1]['canary']['completed'] is False
+            assert b.drain_status()['idle']
+        with patch.object(b.adapter, 'canary_route', return_value='configured-route'), \
+                patch.object(app.threading.Thread, 'start') as launch, \
+                patch.object(b.state, 'put', side_effect=StateError('synthetic commit failure')):
+            with raises(StateError):
+                b.start_canary(self.request())
+            assert not launch.called
+
+    def test_canary_cannot_cross_recovery_or_live_work(self):
+        b = self.broker()
+        b.set_drain(True)
+        with patch.object(b.adapter, 'canary_route') as route:
+            for mapping in (b.coalescer.live, b.coalescer.recovery):
+                mapping['vikunja:task:9811'] = {}
+                assert b.start_canary(self.request())[0] == 409
+                mapping.clear()
+            b.ingest(event(9812))
+            b.state.claim(b.state.head()[0])
+            assert b.start_canary(self.request())[0] == 409
+            assert not route.called
+
+
 class BootstrapTests(DrainTests):
     def test_new_flag_is_committed_before_scheduler_construction(self):
         original = app.Coalescer
@@ -880,7 +1002,7 @@ class BootstrapTests(DrainTests):
 
 if __name__ == '__main__':
     failures = []
-    tests = [(cls, name) for cls in (DrainTests, BootstrapTests)
+    tests = [(cls, name) for cls in (DrainTests, BootstrapTests, CanaryTests)
              for name in sorted(cls.__dict__) if name.startswith('test_')]
     for cls, name in tests:
         fixture = cls()

@@ -277,14 +277,16 @@ def git_writable_roots(cwd):
     """The absolute git dirs a `git add` / `git commit` in worktree `cwd` must write: its own git dir
     (<repo>/.git/worktrees/<name>/ for a linked worktree: index.lock, HEAD) and the common dir (<repo>/.git: objects,
     refs), resolved by git itself, never hardcoded. [] when `cwd` is no git work tree or git fails (fail-closed:
-    no extra root). GIT_* env is dropped so an inherited GIT_DIR cannot redirect the lookup.
+    no extra root). GIT_* env is dropped so an inherited GIT_DIR cannot redirect the lookup. Trust only `cwd`
+    for this lookup so a differently owned repository can still resolve its git dirs.
     Protected `.git`: Codex's workspace-write policy marks `<writable root>/.git` read-only, i.e. a `.git` entry
     BELOW a root. These roots ARE the git dirs (the root is `.../.git` itself, whose own children are not named
     `.git`), so the carve-out does not hit them; the worktree's `.git` pointer file stays read-only, which git
     never writes. tests/test_codex_probe.py proves a real add + commit against the pinned binary."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     try:
-        r = subprocess.run(["git", "-C", cwd, "rev-parse", "--absolute-git-dir", "--git-common-dir"],
+        r = subprocess.run(["git", "-c", f"safe.directory={cwd}", "-C", cwd,
+                            "rev-parse", "--absolute-git-dir", "--git-common-dir"],
                            capture_output=True, text=True, timeout=20, env=env)
     except (OSError, subprocess.SubprocessError):
         return []

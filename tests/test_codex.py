@@ -1281,6 +1281,32 @@ def test_codex_config_writable_roots_for_git_worktree():
     ok("codex: writable_roots lists the worktree git dir + common dir (none for non-git / read-only)")
 
 
+def test_codex_git_writable_roots_scopes_safe_directory():
+    """A differently owned repo only resolves with command-scoped trust, not a global config change."""
+    with tempfile.TemporaryDirectory() as d:
+        wt = os.path.join(d, "wt")
+        common = os.path.join(d, "main", ".git")
+        git_dir = os.path.join(common, "worktrees", "wt")
+        os.makedirs(wt)
+        os.makedirs(git_dir)
+
+        def git(args, **kwargs):
+            assert not any(k.startswith("GIT_") for k in kwargs["env"])
+            assert kwargs["capture_output"] and kwargs["text"] and kwargs["timeout"] == 20
+            expected = ["git", "-c", "safe.directory=" + wt, "-C", wt,
+                        "rev-parse", "--absolute-git-dir", "--git-common-dir"]
+            if args != expected:
+                return subprocess.CompletedProcess(args, 128, "", "fatal: detected dubious ownership")
+            return subprocess.CompletedProcess(args, 0, git_dir + "\n" + common + "\n", "")
+
+        with _Env(GIT_DIR="/unrelated/git", GIT_CONFIG_COUNT="1",
+                  GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0="*"), \
+                patch.object(X.subprocess, "run", side_effect=git) as run:
+            assert X.git_writable_roots(wt) == [git_dir, common]
+            run.assert_called_once()
+    ok("codex: git dir lookup trusts only its cwd and drops inherited GIT_* overrides")
+
+
 def test_codex_refuses_before_launch():
     with tempfile.TemporaryDirectory() as d, _Codex(d):
         wt = _git_repo(os.path.join(d, "wt"))

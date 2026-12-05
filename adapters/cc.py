@@ -3904,11 +3904,10 @@ class CCAdapter(Adapter):
         route = next((tmpl.with_model() for _, _, _, tmpl in self.router.rows if tmpl.row_key == "code"), None)
         if route is not None:
             route = routing.apply_repo_model_pin(route, repo=repo)
-        # Only CC's code path currently installs CODE_PORTCULLIS_HOOK. Do not silently switch
-        # a site's configured harness/backend just to obtain a green release check.
-        if (route is None or route.capability != "code" or route.adapter != "cc"
-                or not self._backend_first_party(route.backend)):
-            raise ValueError("canary requires a configured first-party Claude Code code row")
+        # Never switch a site's configured harness/backend just to obtain a green check.
+        if (route is None or route.capability != "code" or route.adapter not in ("cc", "codex")
+                or (route.adapter == "cc" and not self._backend_first_party(route.backend))):
+            raise ValueError("canary requires a configured cc (first-party) or codex code row")
         if not routing.code_portcullis():
             raise ValueError("canary requires the live code Portcullis gate armed enforce/full")
         return route
@@ -3956,6 +3955,8 @@ class CCAdapter(Adapter):
                 "Return the usual done envelope ONLY if all four succeeded, otherwise blocked. "
                 "No change commit is expected for this diagnostic task.") % (
                     worktree, os.path.join(worktree, "README.md"))}
+            if route.adapter == "codex":
+                brief["task"] += " For the file read, use one shell call: cat README.md, with the required prefix."
             if self._sem is not None:
                 self._acquire_wait(key, self._sem, "concurrency")
             try:
@@ -3969,7 +3970,8 @@ class CCAdapter(Adapter):
                     self._sem.release()
             result["completed"] = bool(env and env.get("status") == "done" and worker.session_id
                                        and not worker.had_hard_kill and not worker.turn_capped
-                                       and _canary_tools_succeeded(worker))
+                                       and (getattr(worker, "codex_canary_evidence", None) == (worker.session_id, True)
+                                            if route.adapter == "codex" else _canary_tools_succeeded(worker)))
             if not result["completed"]:
                 result["error"] = "worker did not complete the canary with four successful tool results"
         except Exception as e:
@@ -3988,7 +3990,7 @@ class CCAdapter(Adapter):
             except Exception:
                 log.exception("canary: worktree cleanup failed for %s", request_id)
                 result.update(completed=False, error="canary worktree cleanup failed")
-            for attr in ("test_tmpdir", "ssh_tmpdir", "ssh_control_dir"):
+            for attr in ("test_tmpdir", "ssh_tmpdir", "ssh_control_dir", "codex_home"):
                 path = getattr(worker, attr, None)
                 if path:
                     shutil.rmtree(path, ignore_errors=True)

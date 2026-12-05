@@ -174,7 +174,8 @@ warm continuation or envelope repair turn.
 
 The worker cuts its own charter-free worktree using the normal worktree manager.
 Its brief requests separate `git status --short`, `git log -1 --oneline`,
-`git diff --stat`, and an ordinary `Read` of `README.md`, then a report. The brief
+`git diff --stat`, and an ordinary read of `README.md`, then a report. Claude Code
+uses `Read`; Codex uses a separate prefixed `cat README.md` shell call. The brief
 names the exact worktree and absolute file path. A missing README fails the canary,
 not a substitute directory listing. It uses the existing signed `ansible/read-report` prompt to avoid
 the change-proposer's commit requirement. It does not publish, commit or open an
@@ -184,18 +185,25 @@ floor guards and live `CODE_PORTCULLIS_HOOK` / `CODE_PORTCULLIS_GATE_DIR` as ord
 code workers. No stub gate or canary-only environment is installed.
 
 The receipt is completed only when the done envelope is backed by the worker's
-own main-session transcript: all three exact git commands and the file read must
+own main-session tool evidence: all three exact git commands and the file read must
 have matching successful tool results. Missing transcripts, missing calls, tool
 errors, and results from another session or a subagent cannot complete the canary.
-The broker reads the same transcript already captured by Claude Code; it does not
-trust a summary that merely claims the calls succeeded.
+For Claude Code the broker reads its captured transcript. For Codex it checks the
+native `item.completed` command-execution events from that single invocation,
+requiring completed status and exit code zero. Codex evidence does not depend on
+dashboard streaming being enabled. Neither harness trusts a summary that merely
+claims the calls succeeded.
 
-Currently this requires the configured code row to use Claude Code with a
-first-party backend, because the other code harnesses do not install that live
-Portcullis hook. The broker refuses rather than silently selecting a different
-harness or backend. The gate must be armed `mode=enforce`, `full=on`; a missing or
-disarmed gate also refuses at argv construction instead of falling back to legacy
-grants. Normal prompt approval still applies; no new signed prompt is introduced.
+The configured code row may use Claude Code with a first-party backend or Codex
+with its configured backend and normal Codex opt-ins. The broker refuses other
+harnesses rather than silently selecting a different harness or backend. Codex's
+existing mechanical floors remain in force; when configured, the same
+`CODE_PORTCULLIS_HOOK` also judges its shell calls with the configured gate directory.
+Only an explicit allow succeeds, not silence, an error or a timeout. This applies
+to ordinary Codex code turns too, not just canaries. The gate must be armed
+`mode=enforce`, `full=on`; a missing or disarmed gate refuses a canary again at
+launch instead of falling back to legacy grants. Normal prompt approval still
+applies; no new signed prompt is introduced.
 
 During setup, execution and cleanup, health counts the canary as a live worker,
 and drain cannot be lifted. After the terminal receipt, use `session_id` to count

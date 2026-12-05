@@ -179,6 +179,14 @@ open(cnt, "w").write(str(n))
 emit({"type": "thread.started", "thread_id": tid})
 print("noise, not json")
 emit({"type": "turn.started"})
+if os.environ.get("FAKE_RELEASE_CANARY"):
+    prefix = "cd " + shlex.quote(os.getcwd()) + " || exit 1; "
+    for i, cmd in enumerate(("git status --short", "git log -1 --oneline", "git diff --stat", "cat README.md")):
+        command = prefix + cmd
+        rc = run_hook("exec_command", {"command": command})
+        emit({"type": "item.completed", "item": {"id": "canary-%s" % i, "type": "command_execution",
+              "command": "/bin/bash -lc " + shlex.quote(command), "exit_code": rc,
+              "status": "completed" if rc == 0 else "failed"}})
 if os.environ.get("FAKE_RECONNECT"):
     print(json.dumps({"type": "error", "message": "Reconnecting... 1/5 (stream disconnected before completion)"}))
 emit({"type": "item.started", "item": {"id": "i0", "type": "command_execution"}})
@@ -312,6 +320,111 @@ def _patch(*paths):
 
 def _allowed(policy, event):
     return G.evaluate(event, policy)[2].allowed
+
+
+def test_release_canary_codex_launch_gate_and_receipt():
+    from unittest.mock import Mock
+    from prompts import PromptLoader
+    with tempfile.TemporaryDirectory(dir=ROOT) as d, _Codex(d), \
+            _Env(CODE_TEST_DEPS_CONFIG="", BROKER_STREAM_ENABLED="0"):
+        gate = os.path.join(d, "gate")
+        os.mkdir(gate)
+        for name, value in (("mode", "enforce"), ("full", "on")):
+            with open(os.path.join(gate, name), "w") as f:
+                f.write(value)
+        hook = os.path.join(d, "hook.py")
+        calls = os.path.join(gate, "calls.jsonl")
+        with open(hook, "w") as f:
+            f.write('import json, os, sys\n'
+                    'ev = json.load(sys.stdin)\n'
+                    'with open(os.path.join(os.environ["PORTCULLIS_GATE_DIR"], "calls.jsonl"), "a") as f:\n'
+                    '    f.write(json.dumps(ev) + "\\n")\n'
+                    'print(json.dumps({"hookSpecificOutput": {"permissionDecision": "allow"}}))\n')
+        a = _adapter(d)
+        route = _route(FAKE_RELEASE_CANARY="1")
+        route.publish = {"worktree_base": d, "mr_target_ref": "main"}
+        a.router = R.Router(rows=[('vikunja:task:', None, None, route)])
+        a.worktree_mgr = Mock()
+        a.worktree_mgr.make.return_value = d
+        a.prompt_loader = PromptLoader(os.path.join(ROOT, "prompts"), os.path.join(ROOT, "approved-prompts.json"))
+        receipts = []
+        with _Env(CODE_PORTCULLIS_HOOK=shlex.quote(sys.executable) + " " + shlex.quote(hook),
+                  CODE_PORTCULLIS_GATE_DIR=gate), \
+                patch.object(R._ANSIBLE_ROW, 'repo', d), patch.object(R, 'code_repo_allowed', return_value=True), \
+                patch.object(CC, 'resolve_default_branch', return_value='main'), \
+                patch.object(CC.repo_companions, 'cut', return_value=[]):
+            selected = a.canary_route(d)
+            assert selected.adapter == 'codex' and selected.backend == 'chatgpt'
+            a.run_canary('90000000-9000-4000-8000-000000000000', d, selected, receipts.append)
+            assert receipts[0]['completed'], receipts
+            assert receipts[0]['session_id'] == TID and receipts[0]['turn_count'] == 1
+            events = _records(calls)
+            assert len(events) == 4  # floor probes do not reach Portcullis
+            assert all(ev['tool_name'] == 'Bash' and ev['cwd'] == d for ev in events)
+            assert events[-1]['tool_input']['command'] == G._cd_prefix(d) + 'cat README.md'
+            # Disarming between admission and launch must never fall back to the legacy grant.
+            with open(os.path.join(gate, 'full'), 'w') as f:
+                f.write('off')
+            w = Worker('vikunja:task:9824', 'refused', d)
+            w.require_portcullis = True
+            try:
+                a.codex.one_turn(a, w, selected, 'SYS', 'P', None)
+                raise AssertionError('disarmed canary launched')
+            except X.CodexRefused:
+                pass
+        assert not a.worktree_mgr.publish.called and not a.worktree_mgr.publish_mr.called
+        a.worktree_mgr.remove.assert_called_once()
+        assert not os.listdir(os.path.join(d, 'homes'))
+    ok('Codex release canary uses configured row and live hook policy, native evidence, one turn and cleanup')
+
+
+def test_release_canary_codex_native_evidence():
+    import copy
+    cwd = '/srv/example'
+    events = [{'type': 'thread.started', 'thread_id': TID}]
+    for i, command in enumerate(('git status --short', 'git log -1 --oneline', 'git diff --stat', 'cat README.md')):
+        events.append({'type': 'item.completed', 'item': {'id': str(i), 'type': 'command_execution',
+                       'command': G._cd_prefix(cwd) + command, 'exit_code': 0, 'status': 'completed'}})
+    judge = lambda rows: X.canary_tools_succeeded('\n'.join(json.dumps(e) for e in rows), TID, cwd)
+    assert judge(events)
+    assert not judge(events[:-1]) and not judge([])
+    for field, value in (('exit_code', 1), ('exit_code', None), ('exit_code', False), ('status', 'failed'),
+                         ('command', G._cd_prefix('/other') + 'cat README.md'), ('id', '0')):
+        rows = copy.deepcopy(events)
+        rows[-1]['item'][field] = value
+        assert not judge(rows), (field, value)
+    for extra in ({'thread_id': 'other'}, {'parent_tool_use_id': 'subagent'}, {'isSidechain': True}):
+        rows = copy.deepcopy(events)
+        rows[-1].update(extra)
+        assert not judge(rows)
+    assert not judge([{'type': 'thread.started', 'thread_id': 'other'}] + events[1:])
+    ok('Codex canary rejects missing, failed, background, duplicate and foreign-session evidence')
+
+
+def test_code_portcullis_codex_floor_and_fail_closed():
+    from types import SimpleNamespace
+    with tempfile.TemporaryDirectory(dir=ROOT) as d:
+        policy = _policy('code', d)
+        policy.code_portcullis = ('configured-hook', '/srv/gate')
+        for answer in ({'hookSpecificOutput': {'permissionDecision': 'allow'}},
+                       {'hookSpecificOutput': {'permissionDecision': 'deny'}}, {}, {'decision': 'allow'}):
+            with patch.object(G.subprocess, 'run', return_value=SimpleNamespace(
+                    returncode=0, stdout=json.dumps(answer))) as hook:
+                assert _allowed(policy, _exec(d, 'exec_command', 'git status --short')) == (
+                    answer.get('hookSpecificOutput', {}).get('permissionDecision') == 'allow')
+                sent = json.loads(hook.call_args.kwargs['input'])
+                assert sent['tool_input']['command'] == G._cd_prefix(d) + 'git status --short'
+                assert hook.call_args.kwargs['env']['PORTCULLIS_GATE_DIR'] == '/srv/gate'
+        for result in (SimpleNamespace(returncode=2, stdout='{}'), SimpleNamespace(returncode=0, stdout='bad')):
+            with patch.object(G.subprocess, 'run', return_value=result):
+                assert not _allowed(policy, _bash(d, 'git status --short'))
+        with patch.object(G.subprocess, 'run', side_effect=subprocess.TimeoutExpired('hook', 1)):
+            assert not _allowed(policy, _bash(d, 'git status --short'))
+        with patch.object(G, '_code_portcullis') as hook:
+            assert not _allowed(policy, _bash(d, 'git push origin HEAD'))
+            assert not _allowed(policy, _bash(d, 'cat .env'))
+            assert not hook.called
+    ok('Codex code Portcullis is additive to floors and requires an explicit live allow')
 
 
 # =====================================================================================

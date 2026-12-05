@@ -30999,7 +30999,10 @@ def test_release_canary_refuses_unarmed_gate_unapproved_prompt_and_wrong_route()
                 raise AssertionError('non-ansible repo admitted')
             except ValueError as e:
                 assert 'ANSIBLE_REPO' in str(e)
-        for bad in (replace(route, adapter='codex'), replace(route, backend='untrusted'),
+        codex_route = replace(route, adapter='codex', backend='chatgpt')
+        router.rows = [('vikunja:task:', None, None, codex_route)]
+        assert a.canary_route('/example/repo').adapter == 'codex'
+        for bad in (replace(route, adapter='hermes'), replace(route, backend='untrusted'),
                     replace(route, capability='read')):
             router.rows = [('vikunja:task:', None, None, bad)]
             try:

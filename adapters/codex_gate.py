@@ -98,7 +98,7 @@ whether the sandbox Codex runs that JS in has any ambient reach to the filesyste
 outside `tools.*`. That can only be checked against the real binary (tests/test_codex_canary.py); if it ever shows
 such a reach, adapters/codex.py must go back to refusing code_mode_host, not trust this file to catch it.
 """
-import json, os, re, shlex, signal, sys, types
+import json, os, re, shlex, signal, subprocess, sys, types
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 if _ROOT not in sys.path:                     # run as `python -I <file>`: the broker dir, never the worktree cwd
@@ -554,7 +554,10 @@ def evaluate(event, policy):
         if tool == _gate.PROBE_TOOL:
             return tool, ti, _gate.decide(tool, ti, policy)
         if tool in EXEC_TOOL_NAMES:
-            return _decide_exec(tool, policy, ti)
+            name, args, verdict = _decide_exec(tool, policy, ti)
+            if verdict.allowed and policy.code_portcullis:
+                verdict = _code_portcullis(policy, args, event.get("session_id"))
+            return name, args, verdict
         if tool == "apply_patch":
             return _decide_patch(policy, ti)
         if tool in ALLOWED_TOOLS:
@@ -568,6 +571,23 @@ def evaluate(event, policy):
                                      % tool, kind="unmapped-tool")
     except Exception as e:                                    # noqa: BLE001 - fail closed
         return "?", {}, _gate._deny("internal codex gate error (%s) - fail-closed" % type(e).__name__)
+
+
+def _code_portcullis(policy, args, session_id):
+    """Use the same configured CC hook, never treat silence or a failed hook as approval."""
+    command, gate_dir = policy.code_portcullis
+    env = dict(os.environ, PORTCULLIS_GATE_DIR=gate_dir)
+    event = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": args,
+             "cwd": policy.cwd, "session_id": session_id}
+    try:
+        result = subprocess.run(command, shell=True, cwd=policy.cwd, env=env, input=json.dumps(event),
+                                capture_output=True, text=True, timeout=DEADLINE_S - 1)
+        output = json.loads(result.stdout) if result.returncode == 0 else {}
+        if output.get("hookSpecificOutput", {}).get("permissionDecision") == "allow":
+            return _allow()
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        pass
+    return _gate._deny("code Portcullis hook did not allow the call (fail-closed)", kind="judge")
 
 
 def load_policy(path):

@@ -317,7 +317,7 @@ own separate repo settings.
 | `CODE_NONCLAUDE_OK` | off | Lets a code worker run on a non-Anthropic backend or on hermes. |
 | `CODE_BROWSER_MCP_CONFIG` | unset | Isolated, validated Playwright stdio MCP config for the `code/ui` row only. Unset parks UI tickets with a waiting-on-you note and parked label before launch; other code/issue rows never inherit it. Invalid files still fail closed. |
 | `CODE_JUDGED_BASH_ENABLED` | off | Opt into adjudicated code shell calls instead of the legacy allowlist. See the same-UID security tradeoffs in [security-residual-same-uid.md](security-residual-same-uid.md). |
-| `CODE_PORTCULLIS_HOOK` | unset | Hook command for code shell adjudication. Set together with the gate directory; missing/invalid configuration retains the legacy allowlist. |
+| `CODE_PORTCULLIS_HOOK` | unset | Hook command for code shell adjudication on Claude Code and Codex. Codex keeps its mechanical floors and additionally requires an explicit hook allow. Set together with the gate directory; missing/invalid configuration retains the legacy allowlist, but release canaries refuse it. |
 | `CODE_PORTCULLIS_GATE_DIR` | unset | Absolute worker-only gate state directory, armed with `mode=enforce` and `full=on`; required with the hook. |
 | `CODE_ZBUS_ENV` | unset | Chat identity file handed to the worker (zbus only). |
 

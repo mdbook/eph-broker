@@ -572,6 +572,37 @@ class CanaryTests(unittest.TestCase):
         self.pump(b)
         assert self.calls == []
 
+    def test_codex_canary_admitted_while_normal_spawn_stays_drained(self):
+        import routing
+        from routing import Route, Router
+        b = self.broker()
+        route = Route(domain='code', repo='', prompt_class='change-proposer', capability='code',
+                      agent='code', adapter='codex', backend='chatgpt', model_pin='test-model')
+        b.adapter.router = Router(rows=[('vikunja:task:', None, None, route)])
+        repo = '/srv/example/ansible'
+        finished = threading.Event()
+
+        def run(request_id, selected_repo, selected, report):
+            assert selected_repo == repo and selected.adapter == 'codex' and selected.backend == 'chatgpt'
+            report({'completed': True, 'session_id': 'synthetic-codex-session', 'turn_count': 1,
+                    'started_at': time.time(), 'finished_at': time.time(), 'error': None})
+            finished.set()
+
+        with patch.object(routing._ANSIBLE_ROW, 'repo', repo), \
+                patch.object(routing, 'code_repo_allowed', return_value=True), \
+                patch.object(routing, 'code_portcullis', return_value=('configured-hook', '/srv/gate')), \
+                patch.object(b.adapter, 'run_canary', side_effect=run) as launch, \
+                patch.dict(os.environ, {app.RERUN_TOKEN_ENV: 'synthetic-admin'}):
+            b.set_drain(True)
+            b.ingest(event(9824, canary=True, drain_exempt=True))
+            self.pump(b)
+            assert self.calls == []
+            request = self.request()
+            assert self.handler(b, '/canary', request, {'X-Broker-Rerun-Token': 'synthetic-admin'}).do_POST()[0] == 202
+            assert finished.wait(5)
+            assert b.canary_result(request['request_id'])[1]['canary']['completed'] is True
+            assert launch.call_count == 1 and self.calls == []
+
     def test_canary_restart_failure_and_durable_intent(self):
         b = self.broker()
         b.set_drain(True)

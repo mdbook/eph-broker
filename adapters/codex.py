@@ -450,6 +450,42 @@ def capture_stdout(out):
     return "\n".join(kept)
 
 
+def canary_tools_succeeded(out, session_id, cwd):
+    """Judge this invocation's native command results, independently of streaming and model text."""
+    required = {"git status --short", "git log -1 --oneline", "git diff --stat", "cat README.md"}
+    succeeded, ids, threads = set(), set(), []
+    for _, ev in _events(out):
+        if ev.get("type") == "thread.started":
+            threads.append(ev.get("thread_id"))
+        if ev.get("type") != "item.completed":
+            continue
+        item = ev.get("item")
+        if not isinstance(item, dict) or item.get("type") != "command_execution":
+            continue
+        command = item.get("command", "")
+        if not isinstance(command, str):
+            return False
+        # Native exec events may display the shell argv around the exact tool command.
+        try:
+            argv = shlex.split(command)
+        except ValueError:
+            return False
+        if len(argv) == 3 and argv[0] in ("/bin/bash", "/bin/sh", "/bin/zsh") and argv[1] in ("-c", "-lc"):
+            command = argv[2]
+        prefix = codex_gate._cd_prefix(cwd)
+        if not command.startswith(prefix) or command[len(prefix):] not in required:
+            continue
+        iid = item.get("id")
+        if (not isinstance(iid, str) or iid in ids or item.get("status") != "completed"
+                or type(item.get("exit_code")) is not int or item["exit_code"] != 0
+                or ev.get("parent_tool_use_id") or ev.get("isSidechain")
+                or ev.get("thread_id", session_id) != session_id):
+            return False
+        ids.add(iid)
+        succeeded.add(command[len(prefix):])
+    return bool(session_id) and threads == [session_id] and succeeded == required
+
+
 def _stream_process(proc, prompt, timeout, on_line):
     """Drain both pipes while feeding stdin, with one deadline covering ALL I/O and process exit.
 
@@ -1055,6 +1091,9 @@ class CodexHarness:
             raise CodexRefused(f"codex adapter: binary {CODEX_BIN!r} not found - refusing")
         self._check_version()          # M3 residual: cheap unless the binary file itself changed since __init__
         capability = getattr(route, "capability", "read")
+        portcullis = _cc.routing.code_portcullis() if capability == "code" else None
+        if getattr(worker, "require_portcullis", False) and portcullis is None:
+            raise CodexRefused("canary requires the live code Portcullis gate armed enforce/full")
         sandbox = codex_sandbox(capability)                                   # refuse BEFORE any launch
         backend = getattr(route, "backend", "") if backend_override is _NO_OVERRIDE else backend_override
         model, effort, model_src = codex_model(backend)
@@ -1079,6 +1118,8 @@ class CodexHarness:
                                      getattr(worker, "write_grant_path", None)))
         except ValueError as e:
             raise CodexRefused(f"codex adapter: {e}")
+        if portcullis:
+            policy["code_portcullis"] = portcullis
         instructions = os.path.join(home, INSTRUCTIONS_FILE)
         # workdir-bypass fix: every capability's signed prompt gets the exact `cd <worktree> || exit 1; ` prefix
         # codex_gate.py requires on every Bash / exec_command call (hermes.worker_system_prompt's PATCH_EDIT_RULE
@@ -1165,6 +1206,8 @@ class CodexHarness:
                         killed, wrapper.get("completed"), proc.returncode, (wrapper.get("error") or "")[:200])
             _capture("failed run (timeout / non-zero exit / error / no turn.completed)")
             return None
+        if getattr(worker, "require_portcullis", False):
+            worker.codex_canary_evidence = (worker.session_id, canary_tools_succeeded(out, worker.session_id, cwd))
         parse = getattr(adapter.envelope_parser, "try_parse", adapter.envelope_parser)
         result = parse(worker.last_output, worker.run_id, route)
         if result is None:

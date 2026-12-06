@@ -49,6 +49,6 @@ comparisons across refreshes.
 - Keep each change small and focused, and add or update a test for new behavior.
 - Don't add third-party dependencies. The broker stays standard library only.
 - Update the docs when you change a setting, endpoint or default. [docs/settings.md](docs/settings.md) lists every environment variable.
-- Keep site-specific values out of the code. They belong in config, with neutral examples in `config/site.example.env`.
+- Keep site-specific values out of the code. They belong in config, with neutral examples in `config/site.example.conf`.
 - Never commit secrets, tokens or live config.
 - [AGENTS.md](AGENTS.md) describes the repo layout and conventions.

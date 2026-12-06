@@ -108,7 +108,7 @@ systemctl kill -s HUP eph-broker
 | Runtime `settings`, `model_denylist` in broker config | Applies to future requests/turns/routes; environment values are startup defaults |
 | `constraints.json` or `constraints` section | Applies to adapter/coalescer/liveness; fractional durations stay fractional, running invocations keep their timeout |
 | `approved-prompts.json` | Read at every worker start, so no reload or restart needed |
-| Bootstrap settings, `routes.json`, provenance, inbox accounts, `config/site.env` and the environment | Restart the broker. See [the lifecycle inventory](../README.md#runtime-settings-and-reload-inventory) |
+| Bootstrap settings, `routes.json`, provenance, inbox accounts, `config/site.conf` and the environment | Restart the broker. See [the lifecycle inventory](../README.md#runtime-settings-and-reload-inventory) |
 
 A bad edit never takes the broker down. A file that can't be read or parsed, or a `windows` value that isn't a
 number of seconds, is logged as an error and the broker keeps the last good copy of that file. A broken
@@ -289,7 +289,7 @@ The RPM owns every file it ships under `/opt/eph-broker`, and an upgrade replace
 `approved-prompts.json` and the `config/*.json` files the package ships (`constraints.json`, `windows.json`,
 `cd-tier.json` and the others), so an edit to one of those is lost on `dnf upgrade`. Keep your own copies
 outside the package and point the broker at them: `APPROVED_PROMPTS` for your signatures, `CONFIG_DIR` for the
-JSON config (a directory of your own with every `config/*.json` you use), `BROKER_SITE_ENV` for `site.env`. Files the package doesn't ship, such as `config/site.env`,
+JSON config (a directory of your own with every `config/*.json` you use), `BROKER_SITE_ENV` for `site.conf`. Files the package doesn't ship, such as `config/site.conf`,
 `config/provenance.json` and `config/routes.json`, are left alone.
 
 ### Upgrade notes

@@ -15,7 +15,7 @@ raises = TestCase().assertRaises
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-os.environ.setdefault("BROKER_SITE_ENV", str(HERE / "fixtures" / "site.test.env"))
+os.environ.setdefault("BROKER_SITE_ENV", str(HERE / "fixtures" / "site.test.conf"))
 os.environ.setdefault("BROKER_PROVENANCE_PATH", str(HERE / "fixtures" / "provenance.test.json"))
 os.environ.setdefault("BROKER_CONFIG", str(HERE / "fixtures" / "broker.test.json"))
 os.environ.setdefault("BROKER_INBOX_ACCOUNTS", str(HERE / "fixtures" / "inbox-accounts.test.json"))

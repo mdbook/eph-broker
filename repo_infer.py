@@ -29,7 +29,7 @@ tests mock them. The real clients are stdlib-only (unix socket / urllib) with ha
 import html as _html, json, logging, os, re, socket, threading, time, urllib.request
 from dataclasses import dataclass, field
 
-import site_env  # noqa: F401  (loads config/site.env before the REPO_INFER_* reads below)
+import site_env  # noqa: F401  (loads config/site.conf before the REPO_INFER_* reads below)
 
 log = logging.getLogger("eph-broker.repo_infer")
 
@@ -41,7 +41,7 @@ LAYA_TIMEOUT_S = float(os.getenv("REPO_INFER_LAYA_TIMEOUT", "20"))
 LAYA_TOP = float(os.getenv("REPO_INFER_LAYA_TOP", "0.6"))
 LAYA_MARGIN = float(os.getenv("REPO_INFER_LAYA_MARGIN", "0.3"))
 LAYA_TEXT_CHARS = int(os.getenv("REPO_INFER_LAYA_TEXT_CHARS", "1000"))
-QWEN_URL = os.getenv("REPO_INFER_4B_URL", "")   # from site.env; "" means the 4B rung raises and the ladder asks
+QWEN_URL = os.getenv("REPO_INFER_4B_URL", "")   # from site.conf; "" means the 4B rung raises and the ladder asks
 QWEN_MODEL = os.getenv("REPO_INFER_4B_MODEL", "qwen3-4b-classifier")
 QWEN_TIMEOUT_S = float(os.getenv("REPO_INFER_4B_TIMEOUT", "45"))
 QWEN_MAX_TOKENS = int(os.getenv("REPO_INFER_4B_MAX_TOKENS", "600"))

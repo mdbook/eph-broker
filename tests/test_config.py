@@ -16,7 +16,7 @@ from unittest.mock import patch
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
-os.environ["BROKER_SITE_ENV"] = os.path.join(HERE, "fixtures", "site.test.env")
+os.environ["BROKER_SITE_ENV"] = os.path.join(HERE, "fixtures", "site.test.conf")
 os.environ["BROKER_PROVENANCE_PATH"] = os.path.join(HERE, "fixtures", "provenance.test.json")
 os.environ["BROKER_CONFIG"] = os.path.join(HERE, "fixtures", "broker.test.json")
 os.environ["ROUTES_PATH"] = "/nonexistent/eph-test/routes.json"
@@ -27,7 +27,7 @@ import provenance
 import inbox_accounts
 
 PASS = []
-REPO = "/srv/git/sample-app"          # in both allowlists of tests/fixtures/site.test.env
+REPO = "/srv/git/sample-app"          # in both allowlists of tests/fixtures/site.test.conf
 try:
     import yaml  # noqa: F401
     HAVE_YAML = True
@@ -83,12 +83,33 @@ def test_settings_precedence_env_then_yaml_then_site_env():
     with tempfile.TemporaryDirectory() as d:
         cfg = _write(d, "broker.json", json.dumps({"settings": {"ZZ_A": "yaml", "ZZ_B": "yaml", "ZZ_C": True,
                                                                 "ZZ_D": 7, "ZZ_E": False}}))
-        site = _write(d, "site.env", "ZZ_A=site\nZZ_B=site\nZZ_S=site\n")
+        site = _write(d, "site.conf", "ZZ_A=site\nZZ_B=site\nZZ_S=site\n")
         p = _probe({"BROKER_CONFIG": cfg, "BROKER_SITE_ENV": site, "ZZ_A": "env"},
                    "print(*(os.environ.get(k) for k in ('ZZ_A', 'ZZ_B', 'ZZ_C', 'ZZ_D', 'ZZ_E', 'ZZ_S')))")
         assert p.returncode == 0, p.stderr
         assert p.stdout.split() == ["env", "yaml", "1", "7", "0", "site"], p.stdout
-    ok("settings: real env wins, then broker.yaml, then site.env; true/false become 1/0, numbers become strings")
+    ok("settings: real env wins, then broker.yaml, then site.conf; true/false become 1/0, numbers become strings")
+
+
+def test_default_site_file_prefers_site_conf_then_legacy_site_env():
+    code = "print(os.path.basename(site_env.SITE_ENV), os.getenv('ZZ_SITE'))"
+    with tempfile.TemporaryDirectory() as d:
+        env = {"BROKER_CONFIG_DIR": d}
+        p = _probe(env, code)   # neither file: the new name is the one reported, nothing set
+        assert p.returncode == 0 and p.stdout.split() == ["site.conf", "None"], (p.stdout, p.stderr)
+        _write(d, "site.env", "ZZ_SITE=legacy\n")   # an install from before the rename keeps working
+        p = _probe(env, code)
+        assert p.returncode == 0 and p.stdout.split() == ["site.env", "legacy"], (p.stdout, p.stderr)
+        assert "ignored" not in p.stderr, p.stderr
+        _write(d, "site.conf", "ZZ_SITE=new\n")      # both present: site.conf wins, the old file is named as ignored
+        p = _probe(env, code)
+        assert p.returncode == 0 and p.stdout.split() == ["site.conf", "new"], (p.stdout, p.stderr)
+        assert os.path.join(d, "site.env") + " is ignored" in p.stderr, p.stderr
+        p = _probe(dict(env, BROKER_SITE_ENV=os.path.join(d, "site.env")), code)   # an explicit path still wins
+        assert p.returncode == 0 and p.stdout.split() == ["site.env", "legacy"], (p.stdout, p.stderr)
+        assert "ignored" not in p.stderr, p.stderr
+    ok("site file: CONFIG_DIR/site.conf first, legacy site.env only when it is the only one (warned when both), "
+       "explicit BROKER_SITE_ENV wins")
 
 
 def test_bad_files_refuse_to_start():
@@ -243,7 +264,7 @@ def test_external_config_is_authoritative_and_prompt_edits_remain_gated():
     from prompts import PromptLoader, PromptNotApproved
     with tempfile.TemporaryDirectory(dir=ROOT) as d:
         _write(d, "broker.json", '{"settings": {"CONCURRENCY": 7}}')
-        _write(d, "site.env", "PORT=9898\n")
+        _write(d, "site.conf", "PORT=9898\n")
         _write(d, "constraints.json", '{"max_turns": 13}')
         _write(d, "repo-companions.json", '{"example/app": []}')
         os.makedirs(os.path.join(d, "prompts", "code"))

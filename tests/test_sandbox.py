@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-for key, name in (("BROKER_SITE_ENV", "site.test.env"), ("BROKER_CONFIG", "broker.test.json"),
+for key, name in (("BROKER_SITE_ENV", "site.test.conf"), ("BROKER_CONFIG", "broker.test.json"),
                   ("BROKER_PROVENANCE_PATH", "provenance.test.json"),
                   ("BROKER_INBOX_ACCOUNTS", "inbox-accounts.test.json")):
     os.environ.setdefault(key, str(ROOT / "tests" / "fixtures" / name))

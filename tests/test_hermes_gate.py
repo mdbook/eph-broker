@@ -14,9 +14,9 @@ os.environ.setdefault("WORKER_SANDBOX", "off")   # fake CLI; kernel boundary is 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
-# The suite's own made-up site overlay + roster (tests/fixtures), never the deployment's config/site.env
+# The suite's own made-up site overlay + roster (tests/fixtures), never the deployment's config/site.conf
 # or config/provenance.json, so it runs the same here and in the public export
-os.environ["BROKER_SITE_ENV"] = os.path.join(HERE, "fixtures", "site.test.env")
+os.environ["BROKER_SITE_ENV"] = os.path.join(HERE, "fixtures", "site.test.conf")
 os.environ["BROKER_CONFIG"] = os.path.join(HERE, "fixtures", "broker.test.json")
 os.environ["BROKER_PROVENANCE_PATH"] = os.path.join(HERE, "fixtures", "provenance.test.json")
 # default HERMES_HOME, for the WHOLE suite, to a throwaway tempdir.
@@ -40,7 +40,7 @@ from adapters import hermes as H
 _GATE_TERMS = "gate-home"
 # Tests must NEVER reach a live exec gate (its decision log, allow-once dir, operator DMs). Force the
 # portcullis provider onto paths that cannot exist, whatever the real env says; a test that needs a judge builds a fake.
-# These are the deployment's own key shapes (config/site.env), so the identity test below pins the real wiring.
+# These are the deployment's own key shapes (config/site.conf), so the identity test below pins the real wiring.
 EXEC_GATE_TEST_ENV = dict(EXEC_GATE="portcullis", EXEC_GATE_PORTCULLIS_WRAPPER="/nonexistent/eph-test/gate-wrapper.sh",
                           EXEC_GATE_PORTCULLIS_HOOK="/nonexistent/eph-test/gate-hook.py",
                           EXEC_GATE_PORTCULLIS_PYTHON="/nonexistent/eph-test/python",

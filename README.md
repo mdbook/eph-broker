@@ -78,10 +78,10 @@ The [first merge request checklist](docs/first-merge-request.md) walks through e
 
 ## Configuration
 
-Settings are environment variables plus a few JSON files in `config/`. Start from the examples (`config/site.example.env`, `config/provenance.example.json`) and keep secrets out of `site.env` and git.
+Settings are environment variables plus a few JSON files in `config/`. Start from the examples (`config/site.example.conf`, `config/provenance.example.json`) and keep secrets out of `site.conf` and git. An older install's `site.env` (the file's previous name) is still read when there is no `site.conf`.
 
 **Operator config is separate from code.** The RPM sets `BROKER_CONFIG_DIR=/etc/eph-broker` in the service.
-That directory holds `broker.yaml` or `broker.json`, `site.env` and all site JSON files (including constraints
+That directory holds `broker.yaml` or `broker.json`, `site.conf` and all site JSON files (including constraints
 and routes). The first upgrade from an older RPM copies the existing `/opt/eph-broker/config` there
 **before** replacing packaged files. Signed prompts and `approved-prompts.json` stay with the package,
 so prompt releases take effect without copying files into site config. Old seeded prompt copies are ignored.
@@ -106,7 +106,7 @@ never fall back to package files when missing. At startup, one warning lists ove
 from the package, so stale overrides are visible. Unset both settings to follow package releases again.
 Both files are read on every launch, so content edits need no restart for built-in rows. Routes are validated
 at startup, so restart after changing prompts used by site-defined routes.
-Unsigned or changed prompts still refuse to run. JSON policies reload on SIGHUP; `site.env` and bootstrap paths
+Unsigned or changed prompts still refuse to run. JSON policies reload on SIGHUP; `site.conf` and bootstrap paths
 require restart. See [installation](docs/install.md) and [prompts](docs/prompts.md).
 
 Set top-level `model_denylist: ["restricted-family"]` in `broker.yaml` (see
@@ -136,8 +136,8 @@ to disable holds. Restart after config changes. See [hold labels](docs/configura
 Edit `settings:` in `config/broker.yaml` (or `broker.json`, selected by `BROKER_CONFIG`), then send
 the broker **SIGHUP**. No restart or deployment tooling is needed. The existing example is
 [`config/broker.example.yaml`](config/broker.example.yaml). Startup precedence remains real environment,
-then broker config, then `site.env`. After startup, the file's runtime settings win, including over
-environment defaults. Removing a runtime entry restores its startup value. `site.env` itself is not re-read.
+then broker config, then `site.conf`. After startup, the file's runtime settings win, including over
+environment defaults. Removing a runtime entry restores its startup value. `site.conf` itself is not re-read.
 An invalid settings block is rejected as a whole, logged by setting name without values, and the last
 good settings stay active. Malformed config files also keep the last good copy. Constraints are validated
 as a separate block and retain their previous applied values on rejection.

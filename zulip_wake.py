@@ -6,7 +6,7 @@
       ephemeral inbox-chat worker (routing._ZULIP_INBOX_ROW). The BROKER DMs the worker's envelope summary
       back to the sender as that bot (reply(), wired into cc._post_envelope via chat_reply).
   (2) Retired-agent auto-reply: a 1:1 DM from a human to a stood_down agent's bot gets ONE canned reply per
-      (bot, sender) per window (text: ZULIP_AUTOREPLY_TEXT, site.env; the neutral default names no contact).
+      (bot, sender) per window (text: ZULIP_AUTOREPLY_TEXT, site.conf; the neutral default names no contact).
 
 INGEST = one broker-managed child per bot running the fleet's existing `zulip-mcp.py --channel` (the same
 wake path every standing agent's .mcp.json runs), spoken to over MCP stdio: we write initialize +
@@ -57,8 +57,8 @@ from adapters.cc import scrub_worker_env
 log = logging.getLogger("eph-broker.zulip_wake")
 
 ZBUS = notify.ZBUS
-REGISTRY_PATH = os.getenv("ZULIP_REGISTRY_PATH", "")        # from site.env
-ZULIP_MCP_SCRIPT = os.getenv("ZULIP_MCP_SCRIPT", "")        # from site.env
+REGISTRY_PATH = os.getenv("ZULIP_REGISTRY_PATH", "")        # from site.conf
+ZULIP_MCP_SCRIPT = os.getenv("ZULIP_MCP_SCRIPT", "")        # from site.conf
 # The broker's systemd unit PATH may not carry ~/.local/bin, so resolve uv to an absolute path up front.
 UV_BIN = os.getenv("ZULIP_UV_BIN") or shutil.which("uv") or os.path.expanduser("~/.local/bin/uv")
 # Same launch as every agent's .mcp.json zulip-channel entry. uv + script ride as $0/$1 (no string interpolation
@@ -73,7 +73,7 @@ ACCOUNT_ROWS = {"inbox-chat"}       # rows whose worker acts on a mailbox: the e
 # Rows that exist only behind a routing flag; a map entry naming one is ignored while the flag is off (no
 # listener, no wake), so a mapped-but-disabled bot can never fall through to the generic zulip (inbox) row.
 _ROW_ENABLED = {}
-# Neutral default; a site names its own contact + docs link in ZULIP_AUTOREPLY_TEXT (site.env).
+# Neutral default; a site names its own contact + docs link in ZULIP_AUTOREPLY_TEXT (site.conf).
 DEFAULT_AUTOREPLY = "{bot} is no longer in use, so nobody reads messages here."
 DEDUP_TTL_S = 3600
 HISTORY_MAX = 20                    # hard ceiling on a row's "history" opt-in
@@ -107,7 +107,7 @@ def _csv(name, default):
 
 
 def wake_senders():
-    return _csv("ZULIP_WAKE_SENDERS", "")       # from site.env; unset means no human wakes a bot
+    return _csv("ZULIP_WAKE_SENDERS", "")       # from site.conf; unset means no human wakes a bot
 
 
 def wake_bot_senders():
@@ -116,7 +116,7 @@ def wake_bot_senders():
 
 
 def autoreply_exclude():
-    # Bots stood down by policy but not retired (site.env).
+    # Bots stood down by policy but not retired (site.conf).
     # coder-bot is NOT excluded: once dev is stood_down a DM to it should auto-reply.
     return _csv("ZULIP_AUTOREPLY_EXCLUDE", "")
 

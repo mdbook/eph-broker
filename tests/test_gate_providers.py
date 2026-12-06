@@ -10,7 +10,7 @@ import contextlib, json, os, re, subprocess, sys, tempfile, types
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
-os.environ["BROKER_SITE_ENV"] = os.path.join(HERE, "fixtures", "site.test.env")
+os.environ["BROKER_SITE_ENV"] = os.path.join(HERE, "fixtures", "site.test.conf")
 os.environ["BROKER_PROVENANCE_PATH"] = os.path.join(HERE, "fixtures", "provenance.test.json")
 for k in [k for k in os.environ if k.startswith("EXEC_GATE")]:
     del os.environ[k]                   # every test states its own gate env; never the deployment's

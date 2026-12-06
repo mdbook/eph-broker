@@ -9,7 +9,7 @@ import hashlib, json, os, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
-os.environ["BROKER_SITE_ENV"] = os.path.join(HERE, "fixtures", "site.test.env")
+os.environ["BROKER_SITE_ENV"] = os.path.join(HERE, "fixtures", "site.test.conf")
 os.environ["BROKER_CONFIG"] = os.path.join(HERE, "fixtures", "broker.test.json")
 os.environ["BROKER_PROVENANCE_PATH"] = os.path.join(HERE, "fixtures", "provenance.test.json")
 os.environ["ROUTES_PATH"] = "/nonexistent/eph-test/routes.json"   # the import below must see no routes.json
@@ -21,7 +21,7 @@ from adapters.cc import CCAdapter
 from envelope import EnvelopeParser
 
 PASS = []
-REPO = "/srv/git/sample-app"          # in both allowlists of tests/fixtures/site.test.env
+REPO = "/srv/git/sample-app"          # in both allowlists of tests/fixtures/site.test.conf
 
 
 def ok(name):

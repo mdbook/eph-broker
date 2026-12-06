@@ -26,7 +26,7 @@ log = logging.getLogger("eph-broker.gitlab_mr")
 
 # NAME only; the value is filled into the broker env separately. Never the value here.
 GITLAB_MR_TOKEN_ENV = os.getenv("GITLAB_MR_TOKEN_ENV", "GITLAB_MR_TOKEN")
-GITLAB_API = site_env.gitlab_api_url()   # GITLAB_API / GITLAB_WEB_URL (site.env)
+GITLAB_API = site_env.gitlab_api_url()   # GITLAB_API / GITLAB_WEB_URL (site.conf)
 _HTTP_TIMEOUT = float(os.getenv("GITLAB_MR_TIMEOUT", "15"))
 
 
@@ -83,7 +83,7 @@ def break_refs(text):
 
 def _api(method, path, token, body=None):
     if not GITLAB_API:
-        raise RuntimeError("GITLAB_API / GITLAB_WEB_URL unset (site.env)")
+        raise RuntimeError("GITLAB_API / GITLAB_WEB_URL unset (site.conf)")
     url = f"{GITLAB_API}{path}"
     if method != "GET":
         if body is not None and not isinstance(body, dict):

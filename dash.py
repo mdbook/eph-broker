@@ -30,7 +30,7 @@ import time
 from transcript_assets import transcript_basic, transcript_css, transcript_format, transcript_renderer, transcript_text
 
 import coalescer
-import site_env  # noqa: F401  config/site.env carries the FLEET_*/SUPERVISOR_STATUS_PATH values
+import site_env  # noqa: F401  config/site.conf carries the FLEET_*/SUPERVISOR_STATUS_PATH values
 import stream
 import tickets
 
@@ -43,18 +43,18 @@ log = logging.getLogger("eph-broker.dash")
 # {"error": ...} / stale=True, NEVER an exception (so /state can't 500 over it). Cached ~15s so the 5s
 # /state poll doesn't re-read the files on every hit.
 
-# FLEET_STATUS_PATH / FLEET_MD_PATH come from site.env; unset means the fleet view reports "not configured".
+# FLEET_STATUS_PATH / FLEET_MD_PATH come from site.conf; unset means the fleet view reports "not configured".
 FLEET_STATUS_DEFAULT = ""
 FLEET_MD_DEFAULT = ""
 # The session-supervisor's own per-session view (resurrect attempts, give-ups, stale beats,
 # stuck dialogs), rewritten every sweep (~30s). Optional: if it's missing, no flags are shown.
-SUPERVISOR_STATUS_DEFAULT = ""   # SUPERVISOR_STATUS_PATH (site.env); unset means no flags
+SUPERVISOR_STATUS_DEFAULT = ""   # SUPERVISOR_STATUS_PATH (site.conf); unset means no flags
 SUPERVISOR_STALE_S = 180
 SILENT_S = 3 * 3600   # Tower: busy this long with no STATE.md/TASKS.md edit = "silent while busy"
 FLEET_STALE_S = 300
 FLEET_CACHE_S = 15
 FLEET_MAX_AGENTS = 200
-# FLEET_STATUS_GEN (site.env): an executable that (re)writes FLEET_STATUS_PATH. Unset = feature off (the
+# FLEET_STATUS_GEN (site.conf): an executable that (re)writes FLEET_STATUS_PATH. Unset = feature off (the
 # fleet view just reads whatever last wrote the file, same as before this existed). When set, the broker
 # runs it itself, at most once per FLEET_GEN_PERIOD_S, fire-and-forget on a daemon thread, so a slow or hung
 # generator never blocks an HTTP request; no external timer/cron is needed to keep the file fresh. No

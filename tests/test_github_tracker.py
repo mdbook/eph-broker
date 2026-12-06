@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-os.environ["BROKER_SITE_ENV"] = str(HERE / "fixtures" / "site.test.env")
+os.environ["BROKER_SITE_ENV"] = str(HERE / "fixtures" / "site.test.conf")
 os.environ["BROKER_CONFIG"] = str(HERE / "fixtures" / "broker.test.json")
 os.environ["BROKER_PROVENANCE_PATH"] = str(HERE / "fixtures" / "provenance.test.json")
 

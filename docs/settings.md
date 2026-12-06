@@ -1,7 +1,7 @@
 # All settings
 
 Every environment variable the broker's code reads, with its default and what it does. Set them in
-`config/site.env`, the `settings` section of `broker.yaml`, or the real environment
+`config/site.conf`, the `settings` section of `broker.yaml`, or the real environment
 ([configuration.md](configuration.md) explains which wins). Secrets only ever go in the environment.
 
 Most people need the first few sections. Everything from [Other built-in rows](#other-built-in-rows) down
@@ -20,12 +20,12 @@ Removing an entry restores its startup value. Bootstrap paths, ports and identit
 |---|---|---|
 | `PORT` | `8787` | Port on 127.0.0.1 the broker listens on. |
 | `CONCURRENCY` | `5` | Most active turns at once. Positive integer; SIGHUP resizes the existing gate. Growth wakes waiters immediately; shrink never kills holders. |
-| `BROKER_CONFIG_DIR` | unset in source; `/etc/eph-broker` in the RPM service | Bootstrap root for site JSON, broker config and `site.env`, not prompts or approvals. Set in the process environment, not in the file it selects. Existing sites are never overwritten or filled in by upgrades. |
-| `CONFIG_DIR` | `BROKER_CONFIG_DIR`, else `config/` next to `app.py` | Legacy override for site JSON, broker config and `site.env`; does not move prompts or approvals. |
+| `BROKER_CONFIG_DIR` | unset in source; `/etc/eph-broker` in the RPM service | Bootstrap root for site JSON, broker config and `site.conf`, not prompts or approvals. Set in the process environment, not in the file it selects. Existing sites are never overwritten or filled in by upgrades. |
+| `CONFIG_DIR` | `BROKER_CONFIG_DIR`, else `config/` next to `app.py` | Legacy override for site JSON, broker config and `site.conf`; does not move prompts or approvals. |
 | `PROMPTS_DIR` | `prompts/` next to `app.py` | Explicit override for rendered worker prompts, independent of site config. Missing override files never fall back to the package. When unset, startup warns once if a stale `prompts/` copy sits in the site config directory. |
 | `APPROVED_PROMPTS` | `approved-prompts.json` next to `app.py` | Explicit override for signed prompt hashes. Startup warns once with keys whose override hashes differ from the package (including missing or extra keys). The sha256 gate still refuses missing or mismatched approvals. |
 | `BROKER_CONFIG` | `CONFIG_DIR/broker.yaml`, else `CONFIG_DIR/broker.json` if it exists | The optional single config file. YAML takes precedence when both exist. An explicit path that doesn't exist stops the broker. |
-| `BROKER_SITE_ENV` | `CONFIG_DIR/site.env` | The settings file. An explicit path that doesn't exist stops the broker. |
+| `BROKER_SITE_ENV` | `CONFIG_DIR/site.conf`, else `CONFIG_DIR/site.env` if only that exists | The settings file. `site.env` is its old name, still read so existing installs keep working; when both exist `site.conf` wins and startup warns that `site.env` is ignored. An explicit path that doesn't exist stops the broker. |
 | `BROKER_PROVENANCE_PATH` | `CONFIG_DIR/provenance.json` | Which accounts are agents ([configuration.md](configuration.md#who-counts-as-an-agent)). |
 | `BROKER_PROVENANCE_NEUTRAL` | unset | `1` lets the broker start without a provenance file, with only built-in agent names. |
 | `ROUTES_PATH` | `CONFIG_DIR/routes.json` | Your own agent types ([routes.md](routes.md)). |

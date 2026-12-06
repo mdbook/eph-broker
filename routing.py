@@ -23,11 +23,11 @@ import cd   # reused by the tiered MR review below for cd._patterns(tier_cfg, re
 log = logging.getLogger("eph-broker.routing")
 _RUNTIME_ROWS = {}   # id(startup template) -> live settings; resolved/running routes are never rewritten
 
-FLEET_MODEL_SH = os.getenv("FLEET_MODEL_SH", "")   # from site.env; unset means resolve_model uses the fallback model
+FLEET_MODEL_SH = os.getenv("FLEET_MODEL_SH", "")   # from site.conf; unset means resolve_model uses the fallback model
 
 
 def _zbus_env(name):
-    """A row's bus identity is the bot-env PATH in env var `name` (site.env). Unset means no ZBUS_ENV at all,
+    """A row's bus identity is the bot-env PATH in env var `name` (site.conf). Unset means no ZBUS_ENV at all,
     so the worker has no bus identity (fail closed), never an empty one."""
     v = os.getenv(name, "")
     return {"ZBUS_ENV": v} if v else {}
@@ -35,7 +35,7 @@ def _zbus_env(name):
 # Built-in row triggers. An EMPTY trigger leaves its row out of PROFILES (nothing routes there). The rows the
 # public tree ships a signed prompt for (code, general, mr-review, issues) default to eph-named triggers; every
 # other built-in row needs site plumbing (its repo, accounts, launcher, prompt) and defaults to off, so a site
-# turns it on by naming its trigger in site.env / broker.yaml `settings`.
+# turns it on by naming its trigger in site.conf / broker.yaml `settings`.
 # The label/assignee that DEFINES the ansible row. A config knob
 # so the allowlist doesn't hard-code fleet policy. Override via env (or the hot-reload config surface).
 ANSIBLE_ROW_LABEL = os.getenv("ANSIBLE_ROW_LABEL", "")
@@ -100,7 +100,7 @@ GENERAL_ROW_LABEL = os.getenv("GENERAL_ROW_LABEL", "eph:general")
 # The worktree-target repos a general worker may cut from: an explicit ALLOWLIST so the worktree target is
 # BOUNDED even though the toolset isn't. A ticket's declared target repo (or the row
 # default) must be in this set or the spawn fails closed (general_repo_allowed()). Env-overridable
-# (colon-separated) so an operator widens it without a code change. Set in site.env; unset means empty (admits nothing).
+# (colon-separated) so an operator widens it without a code change. Set in site.conf; unset means empty (admits nothing).
 GENERAL_REPO_ALLOWLIST = set(filter(None, os.getenv("GENERAL_REPO_ALLOWLIST", "").split(":")))
 
 
@@ -326,7 +326,7 @@ def comment_respawn_domain(assignees, labels, rows=None):
 # (pytest/npm/go/venv/bash-n/bash-n+unittest/ansible-syntax/none), never a raw command. An unmapped repo uses the route default (unchanged).
 # `venv` = the repo's OWN `<repo>/.venv`, provisioned out of band or through CODE_TEST_DEPS_CONFIG.
 # If absent, the worker gets an explicit verification gap; it never falls back to system python.
-# The site's seed map is CODE_REPO_RUNNER_SEEDS (site.env, same `<abs-path>=<key>,...` shape); env
+# The site's seed map is CODE_REPO_RUNNER_SEEDS (site.conf, same `<abs-path>=<key>,...` shape); env
 # CODE_REPO_RUNNERS overrides/extends it per path. With both unset, every repo uses the route default.
 
 
@@ -1138,7 +1138,7 @@ NATIVE_MODEL_ALIASES = frozenset({"opus", "sonnet", "haiku"})
 
 def model_label_trusted_creators():
     """Ticket creators (Vikunja usernames) whose `model:` label may pick a NON-Anthropic backend.
-    MODEL_LABEL_TRUSTED_CREATORS, comma-separated (site.env); unset means nobody (fail closed). Read at call time."""
+    MODEL_LABEL_TRUSTED_CREATORS, comma-separated (site.conf); unset means nobody (fail closed). Read at call time."""
     from routing_overrides import OVERRIDES
     creators = OVERRIDES.reload().get("trusted_creators")
     if creators is None:
@@ -1760,7 +1760,7 @@ _INFRA_ROW = Route(
         "mr_target_ref": os.getenv("INFRA_MR_TARGET_REF", "master"),   # resolved per-repo at spawn anyway
         "branch_prefix": os.getenv("INFRA_BRANCH_PREFIX", "eph/infra"),
         "worktree_base": os.getenv("INFRA_WORKTREE_BASE", os.path.expanduser("~/.cache/eph-infra-worktrees")),
-        "mr_notify_handle": os.getenv("INFRA_MR_NOTIFY_HANDLE", ""),   # from site.env; "" means no DM
+        "mr_notify_handle": os.getenv("INFRA_MR_NOTIFY_HANDLE", ""),   # from site.conf; "" means no DM
     },
     backend=os.getenv("INFRA_BACKEND", ""),
     pin=_row_pin("INFRA_PIN"),

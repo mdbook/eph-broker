@@ -12,7 +12,7 @@ cd eph-broker
 git clone https://gitlab.example.com/group/app.git /srv/git/app    # the repo the worker will change
 # Public source checkout: create your own settings from the examples.
 cp config/provenance.example.json config/provenance.json
-cp config/site.example.env config/site.env
+cp config/site.example.conf config/site.conf
 ```
 
 **Make the GitLab bot token.** Create a bot user (or use a project access token) with the Developer role on the
@@ -29,7 +29,7 @@ GitLab bot user in it ([configuration.md](configuration.md#who-counts-as-an-agen
 
 All five keys are required (empty lists are fine); `config/provenance.example.json` explains each one.
 
-These go in `config/site.env`, with your own values in place of the examples. This is a complete working set for
+These go in `config/site.conf`, with your own values in place of the examples. This is a complete working set for
 the GitLab path; every other setting has a default.
 
 ```sh
@@ -42,7 +42,7 @@ ISSUE_AUTHOR_ALLOWLIST=your-gitlab-username
 CODE_REPO_RUNNER_SEEDS=/srv/git/app=pytest
 ```
 
-Two secrets go in the broker's environment rather than `site.env`. Put them in a file only you can read, for
+Two secrets go in the broker's environment rather than `site.conf`. Put them in a file only you can read, for
 example `~/eph-broker.env` (`chmod 600`):
 
 ```sh
@@ -78,7 +78,7 @@ Tickets from a tracker need two more pieces, both shipped. The broker reads and 
 n8n flow in [docs/n8n-vikunja-tap.json](n8n-vikunja-tap.json) ([docs/n8n.md](n8n.md)).
 
 1. In Vikunja, make an API token (Settings, API Tokens) with task read and write access, and a user for the bot.
-2. Add to `config/site.env`: `BROKER_MCP_SH=/abs/path/to/eph-broker/tools/mcp.sh` (a wrapper around the bridge; point at `mcp.sh`, not at
+2. Add to `config/site.conf`: `BROKER_MCP_SH=/abs/path/to/eph-broker/tools/mcp.sh` (a wrapper around the bridge; point at `mcp.sh`, not at
    `vikunja_bridge.py`, because the worker deny floor matches the name `mcp.sh`).
 3. Add to `~/eph-broker.env`: `VIKUNJA_URL=https://vikunja.example.com`, `VIKUNJA_TOKEN=<the API token>` and
    `BROKER_HMAC_SECRET=<a random string>` (the same one goes in the tap's signing step), then restart the broker.
@@ -86,7 +86,7 @@ n8n flow in [docs/n8n-vikunja-tap.json](n8n-vikunja-tap.json) ([docs/n8n.md](n8n
    [n8n.md](n8n.md).
 5. Create a ticket whose description starts with `repo:/srv/git/app`, and assign it to the bot user (or give it
    the label `eph:code-change`). The default bot username is `eph-code`; for a different username set
-   `DEV_ASSIGNEE` in `config/site.env`, or use the label instead. The repo also needs an entry in
+   `DEV_ASSIGNEE` in `config/site.conf`, or use the label instead. The repo also needs an entry in
    `CODE_REPO_ALLOWLIST` for tracker tickets; the GitLab issue map alone does not grant it.
 6. The tap posts the event, the worker runs, and you get an MR plus a comment on the ticket with the summary.
 

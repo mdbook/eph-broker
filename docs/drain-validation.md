@@ -25,7 +25,7 @@ stubs; subprocess adapter tests used their existing fake CLIs.
 
 - `env -i PATH=/usr/bin:/bin python3 tests/test_drain.py`: rc 0, 22 passed, 0 failed.
 - Untouched consumer and final change both ran
-  `env -i PATH=/usr/bin:/bin BROKER_SITE_ENV=tests/fixtures/site.test.env sh tools/check.sh`:
+  `env -i PATH=/usr/bin:/bin BROKER_SITE_ENV=tests/fixtures/site.test.conf sh tools/check.sh`:
   rc 1 on both, 587 broker checks passed, 5 failed, 1 skipped out of 593.
   Added failing IDs: none. Resolved failing IDs: none. The new 22-test drain suite
   passes before the broker suite in the changed gate.

@@ -45,7 +45,7 @@ from site_env import ticket_url, ticket_id_regex, gitlab_web_url   # site overla
 log = logging.getLogger("eph-broker.cd")
 
 GITLAB_MERGE_TOKEN_ENV = os.getenv("GITLAB_MERGE_TOKEN_ENV", "GITLAB_MERGE_TOKEN")   # NAME only
-ANSIBLE_HANDLE = os.getenv("CD_ANSIBLE_HANDLE", "")   # site.env; "" = hand-off DM fails, operator told
+ANSIBLE_HANDLE = os.getenv("CD_ANSIBLE_HANDLE", "")   # site.conf; "" = hand-off DM fails, operator told
 WORKER_BRANCH_PREFIX = os.getenv("CD_WORKER_BRANCH_PREFIX", "eph/")
 # CD_REPO_ALLOWLIST ("ns/name" list, comma/colon/space separated, case-insensitive) and CD_MR_AUTHOR (GitLab
 # username that opens worker MRs; REQUIRED; if unset, nothing auto-merges and the operator is DMed once) are

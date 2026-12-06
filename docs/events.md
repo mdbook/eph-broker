@@ -15,7 +15,7 @@ It's off until you set `EVENTS_WEBHOOK_URL`. [n8n.md](n8n.md#reacting-to-runs) h
 | `EVENTS_WEBHOOK_KINDS` | Comma list of the events you want. An unknown name stops the broker. | All five |
 
 Put the secret in the unit's environment file like the other secrets ([configuration.md](configuration.md#secrets)),
-not in `site.env`.
+not in `site.conf`.
 
 ## What gets sent
 

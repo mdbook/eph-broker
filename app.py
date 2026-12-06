@@ -18,7 +18,7 @@ import hashlib, hmac, json, os, re, signal, subprocess, sys, threading, time, uu
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import site_env         # load config/site.env BEFORE any module reads env at import time
+import site_env         # load config/site.conf BEFORE any module reads env at import time
 import config_paths
 import inbox_accounts
 import sandbox
@@ -68,7 +68,7 @@ CONCURRENCY = int(os.getenv("CONCURRENCY", "5"))                  # global cap (
 # @fleet full-TFA launch: shell out to spawn.sh (real detached tmux TFA), NOT a claude -p
 # worker. TFA_DEDUP_S collapses a create+update burst for one ticket into a SINGLE launch (the coalescer
 # does this for ephemeral rows; a tfa row is launched outside it, so it needs its own small guard).
-SPAWN_SH = os.getenv("SPAWN_SH", "")   # from site.env; unset means the TFA launch fails (logged)
+SPAWN_SH = os.getenv("SPAWN_SH", "")   # from site.conf; unset means the TFA launch fails (logged)
 TFA_DEDUP_S = int(os.getenv("TFA_DEDUP_S", "300"))   # Limitation: fixed TTL; a burst is seconds apart, re-assign after 5m re-spawns
 RERUN_SEEN_TTL_S = 86400   # comment rerun: a (key, comment_id) is remembered this long (bounded dedup)
 # CD BLOCK-retry: a queued informed re-review (see Broker._cd_redispatch) is DEFERRED until the blocked
@@ -83,7 +83,7 @@ MAX_BODY_BYTES = int(os.getenv("BROKER_MAX_BODY", str(1024 * 1024)))
 # stream.py; full semantics in its docstring):
 #   BROKER_STREAM_ENABLED  unset  ("1"/"true" = on; off = /stream/* 404 + no --session-id on worker argv)
 #   BROKER_STREAM_GROUP    unset  (group allowed to stream; REQUIRED when on, unset = 403 fail-closed)
-#   BROKER_STREAM_USER_HEADER / BROKER_STREAM_GROUPS_HEADER (proxy identity headers; REQUIRED when on, site.env)
+#   BROKER_STREAM_USER_HEADER / BROKER_STREAM_GROUPS_HEADER (proxy identity headers; REQUIRED when on, site.conf)
 #   BROKER_STREAM_MAX_S    600    (server-side stream close so EventSource reconnect re-runs forward_auth)
 #   BROKER_STREAM_MAX      =CONCURRENCY (max concurrent streams; over cap = 503; tracks the cap)
 
@@ -442,7 +442,7 @@ class Broker:
             # acceptEdits confines edits to the content tree (see routing._WIKI_DOCS_ROW seam note). For now,
             # routing only EXPOSES those fields on the Route; it does not implement the cut/suppress/push here.
             worktree_mgr=WorktreeManager(
-                base_repo=os.getenv("ANSIBLE_REPO", ""),   # from site.env
+                base_repo=os.getenv("ANSIBLE_REPO", ""),   # from site.conf
                 worktrees_root=WORKTREES_ROOT),
             prompt_loader=PromptLoader(PROMPTS_DIR, APPROVED_PROMPTS),
             # WIRE THE LOUD SINKS. Every escalate() (envelope.py) must reach the operator, not just the

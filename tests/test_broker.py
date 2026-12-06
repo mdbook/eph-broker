@@ -14,10 +14,10 @@ os.environ.setdefault("WORKER_SANDBOX", "off")
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
-# The suite uses its own made-up site overlay and roster (tests/fixtures), never the deployment's config/site.env
+# The suite uses its own made-up site overlay and roster (tests/fixtures), never the deployment's config/site.conf
 # or config/provenance.json, so it runs the same here and in the public export. Forced when
 # run as the suite; a probe subprocess that imports this module keeps the overlay env it was given.
-for _k, _f in (("BROKER_SITE_ENV", "site.test.env"), ("BROKER_PROVENANCE_PATH", "provenance.test.json"),
+for _k, _f in (("BROKER_SITE_ENV", "site.test.conf"), ("BROKER_PROVENANCE_PATH", "provenance.test.json"),
                ("BROKER_INBOX_ACCOUNTS", "inbox-accounts.test.json"), ("BROKER_CONFIG", "broker.test.json")):
     os.environ[_k] = os.path.join(HERE, "fixtures", _f) if __name__ == "__main__" else \
         os.environ.get(_k, os.path.join(HERE, "fixtures", _f))
@@ -13423,7 +13423,7 @@ class _StreamServer:
         self.app, self.stream = app, stream
         self.tmp = tempfile.mkdtemp()
         self.saved = (app.BROKER, stream.PROJECTS_DIR, stream.POLL_S, stream.PING_S)
-        self.hdr_env = {k: os.environ.get(k) for k in _STREAM_HDRS}      # own header names, no site.env
+        self.hdr_env = {k: os.environ.get(k) for k in _STREAM_HDRS}      # own header names, no site.conf
         os.environ.update(_STREAM_HDRS)
         self.broker = app.BROKER = _StreamBroker()
         stream.PROJECTS_DIR, stream.POLL_S, stream.PING_S = self.tmp, 0.05, 0.2
@@ -17590,7 +17590,7 @@ class _Env:
 
 
 # the catalog tests own their aliases and tier lists (synthetic fixtures), so they never read the site's
-# live config/repo-aliases.json or the REPO_TIER_B / REPO_DENY values in its site.env overlay
+# live config/repo-aliases.json or the REPO_TIER_B / REPO_DENY values in its site.conf overlay
 _TIER_B = ["docker", "ansible", "fleet", "ops", "eph-broker", "wiki", "*-agent", "cards"]
 _DENY = ["repo-a-agent", "repo-b-agent", "mail-agent", "repo-c-agent", "mirrors/*", "git-helper/*"]
 
@@ -21792,7 +21792,7 @@ def _wake_registry(d, stood=("mail", "coder", "agent-c", "agent-b", "helper"), l
     return p
 
 
-_SITE = {"ZULIP_WAKE_SENDERS": "99", "ZULIP_AUTOREPLY_EXCLUDE": "agent-c-bot,agent-b-bot"}   # = config/site.env
+_SITE = {"ZULIP_WAKE_SENDERS": "99", "ZULIP_AUTOREPLY_EXCLUDE": "agent-c-bot,agent-b-bot"}   # = config/site.conf
 
 
 def _env(**kw):
@@ -21803,7 +21803,7 @@ def _env(**kw):
     old = {k: os.environ.get(k) for k in keys}
     for k in keys:
         os.environ.pop(k, None)
-    os.environ.update(_SITE)     # the site.env baseline (code defaults are neutral)
+    os.environ.update(_SITE)     # the site.conf baseline (code defaults are neutral)
     for k, v in kw.items():
         os.environ[k] = str(v)
 
@@ -25290,11 +25290,11 @@ def test_with_model_registry_backend_vs_model_id():
 
 
 def test_site_overlay_and_push_hosts_fail_closed():
-    """Site values come from config/site.env (setdefault: real env wins); with BROKER_PUSH_HOSTS
+    """Site values come from config/site.conf (setdefault: real env wins); with BROKER_PUSH_HOSTS
     unset the push guard refuses EVERY host (fail closed), and ticket links degrade to plain #id."""
     import site_env, worktree as W
     with tempfile.TemporaryDirectory() as d:
-        f = os.path.join(d, "site.env")
+        f = os.path.join(d, "site.conf")
         open(f, "w").write("# c\n\nZZ_SITE_A='x y'\nZZ_SITE_B=keep\nnot a line\n1BAD=z\n")
         with _Env(ZZ_SITE_A=None, ZZ_SITE_B="env-wins"):
             assert site_env.load(f) == ["ZZ_SITE_A"] and os.environ["ZZ_SITE_A"] == "x y"
@@ -25381,7 +25381,7 @@ def test_handles_from_site_env_empty_fails_closed():
     without exec'ing zbus; notify.dm refuses an empty handle."""
     import notify as N, routing as RT, subprocess as SP
     from adapters.cc import capability_tool_grant
-    assert N.OPS_HANDLE == "admin-bot@chat.example.test"   # site.env value
+    assert N.OPS_HANDLE == "admin-bot@chat.example.test"   # site.conf value
     calls = []
     saved_run, saved_ops = SP.run, N.OPS_HANDLE
     SP.run = lambda *a, **k: calls.append(a) or SP.CompletedProcess(a, 0, "", "")
@@ -25396,7 +25396,7 @@ def test_handles_from_site_env_empty_fails_closed():
     finally:
         SP.run, N.OPS_HANDLE = saved_run, saved_ops
         N._subject_ts.clear(); N._subject_suppressed.clear(); N._global_ts.clear()
-    ok("handles: site.env handles, empty OPS_HANDLE/dm fail closed")
+    ok("handles: site.conf handles, empty OPS_HANDLE/dm fail closed")
 
 
 def test_vikunja_ids_from_site_env():
@@ -25418,27 +25418,27 @@ def test_vikunja_ids_from_site_env():
         importlib.reload(poster); importlib.reload(MH)
     assert got == (0, False, 0, frozenset()) and calls == [], (got, calls)
     assert bad == 0 and poster.PARKED_LABEL == 92 and MH.MENTION_UID == 913
-    ok("site ids: parked label / dev uid / mention projects from site.env; unset -> fail closed, no exec")
+    ok("site ids: parked label / dev uid / mention projects from site.conf; unset -> fail closed, no exec")
 
 
-@_needs("config/site.env", "config/provenance.json", "config/inbox-accounts.json")
+@_needs("config/site.conf", "config/provenance.json", "config/inbox-accounts.json")
 def test_test_overlays_mirror_the_deployment_overlays():
     """The suite runs on its own made-up overlays (tests/fixtures), so a key added to the deployment's
-    config/site.env / provenance.json / inbox-accounts.json must land in the fixture too (and in site.example.env),
+    config/site.conf / provenance.json / inbox-accounts.json must land in the fixture too (and in site.example.conf),
     or the suite stops exercising it. Skipped in the public export, which ships no deployment overlay."""
     def keys(p, commented=False):
         rx = re.compile(r"^#?([A-Z][A-Z0-9_]*)=" if commented else r"^([A-Z][A-Z0-9_]*)=")
         return {m.group(1) for ln in open(p, encoding="utf-8") for m in [rx.match(ln.strip())] if m}
-    live, fx = keys(os.path.join(ROOT, "config", "site.env")), keys(os.path.join(HERE, "fixtures", "site.test.env"))
-    assert live == fx, ("site.env vs site.test.env", sorted(live ^ fx))
-    missing = live - keys(os.path.join(ROOT, "config", "site.example.env"), commented=True)
-    assert not missing, ("documented in site.example.env?", sorted(missing))
+    live, fx = keys(os.path.join(ROOT, "config", "site.conf")), keys(os.path.join(HERE, "fixtures", "site.test.conf"))
+    assert live == fx, ("site.conf vs site.test.conf", sorted(live ^ fx))
+    missing = live - keys(os.path.join(ROOT, "config", "site.example.conf"), commented=True)
+    assert not missing, ("documented in site.example.conf?", sorted(missing))
     lp = json.load(open(os.path.join(ROOT, "config", "provenance.json")))
     fp = json.load(open(os.path.join(HERE, "fixtures", "provenance.test.json")))
     assert set(lp) == set(fp), sorted(set(lp) ^ set(fp))
     la = json.load(open(os.path.join(ROOT, "config", "inbox-accounts.json")))["accounts"]
     assert len(ACCOUNTS) == len(la) and all(set(v) == set(f) for v, f in zip(la.values(), ACCOUNTS.values()))
-    ok("test overlays carry the deployment overlays' keys (site.env, roster, inbox accounts)")
+    ok("test overlays carry the deployment overlays' keys (site.conf, roster, inbox accounts)")
 
 
 def test_provenance_roster_overlay_fails_closed():
@@ -25524,11 +25524,11 @@ def test_provenance_roster_overlay_fails_closed():
 
 
 def test_paths_from_site_env_neutral_without():
-    """zbus/mcp.sh/zulip-wake/dash fleet paths and the code-runner seeds come from site.env.
+    """zbus/mcp.sh/zulip-wake/dash fleet paths and the code-runner seeds come from site.conf.
     With no site file every default is empty: notify leaves ZBUS_ENV inherited, an unset zbus/mcp.sh fails to
     exec (logged, False/None, never raises), and the runner map is empty."""
     import notify as N, poster as P, ticket_fetch as T, routing as R
-    assert N.ZBUS.endswith("/zbus") and P.MCP_SH.endswith("/mcp.sh") and T.MCP_SH == P.MCP_SH   # site.env values
+    assert N.ZBUS.endswith("/zbus") and P.MCP_SH.endswith("/mcp.sh") and T.MCP_SH == P.MCP_SH   # site.conf values
     assert R.CODE_REPO_RUNNERS.get("/srv/ansible") == "ansible-syntax"
     probe = ("import json, os, notify as N, poster as P, ticket_fetch as T, routing as R, zulip_wake as Z, dash as D\n"
              "os.environ.pop('ZBUS_ENV', None)\n"
@@ -25542,12 +25542,12 @@ def test_paths_from_site_env_neutral_without():
     assert out.returncode == 0, out.stderr[-2000:]
     got = json.loads(out.stdout.strip().splitlines()[-1])
     assert got == ["", "", "", "", "", "", "", "", "", {}, False, "/x", False, False, None], got
-    ok("paths: site.env tool/dash paths + runner seeds, all empty and fail-soft without a site file")
+    ok("paths: site.conf tool/dash paths + runner seeds, all empty and fail-soft without a site file")
 
 
 def test_cc_rule_paths_from_site_env():
     """The absolute-path allow/deny forms of mcp.sh / mcp-rw.sh / mcp-ro.sh / zbus, the worker
-    PATH prepend, and SPAWN_MODELS_JSON / SPAWN_SH / VLLM_CC_ENV come from site.env. Site values unchanged;
+    PATH prepend, and SPAWN_MODELS_JSON / SPAWN_SH / VLLM_CC_ENV come from site.conf. Site values unchanged;
     without a site file (or with a relative BROKER_MCP_SH) only the bare-name rules remain and nothing is
     prepended to PATH."""
     import adapters.cc as CC
@@ -25579,15 +25579,15 @@ def test_cc_rule_paths_from_site_env():
     assert out.returncode == 0 and out.stdout.strip().splitlines()[-1] == "''", (out.stdout, out.stderr[-2000:])
     # X-1: an explicit BROKER_SITE_ENV that does not exist refuses at import (a typo must not drop the site floor)
     out = subprocess.run([sys.executable, "-c", "import site_env"], cwd=ROOT, capture_output=True, text=True,
-                         timeout=60, env={**keep, "BROKER_SITE_ENV": "/nonexistent/site.env", "PYTHONPATH": ROOT})
-    assert out.returncode != 0 and "BROKER_SITE_ENV=/nonexistent/site.env does not exist" in out.stderr, out.stderr
-    ok("cc paths: abs mcp/zbus rule forms, worker PATH prepend and spawn/vLLM paths from site.env; "
+                         timeout=60, env={**keep, "BROKER_SITE_ENV": "/nonexistent/site.conf", "PYTHONPATH": ROOT})
+    assert out.returncode != 0 and "BROKER_SITE_ENV=/nonexistent/site.conf does not exist" in out.stderr, out.stderr
+    ok("cc paths: abs mcp/zbus rule forms, worker PATH prepend and spawn/vLLM paths from site.conf; "
        "bare-name rules only without it")
 
 
 def test_routing_defaults_from_site_env():
     """Row repos, repo allowlists, *_ZBUS_ENV bus identities, FLEET_MODEL_SH and the
-    ansible worktree base come from site.env. Code rows have no repo default; without a site file every repo is empty:
+    ansible worktree base come from site.conf. Code rows have no repo default; without a site file every repo is empty:
     allowlists admit nothing, rows carry NO ZBUS_ENV key (never an empty one), resolve_model never execs."""
     import routing as R
     rows = ("_ANSIBLE_ROW", "_WIKI_DOCS_ROW", "_INBOX_ROW", "_CODE_ROW", "_ISSUE_CODE_ROW", "_INFRA_ROW",
@@ -25611,7 +25611,7 @@ def test_routing_defaults_from_site_env():
     assert out.returncode == 0, out.stderr[-2000:]
     got = json.loads(out.stdout.strip().splitlines()[-1])
     assert got == [[], [], [{}] * len(rows), [""] * len(rows), False, True], got
-    ok("routing defaults: row repos / allowlists / bus identities / FLEET_MODEL_SH from site.env; "
+    ok("routing defaults: row repos / allowlists / bus identities / FLEET_MODEL_SH from site.conf; "
        "empty and fail-closed without it")
 
 
@@ -25669,7 +25669,7 @@ print(json.dumps(out))
 
 def test_repo_catalog_defaults_from_site_env():
     """Catalog namespace, local roots/dirs, subproject repos, the 4B URL and the REQUIRED
-    REPO_TIER_B / REPO_DENY lists come from site.env. Site values unchanged. Without a site file: tier/deny
+    REPO_TIER_B / REPO_DENY lists come from site.conf. Site values unchanged. Without a site file: tier/deny
     unset -> CatalogUnavailable (never an empty protective list), explicit empty allowed; refresh() refuses with
     no namespace; the 4B rung has no URL."""
     import repo_catalog as RC, repo_infer as RI
@@ -25699,12 +25699,12 @@ def test_repo_catalog_defaults_from_site_env():
     got = json.loads(out.stdout.strip().splitlines()[-1])
     assert got == ["", [], [], [], "", "REPO_TIER_B", "REPO_DENY", [[], []], "REPO_CATALOG_NS"], got
     assert out.stderr.count("REPO_DENY explicitly empty: no repo is denied") == 1, out.stderr[-2000:]   # logged once
-    ok("repo catalog: namespace / local roots / tier+deny / 4B URL from site.env; tier/deny unset -> "
+    ok("repo catalog: namespace / local roots / tier+deny / 4B URL from site.conf; tier/deny unset -> "
        "CatalogUnavailable, no namespace -> refresh refuses")
 
 
 def test_stream_auth_headers_from_site_env():
-    """The identity header names come from config (site.env: the SSO proxy). Unset or
+    """The identity header names come from config (site.conf: the SSO proxy). Unset or
     whitespace -> every /stream is refused even with a valid-looking pair (no header is trusted by default);
     client-settable names (Cookie, X-Forwarded-*, ...) are refused like unset; custom names and
     BROKER_STREAM_GROUPS_SEP are honoured. Self-contained: sets its own names, no site overlay needed."""
@@ -25806,11 +25806,11 @@ def test_inbox_accounts_overlay_fails_closed():
 
 
 def test_zulip_wake_defaults_from_site_env():
-    """Wake senders, the auto-reply exclude list and the auto-reply text come from site.env
+    """Wake senders, the auto-reply exclude list and the auto-reply text come from site.conf
     (site values unchanged). Without a site file nobody wakes a bot, nothing is excluded, and the canned reply names
     no contact or link."""
     site = {}
-    for ln in open(os.environ["BROKER_SITE_ENV"]):   # the suite's overlay (tests/fixtures/site.test.env)
+    for ln in open(os.environ["BROKER_SITE_ENV"]):   # the suite's overlay (tests/fixtures/site.test.conf)
         if "=" in ln and not ln.startswith("#"):
             k, v = ln.rstrip("\n").split("=", 1); site[k] = v
     assert {k: site[k] for k in _SITE} == _SITE, "test baseline drifted from the test site overlay"
@@ -25824,12 +25824,12 @@ def test_zulip_wake_defaults_from_site_env():
     senders, excl, text = json.loads(out.stdout.strip().splitlines()[-1])
     assert senders == [] and excl == [] and "{bot}" in text, (senders, excl, text)
     assert not any(x in text for x in ("admin-bot", "example", "http")), text
-    ok("zulip-wake: wake senders / auto-reply exclude + text from site.env; neutral and inert without it")
+    ok("zulip-wake: wake senders / auto-reply exclude + text from site.conf; neutral and inert without it")
 
 
 def test_backend_defaults_are_neutral_without_a_site():
     """Neutral backend defaults: the TFA backend, the usage-cap fallback rungs and the usage snapshot path have no site value
-    in code (the suite overlay and the deployment site.env both set them); the native fallback
+    in code (the suite overlay and the deployment site.conf both set them); the native fallback
     model is overridable and must be a claude-* id."""
     probe = ("import json, routing, adapters.cc as cc\n"
              "print(json.dumps([routing._TFA_ROW.backend, cc.USAGE_CAP_FALLBACK_CHAIN, cc.FLEET_USAGE_FILE,"

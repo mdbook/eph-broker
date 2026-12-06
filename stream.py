@@ -7,7 +7,7 @@ Codex workers use the same lookup/SSE/history path with broker-written, redacted
 PROJECTS_DIR/eph-codex/<thread uuid>.jsonl (message and thought text, command lines with the tail of their output,
 per-edit diffs of worktree files, plan items; never MCP arguments or results).
 
-DEFAULT OFF. Env (names + defaults; values live in eph-broker.env or the site overlay config/site.env):
+DEFAULT OFF. Env (names + defaults; values live in eph-broker.env or the site overlay config/site.conf):
   BROKER_STREAM_ENABLED  unset  -> off: /stream/* 404s AND the CC adapter passes no --session-id (inert).
                          "1"/"true" -> on: every fresh worker session is spawned with --session-id <uuid4>,
                          recorded on the adapter Worker (stream_session) so the stream can find its file.

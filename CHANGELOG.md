@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The settings file is now `config/site.conf` (example: `config/site.example.conf`). It holds no secrets, and the
+  old `.env` name made agent tooling treat it as one. The old `config/site.env` is still read when `site.conf` is
+  absent, so existing installs need no migration; if both exist, `site.conf` wins and startup warns.
+
 - Non-Gmail mail sources: signed `source: "mail"` events now carry an optional `message_id` (the ID a
   configured `mail_tool read <id>` takes), and `snippet` is optional. The worker reads a supplied
   `message_id` directly instead of listing, so a read-only mail command works. New step-by-step guide and

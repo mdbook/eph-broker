@@ -75,7 +75,7 @@ class WorkerParked(Exception):
 MR_REVIEW_WORKTREE_BASE = os.getenv("MR_REVIEW_WORKTREE_BASE", os.path.expanduser("~/.cache/eph-mr-worktrees"))
 # mr-open DM wording: review + merge belong to the reviewer of record; the notify_handle (e.g. an infra
 # deployer) only deploys AFTER the MR merges, and is never told to merge it themselves. The name is
-# config-driven via site.env, with a generic default (no site-specific names in core).
+# config-driven via site.conf, with a generic default (no site-specific names in core).
 MR_REVIEWER_OF_RECORD = os.getenv("MR_REVIEWER_OF_RECORD", "the reviewer of record")
 # Zulip-wake chat reply: Zulip caps a message at 10000 chars; the fallback covers a turn with no envelope.
 CHAT_REPLY_MAX_CHARS = 9000
@@ -201,7 +201,7 @@ def capture_failed_turn(worker, route, reason, rc, out, err, capture_dir=None, m
 # referenced BY PATH, never hard-coded, never in cloud context. Unknown/empty backend -> (None,{},None) ->
 # the caller keeps the fleet-model.sh model + default Anthropic env (fail-SAFE, never a silent break);
 # EXCEPT a ROW that explicitly selected a non-Anthropic backend: that fails CLOSED at dispatch (see _one_turn).
-SPAWN_MODELS_JSON = os.getenv("SPAWN_MODELS_JSON", "")   # site.env; unset -> no non-default backends
+SPAWN_MODELS_JSON = os.getenv("SPAWN_MODELS_JSON", "")   # site.conf; unset -> no non-default backends
 
 # A `kind:"local"` backend (vLLM-Main, vLLM-Fast) is measurably SLOWER
 # than hosted Claude on the same prompt, so the cloud-tuned per-capability wall_clock_s hard-kills a
@@ -251,7 +251,7 @@ TURN_CAP_PUBLISH_CLEAN_COMMIT = _env_flag("TURN_CAP_PUBLISH_CLEAN_COMMIT", "1")
 
 USAGE_CAP_FALLBACK_ENABLED = _env_flag("USAGE_CAP_FALLBACK_ENABLED", "0")   # master switch, DEFAULT OFF
 # ordered comma-separated fallback backend NAMES, consulted ONLY when the master flag is on. No default: the
-# rungs are registry names, so the site lists them (site.env); even set, nothing happens unless USAGE_CAP_FALLBACK_ENABLED.
+# rungs are registry names, so the site lists them (site.conf); even set, nothing happens unless USAGE_CAP_FALLBACK_ENABLED.
 USAGE_CAP_FALLBACK_CHAIN = os.getenv("USAGE_CAP_FALLBACK_CHAIN", "")   # registry backend names, comma list; unset = no rungs
 # proactive signal: the fleet usage snapshot the heartbeat writes. Shape:
 # {"five_hour_pct":N,"seven_day_pct":N,"five_hour_resets_at":ts,"seven_day_resets_at":ts,"wrote_at":ts}.
@@ -269,7 +269,7 @@ USAGE_CAP_FIVE_HOUR_THRESHOLD = float(os.getenv("USAGE_CAP_FIVE_HOUR_THRESHOLD",
 # vLLM-Main ran vLLM-Fast's model). Override the file path with VLLM_CC_ENV. If a local registry entry ever
 # grows its own `env` pointer, that wins over this default. Default is the BROKER's OWN litellm virtual key
 # (per-consumer sibling of the other `.vllm-cc-env-*` files; minted separately), NOT the generic
-# `/etc/site/.vllm-cc-env`, which doesn't exist. Set in site.env; when unset the local rungs are unresolvable and skipped.
+# `/etc/site/.vllm-cc-env`, which doesn't exist. Set in site.conf; when unset the local rungs are unresolvable and skipped.
 VLLM_CC_ENV = os.getenv("VLLM_CC_ENV", "")
 
 # Anthropic usage-cap phrases in a capped worker's --output-format json result text (lowercased match).
@@ -619,7 +619,7 @@ def load_backend(name):
 # routes); default-Anthropic auth is file-based (~/.claude via HOME), not an env token.
 _WORKER_ENV_KEEP = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "TZ", "TMPDIR", "PYTHONPATH")
 _WORKER_ENV_KEEP_PREFIX = ("LC_", "XDG_")
-# site.env WORKER_ENV_PASSTHROUGH = comma list of EXTRA names kept from the broker env (e.g. the interpreter
+# site.conf WORKER_ENV_PASSTHROUGH = comma list of EXTRA names kept from the broker env (e.g. the interpreter
 # a repo's test runner reads). Default empty = the keep-list above only. A secret-shaped name is refused (logged,
 # ignored) so the knob can never re-open the hole the allowlist closes.
 _PASSTHROUGH_REFUSE = ("TOKEN", "SECRET", "KEY", "PASSWORD")
@@ -643,9 +643,9 @@ def _parse_env_passthrough(raw):
 _WORKER_ENV_PASSTHROUGH = _parse_env_passthrough(os.getenv("WORKER_ENV_PASSTHROUGH", ""))
 
 
-# The mcp.sh wrapper dir (+ the absolute-path rule forms below) comes from site.env BROKER_MCP_SH, the zbus
+# The mcp.sh wrapper dir (+ the absolute-path rule forms below) comes from site.conf BROKER_MCP_SH, the zbus
 # binary from NOTIFY_ZBUS. Unset or relative: no exact absolute form and no PATH prepend; the config-independent
-# `Bash(*/<name> *)` wildcard denies stay regardless, so a missing site.env never drops the absolute-path floor.
+# `Bash(*/<name> *)` wildcard denies stay regardless, so a missing site.conf never drops the absolute-path floor.
 # site_env is loaded by the `from site_env import` above.
 _MCP_SH = os.getenv("BROKER_MCP_SH", "")
 _MCP_DIR = os.path.dirname(_MCP_SH) if os.path.isabs(_MCP_SH) else ""
@@ -4321,7 +4321,7 @@ class CCAdapter(Adapter):
                 inbox_account = account                   # Carried onto the Worker for the MCP config path
                 worker_cwd = route.repo
             elif getattr(route, "capability", "read") in ("code", "general"):
-                # Capability alone picks this lane. An unset row repo (site.env) used to skip it
+                # Capability alone picks this lane. An unset row repo (site.conf) used to skip it
                 # and fall into the ansible-default cut below with NO allowlist check; now every sub-path still
                 # allowlist-gates its resolved repo, and an empty one is refused just before the cut.
                 # Route-aware worktree for a code change-proposer OR a general worker.
@@ -4510,10 +4510,10 @@ class CCAdapter(Adapter):
                 if infer_note:                            # the worker's first turn says which repo and why
                     brief = {**brief, "repo_choice": html.unescape(re.sub(r"<[^>]+>", "", infer_note)).strip()}
                 if not target_repo:                       # belt-and-braces, never cut from ""
-                    log.warning("%s spawn REJECTED key=%s: row repo unset (site.env; fail-closed, no worker cut)",
+                    log.warning("%s spawn REJECTED key=%s: row repo unset (site.conf; fail-closed, no worker cut)",
                                 getattr(route, "capability", ""), key)
                     self._alert_ops(f"{getattr(route, 'capability', '')} worker {key} rejected: row repo unset "
-                                    "(site.env)", subject=f"reject:{key}")
+                                    "(site.conf)", subject=f"reject:{key}")
                     return
                 attempted = True                          # Past repo authorization; environment gaps go in brief
                 publish = {**pub, "code_repo_path": target_repo,
@@ -4590,9 +4590,9 @@ class CCAdapter(Adapter):
                 # Wiki defaults to whole-run single-flight. A route may opt into phase locking;
                 # publish() still rebases/retries shared-branch races with external writers.
                 if not pub.get("wiki_repo_path"):         # unset WIKI_REPO_PATH: refuse, never cut from ""
-                    log.warning("write spawn REJECTED key=%s: row repo unset (site.env; fail-closed, no worker cut)",
+                    log.warning("write spawn REJECTED key=%s: row repo unset (site.conf; fail-closed, no worker cut)",
                                 key)
-                    self._alert_ops(f"write worker {key} rejected: row repo unset (site.env)", subject=f"reject:{key}")
+                    self._alert_ops(f"write worker {key} rejected: row repo unset (site.conf)", subject=f"reject:{key}")
                     return
                 attempted = True                          # Wiki row has no spawn-time reject gate of its own
                 publish = pub

@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-for (name, filename) in (('BROKER_SITE_ENV', 'site.test.env'), ('BROKER_PROVENANCE_PATH', 'provenance.test.json'), ('BROKER_INBOX_ACCOUNTS', 'inbox-accounts.test.json'), ('BROKER_CONFIG', 'broker.test.json')):
+for (name, filename) in (('BROKER_SITE_ENV', 'site.test.conf'), ('BROKER_PROVENANCE_PATH', 'provenance.test.json'), ('BROKER_INBOX_ACCOUNTS', 'inbox-accounts.test.json'), ('BROKER_CONFIG', 'broker.test.json')):
     os.environ[name] = str(ROOT / 'tests' / 'fixtures' / filename)
 os.environ['CONFIG_DIR'] = str(ROOT / 'tests' / 'fixtures' / 'no-config')
 import app

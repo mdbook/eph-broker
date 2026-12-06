@@ -1,8 +1,9 @@
 """Site overlay. Code defaults are neutral; a deployment's own values live in broker.yaml or broker.json ($BROKER_CONFIG,
-see read_config) and/or the older KEY=VALUE file $BROKER_SITE_ENV or site.env in config_paths.config_dir() (private;
-the OSS export leaves both out and ships the .example files; NOT export-ignore, CI builds the RPM from `git archive`).
+see read_config) and/or the older KEY=VALUE file $BROKER_SITE_ENV or site.conf in config_paths.config_dir() (site.env,
+its old name, is read when site.conf is absent; private: the OSS export leaves these out and ships the .example files;
+NOT export-ignore, CI builds the RPM from `git archive`).
 Loaded on first import with setdefault: the real environment (systemd drop-ins, tests) always wins, then broker config
-settings, then site.env. Import this before any module that reads env at import time."""
+settings, then site.conf. Import this before any module that reads env at import time."""
 import json
 import logging
 import os
@@ -10,7 +11,29 @@ import re
 import config_paths
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-SITE_ENV = os.getenv("BROKER_SITE_ENV") or os.path.join(config_paths.config_dir(), "site.env")
+SITE_FILE_NAME = "site.conf"
+# Older installs named the file site.env. It is still read, but only when site.conf is absent, so a live install keeps
+# working without a migration step. The .env name made a non-secret file look like a secret to agent tooling.
+LEGACY_SITE_FILE_NAME = "site.env"
+
+
+def default_site_file(config_dir=None):
+    """The settings file to read when BROKER_SITE_ENV is unset: CONFIG_DIR/site.conf, else the legacy
+    CONFIG_DIR/site.env when it is the only one present. Returns (path, ignored_legacy_path_or_None)."""
+    d = config_dir or config_paths.config_dir()
+    new, old = os.path.join(d, SITE_FILE_NAME), os.path.join(d, LEGACY_SITE_FILE_NAME)
+    if os.path.exists(new):
+        return new, (old if os.path.exists(old) else None)
+    if os.path.exists(old):
+        return old, None
+    return new, None
+
+
+_IGNORED_LEGACY = None
+if os.getenv("BROKER_SITE_ENV"):
+    SITE_ENV = os.getenv("BROKER_SITE_ENV")
+else:
+    SITE_ENV, _IGNORED_LEGACY = default_site_file()
 # The single config file: explicit path, else YAML first, then JSON (no PyYAML needed).
 BROKER_CONFIG = os.getenv("BROKER_CONFIG") or os.path.join(config_paths.config_dir(), "broker.yaml")
 if not os.getenv("BROKER_CONFIG") and not os.path.exists(BROKER_CONFIG):
@@ -217,13 +240,16 @@ def load(path=SITE_ENV):
 
 # An explicit BROKER_SITE_ENV that does not exist is a typo, not "no site": refuse to start
 # (a silent no-op would drop every site allowlist/deny). If the default file is missing (an OSS install), warn once.
-# Broker config settings load first, so they win over site.env; the real environment wins over both.
+# Broker config settings load first, so they win over site.conf; the real environment wins over both.
 if not os.path.exists(SITE_ENV):
     if os.getenv("BROKER_SITE_ENV"):
         raise FileNotFoundError(f"BROKER_SITE_ENV={SITE_ENV} does not exist")
     if not CONFIG:
         logging.getLogger("eph-broker.site_env").warning(
             "no %s or %s: neutral defaults (see config/broker.example.yaml)", BROKER_CONFIG, SITE_ENV)
+if _IGNORED_LEGACY:   # both present: an edit to the old file would silently stop applying
+    logging.getLogger("eph-broker.site_env").warning(
+        "%s is ignored because %s exists; merge it into %s and remove it", _IGNORED_LEGACY, SITE_ENV, SITE_FILE_NAME)
 load_settings(CONFIG)
 load()
 

@@ -6,14 +6,14 @@ REPO_INFER_ENABLED=1 the broker instead infers the repo (repo_infer.py) from THI
 
   * listing   - GitLab `/projects?membership=true&simple=true&archived=false`, paginated, via the broker's
                 GITLAB_MR_TOKEN (read from the env at RUNTIME by NAME; never logged, never stored). Filtered to
-                `<REPO_CATALOG_NS>/*` (from site.env; unset means the catalog is unavailable). Cached as JSON with
+                `<REPO_CATALOG_NS>/*` (from site.conf; unset means the catalog is unavailable). Cached as JSON with
                 a TTL; a failed refresh falls back to the stale cache, and no cache at all raises
                 CatalogUnavailable (the caller asks, never guesses). `gitlab_project_exists` answers the
                 ladder's "named but not listed" check (a project the broker account is not a member of).
   * cards     - one line per repo for the matchers: GitLab description, else the first prose line of a local
                 README.md / AGENTS.md, plus `config/repo-aliases.json` (aliases + card overrides), plus
                 generated aliases for REPO_SUBPROJECT_REPOS subprojects (`_scan_subprojects`).
-  * tiers     - DENY (never reachable, never shown): REPO_DENY globs (site.env; e.g. PII repos, mirrors/*) and
+  * tiers     - DENY (never reachable, never shown): REPO_DENY globs (site.conf; e.g. PII repos, mirrors/*) and
                 anything archived. TIER B (control plane): REPO_TIER_B globs + any local checkout
                 carrying a `*-AGENT.md` charter: reachable ONLY by an explicit `repo:` line or an exact-name
                 match (enforced in repo_infer, never by a model pick).
@@ -41,10 +41,10 @@ def _env_list(name, default):
 
 
 def _required_list(name):
-    """A protective glob list (REPO_DENY / REPO_TIER_B) from site.env. Unset raises CatalogUnavailable (the
+    """A protective glob list (REPO_DENY / REPO_TIER_B) from site.conf. Unset raises CatalogUnavailable (the
     caller asks), never an empty list that would silently drop the protection; an explicit empty value is allowed."""
     if name not in os.environ:
-        raise CatalogUnavailable(f"{name} unset (site.env); set it, empty allowed")
+        raise CatalogUnavailable(f"{name} unset (site.conf); set it, empty allowed")
     out = _env_list(name, "")
     if not out and name == "REPO_DENY" and name not in _WARNED_EMPTY:   # legal, but auditable
         _WARNED_EMPTY.add(name)
@@ -55,10 +55,10 @@ def _required_list(name):
 _WARNED_EMPTY = set()
 
 
-GITLAB_API = site_env.gitlab_api_url()   # GITLAB_API / GITLAB_WEB_URL (site.env); "" means catalog unavailable
+GITLAB_API = site_env.gitlab_api_url()   # GITLAB_API / GITLAB_WEB_URL (site.conf); "" means catalog unavailable
 GITLAB_TOKEN_ENV = os.getenv("GITLAB_MR_TOKEN_ENV", "GITLAB_MR_TOKEN")   # NAME only (same var gitlab_mr uses)
 GITLAB_HOST = urllib.parse.urlparse(GITLAB_API).netloc
-CATALOG_NS = os.getenv("REPO_CATALOG_NS", "")   # from site.env; "" means catalog unavailable
+CATALOG_NS = os.getenv("REPO_CATALOG_NS", "")   # from site.conf; "" means catalog unavailable
 CACHE_FILE = os.path.expanduser(os.getenv("REPO_CATALOG_CACHE", "~/.cache/eph-broker/repo-catalog.json"))
 CACHE_TTL_S = float(os.getenv("REPO_CATALOG_TTL_S", "3600"))
 HTTP_TIMEOUT_S = float(os.getenv("REPO_CATALOG_HTTP_TIMEOUT", "15"))
@@ -70,12 +70,12 @@ PUSH_TOKEN_ENV = os.getenv("GITLAB_PUSH_TOKEN_ENV", "GITLAB_PUSH_TOKEN")
 LOCAL_ROOTS = [os.path.expanduser(p) for p in os.getenv("REPO_LOCAL_ROOTS", "").split(":") if p]
 LOCAL_DIRS = [os.path.expanduser(p) for p in os.getenv("REPO_LOCAL_DIRS", "").split(":") if p]
 
-# REPO_TIER_B / REPO_DENY: REQUIRED in site.env (the tier list and the PII deny list). Globs match the
+# REPO_TIER_B / REPO_DENY: REQUIRED in site.conf (the tier list and the PII deny list). Globs match the
 # short name OR the full namespace path.
 # Second-level subproject dirs (`<checkout>/<box>/<sub>/` with a compose file or a handoff) of these repos
 # become aliases of the repo at catalog build, so a ticket naming `calendar-app` surfaces owner/docker. Common
 # words and names that collide with a catalog repo name are never aliased.
-SUBPROJECT_REPOS = _env_list("REPO_SUBPROJECT_REPOS", "")   # from site.env
+SUBPROJECT_REPOS = _env_list("REPO_SUBPROJECT_REPOS", "")   # from site.conf
 SUBPROJECT_STOPWORDS = set(x.lower() for x in _env_list("REPO_SUBPROJECT_STOPWORDS", (
     "scripts,caddy,jenkins,docker,build,wiki,ops,fleet,agents,config,configs,data,backup,backups,test,tests,"
     "docs,web,www,app,api,lib,tmp,old,archive,shared,common,nginx,traefik,postgres,redis,mysql,monitoring,"
@@ -387,7 +387,7 @@ def refresh():
     if not GITLAB_API:
         raise CatalogUnavailable("GITLAB_API / GITLAB_WEB_URL unset")
     if not CATALOG_NS:
-        raise CatalogUnavailable("REPO_CATALOG_NS unset (site.env)")
+        raise CatalogUnavailable("REPO_CATALOG_NS unset (site.conf)")
     if not token:
         raise CatalogUnavailable(f"{GITLAB_TOKEN_ENV} unset")
     entries = _gitlab_list(token)

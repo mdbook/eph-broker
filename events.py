@@ -23,7 +23,7 @@ a lost event must never break the worker path that produced it.
 import collections, hashlib, hmac, ipaddress, json, logging, os, queue, threading, time, uuid
 import urllib.error, urllib.parse, urllib.request
 
-import site_env  # noqa: F401  (loads config/site.env before the reads below)
+import site_env  # noqa: F401  (loads config/site.conf before the reads below)
 
 log = logging.getLogger("eph-broker.events")
 

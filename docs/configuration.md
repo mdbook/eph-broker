@@ -8,9 +8,9 @@ reads.
 
 | File | What it's for | Do you need it? |
 |---|---|---|
-| `config/site.env` | Settings, one `KEY=VALUE` per line ([below](#the-settings-file)). Start from `config/site.example.env`. | Yes. The quick start only uses this. |
+| `config/site.conf` | Settings, one `KEY=VALUE` per line ([below](#the-settings-file)). Start from `config/site.example.conf`. | Yes. The quick start only uses this. |
 | `config/provenance.json` | Which accounts are bots, so their edits don't start work ([below](#who-counts-as-an-agent)). | Yes. The broker won't start without it. |
-| The broker's environment file, e.g. `/etc/eph-broker/eph-broker.env` | [Secrets](#secrets). Never in `site.env`. | Yes |
+| The broker's environment file, e.g. `/etc/eph-broker/eph-broker.env` | [Secrets](#secrets). Never in `site.conf`. | Yes |
 | `approved-prompts.json` | The hashes of prompts you've signed ([prompts.md](prompts.md)). | Ships filled in for the shipped prompts. |
 | `~/.git-credentials` of the broker's user | Push credentials ([repo-push-cred.md](repo-push-cred.md)). | For any MR |
 | `~/.config/eph-broker/general-mcp.json` | The general worker's MCP servers ([below](#the-general-worker)). | For the general worker |
@@ -78,7 +78,7 @@ its deny-floor protection. Names that collide with independent deny-floor comman
 A write grant never lifts an independent deny. Wrappers themselves must enforce the grant's bundles and expiry; configuring a
 name does not install a script or credentials.
 
-For example, in your broker environment or `config/site.env`:
+For example, in your broker environment or `config/site.conf`:
 
 ```ini
 EPH_WRITE_BUNDLES=grafana-edit,docker-cycle
@@ -98,7 +98,7 @@ to `app.py`; site config does not shadow them. Set `PROMPTS_DIR` and/or `APPROVE
 [custom prompt overrides](prompts.md). Individual path settings take precedence.
 See [installation](install.md) for first-upgrade migration and permissions.
 
-The config file is optional. Without it the broker reads `config/site.env` and the json files in `config/`, which
+The config file is optional. Without it the broker reads `config/site.conf` and the json files in `config/`, which
 is all the quick start needs. `config/broker.yaml` (start from `config/broker.example.yaml`, which starts the
 broker as is), or any file named by `BROKER_CONFIG`, gathers them into one file. When `BROKER_CONFIG` is unset,
 the broker uses `config/broker.yaml` if it exists, otherwise `config/broker.json` if it exists. If neither exists,
@@ -108,7 +108,7 @@ exist stops the broker, and so does an unknown section, a repeated key or a pars
 
 | Section | What it is | Replaces |
 |---|---|---|
-| `settings` | The environment settings below, as `NAME: value`. Strings, numbers or `true`/`false` (`true` becomes `1`). | `config/site.env` |
+| `settings` | The environment settings below, as `NAME: value`. Strings, numbers or `true`/`false` (`true` becomes `1`). | `config/site.conf` |
 | `routes` | Your own agent types, a list of rows ([routes.md](routes.md)) | `config/routes.json` |
 | `capabilities` | Your own capabilities: a built-in base plus extra allow and deny rules ([routes.md](routes.md#site-capabilities)) | (new) |
 | `hold_labels` | Labels that hold assigned Vikunja tickets, default `["blocked"]`; `[]` disables holds ([below](#hold-labels)) | (new) |
@@ -118,7 +118,7 @@ exist stops the broker, and so does an unknown section, a repeated key or a pars
 
 Which value wins:
 
-- At startup the real environment (systemd drop-ins, tests) wins over `settings`, and `settings` win over `site.env`.
+- At startup the real environment (systemd drop-ins, tests) wins over `settings`, and `settings` win over `site.conf`.
 - A section wins over its json file; the broker logs that the file is ignored.
 - An explicit path variable (`ROUTES_PATH`, `BROKER_PROVENANCE_PATH`, `BROKER_INBOX_ACCOUNTS`) wins over the section.
 
@@ -152,9 +152,14 @@ full label objects in `labels` with `id` and `title`; names are sufficient with 
 
 ## The settings file
 
-`site_env.py` also loads `config/site.env` (start from `config/site.example.env`), or any file named by
+`site_env.py` also loads `config/site.conf` (start from `config/site.example.conf`), or any file named by
 `BROKER_SITE_ENV`; an explicit path that doesn't exist stops the broker. You can keep using it, or move its lines
 into `settings`.
+
+The file used to be called `config/site.env`. The old name is still read when `config/site.conf` doesn't exist, so
+an existing install needs no migration step. To move over, rename the file. If both exist, `site.conf` wins and
+startup logs a warning that `site.env` is ignored. The new name keeps tooling that treats `*.env` files as secrets
+from refusing to touch a file that holds none.
 
 - One `KEY=VALUE` per line. It's not a shell file: `export K=V` lines and inline `# comments` don't work.
 - One layer of matching quotes is stripped.
@@ -525,7 +530,7 @@ Push credentials aren't environment variables: they live in the broker user's `~
 [repo-push-cred.md](repo-push-cred.md).
 
 The shipped unit has no `EnvironmentFile=`. Add one in a drop-in under `eph-broker.service.d/`, for example
-`EnvironmentFile=/etc/eph-broker/eph-broker.env`, root-owned, mode 0600, and keep it out of `site.env` and out
+`EnvironmentFile=/etc/eph-broker/eph-broker.env`, root-owned, mode 0600, and keep it out of `site.conf` and out
 of git. `/event` enforces signatures by default, so set `BROKER_HMAC_SECRET` and have your sender sign.
 `BROKER_HMAC_MODE=log` accepts everything and only logs `HMAC-CHECK` lines; use it only while you add signing to
 a sender that doesn't sign yet.

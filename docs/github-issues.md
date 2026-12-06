@@ -36,7 +36,7 @@ trackers are enabled, listing a login trusts that spelling on both services: onl
 identities are trusted on both. An empty list starts nothing. `ISSUE_REPO_MAP` is also required; an unmapped
 repo cannot cut a worktree. Issue text never chooses a local path or an API host.
 
-Provision these secrets in the broker's private environment, **not in git or `site.env`**:
+Provision these secrets in the broker's private environment, **not in git or `site.conf`**:
 
 - `GITHUB_WEBHOOK_SECRET`: a random webhook signing secret. Unset means every delivery is rejected.
 - `GITHUB_TOKEN`: a repo-scoped fine-grained PAT for the commenting bot, with **Issues: write** permission

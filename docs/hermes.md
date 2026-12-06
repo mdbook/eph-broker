@@ -133,7 +133,7 @@ doesn't care which one. You pick it with `EXEC_GATE` in your site config:
 
 Shared knobs: `EXEC_GATE_TIMEOUT` (seconds per decision, default 5.0), `EXEC_GATE_INHERIT_ENV` (env names the gate may
 inherit, default `TMPDIR,LANG,TZ`) and `EXEC_GATE_PROTECTED_TERMS` (extra literal names a general terminal command
-may never mention; `portcullis` already protects its own home dir without it). `config/site.example.env` has a
+may never mention; `portcullis` already protects its own home dir without it). `config/site.example.conf` has a
 commented block for all of them.
 
 **The `exec` contract.** The broker runs `EXEC_GATE_COMMAND` once per judged call, with the call's cwd and a minimal

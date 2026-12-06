@@ -12,8 +12,8 @@ model_denylist: []
 # Id matching needs an id-aware tap (label_ids or full label objects); the bundled tap sends names.
 hold_labels: [blocked]
 
-# Environment settings, the same keys as config/site.example.env. The real environment wins over these,
-# and these win over site.env. Values are strings, numbers or true/false (true becomes "1"). Quote anything
+# Environment settings, the same keys as config/site.example.conf. The real environment wins over these,
+# and these win over site.conf. Values are strings, numbers or true/false (true becomes "1"). Quote anything
 # YAML might read as something else (on, off, 0755). On SIGHUP, runtime settings below override the startup
 # defaults (including env); paths, ports and identities still require restart. See README's inventory.
 # Never put secrets here, see docs/configuration.md#secrets.

@@ -23,7 +23,7 @@ def isolated_setup(fixture):
     # in os.environ; pin our inert inputs independently, and restore afterwards.
     root = Path(__file__).resolve().parent / 'fixtures'
     env = patch.dict(os.environ, {
-        'BROKER_SITE_ENV': str(root / 'site.test.env'),
+        'BROKER_SITE_ENV': str(root / 'site.test.conf'),
         'BROKER_PROVENANCE_PATH': str(root / 'provenance.test.json'),
         'BROKER_INBOX_ACCOUNTS': str(root / 'inbox-accounts.test.json'),
         'BROKER_CONFIG': str(root / 'broker.test.json'),

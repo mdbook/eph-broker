@@ -12,7 +12,7 @@ echo_guard) admits and spawns. This module never spawns anything itself.
 Fail-closed predicate (every clause must hold): vikunja comment event, numeric task_id, HUMAN doer
 (provenance "user", not an agent bot / svc-agent), no run_id stamp or broker-run marker, the body carries an
 HTML mention of MENTION_HANDOFF_USER, dev is not already among the event's assignees, AND the ticket's
-project is in MENTION_HANDOFF_PROJECTS (site.env; comma-separated ids; unset -> none). DEFAULT OFF.
+project is in MENTION_HANDOFF_PROJECTS (site.conf; comma-separated ids; unset -> none). DEFAULT OFF.
 Known limit: the agent-handoff path refuses tickets with a parked label (awaiting-input/deferred/blocked), so a mention on a parked ticket assigns
 dev but does not spawn until the label is removed.
 
@@ -27,7 +27,7 @@ handoff, same as an empty/unset MENTION_HANDOFF_PROJECTS list.
 import logging, os, re, threading, time
 
 import provenance
-import site_env  # noqa: F401  (loads config/site.env before the env reads below)
+import site_env  # noqa: F401  (loads config/site.conf before the env reads below)
 import ticket_fetch
 from echo_guard import is_fleet_bot
 from broker_state import StateError
@@ -35,7 +35,7 @@ from broker_state import StateError
 log = logging.getLogger("eph-broker.mention_handoff")
 
 MENTION_USER = os.getenv("MENTION_HANDOFF_USER", os.getenv("DEV_ASSIGNEE", "eph-code")).strip().lower()
-# DEV_VIKUNJA_UID (site.env) belongs to the dev assignee only: an overridden MENTION_HANDOFF_USER without
+# DEV_VIKUNJA_UID (site.conf) belongs to the dev assignee only: an overridden MENTION_HANDOFF_USER without
 # its own MENTION_HANDOFF_UID fails closed (0)
 MENTION_UID = int(os.getenv("MENTION_HANDOFF_UID")
                   or ((os.getenv("DEV_VIKUNJA_UID") or "0")
@@ -43,7 +43,7 @@ MENTION_UID = int(os.getenv("MENTION_HANDOFF_UID")
 DEDUP_S = float(os.getenv("MENTION_HANDOFF_DEDUP_S", "300"))
 _MARKER_RE = re.compile(r"broker-run:", re.IGNORECASE)
 # comma-separated Vikunja project ids allowed to handoff (style matches routing.ISSUE_AUTHOR_ALLOWLIST); a
-# non-numeric token is dropped, not fatal. Empty or unset (the value lives in site.env) means no handoff at all.
+# non-numeric token is dropped, not fatal. Empty or unset (the value lives in site.conf) means no handoff at all.
 MENTION_HANDOFF_PROJECTS = frozenset(
     int(x.strip()) for x in os.getenv("MENTION_HANDOFF_PROJECTS", "").split(",") if x.strip().isdigit()
 )

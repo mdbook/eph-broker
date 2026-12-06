@@ -18,7 +18,7 @@ import hashlib, hmac, ipaddress, json, logging, os, re, smtplib, ssl, subprocess
 import urllib.parse, urllib.request
 from email.message import EmailMessage
 
-import site_env  # noqa: F401  (loads config/site.env before the NOTIFY_ZBUS / OPS_HANDLE reads below)
+import site_env  # noqa: F401  (loads config/site.conf before the NOTIFY_ZBUS / OPS_HANDLE reads below)
 import events
 
 log = logging.getLogger("eph-broker.notify")
@@ -48,9 +48,9 @@ def delivered(outcome):
     acknowledgement test for a caller that must not drop an obligation when a notification did not go out."""
     return outcome is True
 
-# The zbus binary and default bot-env PATH come from site.env. Unset NOTIFY_ZBUS means the exec fails (logged, False).
+# The zbus binary and default bot-env PATH come from site.conf. Unset NOTIFY_ZBUS means the exec fails (logged, False).
 ZBUS = os.getenv("NOTIFY_ZBUS", "")
-# The escalation target (site.env). Unset means escalations are logged only, never DMed anywhere.
+# The escalation target (site.conf). Unset means escalations are logged only, never DMed anywhere.
 OPS_HANDLE = os.getenv("OPS_HANDLE", "")
 # The broker has no ZBUS_ENV of its own, so point zbus at the coder-agent bot-env file BY PATH (zbus reads
 # $ZBUS_ENV as a LITERAL path to the per-handle bot-env; the secret bytes never enter this process).
@@ -320,7 +320,7 @@ def dm(handle, text, zbus=ZBUS, zbus_env=None):
     machine-parsed hand-offs whose exact shape is a contract (e.g. the DEPLOY-HANDOFF line to the deploy bot).
     Same exec contract as wake_ops: True on apparent success, False on ANY failure (logged, never raised).
     `zbus_env` = the bot-env PATH to send as (default: the coder-agent identity); never read here.
-    An empty handle (unset site.env value) is logged and refused, never exec'd."""
+    An empty handle (unset site.conf value) is logged and refused, never exec'd."""
     if not handle:
         log.warning("notify: no handle configured, DM not sent: %s", str(text)[:200])
         return False

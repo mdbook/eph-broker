@@ -21,11 +21,11 @@ That setup needs a funded Claude Code login, GitLab credentials and a webhook; i
 
 ```sh
 cp config/provenance.example.json config/provenance.json   # edit it (see configuration.md)
-cp config/site.example.env config/site.env                 # edit it
+cp config/site.example.conf config/site.conf                 # edit it
 EVENTS_LOG=$PWD/events.jsonl python3 app.py                # serves 127.0.0.1:8787
 ```
 
-Secrets never go in `site.env`. Keep them in a file only you can read and load it into the broker's
+Secrets never go in `site.conf`. Keep them in a file only you can read and load it into the broker's
 environment when you start it:
 
 ```sh
@@ -68,7 +68,7 @@ as it. Workers run as the same user, so everything they need lives in that home.
 ```sh
 # who counts as a bot (the broker refuses to start without it), see configuration.md#who-counts-as-an-agent
 sudo cp /etc/eph-broker/provenance.example.json /etc/eph-broker/provenance.json
-sudo cp /etc/eph-broker/site.example.env /etc/eph-broker/site.env   # then edit it
+sudo cp /etc/eph-broker/site.example.conf /etc/eph-broker/site.conf   # then edit it
 sudo install -d -o eph-broker -g eph-broker -m 0750 /var/lib/eph-broker
 # log the harness in as the service user (workers use this stored login, not an env var key)
 sudo -u eph-broker -H claude

@@ -11,9 +11,9 @@ os.environ.setdefault("WORKER_SANDBOX", "off")   # fake CLI; kernel boundary is 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
-# The suite's own made-up site overlay + roster (tests/fixtures), never the deployment's config/site.env
+# The suite's own made-up site overlay + roster (tests/fixtures), never the deployment's config/site.conf
 # or config/provenance.json, so it runs the same here and in the public export
-os.environ["BROKER_SITE_ENV"] = os.path.join(HERE, "fixtures", "site.test.env")
+os.environ["BROKER_SITE_ENV"] = os.path.join(HERE, "fixtures", "site.test.conf")
 os.environ["BROKER_CONFIG"] = os.path.join(HERE, "fixtures", "broker.test.json")
 os.environ["BROKER_PROVENANCE_PATH"] = os.path.join(HERE, "fixtures", "provenance.test.json")
 import site_env  # noqa: F401

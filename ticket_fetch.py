@@ -17,11 +17,11 @@ ticket body is not a reason to wedge the worker path, same spirit as poster.py's
 """
 import json, logging, os, re, subprocess
 
-import site_env  # noqa: F401  (loads config/site.env before the BROKER_MCP_SH read below)
+import site_env  # noqa: F401  (loads config/site.conf before the BROKER_MCP_SH read below)
 
 log = logging.getLogger("eph-broker.ticket_fetch")
 
-MCP_SH = os.getenv("BROKER_MCP_SH", "")   # from site.env; unset means the fetch fails to exec (logged, None)
+MCP_SH = os.getenv("BROKER_MCP_SH", "")   # from site.conf; unset means the fetch fails to exec (logged, None)
 TOOL_NAME = "vikunja_task_crud"   # confirmed live via `mcp.sh vikunja-bridge tools/call`:
                                   # operation "get" + id returns the rendered ticket text (see fetch_ticket).
 

@@ -19,11 +19,11 @@ covers this at ingest.
 """
 import json, logging, os, subprocess
 
-import site_env  # noqa: F401  (loads config/site.env before the BROKER_MCP_SH / PARKED_LABEL_ID reads below)
+import site_env  # noqa: F401  (loads config/site.conf before the BROKER_MCP_SH / PARKED_LABEL_ID reads below)
 
 log = logging.getLogger("eph-broker.poster")
 
-MCP_SH = os.getenv("BROKER_MCP_SH", "")   # from site.env; unset means every call fails to exec (logged, False)
+MCP_SH = os.getenv("BROKER_MCP_SH", "")   # from site.conf; unset means every call fails to exec (logged, False)
 TOOL_NAME = "vikunja_task_comments"   # confirmed live via `mcp.sh vikunja-bridge tools/list`:
                                        # operation enum incl. "comment" (create); requires id + comment
 
@@ -134,7 +134,7 @@ def assign_user(task_id, user_id, mcp_sh=MCP_SH):
 
 # The parked label is applied to a ticket whenever a worker result comes back `status:"blocked"` (a ticket
 # parked on the operator always
-# carries this label). The id is site config (PARKED_LABEL_ID in config/site.env); unset/0 means no label.
+# carries this label). The id is site config (PARKED_LABEL_ID in config/site.conf); unset/0 means no label.
 _PARKED = (os.getenv("PARKED_LABEL_ID") or "").strip()
 PARKED_LABEL = int(_PARKED) if _PARKED.isdigit() else 0
 

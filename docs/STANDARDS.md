@@ -47,10 +47,10 @@ gotchas and the "what not to touch" list live in [AGENTS.md](../AGENTS.md); this
 
 - Settings come from environment variables with a neutral default in code. Most features default off and fail
   closed until set.
-- A deployment's values go in `config/site.env` (or `config/broker.yaml` / `broker.json`), loaded by
+- A deployment's values go in `config/site.conf` (or `config/broker.yaml` / `broker.json`), loaded by
   `site_env.py`. Code defaults stay neutral: no hosts, accounts or paths from one site.
 - Every new variable gets a line in [settings.md](settings.md) and, if it needs a value, a neutral example in
-  `config/site.example.env`.
+  `config/site.example.conf`.
 - Secrets are read from the environment by variable name at runtime. Never write a value into the repo, a
   test, a log line or a commit message.
 - JSON config under `config/` reloads on SIGHUP. A bad file keeps the last good copy and logs an error.

@@ -6,7 +6,7 @@ Set BROKER_MCP_SH to the absolute path of the wrapper tools/mcp.sh, which execs 
 
     VIKUNJA_URL    base URL of your Vikunja, e.g. https://vikunja.example.com (no /api/v1)
     VIKUNJA_TOKEN  an API token (Settings > API Tokens) with tasks read/write; a secret, so it goes in the
-                   broker's secrets file, never in site.env
+                   broker's secrets file, never in site.conf
 
 Prints one JSON-RPC style object on stdout; exits 0 on success and 1 on failure (with {"error": ...}).
 """

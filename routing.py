@@ -876,6 +876,22 @@ def _row_pin(name, default=False):
     return value in ("1", "true", "yes", "on")
 
 
+# The infra/general row's default read-only network probes (INFRA_GENERAL_NETWORK_PROBES overrides; "" = none).
+# TLS and SSH key exchange are measured without logging in (openssl s_client, ssh-keyscan, nmap
+# --script ssh2-enum-algos), so Bash(ssh:*) is deliberately NOT here and stays on the floor.
+INFRA_GENERAL_DEFAULT_NETWORK_PROBES = ("Bash(openssl s_client:*)", "Bash(ssh-keyscan:*)", "Bash(nmap:*)",
+                                        "Bash(curl:*)")
+
+
+def _row_network_probes(name, default=()):
+    """A built-in row's network probe rules from its <ROW>_NETWORK_PROBES env knob: comma-separated Bash rules.
+    Unset = `default`; set but empty = none. cc.build_argv validates every rule at spawn (fail-closed): a
+    malformed, broad, shell-admitting or non-liftable floored rule refuses the spawn."""
+    raw = os.getenv(name)
+    rules = tuple(default) if raw is None else tuple(r.strip() for r in raw.split(",") if r.strip())
+    return tuple(dict.fromkeys(rules))
+
+
 def _model_adapter(backend):
     """Harness for an explicit model choice, using registry metadata only, never credentials.
     Older CC entries need no new field; Codex-only entries already identify their harness."""
@@ -1045,6 +1061,17 @@ class Route:
     workdir: str = ""
     # Operator-owned per-row cap; None inherits constraints.wall_clock_by_capability/global.
     wall_clock_s: Optional[float] = None
+    # A code row's extra read-only network probe Bash rules (e.g. "Bash(nmap:*)"), from a <ROW>_NETWORK_PROBES knob
+    # (_row_network_probes). cc.build_argv appends them to the --allowedTools of a capability=="code" grant and
+    # lifts ONLY a matching cc._PROBE_UNFLOORABLE entry (curl/wget) off the deny floor; any other floored rule
+    # (Bash(ssh:*): remote exec with the broker user's keys) refuses the spawn. Granted ONLY on an adjudicated
+    # turn (armed Portcullis judges each call); without one cc.build_argv keeps the restricted grant.
+    # Empty (every row but infra/general) = the grant is byte-identical.
+    network_probes: tuple = ()
+    # Keep ssh (cc._PROBE_ROW_FLOORED) on this code row's deny floor (grant AND floor hooks) even on an adjudicated turn, where
+    # other code rows leave ssh to Portcullis. Independent of network_probes, so emptying the probes never
+    # drops it. False (every row but infra/general) = unchanged.
+    ssh_floored: bool = False
 
     @property
     def row_key(self):
@@ -1120,7 +1147,8 @@ class Route:
                      self.pin or bool(self.model_pin), self.row_id, self.model_pin,
                      self.from_config, self.site_capability, self.browser_mcp_config, self.repo_lock_scope, self.pin,
                      self.cc_disable_thinking_local, self.cc_fail_fast, self.inbox_input_token_limit,
-                     self.repo_model_pin, self.mail_event_only, self.workdir, self.wall_clock_s)
+                     self.repo_model_pin, self.mail_event_only, self.workdir, self.wall_clock_s,
+                     tuple(self.network_probes), self.ssh_floored)
 
 
 # Per-ticket model selection via a `model:<name>` label. The name is either a native
@@ -1795,6 +1823,10 @@ _INFRA_GENERAL_ROW = Route(
     backend_from_mode=True,
     adapter=_row_adapter("INFRA_GENERAL_ADAPTER", _INFRA_ROW.adapter),
     row_id="infra/general",
+    # Read-only live diagnosis needs to measure the network: openssl s_client / ssh-keyscan / nmap / curl are
+    # allowed (adjudicated turns only); ssh stays floored whatever the probe setting (ssh_floored).
+    network_probes=_row_network_probes("INFRA_GENERAL_NETWORK_PROBES", INFRA_GENERAL_DEFAULT_NETWORK_PROBES),
+    ssh_floored=True,
 )
 
 # The event SOURCE strings that DEFINE the two issue rows (env-overridable, same spirit as MR_REVIEW_ROW_SOURCE).

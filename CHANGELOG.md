@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- The infra generalist row (`infra/general`) can now measure the network for read-only diagnosis: `openssl
+  s_client`, `ssh-keyscan`, `nmap` and `curl` are allowed. The probes are granted only when an armed Portcullis
+  judges each call; otherwise the row keeps its restricted grant. `ssh` stays denied for this row in both the
+  grant and the floor hooks, even with the probes disabled, without catching `ssh-keyscan`. The list is a
+  per-row knob, `INFRA_GENERAL_NETWORK_PROBES` (see [docs/settings.md](docs/settings.md)); other rows are
+  unchanged.
+
 - The settings file is now `config/site.conf` (example: `config/site.example.conf`). It holds no secrets, and the
   old `.env` name made agent tooling treat it as one. The old `config/site.env` is still read when `site.conf` is
   absent, so existing installs need no migration; if both exist, `site.conf` wins and startup warns.

@@ -6287,8 +6287,9 @@ def test_code_oss_export_settings_merge_passes_portcullis():
     """The commented public-export variant of the settings merge must pass portcullis/write_grant exactly like the
     live line, so grant and hooks cannot diverge in the public build."""
     src = pathlib.Path(cc.__file__).read_text()
-    live = "_code_hook_settings(worktree_root, judged_bash, bypass_classifier, portcullis, write_grant)"
-    assert src.count(live) == 2, src.count(live)   # live line + its '# ' public-variant comment
+    live = re.compile(r"_code_hook_settings\(worktree_root, judged_bash, bypass_classifier, portcullis, write_grant,"
+                      r"\s*(?:#\s*)?network_probes, ssh_floored\)")
+    assert len(live.findall(src)) == 2, live.findall(src)   # live line + its '# ' public-variant comment
     ok("oss-export settings merge passes portcullis")
 
 
@@ -23949,6 +23950,176 @@ def test_ansible_syntax_runner_grant():
     assert "ansible-playbook" not in py[py.index("--allowedTools") + 1], "only the ansible-syntax key grants it"
     assert CCM.code_test_hint("ansible-syntax").startswith("ansible-playbook --syntax-check -i /dev/null ")
     ok("ansible-syntax runner = exact empty-inventory syntax-check, any extra flag denied; /srv/ansible seed")
+
+
+_PROBES = ("Bash(openssl s_client:*)", "Bash(ssh-keyscan:*)", "Bash(nmap:*)", "Bash(curl:*)")
+
+
+def _probe_lists(argv):
+    from adapters.hermes_gate.gate import split_rules
+    return (split_rules(argv[argv.index("--allowedTools") + 1]),
+            split_rules(argv[argv.index("--disallowedTools") + 1]))
+
+
+def _probe_hook_floor(argv, script):
+    """The deny floor a code hook (code_floor_guard.py / code_test_shaped_guard.py) was handed, or None."""
+    import shlex
+    for e in json.loads(argv[argv.index("--settings") + 1])["hooks"]["PreToolUse"]:
+        if script in e["hooks"][0]["command"]:
+            return json.loads(shlex.split(e["hooks"][0]["command"])[3])
+    return None
+
+
+def test_infra_general_network_probes_grant():
+    """infra/general on an ADJUDICATED turn: the read-only network probes (openssl s_client, ssh-keyscan, nmap, curl)
+    are allows, curl comes off the floor, ssh (Bash(ssh *)) stays denied in grant AND both floor hooks; other rows unchanged."""
+    import routing as R
+    probes = _PROBES
+    assert R._INFRA_GENERAL_ROW.network_probes == probes
+    assert R._INFRA_GENERAL_ROW.with_model().network_probes == probes, "with_model must keep network_probes"
+    for row in (R._INFRA_ROW, R._CODE_ROW, R._GENERAL_ROW, R._ANSIBLE_ROW, R._MR_REVIEW_ROW):
+        assert row.network_probes == (), row.row_key
+    a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=None, max_turns=15)
+    with _PortcullisEnv():
+        base = a.build_argv("P", "m", "SYS", capability="code", judged_bash=True)
+        argv = a.build_argv("P", "m", "SYS", capability="code", judged_bash=True,
+                            network_probes=R._INFRA_GENERAL_ROW.network_probes, ssh_floored=True)
+    allowed, denied = _probe_lists(argv)
+    assert all(p in allowed for p in probes), allowed
+    assert "Bash(curl:*)" not in denied and "Bash(ssh *)" in denied, denied
+    assert "Bash(ssh:*)" not in allowed and "Bash(ssh *)" not in allowed and "Bash(wget:*)" not in allowed
+    b_allowed, b_denied = _probe_lists(base)
+    assert allowed == b_allowed + [p for p in probes if p not in b_allowed], "only the probes are added"
+    net = ("Bash(curl:*)", "Bash(ssh *)")
+    assert [d for d in b_denied if d not in net] == [d for d in denied if d not in net], "only curl/ssh move"
+    for script in ("code_floor_guard.py", "code_test_shaped_guard.py"):
+        hook = _probe_hook_floor(argv, script)
+        assert hook is not None and "Bash(ssh *)" in hook and "Bash(curl:*)" not in hook, (script, hook)
+        assert "Bash(ssh *)" not in _probe_hook_floor(base, script), "other code rows keep ssh adjudicated"
+    # fail-closed in EVERY mode: ssh (or any non-liftable floored rule), a shell, a broad rule, a non-code capability
+    for env in ({"hook": "", "gate": ""}, {}):
+        with _PortcullisEnv(**env):
+            for bad in (("Bash(ssh:*)",), ("Bash(git push:*)",), ("Bash(bash:*)",), ("Bash(*)",), ("Read",)):
+                try:
+                    a.build_argv("P", "m", "SYS", capability="code", network_probes=bad)
+                    assert False, (env, bad)
+                except ValueError:
+                    pass
+            try:
+                a.build_argv("P", "m", "SYS", capability="read", network_probes=probes)
+                assert False, "probes on a non-code capability must refuse"
+            except ValueError:
+                pass
+    with patch.dict(os.environ, {"INFRA_GENERAL_NETWORK_PROBES": ""}):
+        assert R._row_network_probes("INFRA_GENERAL_NETWORK_PROBES", probes) == ()
+    with patch.dict(os.environ, {"INFRA_GENERAL_NETWORK_PROBES": " Bash(nmap:*) , Bash(nmap:*),Bash(dig:*)"}):
+        assert R._row_network_probes("INFRA_GENERAL_NETWORK_PROBES", probes) == ("Bash(nmap:*)", "Bash(dig:*)")
+    ok("infra/general adjudicated: 4 network probes allowed, curl unfloored, ssh floored (grant + hooks)")
+
+
+def test_network_probes_need_an_armed_adjudicator():
+    """No armed Portcullis = no probe grant. Absent, incomplete (no hook, relative gate dir) and unarmed (mode or
+    full off) config, and a classifier-bypass turn under an armed gate, all spawn the row's restricted grant and
+    hooks byte-for-byte: curl stays denied and no probe is allowed, because nothing would judge each call."""
+    a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=None, max_turns=15)
+    cases = [("absent", {"hook": "", "gate": ""}, False),
+             ("incomplete: no hook", {"hook": ""}, False),
+             ("incomplete: relative gate dir", {"gate": "relative/gate"}, False),
+             ("unarmed: mode", {"mode": "audit"}, False),
+             ("unarmed: full", {"full": "off"}, False),
+             ("unarmed: no mode file", {"mode": None}, False),
+             ("classifier bypass", {}, True)]
+    for name, env, bypass in cases:
+        for judged in (False, True):
+            with _PortcullisEnv(**env):
+                base = a.build_argv("P", "m", "SYS", capability="code", judged_bash=judged, bypass_classifier=bypass)
+                argv = a.build_argv("P", "m", "SYS", capability="code", judged_bash=judged, bypass_classifier=bypass,
+                                    network_probes=_PROBES, ssh_floored=True)
+            assert argv == base, (name, judged)
+            allowed, denied = _probe_lists(argv)
+            assert "Bash(curl:*)" in denied and "Bash(ssh:*)" in denied, (name, denied)
+            assert not any(p in allowed for p in ("Bash(curl:*)", "Bash(nmap:*)", "Bash(ssh-keyscan:*)")), (name,
+                                                                                                         allowed)
+            assert _probe_hook_floor(argv, "code_floor_guard.py") is None, (name, "no adjudicator hook")
+            hook = _probe_hook_floor(argv, "code_test_shaped_guard.py")
+            assert hook is None or "Bash(curl:*)" in hook, (name, hook)
+    with _PortcullisEnv():
+        armed = a.build_argv("P", "m", "SYS", capability="code", network_probes=_PROBES)
+    assert "Bash(nmap:*)" in _probe_lists(armed)[0], "control: an armed gate does grant the probes"
+    ok("network probes: absent/incomplete/unarmed/bypass config keeps the restricted grant + hooks")
+
+
+def test_infra_general_ssh_floor_holds_with_probes_disabled():
+    """INFRA_GENERAL_NETWORK_PROBES="" (no probes) on an adjudicated turn still floors Bash(ssh:*) for infra/general
+    in the grant and both floor hooks, through the real spawn path; every other code row still leaves ssh to
+    Portcullis."""
+    from dataclasses import replace
+    import routing as R
+    assert R._INFRA_GENERAL_ROW.ssh_floored is True and R._INFRA_GENERAL_ROW.with_model().ssh_floored is True
+    for row in (R._INFRA_ROW, R._CODE_ROW, R._GENERAL_ROW, R._ANSIBLE_ROW, R._MR_REVIEW_ROW):
+        assert row.ssh_floored is False, row.row_key
+    a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=None, max_turns=15)
+    with _PortcullisEnv():
+        base = a.build_argv("P", "m", "SYS", capability="code", judged_bash=True)
+        argv = a.build_argv("P", "m", "SYS", capability="code", judged_bash=True, network_probes=(),
+                            ssh_floored=True)
+    allowed, denied = _probe_lists(argv)
+    b_allowed, b_denied = _probe_lists(base)
+    assert "Bash(ssh *)" in denied and "Bash(ssh *)" not in b_denied, (denied, b_denied)
+    assert allowed == b_allowed and [d for d in denied if d != "Bash(ssh *)"] == b_denied, "only ssh is added"
+    assert "Bash(curl:*)" not in denied, "the adjudicated floor's curl handling is unchanged"
+    for script in ("code_floor_guard.py", "code_test_shaped_guard.py"):
+        assert "Bash(ssh *)" in _probe_hook_floor(argv, script), script
+        assert "Bash(ssh *)" not in _probe_hook_floor(base, script), script
+
+    # The spawn path threads ssh_floored even when the probe list is empty.
+    seen = []
+    real_popen = subprocess.Popen
+
+    def popen(cmd, **kwargs):
+        if isinstance(cmd, list) and "--disallowedTools" in cmd:
+            seen.append(list(cmd))
+        return real_popen(cmd, **kwargs)
+    for row, granted in ((replace(R._INFRA_GENERAL_ROW, network_probes=()), False), (R._INFRA_GENERAL_ROW, True)):
+        seen.clear()
+        with _PortcullisEnv(), patch.object(subprocess, "Popen", side_effect=popen):
+            _run_infra_worker(None, row=row)
+        assert seen, "the worker spawned with a grant"
+        allowed, denied = _probe_lists(seen[-1])
+        assert "Bash(ssh *)" in denied and ("Bash(nmap:*)" in allowed) is granted, (granted, allowed, denied)
+        assert all((p in allowed) is granted for p in _PROBES), (granted, allowed)
+        assert "Bash(ssh *)" in _probe_hook_floor(seen[-1], "code_floor_guard.py")
+    ok("infra/general spawn path: ssh floored (grant + hooks) with probes disabled and with the default probes")
+
+
+def test_infra_general_floor_hook_allows_ssh_keyscan_denies_ssh():
+    """RUN the armed infra/general floor guard (the exact hook command from build_argv): the probes, ssh-keyscan
+    included, get no hard-floor deny, while ssh itself is denied in every spelling the guard can see."""
+    import shlex
+    import routing as R
+    a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=None, max_turns=15)
+    with _PortcullisEnv():
+        for probes in (R._INFRA_GENERAL_ROW.network_probes, ()):
+            argv = a.build_argv("P", "m", "SYS", capability="code", network_probes=probes, ssh_floored=True)
+            hook_cmd = next(e["hooks"][0]["command"]
+                            for e in json.loads(argv[argv.index("--settings") + 1])["hooks"]["PreToolUse"]
+                            if "code_floor_guard.py" in e["hooks"][0]["command"])
+
+            def denied(cmd):
+                payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}})
+                r = subprocess.run(shlex.split(hook_cmd), input=payload, capture_output=True, text=True, timeout=30)
+                assert r.returncode == 0, r.stderr
+                return bool(r.stdout.strip()) and \
+                    json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+            for ok_cmd in ("ssh-keyscan host.example", "ssh-keyscan -t ed25519 -p 2222 host.example",
+                           "/usr/bin/ssh-keyscan host.example", "openssl s_client -connect host.example:443",
+                           "nmap -p 22 --script ssh2-enum-algos host.example", "curl -sI https://host.example"):
+                assert not denied(ok_cmd), (probes, ok_cmd)
+            for bad in ("ssh host.example id", "/usr/bin/ssh host.example", "command ssh host.example", "ssh",
+                        "env ssh host.example", "'ssh' host.example", "ssh-keyscan h | ssh host.example id",
+                        "true && ssh host.example"):
+                assert denied(bad), (probes, bad)
+    ok("infra/general armed floor hook: ssh-keyscan and the other probes pass to the gate, ssh is hard-denied")
 
 
 def test_infra_general_spawn_has_writable_ansible_temp_and_cleans_up():

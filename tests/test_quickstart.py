@@ -139,7 +139,7 @@ def _check_image(tmp_path):
     copies = [line.split()[1:] for line in (ROOT / "Dockerfile").read_text().splitlines()
               if line.startswith("COPY ")]
     assert copies == [["*.py", "./"], ["adapters/", "./adapters/"],
-                      ["trackers/", "./trackers/"],
+                      ["trackers/", "./trackers/"], ["fleetctl/", "./fleetctl/"],
                       ["config/demo/broker.example.json", "./config/demo/broker.example.json"]]
     for source, dest in copies:
         target = image / dest

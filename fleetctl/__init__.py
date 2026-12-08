@@ -1,0 +1,49 @@
+"""fleetctl/__init__.py: the fleet control plane package (long-lived agent sessions), off by default.
+
+The pieces are pluggable behind small interfaces. This file picks the session runtime from settings:
+
+- `FLEETCTL_SESSION_RUNTIME` (default `tmux`): which SessionRuntime to build. An unknown value refuses.
+- `FLEETCTL_TMUX_SOCKET` (default empty, tmux's default server): socket name, or a path when it has a `/`.
+- `FLEETCTL_TMUX_TIMEOUT_S` (default 5): seconds per runtime call. Invalid values fall back to 5, logged.
+- `FLEETCTL_SCOPE_CMD` (default systemd-run, see runtime.DEFAULT_SCOPE_CMD): the slice wrapper, `{slice}` filled in.
+
+Nothing in the broker calls session_runtime_from_env yet, so these settings change nothing on their own.
+"""
+import logging
+import math
+import os
+
+from fleetctl.runtime import (DEFAULT_SCOPE_CMD, PaneFacts, ScopeUnavailable, SessionError,  # noqa: F401
+                              SessionRuntime)
+from fleetctl.tmux import TmuxRuntime
+
+log = logging.getLogger("eph-broker.fleetctl")
+
+DEFAULT_TIMEOUT_S = 5.0
+RUNTIMES = {"tmux": TmuxRuntime}
+
+
+def _timeout():
+    raw = os.environ.get("FLEETCTL_TMUX_TIMEOUT_S", "").strip()
+    if not raw:
+        return DEFAULT_TIMEOUT_S
+    try:
+        value = float(raw)
+    except ValueError:
+        value = 0
+    if not math.isfinite(value) or value <= 0:
+        log.error("fleetctl config: FLEETCTL_TMUX_TIMEOUT_S=%r is not a finite positive number, using %s",
+                  raw, DEFAULT_TIMEOUT_S)
+        return DEFAULT_TIMEOUT_S
+    return value
+
+
+def session_runtime_from_env():
+    """Build the configured SessionRuntime. Raises ValueError for an unknown runtime kind."""
+    kind = os.environ.get("FLEETCTL_SESSION_RUNTIME", "tmux").strip() or "tmux"
+    if kind not in RUNTIMES:
+        raise ValueError("fleetctl config: unknown FLEETCTL_SESSION_RUNTIME %r (known: %s)"
+                         % (kind, ", ".join(sorted(RUNTIMES))))
+    scope_cmd = os.environ.get("FLEETCTL_SCOPE_CMD", DEFAULT_SCOPE_CMD)
+    return RUNTIMES[kind](socket=os.environ.get("FLEETCTL_TMUX_SOCKET", "").strip(),
+                          timeout_s=_timeout(), scope_cmd=scope_cmd)

@@ -51,6 +51,7 @@ install -d -m 0755 %{buildroot}/opt/eph-broker
 cp -a *.py %{buildroot}/opt/eph-broker/
 cp -a adapters %{buildroot}/opt/eph-broker/
 cp -a trackers %{buildroot}/opt/eph-broker/
+cp -a fleetctl %{buildroot}/opt/eph-broker/
 cp -a config %{buildroot}/opt/eph-broker/
 cp -a modules %{buildroot}/opt/eph-broker/
 cp -a prompts %{buildroot}/opt/eph-broker/

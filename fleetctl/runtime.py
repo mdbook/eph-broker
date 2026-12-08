@@ -1,0 +1,165 @@
+"""fleetctl/runtime.py: the SessionRuntime interface the fleet control plane drives long-lived agent sessions through.
+
+A session runtime owns named, long-lived terminal sessions: it can tell whether one exists, start one, stop one,
+read its screen, type into it, and report a few facts about its pane. The supervisor (and later the pane
+classifier) only ever talks to this interface, so a site can swap tmux for another multiplexer or a container
+runtime without touching the control logic.
+
+Two pieces of spawn behavior are shared by every runtime and live here, not in the implementations:
+
+- The env prefix. Extra environment variables for the session are set with `env K=V ...` in front of the
+  command, so they apply to the agent process itself, not to the multiplexer server. Names must be valid shell
+  identifiers; anything else is refused.
+- The scope wrapper. When a spawn asks for a resource slice, the command runs under the configured wrapper
+  (systemd-run by default). Before anything is started the wrapper is probed with `true`, under the same env
+  prefix the real command gets; if the probe fails, times out, or the wrapper binary is missing, the spawn raises
+  ScopeUnavailable and no session is created. The probe is only a fast pre-check: the real wrapper can still fail
+  inside the session (a different environment, a slice that just went away). So the command the wrapper runs
+  first writes an acknowledgement file and only then execs the agent, and the spawner waits (bounded by the
+  runtime timeout) for that file. No acknowledgement means the session it just created is killed and the spawn
+  raises ScopeUnavailable. It fails closed: a session that asked for a slice never runs unconfined.
+
+Nothing here runs unless a caller builds a runtime, and nothing in the broker does yet (off by default).
+"""
+import abc
+import collections
+import logging
+import os
+import re
+import shlex
+import subprocess
+import time
+
+log = logging.getLogger("eph-broker.fleetctl")
+
+# The wrapper used when a spawn asks for a slice. `{slice}` is replaced token by token; the command follows.
+DEFAULT_SCOPE_CMD = "systemd-run --user --scope --quiet --slice={slice} --"
+
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+
+# Runs inside the scope wrapper: write the acknowledgement file ($1), then become the real command. If the file
+# cannot be written the command never starts.
+ACK_SHIM = ': > "$1" && shift && exec "$@"'
+ACK_POLL_S = 0.05
+
+# What pane_facts reports. `dead` is True when the pane's process has exited but the pane is still kept;
+# `pid` is the pane's top process, `command` its current foreground command.
+PaneFacts = collections.namedtuple("PaneFacts", "dead pid command width height path")
+
+
+class SessionError(Exception):
+    """A session operation was refused or failed (bad name, duplicate session, runtime error)."""
+
+
+class ScopeUnavailable(SessionError):
+    """The requested resource slice cannot be applied, so the spawn was refused."""
+
+
+class SessionRuntime(abc.ABC):
+    """Named long-lived sessions. Implementations must not raise from the read-side calls (has_session,
+    capture_pane, pane_facts): they answer False / None on failure, so a supervisor loop keeps running. An
+    invalid session name is a caller bug and raises SessionError from every call."""
+
+    def __init__(self, scope_cmd=DEFAULT_SCOPE_CMD, timeout_s=5.0):
+        self.scope_cmd = scope_cmd
+        self.timeout_s = timeout_s
+
+    @abc.abstractmethod
+    def has_session(self, name):
+        """True if the session exists. A runtime that cannot answer in time must say True (assume alive), so a
+        slow multiplexer never causes a duplicate spawn."""
+
+    @abc.abstractmethod
+    def spawn(self, name, command, cwd=None, env=None, scope=None):
+        """Start a detached session running `command` (an argv list, or a shell string). `env` adds variables
+        through the env prefix, `scope` names a slice to run under. Raises SessionError (ScopeUnavailable for
+        the slice) and creates nothing on failure."""
+
+    @abc.abstractmethod
+    def kill(self, name):
+        """Stop the session. True if it was stopped."""
+
+    @abc.abstractmethod
+    def capture_pane(self, name, lines=None):
+        """The pane's visible text (plus `lines` of scrollback when given), or None if it cannot be read."""
+
+    @abc.abstractmethod
+    def send_keys(self, name, *keys):
+        """Send key names (`Enter`, `C-c`, `Escape`) to the pane. True on success."""
+
+    @abc.abstractmethod
+    def send_literal(self, name, text, enter=False):
+        """Type `text` into the pane exactly as given, then press Enter when `enter` is set. True on success."""
+
+    @abc.abstractmethod
+    def pane_facts(self, name):
+        """A PaneFacts for the session's active pane, or None if there is no such session."""
+
+    # Shared spawn helpers.
+
+    def env_prefix(self, env):
+        """`env K=V ...` argv for the session's extra variables, or [] when there are none."""
+        if not env:
+            return []
+        out = ["env"]
+        for key in sorted(env):
+            if not isinstance(key, str) or not _ENV_NAME.match(key):
+                raise SessionError("spawn: refusing environment variable name %r" % (key,))
+            out.append("%s=%s" % (key, env[key]))
+        return out
+
+    def scope_prefix(self, scope):
+        """The wrapper argv for slice `scope`, or [] when no slice was asked for."""
+        if not scope:
+            return []
+        if not self.scope_cmd or not self.scope_cmd.strip():
+            raise ScopeUnavailable("spawn: slice %r asked for but no scope wrapper is configured" % (scope,))
+        if "{slice}" not in self.scope_cmd:
+            raise ScopeUnavailable("spawn: scope wrapper has no {slice} placeholder")
+        return [tok.replace("{slice}", scope) for tok in shlex.split(self.scope_cmd)]
+
+    def check_scope(self, scope, env=None):
+        """Probe the wrapper with `true`, behind the same env prefix the real command gets. Raises
+        ScopeUnavailable unless it exits 0 in time."""
+        argv = self.env_prefix(env) + self.scope_prefix(scope) + ["true"]
+        try:
+            r = subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                               timeout=self.timeout_s, check=False)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise ScopeUnavailable("spawn: scope wrapper for slice %r failed: %s" % (scope, e))
+        if r.returncode != 0:
+            err = (r.stderr or b"").decode("utf-8", "replace").strip()[:200]
+            raise ScopeUnavailable("spawn: scope wrapper for slice %r exited %s: %s" % (scope, r.returncode, err))
+
+    def build_command(self, command, env=None, scope=None, ack=None):
+        """The final command for the session: env prefix, then the scope wrapper, then (with `ack` and `scope`
+        set) the shim that writes the acknowledgement file `ack`, then `command`. Returns an argv list, or
+        `command` unchanged when it is a shell string with nothing to put in front of it."""
+        prefix = self.env_prefix(env) + self.scope_prefix(scope)
+        if scope and ack:
+            prefix += ["sh", "-c", ACK_SHIM, "fleetctl-ack", ack]
+        if isinstance(command, str):
+            if not command.strip():
+                raise SessionError("spawn: empty command")
+            return prefix + ["sh", "-c", command] if prefix else command
+        command = list(command or [])
+        if not command:
+            raise SessionError("spawn: empty command")
+        return prefix + command
+
+    def await_ack(self, name, ack):
+        """Wait up to timeout_s for the acknowledgement file `ack`. False as soon as the session is gone or its
+        pane is dead (the wrapper failed), or when the deadline passes."""
+        deadline = time.monotonic() + self.timeout_s
+        while True:
+            if os.path.exists(ack):
+                return True
+            # Re-read the file after a gone/dead check: the command may have started and exited in between.
+            if not self.has_session(name):
+                return os.path.exists(ack)
+            facts = self.pane_facts(name)
+            if facts is not None and facts.dead:
+                return os.path.exists(ack)
+            if time.monotonic() >= deadline:
+                return os.path.exists(ack)
+            time.sleep(ACK_POLL_S)

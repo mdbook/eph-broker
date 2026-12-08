@@ -653,3 +653,15 @@ for the original deployment and still experimental.
 | `REPO_INFER_4B_URL` | unset | OpenAI-compatible endpoint for the second opinion. Unset: that step is skipped and the ticket asks. |
 | `REPO_INFER_4B_MODEL`, `REPO_INFER_4B_TIMEOUT`, `REPO_INFER_4B_MAX_TOKENS`, `REPO_INFER_4B_TEXT_CHARS` | `qwen3-4b-classifier`, `45`, `600`, `2000` | Its model name and limits. |
 | `REPO_INFER_SHADOW_LOG` | `~/.cache/eph-broker/repo-infer-shadow.jsonl` | Where shadow picks are logged. |
+
+## Fleet control plane
+
+The `fleetctl/` package runs long-lived agent sessions. It is off by default: nothing in the broker builds a
+session runtime yet, so these settings change nothing on their own. See [fleetctl.md](fleetctl.md).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FLEETCTL_SESSION_RUNTIME` | `tmux` | Which session runtime to build. An unknown value refuses. |
+| `FLEETCTL_TMUX_SOCKET` | unset | tmux server socket. A value containing `/` is a socket path (`tmux -S`), anything else a socket name (`tmux -L`). Unset uses tmux's default server. |
+| `FLEETCTL_TMUX_TIMEOUT_S` | `5` | Seconds allowed for each tmux call, for the scope probe, and for a scoped session to acknowledge it started under the wrapper. Invalid, non-positive or non-finite (`nan`, `inf`) values log an error and use 5. |
+| `FLEETCTL_SCOPE_CMD` | `systemd-run --user --scope --quiet --slice={slice} --` | Wrapper used when a spawn asks for a resource slice. `{slice}` is replaced with the slice name and the agent command follows. Probed with `true` before every scoped spawn; a failing probe, a missing binary, an empty value or a value without `{slice}` refuses the spawn. |

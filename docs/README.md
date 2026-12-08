@@ -58,6 +58,7 @@ how it works first.
 - [operations.md](operations.md): logs, state files, `SIGHUP` reload, `/health`, the dashboard, re-running a
   ticket and upgrading.
 - [cd-deploy-paths.md](cd-deploy-paths.md): the optional auto-merge and deploy hand-off.
+- [fleetctl.md](fleetctl.md): the fleet control plane package (off by default) and its session runtime.
 - [events.md](events.md): signed run events (started, finished, escalated, MR opened) for n8n and friends.
 
 ## Advanced: driving the broker from your own agents

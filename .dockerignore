@@ -6,6 +6,8 @@
 !adapters/**
 !trackers/
 !trackers/**
+!fleetctl/
+!fleetctl/**
 !config/
 !config/demo/
 !config/demo/broker.example.json

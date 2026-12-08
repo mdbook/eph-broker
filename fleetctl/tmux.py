@@ -1,0 +1,196 @@
+"""fleetctl/tmux.py: the tmux SessionRuntime, on a configurable server socket.
+
+Every call is one `tmux` subprocess with a timeout. The socket is either a name (`-L name`, under tmux's own
+socket directory) or a path (`-S /path`); empty means tmux's default server. Session names are limited to
+letters, digits, `_` and `-`, and targets use tmux's `=` exact-match prefix, so `agent` never matches
+`agent-2` and a name can't smuggle in a window or pane selector.
+
+has_session treats a timeout as alive: a wedged or busy tmux server must not make the supervisor think a
+session died and start a second copy. A missing tmux binary or a server that isn't running answers False.
+
+Each spawn tags its session with a fresh owner id (the `@fleetctl_spawn_id` session option), set in the same
+tmux command list as new-session, so the server applies both in one step and a rival session of the same name
+is never tagged (a failed new-session aborts the rest of the list). When new-session times out (the server may
+still have created the session) or a scoped session never acknowledges its start, cleanup reads the session's
+id and owner tag in one call and kills it by that id only when the tag is ours. A session under the name that
+someone else created between spawn's absence check and its create is left alone, and the error says so.
+"""
+import logging
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+import uuid
+
+from fleetctl.runtime import DEFAULT_SCOPE_CMD, PaneFacts, ScopeUnavailable, SessionError, SessionRuntime
+
+log = logging.getLogger("eph-broker.fleetctl")
+
+_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+_OWNER_OPT = "@fleetctl_spawn_id"
+_FACTS_FORMAT = "\t".join(["#{pane_dead}", "#{pane_pid}", "#{pane_current_command}",
+                           "#{pane_width}", "#{pane_height}", "#{pane_current_path}"])
+
+
+class TmuxRuntime(SessionRuntime):
+    def __init__(self, socket="", timeout_s=5.0, scope_cmd=DEFAULT_SCOPE_CMD, tmux_bin="tmux",
+                 width=200, height=50):
+        super().__init__(scope_cmd=scope_cmd, timeout_s=timeout_s)
+        self.socket = socket or ""
+        self.tmux_bin = tmux_bin
+        # Detached sessions started without a terminal get tmux's fallback size, which can be tiny; give new
+        # sessions a usable size up front so agent TUIs don't render into a sliver.
+        self.width = width
+        self.height = height
+
+    def _base(self):
+        argv = [self.tmux_bin]
+        if self.socket:
+            argv += ["-S" if "/" in self.socket else "-L", self.socket]
+        return argv
+
+    def _run(self, args):
+        """Run one tmux command. Lets TimeoutExpired and OSError through for the caller to classify."""
+        return subprocess.run(self._base() + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=self.timeout_s, check=False)
+
+    def _safe(self, what, args):
+        """_run for calls that must not raise: returns None on timeout or OS error, logged."""
+        try:
+            return self._run(args)
+        except subprocess.TimeoutExpired:
+            log.warning("tmux %s: timed out after %ss", what, self.timeout_s)
+        except OSError as e:
+            log.warning("tmux %s: %s", what, e)
+        return None
+
+    @staticmethod
+    def _session(name):
+        if not isinstance(name, str) or not _NAME.match(name):
+            raise SessionError("tmux: refusing session name %r" % (name,))
+        return "=" + name
+
+    def _pane(self, name):
+        return self._session(name) + ":"
+
+    def has_session(self, name):
+        target = self._session(name)
+        try:
+            r = self._run(["has-session", "-t", target])
+        except subprocess.TimeoutExpired:
+            log.warning("tmux has-session %s: timed out after %ss, treating as alive", name, self.timeout_s)
+            return True
+        except OSError as e:
+            log.warning("tmux has-session %s: %s", name, e)
+            return False
+        return r.returncode == 0
+
+    def spawn(self, name, command, cwd=None, env=None, scope=None):
+        target = self._session(name)
+        self.build_command(command, env=env, scope=scope)      # validates before anything runs
+        if scope:
+            self.check_scope(scope, env=env)    # raises ScopeUnavailable before anything is created
+        # Refuse a name that already exists (or that tmux can't answer for). This is only a fast check: another
+        # caller can still create the name before our new-session, which is why cleanup checks the owner tag.
+        if self.has_session(name):
+            raise SessionError("tmux new-session %s: session exists or tmux did not answer" % name)
+        owner = uuid.uuid4().hex
+        ack_dir = tempfile.mkdtemp(prefix="fleetctl-ack-") if scope else None
+        try:
+            ack = os.path.join(ack_dir, "started") if ack_dir else None
+            final = self.build_command(command, env=env, scope=scope, ack=ack)
+            shell = final if isinstance(final, str) else " ".join(shlex.quote(a) for a in final)
+            args = ["new-session", "-d", "-s", target[1:], "-x", str(self.width), "-y", str(self.height)]
+            if cwd:
+                args += ["-c", cwd]
+            args.append(shell)
+            # Same command list, so the tag lands atomically with creation; skipped if new-session fails (for
+            # example a duplicate name). No -t: a command after new-session in one list targets the new session.
+            args += [";", "set-option", _OWNER_OPT, owner]
+            try:
+                r = self._run(args)
+            except subprocess.TimeoutExpired as e:
+                # The server may have created the session before the client gave up waiting.
+                outcome = self._reap(name, owner, "new-session timed out")
+                raise SessionError("tmux new-session %s: %s (%s)" % (name, e, outcome))
+            except (OSError, subprocess.SubprocessError) as e:
+                raise SessionError("tmux new-session %s: %s" % (name, e))
+            if r.returncode != 0:
+                err = r.stderr.decode("utf-8", "replace").strip()[:200]
+                raise SessionError("tmux new-session %s: exited %s: %s" % (name, r.returncode, err))
+            if ack and not self.await_ack(name, ack):
+                outcome = self._reap(name, owner, "scope wrapper never started the command")
+                raise ScopeUnavailable("spawn: scope wrapper for slice %r did not start the command in session %s"
+                                       " within %ss (%s)" % (scope, name, self.timeout_s, outcome))
+        finally:
+            if ack_dir:
+                shutil.rmtree(ack_dir, ignore_errors=True)
+        log.info("tmux spawn: %s started%s", name, " in slice %s" % scope if scope else "")
+
+    def _reap(self, name, owner, why):
+        """Kill session `name` after a failed spawn, but only if it carries this spawn's owner tag. The session id
+        and tag are read in one call and the kill targets that unique id, so a session someone else created under
+        the same name is never touched. Logs and returns a short outcome for the error message; never raises."""
+        r = self._safe("display-message", ["display-message", "-p", "-t", self._pane(name),
+                                           "#{session_id}\t#{%s}" % _OWNER_OPT])
+        if r is None:
+            log.error("tmux spawn: %s: %s, and tmux did not answer; session state unknown", name, why)
+            return "outcome indeterminate: tmux did not answer"
+        if r.returncode != 0:
+            return "no session was left behind"
+        sid, _, tag = r.stdout.decode("utf-8", "replace").rstrip("\n").partition("\t")
+        if tag != owner or not sid.startswith("$"):
+            log.error("tmux spawn: %s: %s; the session under this name is not ours, left it alone", name, why)
+            return "outcome indeterminate: a session under this name was not created by this spawn, left running"
+        k = self._safe("kill-session", ["kill-session", "-t", sid])
+        if k is not None and k.returncode == 0:
+            log.warning("tmux spawn: %s: %s, killed the session it created", name, why)
+            return "killed the session this spawn created"
+        log.error("tmux spawn: %s: %s, and could not confirm the session is gone", name, why)
+        return "outcome indeterminate: could not kill the session this spawn created"
+
+    def kill(self, name):
+        r = self._safe("kill-session", ["kill-session", "-t", self._session(name)])
+        return r is not None and r.returncode == 0
+
+    def capture_pane(self, name, lines=None):
+        args = ["capture-pane", "-p", "-J", "-t", self._pane(name)]
+        if lines:
+            args += ["-S", "-%d" % int(lines)]
+        r = self._safe("capture-pane", args)
+        if r is None or r.returncode != 0:
+            return None
+        return r.stdout.decode("utf-8", "replace")
+
+    def send_keys(self, name, *keys):
+        if not keys:
+            return True
+        r = self._safe("send-keys", ["send-keys", "-t", self._pane(name)] + list(keys))
+        return r is not None and r.returncode == 0
+
+    def send_literal(self, name, text, enter=False):
+        r = self._safe("send-keys", ["send-keys", "-t", self._pane(name), "-l", "--", text])
+        if r is None or r.returncode != 0:
+            return False
+        return self.send_keys(name, "Enter") if enter else True
+
+    def pane_facts(self, name):
+        r = self._safe("display-message", ["display-message", "-p", "-t", self._pane(name), _FACTS_FORMAT])
+        if r is None or r.returncode != 0:
+            return None
+        parts = r.stdout.decode("utf-8", "replace").rstrip("\n").split("\t", 5)
+        if len(parts) != 6:
+            log.warning("tmux pane facts %s: unexpected output %r", name, r.stdout[:200])
+            return None
+        dead, pid, command, width, height, path = parts
+
+        def _int(v):
+            try:
+                return int(v)
+            except ValueError:
+                return None
+
+        return PaneFacts(dead=dead == "1", pid=_int(pid), command=command, width=_int(width),
+                         height=_int(height), path=path)

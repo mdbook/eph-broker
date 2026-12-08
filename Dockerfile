@@ -5,6 +5,7 @@ WORKDIR /opt/eph-broker
 COPY *.py ./
 COPY adapters/ ./adapters/
 COPY trackers/ ./trackers/
+COPY fleetctl/ ./fleetctl/
 COPY config/demo/broker.example.json ./config/demo/broker.example.json
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

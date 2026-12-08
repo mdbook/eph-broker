@@ -1,11 +1,65 @@
 # Fleet control plane (fleetctl)
 
 `fleetctl/` is the start of a control plane for long-lived agent sessions: agents that run in a terminal
-multiplexer for hours or days, rather than the broker's one-ticket workers. It is off by default. Nothing in the
-broker builds or calls it yet, so installing this code changes nothing until a later piece (such as a supervise
+multiplexer for hours or days, rather than the broker's one-ticket workers. It is off by default: with no
+fleetctl settings, the broker behaves exactly as it does without the package. Nothing in the broker builds or
+calls the session runtime yet, so installing this code changes nothing until a later piece (such as a supervise
 loop) is enabled in config.
 
-Each part is a small interface with one shipped implementation, so a site can swap it out.
+Each part is a small interface with one shipped implementation, so a site can swap it out. This page covers the
+session registry and its per-host filter, and the session runtime.
+
+## The registry
+
+A JSON file listing standing agent sessions. Point `FLEETCTL_REGISTRY_PATH` at it.
+
+```json
+{
+  "sessions": [
+    {"name": "helper", "host": "box-a", "cwd": "/srv/agents/helper", "launch_cmd": "run-agent helper"},
+    {"name": "archivist", "host": "box-a", "cwd": "/srv/agents/archivist", "launch_cmd": "run-agent archivist",
+     "stood_down": true},
+    {"name": "old-agent", "cwd": "/srv/agents/old", "launch_cmd": "run-agent old"}
+  ]
+}
+```
+
+A bare list of rows also works. Each row:
+
+| Field | Required | Meaning |
+|---|---|---|
+| `name` | yes | Non-empty string, unique in the file. |
+| `cwd` | yes | Non-empty string: the session's working directory. |
+| `launch_cmd` | yes | Non-empty string: the command that starts the session. |
+| `stood_down` | no | `true` or `false`. `true` means the session is retired and must not be restarted. |
+| `host` | no | Non-empty string: the host that owns the session. |
+| `env` | no | Object of string to string: extra environment for the session. |
+
+Other keys are kept as they are. One bad row fails the whole read: the broker logs the row number and field
+and keeps using the last good copy. If the very first read fails, it has no sessions.
+
+## Hosts
+
+Set `BROKER_HOST` to the name your rows use for this machine. A broker only treats rows whose `host` equals
+its `BROKER_HOST` as its own. In the example above, a broker with `BROKER_HOST=box-a` owns `helper` and
+`archivist`. `old-agent` has no `host`: it is a legacy row from before hosts existed and belongs to no
+fleetctl broker. With `BROKER_HOST` unset, a broker owns nothing.
+
+This lets two machines share one registry while agents move from one to the other: give a moved agent a new
+row with the new `host`, and stand the old row down.
+
+## Chat wake and hosts
+
+The chat wake auto-reply ([settings.md](settings.md#chat-wake)) reads the same kind of registry from
+`ZULIP_REGISTRY_PATH` and uses the same host rules:
+
+- A bot whose row names a `host` and is not stood down is live on that host. No other broker listens for it,
+  even if an older row for the same bot is stood down. This holds with or without `BROKER_HOST`, so a
+  broker never answers for an agent that moved away.
+- With `BROKER_HOST` set, only rows with that `host` count, so legacy rows are ignored.
+- With `BROKER_HOST` unset and no `host` in any row, nothing changes.
+
+Chat wake does not apply the schema check above; it keeps its own looser rules for the rows it reads.
 
 ## Session runtime
 
@@ -73,12 +127,17 @@ rt.spawn("agent-a", ["my-agent", "--resume"], cwd="/srv/agents/a",
 
 All settings have working defaults. They are listed with the rest in [settings.md](settings.md#fleet-control-plane).
 
-| Variable | Default |
-|---|---|
-| `FLEETCTL_SESSION_RUNTIME` | `tmux` |
-| `FLEETCTL_TMUX_SOCKET` | unset (tmux's default server) |
-| `FLEETCTL_TMUX_TIMEOUT_S` | `5` |
-| `FLEETCTL_SCOPE_CMD` | `systemd-run --user --scope --quiet --slice={slice} --` |
+| Variable | Default | Meaning |
+|---|---|---|
+| `BROKER_HOST` | unset | This broker's host name in registry `host` fields. |
+| `FLEETCTL_REGISTRY_PATH` | unset | The registry file. |
+| `FLEETCTL_SESSION_RUNTIME` | `tmux` | Which session runtime to build. |
+| `FLEETCTL_TMUX_SOCKET` | unset (tmux's default server) | tmux socket name, or a path when it has a `/`. |
+| `FLEETCTL_TMUX_TIMEOUT_S` | `5` | Seconds per runtime call. |
+| `FLEETCTL_SCOPE_CMD` | `systemd-run --user --scope --quiet --slice={slice} --` | The slice wrapper. |
+
+`BROKER_HOST` and `FLEETCTL_REGISTRY_PATH` are read when used, so a config reload picks up changes. Example
+values are in `config/site.example.conf`.
 
 A site that keeps its agents on their own tmux server and in per-agent slices might set, in `config/site.conf`:
 
@@ -89,6 +148,7 @@ FLEETCTL_TMUX_TIMEOUT_S=10
 
 ## Tests
 
+`tests/test_fleetctl.py` covers the registry: host match, rows with no host, a bad file and the last-good copy.
 `tests/test_fleetctl_runtime.py` covers command building, the slice refusal, timeout-as-alive and a real tmux
 server on a throwaway socket in a temp directory. The tmux cases skip on a host without tmux and never touch the
 default tmux server.

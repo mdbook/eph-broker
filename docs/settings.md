@@ -620,7 +620,7 @@ default.
 | `ZULIP_WAKE_ENABLED`, `ZULIP_AUTOREPLY_ENABLED` | off | A direct message to a mapped bot starts a chat worker; a message to a retired bot gets one canned reply. Enabling either flag on reload starts reconciliation even if both were off at startup. Repeated reloads reuse the same loop; disabling stops listeners on the next reconciliation. |
 | `ZULIP_WAKE_SENDERS`, `ZULIP_WAKE_BOT_SENDERS` | unset | Human user ids, and bot user ids, allowed to wake a bot. |
 | `ZULIP_AUTOREPLY_EXCLUDE`, `ZULIP_AUTOREPLY_TEXT`, `ZULIP_AUTOREPLY_WINDOW_S` | unset, a neutral line, `86400` | The auto-reply's exclusions, text (`{bot}` is replaced) and once-per window. |
-| `ZULIP_REGISTRY_PATH`, `ZULIP_MCP_SCRIPT`, `ZULIP_UV_BIN`, `ZULIP_STATE_DIR` | unset, unset, `uv` on `PATH`, next to `COMPLETED_PATH` | The bot registry, the listener script, its runner and the state directory. |
+| `ZULIP_REGISTRY_PATH`, `ZULIP_MCP_SCRIPT`, `ZULIP_UV_BIN`, `ZULIP_STATE_DIR` | unset, unset, `uv` on `PATH`, next to `COMPLETED_PATH` | The bot registry, the listener script, its runner and the state directory. A bot whose registry row names a `host` and is not stood down is never listened for, and with `BROKER_HOST` set only that host's rows count ([fleetctl.md](fleetctl.md#chat-wake-and-hosts)). |
 | `ZULIP_WAKE_POLL`, `ZULIP_AUTOREPLY_POLL`, `ZULIP_RECONCILE_S`, `ZULIP_MAX_AGE_S`, `ZULIP_HISTORY_TIMEOUT_S`, `ZULIP_REGISTRY_TTL_S`, `ZULIP_BOT_CACHE_TTL_S` | `2`, `10`, `60`, `300`, `3`, `300`, `3600` | Timings, in seconds. |
 | `DM_HISTORY_MAX_CHARS` | `4000` | Earlier messages added to a chat worker's first turn. |
 | `ZULIP_THREAD_ROOT` | `~/.cache/eph-thread-files` | Per-subject chat thread input files. |
@@ -657,10 +657,13 @@ for the original deployment and still experimental.
 ## Fleet control plane
 
 The `fleetctl/` package runs long-lived agent sessions. It is off by default: nothing in the broker builds a
-session runtime yet, so these settings change nothing on their own. See [fleetctl.md](fleetctl.md).
+session runtime yet, so these settings change nothing on their own. See [fleetctl.md](fleetctl.md). Nothing
+reads the registry until both `BROKER_HOST` and `FLEETCTL_REGISTRY_PATH` are set.
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `BROKER_HOST` | unset | This broker's host name as registry rows spell it in their `host` field. Only matching rows are this broker's sessions; rows with no `host` are never its own. Also filters the chat wake registry. Unset: owns no sessions, and chat wake reads the registry as before. |
+| `FLEETCTL_REGISTRY_PATH` | unset | The standing-session registry JSON. Unset: no sessions. |
 | `FLEETCTL_SESSION_RUNTIME` | `tmux` | Which session runtime to build. An unknown value refuses. |
 | `FLEETCTL_TMUX_SOCKET` | unset | tmux server socket. A value containing `/` is a socket path (`tmux -S`), anything else a socket name (`tmux -L`). Unset uses tmux's default server. |
 | `FLEETCTL_TMUX_TIMEOUT_S` | `5` | Seconds allowed for each tmux call, for the scope probe, and for a scoped session to acknowledge it started under the wrapper. Invalid, non-positive or non-finite (`nan`, `inf`) values log an error and use 5. |

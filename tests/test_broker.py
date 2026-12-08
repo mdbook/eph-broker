@@ -21800,7 +21800,7 @@ def _env(**kw):
     """Set ZULIP_* env for a test; returns a restore() callable."""
     keys = ("ZULIP_WAKE_ENABLED", "ZULIP_AUTOREPLY_ENABLED", "ZULIP_WAKE_SENDERS", "ZULIP_WAKE_BOT_SENDERS",
             "ZULIP_MAX_AGE_S",
-            "ZULIP_AUTOREPLY_WINDOW_S", "ZULIP_AUTOREPLY_EXCLUDE", "ZULIP_REGISTRY_TTL_S")
+            "ZULIP_AUTOREPLY_WINDOW_S", "ZULIP_AUTOREPLY_EXCLUDE", "ZULIP_REGISTRY_TTL_S", "BROKER_HOST")
     old = {k: os.environ.get(k) for k in keys}
     for k in keys:
         os.environ.pop(k, None)
@@ -21987,7 +21987,8 @@ def test_autoreply_rate_limit_persists_across_reload():
     d = tempfile.mkdtemp()
     restore = _env(ZULIP_AUTOREPLY_ENABLED=1)
     try:
-        zw, calls, clock = _zw(d)
+        reg = _wake_registry(d, stood=("mail", "coder", "agent-c", "agent-b", "helper", "ledger"))
+        zw, calls, clock = _zw(d, registry_path=reg)
         _listen(zw, "helper-bot", "autoreply", "/etc/site/bots/.helper-bot-env")
         _listen(zw, "ledger-bot", "autoreply", "/etc/site/bots/.ledger-bot-env")
         assert zw.handle("helper-bot", _dm(1)) == "autoreplied"
@@ -22078,6 +22079,90 @@ def test_retired_set_registry_exclude_ttl_and_listener_flip():
         restore()
     ok("retired set = registry stood_down + bot_env, minus wake-mapped, minus ZULIP_AUTOREPLY_EXCLUDE "
        "(default agent-c/agent-b only); TTL re-read; un-retired bot -> its listener stops; bad registry keeps last set")
+
+
+def test_registry_host_filter_moved_agent_never_autoreplied():
+    """Ticket 3991 dual run: an agent moved to another host keeps a stale stood-down legacy row (no host). Neither
+    the new host's broker nor the old one may listen for (auto-reply as) its bot while its hosted row is live."""
+    import zulip_wake as ZW
+    d = tempfile.mkdtemp()
+    restore = _env(ZULIP_WAKE_ENABLED=1, ZULIP_AUTOREPLY_ENABLED=1)
+    try:
+        p = os.path.join(d, "registry.json")
+
+        def env(n):
+            return f"/etc/site/bots/.{n}-bot-env"
+        rows = [{"name": "coder", "stood_down": True, "bot_env": env("coder")},                    # stale legacy row
+                {"name": "coder-b", "host": "box-b", "stood_down": False, "bot_env": env("coder")},  # moved, live
+                {"name": "helper", "stood_down": True, "bot_env": env("helper")},                  # legacy, retired
+                {"name": "old-b", "host": "box-b", "stood_down": True, "bot_env": env("old-b")}]   # retired on box-b
+        with open(p, "w") as f:
+            json.dump({"sessions": rows}, f)
+        # BROKER_HOST unset (today's broker): legacy rows still count, but the moved agent's live row wins
+        assert ZW.RegistryCache(p, clock=_Clock()).retired() == {"helper-bot": env("helper"),
+                                                                  "old-b-bot": env("old-b")}
+        zw, _calls, _ = _zw(d, registry_path=p, popen=lambda *a, **k: None)
+        assert "coder-bot" not in zw.desired() and "helper-bot" in zw.desired()
+        # BROKER_HOST=box-b: only box-b rows count; the legacy stood-down rows are not ours
+        os.environ["BROKER_HOST"] = "box-b"
+        assert ZW.RegistryCache(p, clock=_Clock()).retired() == {"old-b-bot": env("old-b")}
+        zw2, _c2, _ = _zw(d, registry_path=p, popen=lambda *a, **k: None)
+        assert set(zw2.desired()) == {"old-b-bot"}, zw2.desired()
+        # a third host: box-b's live coder row still claims the bot, box-b's retired row is not ours
+        os.environ["BROKER_HOST"] = "box-c"
+        assert ZW.RegistryCache(p, clock=_Clock()).retired() == {}
+        # today's registry (no host anywhere) with BROKER_HOST unset: exactly the old behavior
+        os.environ.pop("BROKER_HOST")
+        legacy = _wake_registry(d)
+        assert set(ZW.RegistryCache(legacy, clock=_Clock()).retired()) == {
+            "mail-bot", "coder-bot", "agent-c-bot", "agent-b-bot", "helper-bot"}
+    finally:
+        restore()
+    ok("registry host filter: a moved agent's live hosted row stops every broker auto-replying for its bot; "
+       "BROKER_HOST keeps only its own rows; no host anywhere = unchanged")
+
+
+def test_moved_bot_rechecked_in_handler_before_reconcile():
+    """Ticket 3991 fix round 2: a listener outlives a registry change until the next reconcile. A retired bot that
+    moves to a live row on another host must not be woken or auto-replied as from here once the cache refreshes,
+    even when the message arrives through the listener that already exists."""
+    d = tempfile.mkdtemp()
+    restore = _env(ZULIP_WAKE_ENABLED=1, ZULIP_AUTOREPLY_ENABLED=1, ZULIP_REGISTRY_TTL_S=60, BROKER_HOST="box-a")
+    try:
+        p = os.path.join(d, "registry.json")
+
+        def env(n):
+            return f"/etc/site/bots/.{n}-bot-env"
+
+        def write(rows):
+            with open(p, "w") as f:
+                json.dump({"sessions": rows}, f)
+        retired_here = [{"name": "mail", "host": "box-a", "stood_down": True, "bot_env": env("mail")},
+                        {"name": "helper", "host": "box-a", "stood_down": True, "bot_env": env("helper")}]
+        write(retired_here)
+        zw, calls, clock = _zw(d, registry_path=p)
+        assert set(zw.desired()) == {"mail-bot", "helper-bot"}
+        _listen(zw, "mail-bot", "wake", env("mail"))
+        _listen(zw, "helper-bot", "autoreply", env("helper"))
+        # both agents move: their box-a rows stay stood down, a live row on box-b now owns each bot
+        write(retired_here + [{"name": "mail-b", "host": "box-b", "stood_down": False, "bot_env": env("mail")},
+                              {"name": "helper-b", "host": "box-b", "stood_down": False, "bot_env": env("helper")}])
+        clock.t += 61                                                    # cache refreshes; no reconcile yet
+        assert set(zw.listeners) == {"mail-bot", "helper-bot"}
+        assert zw.handle("mail-bot", _dm(1)) == "not_retired"
+        assert zw.handle("helper-bot", _dm(2)) == "not_retired"
+        assert calls["ingest"] == [] and calls["dm"] == [], calls
+        assert zw.limiter._seen == {}, "no rate-limit slot taken for an ineligible bot"
+        assert zw.counters["not_retired"] == 2
+        # the move is rolled back: the same listeners deliver again
+        write(retired_here)
+        clock.t += 61
+        assert zw.handle("mail-bot", _dm(3)) == "woken"
+        assert zw.handle("helper-bot", _dm(4)) == "autoreplied" and len(calls["dm"]) == 1
+    finally:
+        restore()
+    ok("handler rechecks the current host-filtered registry: a bot moved to a live row elsewhere is neither woken "
+       "nor auto-replied (no DM, no rate-limit slot) through a listener that predates the reconcile")
 
 
 def test_flags_off_no_listener_started():

@@ -30,9 +30,13 @@ GUARDS, strictly in this order, each fail-closed (handle()):
   3. msg_id dedup (TTL) + max age (ZULIP_MAX_AGE_S): belt and suspenders against any listener replay regression.
   4. wake: sender id in ZULIP_WAKE_SENDERS or admitted by the bot exception (else dropped, no reply) / auto-reply: rate limit 1 per
      (bot, sender) per ZULIP_AUTOREPLY_WINDOW_S, persisted atomically (restart-safe), recorded BEFORE send.
+     Both modes first recheck that the bot is still in the CURRENT host-filtered retired set (a listener outlives
+     a registry change until the next reconcile), before any ingest, rate-limit slot or send.
 
 WHICH BOTS: registry (`ZULIP_REGISTRY_PATH`, the supervisor registry JSON) entries with stood_down: true + a bot_env,
-re-read with a TTL. Wake-mapped bots listen in wake mode (needs ZULIP_WAKE_ENABLED); the rest minus
+re-read with a TTL. Host filter (fleetctl/registry.py): with BROKER_HOST set only rows whose `host` equals it
+count (a row with no host is legacy, not ours); in every mode a bot whose row is live (not stood_down) on another
+host is never listened for, so a stale stood-down row cannot answer for an agent that moved. Wake-mapped bots listen in wake mode (needs ZULIP_WAKE_ENABLED); the rest minus
 ZULIP_AUTOREPLY_EXCLUDE listen in auto-reply mode (needs ZULIP_AUTOREPLY_ENABLED). A bot whose stood_down
 flips false loses its listener at the next reconcile (the standing agent owns its bot again). Both flags 0 ->
 start() returns without starting a thread or a child. A config reload calls start() again so enabling
@@ -40,7 +44,7 @@ either feature later starts the single reconciliation loop.
 
 Env knobs (read at call time): ZULIP_WAKE_ENABLED=0 · ZULIP_AUTOREPLY_ENABLED=0 · ZULIP_WAKE_SENDERS= (empty: nobody wakes) ·
 ZULIP_WAKE_BOT_SENDERS= (empty; numeric BOT ids allowed to wake, e.g. a monitoring bot) · ZULIP_MAX_AGE_S=300 · ZULIP_AUTOREPLY_WINDOW_S=86400 · ZULIP_AUTOREPLY_EXCLUDE= ·
-ZULIP_REGISTRY_TTL_S=300 · ZULIP_REGISTRY_PATH · ZULIP_WAKE_POLL=2 / ZULIP_AUTOREPLY_POLL=10 (the child's
+ZULIP_REGISTRY_TTL_S=300 · ZULIP_REGISTRY_PATH · BROKER_HOST (unset: no host filter) · ZULIP_WAKE_POLL=2 / ZULIP_AUTOREPLY_POLL=10 (the child's
 ZULIP_CHANNEL_POLL) · ZULIP_RECONCILE_S=60 · ZULIP_BOT_CACHE_TTL_S=3600 · ZULIP_MCP_SCRIPT · ZULIP_UV_BIN ·
 ZULIP_AUTOREPLY_TEXT ({bot} placeholder) · ZULIP_HISTORY_TIMEOUT_S=3 (prior-DM fetch).
 
@@ -53,6 +57,7 @@ import json, logging, os, re, shutil, signal, subprocess, threading, time
 import notify
 import routing
 from adapters.cc import scrub_worker_env
+from fleetctl import registry as fleet_registry
 
 log = logging.getLogger("eph-broker.zulip_wake")
 
@@ -180,12 +185,19 @@ class RegistryCache:
         try:
             with open(self.path) as f:
                 data = json.load(f)
-            sessions = data.get("sessions", []) if isinstance(data, dict) else data
+            sessions = fleet_registry.session_rows(data)
+            host = fleet_registry.broker_host()
+            # A bot whose session is live on another host belongs to that host's agent: never auto-reply or
+            # wake as it here, whatever a stood-down row says (dual run during a move, ticket 3991).
+            claimed = {bot_handle(e.get("bot_env")) for e in sessions if fleet_registry.live_elsewhere(e, host)}
+            if host:
+                # With BROKER_HOST set only this host's rows count; a legacy row (no host) is not ours.
+                sessions = fleet_registry.ours(sessions, host)
             out = {}
-            for e in sessions or []:
+            for e in sessions:
                 if isinstance(e, dict) and e.get("stood_down") is True and e.get("bot_env"):
                     h = bot_handle(e["bot_env"])
-                    if h:
+                    if h and h not in claimed:
                         out[h] = str(e["bot_env"])
             self._retired = out
         except Exception as e:
@@ -430,7 +442,7 @@ class ZulipWake:
         self.listeners = {}                                   # bot -> _Listener
         self.counters = {"events": 0, "not_1to1": 0, "bot_sender": 0, "dup": 0, "stale": 0,
                          "not_allowlisted": 0, "woken": 0, "rate_limited": 0, "autoreplied": 0, "unmapped": 0,
-                         "ingest_failed": 0}
+                         "ingest_failed": 0, "not_retired": 0}
         self._thread = None
         self._start_lock = threading.RLock()                  # SIGHUP may re-enter start() on the main thread
 
@@ -636,6 +648,8 @@ class ZulipWake:
                 return self._drop("unmapped", bot, sid, mid)
             if sid not in wake_senders() and not bot_ok:
                 return self._drop("not_allowlisted", bot, sid, mid)
+            if not self._still_retired(bot):
+                return self._drop("not_retired", bot, sid, mid)
             log.info("zulip-wake: WAKE bot=%s sender=%s msg=%s -> ingest", bot, sid, mid)
             try:
                 self.ingest({"source": "zulip", "event_name": "zulip.dm", "bot": bot, "sender_id": sid,
@@ -651,6 +665,8 @@ class ZulipWake:
         if mode == "autoreply":
             if not autoreply_enabled() or bot in self.wake_map() or bot in autoreply_exclude():
                 return self._drop("unmapped", bot, sid, mid)
+            if not self._still_retired(bot):          # before the rate-limit slot and the send
+                return self._drop("not_retired", bot, sid, mid)
             if not self.limiter.admit(bot, sid):
                 return self._drop("rate_limited", bot, sid, mid)
             text = os.getenv("ZULIP_AUTOREPLY_TEXT", DEFAULT_AUTOREPLY).replace("{bot}", bot)
@@ -659,6 +675,12 @@ class ZulipWake:
             self.dm(sid, text, zbus_env=bot_env)
             return "autoreplied"
         return self._drop("unmapped", bot, sid, mid)
+
+    def _still_retired(self, bot):
+        """The bot is still eligible in the CURRENT host-filtered registry. A listener lives until the next
+        reconcile, so a bot that moved to a live row on another host (or un-retired) in between must not be
+        woken or auto-replied as from here (ticket 3991 dual run)."""
+        return bool(self.registry.retired().get(bot))
 
     def _count(self, k):
         with self._ctr_lock:                                  # NOT self._lock: _drop runs inside the dedup lock

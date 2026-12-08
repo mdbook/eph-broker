@@ -1,4 +1,11 @@
-"""fleetctl/__init__.py: the fleet control plane package (long-lived agent sessions), off by default.
+"""fleetctl: the optional fleet control plane (long-lived agent sessions), built inside the broker, off by default.
+
+Everything here is off by default. Nothing in this package runs, and no other module changes behavior, until
+a site sets its config (docs/fleetctl.md). Site specifics (host names, registry paths) live in config only.
+
+Modules:
+  registry  the standing-session registry: schema check, per-host filter, last-good cache.
+  runtime   the SessionRuntime interface (tmux holds the shipped implementation).
 
 The pieces are pluggable behind small interfaces. This file picks the session runtime from settings:
 

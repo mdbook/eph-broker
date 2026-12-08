@@ -420,6 +420,7 @@ class DrainTests:
         wake.wake_map = lambda : {'test-bot': {}}
         wake.bots.is_bot = lambda *args: False
         wake.bot_sender_admits = lambda *args: False
+        wake.registry.retired = lambda: {'test-bot': 'synthetic-bot-env'}
         wake.listeners['test-bot'] = type('Listener', (), {'mode': 'wake', 'bot_env': None})()
         params = {'meta': {'kind': 'dm', 'sender_id': '9', 'msg_id': '102', 'age': '0s ago'}, 'content': 'synthetic DM'}
         with patch.dict(os.environ, {'ZULIP_WAKE_ENABLED': '1', 'ZULIP_WAKE_SENDERS': '9'}):

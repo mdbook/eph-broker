@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""fleetctl self-tests: the standing-session registry loader (fleetctl/registry.py).
+
+stdlib assert only, same runner shape as test_notify.py. Registry files are written to a temp dir; no network.
+"""
+import json, os, sys, tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+
+from fleetctl import registry as R
+
+PASS = []
+_TMP = tempfile.TemporaryDirectory()
+
+
+def ok(name):
+    PASS.append(name); print(f"  PASS  {name}")
+
+
+def _row(name, **kw):
+    r = {"name": name, "cwd": f"/srv/agents/{name}", "launch_cmd": f"run-agent {name}"}
+    r.update(kw)
+    return r
+
+
+def _write(rows, name="registry.json", raw=None):
+    p = os.path.join(_TMP.name, name)
+    with open(p, "w") as f:
+        f.write(raw if raw is not None else json.dumps({"sessions": rows}))
+    return p
+
+
+def test_match_keeps_only_this_hosts_rows():
+    p = _write([_row("alpha", host="box-a"), _row("beta", host="box-b"), _row("gamma", host="box-a",
+                                                                              stood_down=True)])
+    got = R.RegistryLoader(path=p, host="box-a").load()
+    assert [r["name"] for r in got] == ["alpha", "gamma"], got
+    assert R.RegistryLoader(path=p, host="box-b").load()[0]["name"] == "beta"
+    assert R.RegistryLoader(path=p, host="box-c").load() == []
+    ok("a loader returns only rows whose host equals its BROKER_HOST, in file order")
+
+
+def test_rows_without_host_are_legacy_not_ours():
+    p = _write([_row("legacy"), _row("alpha", host="box-a")])
+    assert [r["name"] for r in R.RegistryLoader(path=p, host="box-a").load()] == ["alpha"]
+    # BROKER_HOST unset: nothing is ours, not even the legacy rows (off by default)
+    assert R.RegistryLoader(path=p, host="").load() == []
+    ok("a row with no host is legacy and never ours; an unset host owns nothing")
+
+
+def test_config_read_at_call_time():
+    p = _write([_row("alpha", host="box-a")], name="env-registry.json")
+    old = {k: os.environ.get(k) for k in ("BROKER_HOST", "FLEETCTL_REGISTRY_PATH")}
+    try:
+        for k in old:
+            os.environ.pop(k, None)
+        loader = R.RegistryLoader()
+        assert loader.load() == [] and loader.error == ""      # unconfigured: quiet, empty
+        os.environ["FLEETCTL_REGISTRY_PATH"] = p
+        assert loader.load() == []                              # still no host
+        os.environ["BROKER_HOST"] = " box-a "
+        assert [r["name"] for r in loader.load()] == ["alpha"]
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    ok("BROKER_HOST and FLEETCTL_REGISTRY_PATH are read at call time; unset means an empty, quiet load")
+
+
+def test_bad_file_first_read_is_empty():
+    p = _write(None, name="bad.json", raw="{not json")
+    loader = R.RegistryLoader(path=p, host="box-a")
+    assert loader.load() == [] and "JSONDecodeError" in loader.error, loader.error
+    missing = R.RegistryLoader(path=os.path.join(_TMP.name, "nope.json"), host="box-a")
+    assert missing.load() == [] and missing.error
+    ok("an unreadable or missing registry before any good read yields [] and records the error")
+
+
+def test_schema_rules():
+    bad = [
+        ({"other": []}, "no 'sessions'"),
+        ({"sessions": {}}, "not a list"),
+        ([1], "not an object"),
+        ([{"name": "a", "cwd": "/x"}], "launch_cmd"),
+        ([_row("a", cwd="")], "cwd"),
+        ([_row("a"), _row("a")], "duplicate"),
+        ([_row("a", stood_down="yes")], "stood_down"),
+        ([_row("a", host="")], "host"),
+        ([_row("a", host=7)], "host"),
+        ([_row("a", env={"K": 1})], "env"),
+        ([_row("a", env=["K=V"])], "env"),
+    ]
+    for data, want in bad:
+        try:
+            R.validate(data)
+        except R.RegistryError as e:
+            assert want in str(e), (data, str(e))
+        else:
+            raise AssertionError("accepted %r" % (data,))
+    good = [_row("a", stood_down=False, host="box-a", env={"K": "V"}, extra={"kept": True}), _row("b")]
+    assert R.validate({"sessions": good}) == good and R.validate(good) == good
+    ok("schema: name/cwd/launch_cmd required and unique name; stood_down bool, host string, env str->str")
+
+
+def test_last_good_survives_bad_read():
+    p = _write([_row("alpha", host="box-a")], name="flap.json")
+    loader = R.RegistryLoader(path=p, host="box-a")
+    assert [r["name"] for r in loader.load()] == ["alpha"]
+    _write(None, name="flap.json", raw='{"sessions": [')                   # half-written
+    assert [r["name"] for r in loader.load()] == ["alpha"] and loader.error
+    _write([_row("alpha", host="box-a"), _row("alpha", host="box-a")], name="flap.json")   # schema failure
+    assert [r["name"] for r in loader.load()] == ["alpha"] and "duplicate" in loader.error
+    got = loader.load()
+    got[0]["name"] = "mutated"                                              # callers get copies
+    assert loader.load()[0]["name"] == "alpha"
+    _write([_row("beta", host="box-a")], name="flap.json")
+    assert [r["name"] for r in loader.load()] == ["beta"] and loader.error == ""
+    ok("a bad read or schema failure keeps the last good set; the next good read replaces it")
+
+
+def test_last_good_never_crosses_host_or_path():
+    a = _write([_row("alpha", host="box-a"), _row("beta", host="box-b")], name="key-a.json")
+    b = _write([_row("gamma", host="box-a")], name="key-b.json")
+    bad = _write(None, name="key-bad.json", raw='{"sessions": [')
+    old = {k: os.environ.get(k) for k in ("BROKER_HOST", "FLEETCTL_REGISTRY_PATH")}
+    try:
+        os.environ["FLEETCTL_REGISTRY_PATH"], os.environ["BROKER_HOST"] = a, "box-a"
+        loader = R.RegistryLoader()
+        assert [r["name"] for r in loader.load()] == ["alpha"]
+        # host change, then a bad read: box-a's rows must not come back under box-b
+        os.environ["BROKER_HOST"] = "box-b"
+        os.environ["FLEETCTL_REGISTRY_PATH"] = bad
+        assert loader.load() == [] and loader.error
+        # a good read under box-b caches box-b rows only
+        os.environ["FLEETCTL_REGISTRY_PATH"] = a
+        assert [r["name"] for r in loader.load()] == ["beta"]
+        # path change (same host): the new path's rows; it goes bad and its own last good still applies
+        os.environ["BROKER_HOST"] = "box-a"
+        os.environ["FLEETCTL_REGISTRY_PATH"] = b
+        assert [r["name"] for r in loader.load()] == ["gamma"]
+        _write(None, name="key-b.json", raw="{not json")
+        assert [r["name"] for r in loader.load()] == ["gamma"]
+        # another path that reads bad: the cached rows belong to key-b.json, so nothing comes back
+        os.environ["FLEETCTL_REGISTRY_PATH"] = bad
+        assert loader.load() == [], "rows from another path must never be returned"
+        # disable then re-enable at the same path/host: the pre-disable set is gone, so a bad read is empty
+        os.environ["FLEETCTL_REGISTRY_PATH"] = a
+        assert [r["name"] for r in loader.load()] == ["alpha"]
+        os.environ.pop("BROKER_HOST")
+        assert loader.load() == [] and loader.error == ""
+        os.environ["BROKER_HOST"] = "box-a"
+        _write(None, name="key-a.json", raw="{not json")
+        assert loader.load() == [] and loader.error
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    ok("last good is keyed by (path, host): a host or path change then a bad read yields [], and a "
+       "disable/re-enable never revives rows from before the disable")
+
+
+def test_live_elsewhere_predicate():
+    assert R.live_elsewhere(_row("a", host="box-b"), "box-a")
+    assert R.live_elsewhere(_row("a", host="box-b"), "")
+    assert not R.live_elsewhere(_row("a", host="box-b", stood_down=True), "box-a")
+    assert not R.live_elsewhere(_row("a", host="box-a"), "box-a")
+    assert not R.live_elsewhere(_row("a"), "box-a") and not R.live_elsewhere("junk", "box-a")
+    ok("live_elsewhere: a hosted, not stood-down row on another host; legacy rows claim nothing")
+
+
+if __name__ == "__main__":
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
+    print(f"running {len(tests)} fleetctl self-tests...")
+    FAILURES = []
+    for t in tests:
+        try:
+            t()
+        except BaseException as e:   # noqa: BLE001
+            FAILURES.append((t.__name__, e))
+            print(f"  FAIL  {t.__name__}: {type(e).__name__}: {e}")
+    _TMP.cleanup()
+    if FAILURES:
+        print(f"\n{len(FAILURES)} of {len(tests)} CHECKS FAILED ({len(PASS)} passed):")
+        for name, e in FAILURES:
+            print(f"  - {name}: {type(e).__name__}: {e}")
+        sys.exit(1)
+    print(f"\nALL {len(PASS)} CHECKS PASSED")

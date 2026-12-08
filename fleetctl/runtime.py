@@ -55,6 +55,10 @@ class ScopeUnavailable(SessionError):
     """The requested resource slice cannot be applied, so the spawn was refused."""
 
 
+class ServerNotRunning(SessionError):
+    """A spawn with start_server=False found no server to join, so nothing was created and no server started."""
+
+
 class SessionRuntime(abc.ABC):
     """Named long-lived sessions. Implementations must not raise from the read-side calls (has_session,
     capture_pane, pane_facts): they answer False / None on failure, so a supervisor loop keeps running. An
@@ -70,10 +74,12 @@ class SessionRuntime(abc.ABC):
         slow multiplexer never causes a duplicate spawn."""
 
     @abc.abstractmethod
-    def spawn(self, name, command, cwd=None, env=None, scope=None):
+    def spawn(self, name, command, cwd=None, env=None, scope=None, start_server=True):
         """Start a detached session running `command` (an argv list, or a shell string). `env` adds variables
         through the env prefix, `scope` names a slice to run under. Raises SessionError (ScopeUnavailable for
-        the slice) and creates nothing on failure."""
+        the slice) and creates nothing on failure. With start_server=False the create call itself must refuse,
+        raising ServerNotRunning, when the runtime's server is not running, instead of starting one. A runtime
+        with no server process can ignore it."""
 
     @abc.abstractmethod
     def kill(self, name):
@@ -94,6 +100,13 @@ class SessionRuntime(abc.ABC):
     @abc.abstractmethod
     def pane_facts(self, name):
         """A PaneFacts for the session's active pane, or None if there is no such session."""
+
+    def server_running(self):
+        """True when the runtime's server is up, so a spawn joins it instead of starting a new one. False when it
+        is down, None when the runtime could not tell. The supervise loop only spawns on True, and then with
+        start_server=False, so a server that dies between this probe and the create is still never started
+        from the broker's own context. The default suits a runtime with no server process."""
+        return True
 
     # Shared spawn helpers.
 

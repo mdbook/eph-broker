@@ -51,6 +51,7 @@ import mention_handoff   # a human @dev mention assigns dev (MENTION_HANDOFF_ENA
 import actions          # dashboard write path, POST /actions/<verb> (BROKER_ACTIONS_ENABLED)
 import modhost          # optional UI subprocesses, isolated from worker dispatch
 import zulip_wake        # Zulip DM wake and retired-agent auto-reply (ZULIP_WAKE_ENABLED / ZULIP_AUTOREPLY_ENABLED)
+from fleetctl import supervise as fleet_supervise   # standing-session supervise loop (FLEETCTL_SUPERVISE, off by default)
 from broker_state import BrokerState, StateError
 
 log = logging.getLogger("eph-broker.app")
@@ -2131,6 +2132,7 @@ def main():
     threading.Thread(target=_tick_loop, daemon=True).start()
     BROKER.liveness.start()                                           # broker-owned liveness sweep
     BROKER.zulip_wake.start()                                         # no-op unless a ZULIP_* flag is on
+    BROKER.fleet_supervisor = fleet_supervise.start_from_env()        # None unless FLEETCTL_SUPERVISE is on
     if not site_env.push_hosts():   # fail closed, but say why every worker push will be refused
         log.warning("BROKER_PUSH_HOSTS unset (no %s): every worker branch push will be refused", site_env.SITE_ENV)
     if site_env.bad_push_hosts():   # e.g. "https://h" or "h:443" never equals a URL hostname, so it allows nothing

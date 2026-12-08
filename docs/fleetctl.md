@@ -2,12 +2,12 @@
 
 `fleetctl/` is the start of a control plane for long-lived agent sessions: agents that run in a terminal
 multiplexer for hours or days, rather than the broker's one-ticket workers. It is off by default: with no
-fleetctl settings, the broker behaves exactly as it does without the package. Nothing in the broker builds or
-calls the session runtime yet, so installing this code changes nothing until a later piece (such as a supervise
-loop) is enabled in config.
+fleetctl settings, the broker behaves exactly as it does without the package. The broker only builds a session
+runtime when the supervise loop is turned on (`FLEETCTL_SUPERVISE=1`), so installing this code changes nothing
+until then.
 
 Each part is a small interface with one shipped implementation, so a site can swap it out. This page covers the
-session registry and its per-host filter, the session runtime, and the message bus.
+session registry and its per-host filter, the session runtime, the message bus, and the supervise loop.
 
 ## The registry
 
@@ -68,12 +68,13 @@ Chat wake does not apply the schema check above; it keeps its own looser rules f
 | Call | What it does |
 |---|---|
 | `has_session(name)` | True if the session exists. A call that times out answers True: a slow multiplexer must never look like a dead session and cause a second copy to start. |
-| `spawn(name, command, cwd=None, env=None, scope=None)` | Starts a detached session. `command` is an argv list or a shell string. `env` adds variables, `scope` names a resource slice. Raises `SessionError` and creates nothing on failure. |
+| `spawn(name, command, cwd=None, env=None, scope=None, start_server=True)` | Starts a detached session. `command` is an argv list or a shell string. `env` adds variables, `scope` names a resource slice. Raises `SessionError` and creates nothing on failure. With `start_server=False` the create call itself refuses when the runtime's server is not running and raises `ServerNotRunning`, instead of starting a server. tmux does this with its `-N` flag (tmux 3.2 or later; an older tmux refuses the command, so it still fails closed). |
 | `kill(name)` | Stops the session. True if it was stopped. |
 | `capture_pane(name, lines=None)` | The pane's text, with `lines` of scrollback when given, or None. |
 | `send_keys(name, *keys)` | Sends key names such as `Enter` or `C-c`. |
 | `send_literal(name, text, enter=False)` | Types `text` exactly as given, then Enter if asked. |
 | `pane_facts(name)` | A `PaneFacts(dead, pid, command, width, height, path)` for the active pane, or None. |
+| `server_running()` | True when the runtime's server is up, False when it is down, None when it could not tell. The default (for a runtime with no server) is True. tmux asks with `list-sessions`, which never starts a server. |
 
 The read-side calls never raise on a runtime failure; they answer False or None so a supervise loop keeps
 going. An invalid session name is a caller bug and raises `SessionError`.
@@ -185,6 +186,84 @@ Subclass `fleetctl.bus.Bus`, give it a `from_env(sender_map, **kw)` constructor,
 in `fleetctl/bus.py`. Use `SenderMap` for identity so the spoofing rules stay the same. Tests drive a bus with
 a fake transport; see `tests/test_fleetctl_bus.py`.
 
+## The supervise loop
+
+`fleetctl/supervise.py` restarts this host's standing sessions when they go missing. Turn it on with
+`FLEETCTL_SUPERVISE=1`. It also needs `BROKER_HOST` and `FLEETCTL_REGISTRY_PATH`, since without them the broker
+owns no rows. It runs as a thread in the broker, once at startup and then every `FLEETCTL_SUPERVISE_PERIOD_S`.
+
+Each sweep:
+
+1. Reads this host's rows from the registry (keeping the last good copy on a bad read).
+2. Asks the session runtime whether its server is running. If the answer is no, or the runtime does not answer,
+   nothing is spawned this sweep. tmux starts a new server when you create a session and none is running, and a
+   server started by the broker would be a child of the broker, with its user, environment and cgroup, and would
+   go away with it. Start the agents' server from its own unit or login session. The check alone is not the
+   guard, since the server can die right after it, so every spawn from the loop also uses
+   `start_server=False`: the create call refuses rather than start a server. That row is reported as
+   `unchecked`, the rest of the sweep spawns nothing, the server is reported `down` and escalated, and the
+   refused create does not count toward the row's backoff. tmux exits when its last
+   session ends, so a site that wants restarts to work after every agent has died should keep one placeholder
+   session on that server.
+3. For each row: a `stood_down` row is skipped. A row whose session exists is fine. A row whose session is
+   missing is spawned with its `launch_cmd`, `cwd` and `env`, unless it is waiting out its backoff.
+
+The only check is whether the session exists. The loop does not read the pane or look for a heartbeat.
+
+### Backoff
+
+Backoff is kept per row. Every spawn counts as an attempt, whether it failed or the session died later, so a
+session that starts and dies at once backs off like one that cannot start. After attempt k the next try waits
+`FLEETCTL_SUPERVISE_BACKOFF_S * 2^(k-1)` seconds, up to `FLEETCTL_SUPERVISE_BACKOFF_MAX_S` (the wait stops
+growing at that cap, however many attempts pile up). A row that hits an unexpected error is reported as `error`
+and the rest of the sweep, and the status file, carry on. A session seen alive
+`FLEETCTL_SUPERVISE_BACKOFF_MAX_S` or more after its last spawn counts as stable, and its count goes back to zero.
+
+### Escalation
+
+The loop reports what it cannot fix to an escalation sink:
+
+- a spawn that failed,
+- a session restarted `FLEETCTL_SUPERVISE_ESCALATE_AFTER` times without becoming stable,
+- a session server that is not running (only when this host has rows),
+- a registry that failed to read,
+- a row the runtime refuses (for example a name tmux does not allow).
+
+Each one is sent once, and sent again only after it has cleared. A send that fails is retried after five
+minutes. By default escalations go to the broker log at error level. Set `FLEETCTL_SUPERVISE_ESCALATE_TO` to a
+name and, with a bus configured ([The bus](#the-bus)), they are also sent to that name as a DM. The name must map
+to an address through `FLEETCTL_BUS_ADDRESS_PATTERN` like any registry name, but it does not have to be one of
+this host's rows. It stays reachable when the registry is missing or unreadable, so the alert about that failure
+still reaches it. This only widens who the supervisor may send to; who the bus accepts messages from is still
+checked against the registry alone. A different sink is a subclass of `fleetctl.supervise.Escalation`.
+
+### Status file
+
+Set `FLEETCTL_SUPERVISE_STATUS_PATH` and every sweep replaces that file (atomically) with JSON like:
+
+```json
+{"updated_at": 1765000000.0, "host": "box-a", "server": "up", "registry_error": "",
+ "sessions": {"helper": {"state": "alive", "attempts": 0, "next_retry_at": null, "last_spawn_at": null,
+                         "last_error": ""}}}
+```
+
+`server` is `up`, `down` or `unknown`. A session's `state` is one of `alive`, `spawned`, `backoff`,
+`spawn_failed`, `stood_down`, `error`, or `unchecked` (the server was not up, so it was not looked at).
+
+### Supervise settings
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FLEETCTL_SUPERVISE` | unset (off) | `1`, `true`, `yes` or `on` starts the loop. |
+| `FLEETCTL_SUPERVISE_PERIOD_S` | `30` | Seconds between sweeps. At least 1. |
+| `FLEETCTL_SUPERVISE_BACKOFF_S` | `30` | Wait after a row's first attempt; doubles with each further attempt. |
+| `FLEETCTL_SUPERVISE_BACKOFF_MAX_S` | `900` | The longest wait, and how long a session must stay up to count as stable. |
+| `FLEETCTL_SUPERVISE_ESCALATE_AFTER` | `3` | Attempts without becoming stable before a crash loop is escalated. |
+| `FLEETCTL_SUPERVISE_ESCALATE_TO` | unset (log only) | Name to DM escalations to over the bus. Without a bus, escalations stay in the log. |
+| `FLEETCTL_SUPERVISE_STATUS_PATH` | unset (no file) | JSON status file, replaced every sweep. |
+
+A value that is not a number in range is logged and the default is used.
+
 ## Settings
 
 These are the registry and session runtime settings; the bus settings are under [Bus settings](#bus-settings).
@@ -217,3 +296,6 @@ server on a throwaway socket in a temp directory. The tmux cases skip on a host 
 default tmux server.
 `tests/test_fleetctl_bus.py` covers the bus with a fake transport, including a spoofed sender name in the
 message body.
+`tests/test_fleetctl_supervise.py` covers the supervise loop with a fake runtime: a dead session, a stood-down
+row, per-row backoff, a down or silent server, escalation and the status file. One case uses a real tmux on a
+throwaway socket to show that a down server is never started.

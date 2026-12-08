@@ -31,6 +31,7 @@ python3 tests/test_vikunja_bridge.py
 python3 tests/test_notify.py
 python3 tests/test_fleetctl.py
 python3 tests/test_fleetctl_bus.py
+python3 tests/test_fleetctl_supervise.py
 python3 tools/check-packaging.py fleetctl.zulip_bus
 python3 tests/test_events.py
 python3 tests/test_config.py

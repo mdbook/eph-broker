@@ -8,6 +8,7 @@ Modules:
   runtime   the SessionRuntime interface (tmux holds the shipped implementation).
   bus       the Bus interface: DMs to and from agents by registry name, with the sender taken from the
             authenticated address, never the message body (zulip_bus holds the shipped implementation).
+  supervise the supervise loop: restarts this host's missing, not stood-down sessions with per-row backoff.
 
 The pieces are pluggable behind small interfaces. This file picks the session runtime from settings:
 
@@ -16,14 +17,15 @@ The pieces are pluggable behind small interfaces. This file picks the session ru
 - `FLEETCTL_TMUX_TIMEOUT_S` (default 5): seconds per runtime call. Invalid values fall back to 5, logged.
 - `FLEETCTL_SCOPE_CMD` (default systemd-run, see runtime.DEFAULT_SCOPE_CMD): the slice wrapper, `{slice}` filled in.
 
-Nothing in the broker calls session_runtime_from_env yet, so these settings change nothing on their own.
+Only the supervise loop (supervise.py) calls session_runtime_from_env, and only when FLEETCTL_SUPERVISE is on,
+so these settings change nothing on their own.
 """
 import logging
 import math
 import os
 
-from fleetctl.runtime import (DEFAULT_SCOPE_CMD, PaneFacts, ScopeUnavailable, SessionError,  # noqa: F401
-                              SessionRuntime)
+from fleetctl.runtime import (DEFAULT_SCOPE_CMD, PaneFacts, ScopeUnavailable, ServerNotRunning,  # noqa: F401
+                              SessionError, SessionRuntime)
 from fleetctl.tmux import TmuxRuntime
 
 log = logging.getLogger("eph-broker.fleetctl")

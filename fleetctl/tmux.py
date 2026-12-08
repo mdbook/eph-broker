@@ -14,6 +14,10 @@ is never tagged (a failed new-session aborts the rest of the list). When new-ses
 still have created the session) or a scoped session never acknowledges its start, cleanup reads the session's
 id and owner tag in one call and kills it by that id only when the tag is ours. A session under the name that
 someone else created between spawn's absence check and its create is left alone, and the error says so.
+
+spawn(start_server=False) runs new-session with tmux's global `-N` flag (tmux 3.2 or later), so the create call
+itself refuses when no server is running instead of starting one, and raises ServerNotRunning. A tmux without
+`-N` refuses the command too, so the mode fails closed.
 """
 import logging
 import os
@@ -24,7 +28,8 @@ import subprocess
 import tempfile
 import uuid
 
-from fleetctl.runtime import DEFAULT_SCOPE_CMD, PaneFacts, ScopeUnavailable, SessionError, SessionRuntime
+from fleetctl.runtime import (DEFAULT_SCOPE_CMD, PaneFacts, ScopeUnavailable, ServerNotRunning, SessionError,
+                              SessionRuntime)
 
 log = logging.getLogger("eph-broker.fleetctl")
 
@@ -87,7 +92,19 @@ class TmuxRuntime(SessionRuntime):
             return False
         return r.returncode == 0
 
-    def spawn(self, name, command, cwd=None, env=None, scope=None):
+    def server_running(self):
+        # list-sessions never starts a server (new-session would). A timeout is "can't tell", not "down".
+        try:
+            r = self._run(["list-sessions", "-F", "#{session_id}"])
+        except subprocess.TimeoutExpired:
+            log.warning("tmux list-sessions: timed out after %ss, server state unknown", self.timeout_s)
+            return None
+        except OSError as e:
+            log.warning("tmux list-sessions: %s", e)
+            return False
+        return r.returncode == 0
+
+    def spawn(self, name, command, cwd=None, env=None, scope=None, start_server=True):
         target = self._session(name)
         self.build_command(command, env=env, scope=scope)      # validates before anything runs
         if scope:
@@ -102,7 +119,9 @@ class TmuxRuntime(SessionRuntime):
             ack = os.path.join(ack_dir, "started") if ack_dir else None
             final = self.build_command(command, env=env, scope=scope, ack=ack)
             shell = final if isinstance(final, str) else " ".join(shlex.quote(a) for a in final)
-            args = ["new-session", "-d", "-s", target[1:], "-x", str(self.width), "-y", str(self.height)]
+            # -N is a global flag (it follows the socket flags): never start a server, not even for new-session.
+            args = [] if start_server else ["-N"]
+            args += ["new-session", "-d", "-s", target[1:], "-x", str(self.width), "-y", str(self.height)]
             if cwd:
                 args += ["-c", cwd]
             args.append(shell)
@@ -119,6 +138,9 @@ class TmuxRuntime(SessionRuntime):
                 raise SessionError("tmux new-session %s: %s" % (name, e))
             if r.returncode != 0:
                 err = r.stderr.decode("utf-8", "replace").strip()[:200]
+                if not start_server and self.server_running() is False:
+                    raise ServerNotRunning("tmux new-session %s: no server running and none started: %s"
+                                           % (name, err))
                 raise SessionError("tmux new-session %s: exited %s: %s" % (name, r.returncode, err))
             if ack and not self.await_ack(name, ack):
                 outcome = self._reap(name, owner, "scope wrapper never started the command")

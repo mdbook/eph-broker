@@ -59,7 +59,7 @@ how it works first.
   ticket and upgrading.
 - [cd-deploy-paths.md](cd-deploy-paths.md): the optional auto-merge and deploy hand-off.
 - [fleetctl.md](fleetctl.md): the fleet control plane package (off by default): the standing-session
-  registry and its per-host filter, and the session runtime.
+  registry and its per-host filter, the session runtime, and the message bus.
 - [events.md](events.md): signed run events (started, finished, escalated, MR opened) for n8n and friends.
 
 ## Advanced: driving the broker from your own agents

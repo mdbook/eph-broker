@@ -625,6 +625,18 @@ default.
 | `DM_HISTORY_MAX_CHARS` | `4000` | Earlier messages added to a chat worker's first turn. |
 | `ZULIP_THREAD_ROOT` | `~/.cache/eph-thread-files` | Per-subject chat thread input files. |
 
+## Fleet control plane bus
+
+The `fleetctl` message bus, off by default. Details in [fleetctl.md](fleetctl.md).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FLEETCTL_BUS` | unset (off) | Bus implementation: `zulip`. Unset means no bus. An unknown value disables the bus and logs an error. |
+| `FLEETCTL_BUS_DOMAIN` | unset | The bus's own domain, for example `chat.example.com`. Required: unset disables the bus. A sender on any other domain is refused. |
+| `FLEETCTL_BUS_ADDRESS_PATTERN` | `{name}-bot@` | How a registry name maps to a bus address: the local part with one `{name}`, ending in `@`. The default is Zulip's bot address shape. Only an address that matches it, on `FLEETCTL_BUS_DOMAIN`, for a name the registry knows, is accepted as a sender. |
+| `FLEETCTL_BUS_BOT_ENV` | unset | Zulip bus: path to the control-plane bot's zbus env file, passed to zbus and the listener as `ZBUS_ENV` and never opened by the broker. Required for `zulip`. The listener reuses `ZULIP_MCP_SCRIPT`, `ZULIP_UV_BIN` and `ZULIP_WAKE_POLL` from [Chat wake](#chat-wake). |
+| `FLEETCTL_BUS_MAX_AGE_S` | `300` | Received messages older than this, in seconds, are dropped. A value that is not a finite number of 0 or more (NaN, inf, negative, text) is logged and `300` is used. |
+
 ## Repo inference (experimental)
 
 Only read with `REPO_INFER_ENABLED=1` ([repo-push-cred.md](repo-push-cred.md#repo-inference-experimental)). Built

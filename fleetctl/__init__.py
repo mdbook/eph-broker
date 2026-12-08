@@ -6,6 +6,8 @@ a site sets its config (docs/fleetctl.md). Site specifics (host names, registry 
 Modules:
   registry  the standing-session registry: schema check, per-host filter, last-good cache.
   runtime   the SessionRuntime interface (tmux holds the shipped implementation).
+  bus       the Bus interface: DMs to and from agents by registry name, with the sender taken from the
+            authenticated address, never the message body (zulip_bus holds the shipped implementation).
 
 The pieces are pluggable behind small interfaces. This file picks the session runtime from settings:
 

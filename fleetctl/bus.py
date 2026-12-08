@@ -1,0 +1,113 @@
+"""bus.py: the fleetctl message bus seam. A `Bus` sends DMs to fleet agents and receives DMs sent to the
+control-plane bot, each one tagged with the sender's REGISTRY NAME.
+
+Identity comes only from the bus's authenticated sender address, mapped through `SenderMap`: a configurable
+address pattern (FLEETCTL_BUS_ADDRESS_PATTERN, default `{name}-bot@`, the address shape Zulip gives a bot), a
+required bus domain (FLEETCTL_BUS_DOMAIN) and the set of names the registry knows. A name written in a message
+body is never read as identity; the body is opaque text handed through. Anything that does not map cleanly
+(wrong domain, wrong shape, a name the registry does not know) is refused, never guessed.
+
+Off by default: FLEETCTL_BUS unset means from_env() returns None and nothing listens or sends. An unknown
+FLEETCTL_BUS value, a bad pattern or an unset domain also returns None and logs at error (fail closed).
+
+Implementations: "zulip" (fleetctl/zulip_bus.py). A new bus is a `Bus` subclass registered in _IMPLS.
+"""
+import abc, collections, logging, os, re
+
+log = logging.getLogger("eph-broker.fleetctl.bus")
+
+DEFAULT_ADDRESS_PATTERN = "{name}-bot@"
+# Registry names: lowercase letters, digits, '.', '_' and '-', starting with a letter or digit.
+_NAME_RE = r"[a-z0-9][a-z0-9._-]*"
+
+# One received DM. sender = the registry name derived from the authenticated address (never from text);
+# address = that authenticated address; text = the body, untrusted; msg_id = the bus's message id (a string).
+BusMessage = collections.namedtuple("BusMessage", "sender address text msg_id")
+
+
+class SenderMap:
+    """Registry name <-> bus address, both directions, from one pattern.
+
+    `pattern` is the address local part with a `{name}` placeholder, ending in '@' (`{name}-bot@`). `domain` is
+    the bus's own domain; an address on any other domain is refused. `known_names` is a callable returning the
+    registry's current names (re-read on every lookup, so a registry change applies without a restart)."""
+
+    def __init__(self, known_names, domain, pattern=DEFAULT_ADDRESS_PATTERN):
+        pattern = str(pattern or "").strip().lower()
+        if pattern.count("{name}") != 1 or not pattern.endswith("@") or pattern.count("@") != 1:
+            raise ValueError("address pattern must hold one {name} and end in a single '@', got %r" % pattern)
+        domain = str(domain or "").strip().lower().lstrip("@")
+        if not domain or "@" in domain:
+            raise ValueError("bus domain is required (FLEETCTL_BUS_DOMAIN)")
+        self.pattern, self.domain, self._known = pattern, domain, known_names
+        pre, post = pattern.split("{name}")
+        self._re = re.compile("^" + re.escape(pre) + "(?P<name>" + _NAME_RE + ")" + re.escape(post)
+                              + re.escape(domain) + "$")
+
+    def _names(self):
+        try:
+            return {str(n).strip().lower() for n in (self._known() or ())}
+        except Exception as e:                          # a registry read is I/O: refuse everyone, keep running
+            log.warning("fleetctl bus: registry names unavailable (%s): every sender refused", e)
+            return set()
+
+    def name_for(self, address):
+        """The registry name for an authenticated sender address, or None (refused)."""
+        m = self._re.fullmatch(str(address or "").strip().lower())
+        if not m:
+            return None
+        name = m.group("name")
+        return name if name in self._names() else None
+
+    def address_for(self, name):
+        """The bus address for a registry name, or None (malformed or not in the registry)."""
+        name = str(name or "").strip().lower()
+        if not re.fullmatch(_NAME_RE, name) or name not in self._names():
+            return None
+        return self.pattern.replace("{name}", name) + self.domain
+
+
+class Bus(abc.ABC):
+    """The control plane's view of a message bus. Implementations own transport, dedup and freshness; callers
+    only ever see registry names."""
+
+    @abc.abstractmethod
+    def send_dm(self, name, text):
+        """DM `text` to the agent registered as `name`. True on apparent delivery, False on refusal or failure
+        (logged, never raised)."""
+
+    @abc.abstractmethod
+    def start(self, on_message):
+        """Begin receiving DMs to the control-plane bot. Each admitted DM calls on_message(BusMessage)."""
+
+    @abc.abstractmethod
+    def stop(self):
+        """Stop receiving. Safe to call more than once."""
+
+
+def _zulip_from_env(sender_map, **kw):
+    from fleetctl import zulip_bus           # lazy: only a deployment that picks zulip loads its transport
+    return zulip_bus.ZulipBus.from_env(sender_map, **kw)
+
+
+_IMPLS = {"zulip": _zulip_from_env}
+
+
+def from_env(known_names, **kw):
+    """The configured Bus, or None when FLEETCTL_BUS is unset (the default) or the config is invalid.
+    `known_names` is a callable returning the registry's agent names. Extra keyword arguments go to the
+    implementation (for example popen/state_dir for zulip)."""
+    kind = os.getenv("FLEETCTL_BUS", "").strip().lower()
+    if not kind:
+        return None
+    impl = _IMPLS.get(kind)
+    if impl is None:
+        log.error("fleetctl bus: FLEETCTL_BUS=%r is not one of %s, bus disabled", kind, sorted(_IMPLS))
+        return None
+    try:
+        smap = SenderMap(known_names, os.getenv("FLEETCTL_BUS_DOMAIN", ""),
+                         os.getenv("FLEETCTL_BUS_ADDRESS_PATTERN", DEFAULT_ADDRESS_PATTERN))
+        return impl(smap, **kw)
+    except ValueError as e:
+        log.error("fleetctl bus: %s, bus disabled", e)
+        return None

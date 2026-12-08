@@ -7,7 +7,7 @@ calls the session runtime yet, so installing this code changes nothing until a l
 loop) is enabled in config.
 
 Each part is a small interface with one shipped implementation, so a site can swap it out. This page covers the
-session registry and its per-host filter, and the session runtime.
+session registry and its per-host filter, the session runtime, and the message bus.
 
 ## The registry
 
@@ -123,9 +123,72 @@ rt.spawn("agent-a", ["my-agent", "--resume"], cwd="/srv/agents/a",
          env={"AGENT_NAME": "agent-a"}, scope="agents-a.slice")
 ```
 
+## The bus
+
+A `Bus` (`fleetctl/bus.py`) does three things:
+
+- `send_dm(name, text)`: DM the agent registered as `name`.
+- `start(on_message)`: receive DMs sent to the control-plane bot. Each one arrives as a `BusMessage` with
+  `sender` (a registry name), `address`, `text` and `msg_id`.
+- `stop()`.
+
+Callers only ever deal in registry names. The bus turns them into addresses and back.
+
+### Who sent this?
+
+The sender's name comes only from the address the bus server authenticated, never from the message text. A
+message that says "I am builder" is just text. The mapping:
+
+1. The address must match `FLEETCTL_BUS_ADDRESS_PATTERN` on `FLEETCTL_BUS_DOMAIN`. With the default pattern
+   `{name}-bot@` and domain `chat.example.com`, `builder-bot@chat.example.com` maps to `builder`.
+2. The name must be one the registry knows right now. The registry is passed in as a callable and read on
+   every lookup.
+
+Anything else is dropped: another domain, a lookalike domain such as `chat.example.com.evil.example.net`, an
+address of the wrong shape, or a name the registry does not know. If the registry cannot be read, every
+sender is refused. Sends use the same mapping, so a DM can only go to a registered name.
+
+### Zulip
+
+`FLEETCTL_BUS=zulip` (`fleetctl/zulip_bus.py`) reuses the broker's existing Zulip plumbing:
+
+- Receiving runs the same listener child as [chat wake](settings.md#chat-wake) (`ZULIP_MCP_SCRIPT`), as the
+  control-plane bot. It starts at the newest message and skips the bot's own messages.
+- Sending runs `zbus dm <address> --stdin` directly, as the control-plane bot, with the zbus binary from
+  `NOTIFY_ZBUS`. `NOTIFY_BACKEND` does not apply: a bus DM always goes over zbus, even when escalations go
+  to a webhook or email.
+- The broker only passes the path in `FLEETCTL_BUS_BOT_ENV` to those children as `ZBUS_ENV`. It never opens
+  the file.
+
+Each received event goes through these checks in order, and the first failure drops it: a 1:1 DM only (no
+streams, no group DMs), a sender that maps to a registry name, a message id not seen in the last hour, and an
+age no older than `FLEETCTL_BUS_MAX_AGE_S`. An exception in `on_message` is logged and the listener keeps
+running.
+
+### Bus settings
+
+All in [settings.md](settings.md#fleet-control-plane-bus). A minimal Zulip setup:
+
+```sh
+FLEETCTL_BUS=zulip
+FLEETCTL_BUS_DOMAIN=chat.example.com
+FLEETCTL_BUS_BOT_ENV=/etc/eph-broker/bots/.control-bot-env
+ZULIP_MCP_SCRIPT=/usr/local/lib/chat-listener.py
+```
+
+`FLEETCTL_BUS_DOMAIN` has no default on purpose: without it the bus stays off, so it can never accept a
+sender from a domain nobody chose.
+
+### Adding a bus
+
+Subclass `fleetctl.bus.Bus`, give it a `from_env(sender_map, **kw)` constructor, and register it in `_IMPLS`
+in `fleetctl/bus.py`. Use `SenderMap` for identity so the spoofing rules stay the same. Tests drive a bus with
+a fake transport; see `tests/test_fleetctl_bus.py`.
+
 ## Settings
 
-All settings have working defaults. They are listed with the rest in [settings.md](settings.md#fleet-control-plane).
+These are the registry and session runtime settings; the bus settings are under [Bus settings](#bus-settings).
+All of these have working defaults. They are listed with the rest in [settings.md](settings.md#fleet-control-plane).
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -152,3 +215,5 @@ FLEETCTL_TMUX_TIMEOUT_S=10
 `tests/test_fleetctl_runtime.py` covers command building, the slice refusal, timeout-as-alive and a real tmux
 server on a throwaway socket in a temp directory. The tmux cases skip on a host without tmux and never touch the
 default tmux server.
+`tests/test_fleetctl_bus.py` covers the bus with a fake transport, including a spoofed sender name in the
+message body.

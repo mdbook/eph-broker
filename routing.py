@@ -2196,6 +2196,45 @@ def _glob_hit(path, globs):
                 None)
 
 
+# PASS-WITH-PREREQ owner: who runs the evidence a sandboxed worker cannot produce (a live eval, held-out rows,
+# a suite that needs gate or network access). MR_PREREQ_OWNERS maps a project glob to that owner
+# (`<ns/name glob>=<owner>,...`, case-insensitive, first match wins); an unmatched project gets
+# MR_PREREQ_DEFAULT_OWNER. The reviewer brief carries the result as `prereq_owner`, so the prompt names no
+# site's people. Read at call time, so a test or a restart-free env change takes effect on the next review.
+MR_PREREQ_DEFAULT_OWNER_FALLBACK = "the gate-holder"
+
+
+def parse_prereq_owner_map(raw):
+    """Parse MR_PREREQ_OWNERS (`<project-glob>=<owner>,...`) into an ordered [(glob, owner)] list. Blank and
+    malformed entries are skipped (and logged)."""
+    out = []
+    for entry in (raw or "").split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        glob, sep, owner = entry.partition("=")
+        glob, owner = glob.strip(), owner.strip()
+        if sep and glob and owner:
+            out.append((glob, owner))
+        else:
+            log.warning("MR_PREREQ_OWNERS: skipping malformed entry %r", entry)
+    return out
+
+
+def mr_prereq_owner(project, raw=None, default=None):
+    """The configured prereq owner for `project` (an MR's `ns/name`): the first MR_PREREQ_OWNERS glob that
+    matches, else MR_PREREQ_DEFAULT_OWNER, else "the gate-holder"."""
+    if raw is None:
+        raw = os.getenv("MR_PREREQ_OWNERS", "")
+    if default is None:
+        default = (os.getenv("MR_PREREQ_DEFAULT_OWNER", "") or "").strip() or MR_PREREQ_DEFAULT_OWNER_FALLBACK
+    low = str(project or "").strip().lower()
+    for glob, owner in parse_prereq_owner_map(raw):
+        if low and fnmatch.fnmatchcase(low, glob.lower()):
+            return owner
+    return default
+
+
 def select_mr_review_tier(diff_text, paths=None, repo=None, tier_cfg=None):
     """Pick the mr-review tier purely from the diff: returns (tier, reason). `paths`, when given,
     skips the `diff --git` parse (so a test can feed a changed-path list directly without a full diff

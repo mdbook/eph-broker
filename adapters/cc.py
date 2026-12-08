@@ -29,6 +29,7 @@ from .hermes_gate import providers as _gate_providers   # exec-gate label + over
 from envelope import parse_cli_json   # session-resume fix: recover the CLI wrapper's session_id on a parse-miss
 from envelope import wrap_untrusted   # fence worker-derived blocked reasons in the alert DM
 from envelope import reprompt_status_example   # capability-aware warm re-prompt example status
+from envelope import prereq_text   # PASS-WITH-PREREQ "<who> runs <what>" for the MR note and ticket comment
 import steer                          # mid-turn dashboard messages (PostToolUse hook inbox)
 import stream                         # BROKER_STREAM_ENABLED gate for --session-id
 from gitlab_mr import open_mr   # open the MR for a code proposer's pushed feature branch
@@ -3305,6 +3306,10 @@ class CCAdapter(Adapter):
         failure here can never wedge the worker."""
         task_id = mr.get("task_id")
         verdict = "PASS" if env.get("status") == "pass" else "FAIL"
+        # PASS-WITH-PREREQ: a pass carrying evidence someone else must run reads "PASS (prereq: <who> runs
+        # <what>)" and is never a routine PASS (its ops DM is not suppressed; CD holds it).
+        prereq = prereq_text(env.get("prereq")) if verdict == "PASS" else ""
+        label = f"{verdict} (prereq: {prereq})" if prereq else verdict
         web_url = mr.get("web_url")
         note_url = f"{web_url}#note_{note_id}" if web_url and note_id is not None else web_url
         ref = tickets.vikunja_ref(task_id)
@@ -3312,17 +3317,19 @@ class CCAdapter(Adapter):
         if task_id is not None:
             try:
                 commented = bool(self._tracker_comment(ref, (
-                    f"<p><b>MR review verdict: {verdict}</b> ("
+                    f"<p><b>MR review verdict: {html.escape(label)}</b> ("
                     f"<a href=\"{html.escape(note_url or '')}\">reviewer note</a>)</p>"), run_id))
             except Exception as e:                         # never let a poster failure wedge the worker
                 log.warning("mr-verdict ticket comment failed task_id=%s run_id=%s: %s", task_id, run_id, e)
         ticket_link = self._ticket_link(ref)
         full_tier = str(mr.get("tier") or "").lower() == "full"
-        if verdict == "PASS" and not full_tier and commented and not _mr_routine_ops_dm():
+        if verdict == "PASS" and not prereq and not full_tier and commented and not _mr_routine_ops_dm():
             log.info("mr-verdict PASS ops DM suppressed (ticket comment posted) task_id=%s run_id=%s", task_id, run_id)
         else:
             try:
-                self._alert_ops(f"MR review {verdict}{ticket_link} -> {note_url}",
+                # The DM names the prereq without its (model-written) text; the note and ticket carry it.
+                dm_label = f"{verdict} with prereq (held for its owner)" if prereq else verdict
+                self._alert_ops(f"MR review {dm_label}{ticket_link} -> {note_url}",
                                 subject=f"mr-verdict:{task_id if task_id is not None else mr.get('mr_iid')}")
             except Exception as e:                         # never let an alert failure wedge the worker
                 log.warning("mr-verdict ops DM failed task_id=%s run_id=%s: %s", task_id, run_id, e)
@@ -3450,6 +3457,11 @@ class CCAdapter(Adapter):
         body = env.get("summary", "")
         if env.get("status") == "block":
             body = f"⚠️ **BLOCK**: {body}"
+        elif env.get("status") == "pass" and env.get("prereq"):
+            # PASS-WITH-PREREQ: the code is clean but evidence the sandbox could not produce is still owed.
+            # Lead with it so it is the first thing a human (and CD's hold) sees; text is model output, escaped.
+            body = (f"<p><b>PASS (prereq: {html.escape(prereq_text(env.get('prereq')))})</b>: no auto-merge "
+                    f"until that has run.</p>{body}")
         tier = mr.get("tier")
         if tier:
             reason = str(mr.get("tier_reason") or "")
@@ -4754,7 +4766,9 @@ class CCAdapter(Adapter):
                     review_skipped = True                # No review ran -> re-armable
                     self._skip_mr_review_no_diff(mr_review, key, run_id, harness=_harness)
                     return
-                brief = {**brief, "diff": diff}
+                # prereq_owner: who the reviewer names on a PASS-WITH-PREREQ (site config, per repo).
+                brief = {**brief, "diff": diff,
+                         "prereq_owner": routing.mr_prereq_owner(mr_review.get("project"))}
                 # Pin CD to exactly the commit reviewed (this worktree's cut SHA). (An empty diff
                 # never reaches here; the review is skipped above.)
                 # Tiered review: pick quick/standard/full from the diff just fetched, and

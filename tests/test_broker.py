@@ -19733,6 +19733,121 @@ def test_light_green_merges_pending_arms_failed_refuses():
        "merge_when_pipeline_succeeds; failed pipeline -> no merge, ops DM + comment")
 
 
+_CD_PREREQ = {"who": "the gate-holder", "what": "the live judge eval"}
+
+
+def test_pass_with_prereq_envelope_parses_and_fails_closed():
+    """mr-review PASS-WITH-PREREQ (an evidence-only gap): status pass plus a `prereq` field. The
+    parser keeps {who, what}; a malformed but truthy prereq still yields one (so CD still holds); absent or
+    empty leaves the envelope unchanged."""
+    from envelope import _extract_inner, normalize_prereq, prereq_text
+    env = _extract_inner('{"status": "pass", "summary": "ok", "wake": [], '
+                         '"prereq": {"who": "the gate-holder", "what": "the live judge eval"}}')
+    assert env["status"] == "pass" and env["prereq"] == _CD_PREREQ, env
+    assert prereq_text(env["prereq"]) == "the gate-holder runs the live judge eval"
+    assert "prereq" not in _extract_inner('{"status": "pass", "summary": "ok", "wake": []}')
+    assert "prereq" not in _extract_inner('{"status": "pass", "summary": "ok", "prereq": null}')
+    assert normalize_prereq("") is None and normalize_prereq({}) is None and normalize_prereq(False) is None
+    assert normalize_prereq("run the eval") == {"who": "", "what": "run the eval"}
+    assert normalize_prereq({"who": "ops"}) == {"who": "ops", "what": "unspecified evidence"}
+    assert normalize_prereq(["x"])["what"], "a list prereq must still count (fail closed)"
+    assert len(normalize_prereq({"who": "w" * 999, "what": "x"})["who"]) == 300
+    ok("PASS-WITH-PREREQ: envelope keeps {who, what}, malformed truthy prereq still counts, absent is unchanged")
+
+
+def test_cd_pass_merges_pass_with_prereq_holds_block_retries():
+    """Fleet CD: plain PASS merges; PASS with a prereq is HELD (no merge, no GitLab call, ops DM + ticket
+    comment naming the prereq, escaped); BLOCK still takes the block path, never a merge."""
+    import cd
+    restore = _cd_env()
+    try:
+        comments, _dms, ops, c, _d, o = _cd_sinks()
+        gl = _cd_gl(put={"state": "merged", "merge_commit_sha": "m" * 40})
+        assert cd.on_review_verdict(_CD_MR, _CD_PASS, "r1", comment=c, dm_ops=o, api=gl) == "merged"
+        comments.clear(); ops.clear()
+        gl = _cd_gl(put={"state": "merged", "merge_commit_sha": "n" * 40})
+        held = {**_CD_PASS, "prereq": {"who": "<owner>", "what": "the held-out rows"}}
+        out = cd.on_review_verdict(_CD_MR, held, "r2", comment=c, dm_ops=o, api=gl)
+        assert out == "prereq-held", out
+        assert gl.calls == [], gl.calls                                     # no merge, not even a lookup
+        assert len(ops) == 1 and "NOT auto-merging" in ops[0] and "<owner>" not in ops[0], ops
+        assert len(comments) == 1 and "prereq: &lt;owner&gt; runs the held-out rows" in comments[0][1], comments
+        # a bare-string prereq still holds (fail closed)
+        assert cd.on_review_verdict(_CD_MR, {**_CD_PASS, "prereq": "run the eval"}, "r3",
+                                    comment=c, dm_ops=o, api=_cd_gl()) == "prereq-held"
+        # BLOCK never merges (block retry path, no redispatch sink -> escalates)
+        gl = _cd_gl(put={"state": "merged"})
+        out = cd.on_review_verdict(_CD_MR, {**_CD_PASS, "status": "block"}, "r4", comment=c, dm_ops=o, api=gl)
+        assert out != "merged" and not any(m == "PUT" for m, _p, _b in gl.calls), (out, gl.calls)
+    finally:
+        restore()
+    ok("CD: PASS merges, PASS-WITH-PREREQ is held (ops DM + escaped ticket comment, no GitLab call), "
+       "BLOCK never merges")
+
+
+def test_mr_verdict_note_and_ticket_show_prereq():
+    """_post_mr_verdict: a PASS with a prereq leads the MR note with "PASS (prereq: who runs what)" (escaped),
+    the ticket comment says the same, and the ops DM is NOT suppressed (someone must act) but carries no
+    model text. Plain PASS and FAIL are unchanged."""
+    old = os.environ.pop("MR_ROUTINE_OPS_DM", None)
+    try:
+        comments, alerts, notes = [], [], []
+        a = _g5_adapter(comment_poster=lambda tid, html_, rid: comments.append((tid, html_, rid)) or True,
+                        alert_ops=lambda msg, subject=None: alerts.append((msg, subject)),
+                        mr_note_poster=lambda project, iid, body, run_id, harness=None:
+                            notes.append(body) or 55)
+        mr = {"project": "p", "mr_iid": 7, "web_url": "https://gitlab.example.test/p/-/merge_requests/7",
+              "task_id": 9315}
+        a._post_mr_verdict(mr, "r1", {"status": "pass", "summary": "<b>clean</b>", "wake": []})
+        assert notes == ["<b>clean</b>"] and "verdict: PASS</b>" in comments[0][1], (notes, comments)
+        assert alerts == [], "routine PASS DM stays suppressed"
+        comments.clear(); notes.clear()
+        a._post_mr_verdict(mr, "r2", {"status": "pass", "summary": "<b>clean</b>", "wake": [],
+                                      "prereq": {"who": "warden<x>", "what": "the live judge eval"}})
+        assert notes[0].startswith("<p><b>PASS (prereq: warden&lt;x&gt; runs the live judge eval)</b>"), notes
+        assert notes[0].endswith("<b>clean</b>"), notes
+        assert "verdict: PASS (prereq: warden&lt;x&gt; runs the live judge eval)</b>" in comments[0][1], comments
+        assert len(alerts) == 1 and "with prereq" in alerts[0][0] and "warden" not in alerts[0][0], alerts
+        comments.clear(); notes.clear(); alerts.clear()
+        a._post_mr_verdict(mr, "r3", {"status": "block", "summary": "<b>bad</b>", "wake": [],
+                                      "prereq": {"who": "x", "what": "y"}})
+        assert notes[0].startswith("⚠️ **BLOCK**: ") and "prereq" not in notes[0], notes
+        assert "verdict: FAIL</b>" in comments[0][1] and "FAIL" in alerts[0][0], (comments, alerts)
+    finally:
+        if old is not None:
+            os.environ["MR_ROUTINE_OPS_DM"] = old
+    ok("MR verdict: PASS unchanged, PASS-WITH-PREREQ shows 'PASS (prereq: who runs what)' on note + ticket "
+       "and DMs ops without model text, FAIL unchanged")
+
+
+def test_mr_prereq_owner_is_per_repo_config():
+    """The reviewer brief's prereq_owner comes from MR_PREREQ_OWNERS (first matching project glob), else
+    MR_PREREQ_DEFAULT_OWNER, else "the gate-holder". No names are built in."""
+    import routing
+    old = os.environ.pop("MR_PREREQ_DEFAULT_OWNER", None)
+    try:
+        assert routing.mr_prereq_owner("ns/app", raw="") == "the gate-holder"
+        os.environ["MR_PREREQ_DEFAULT_OWNER"] = "site-owner"
+        assert routing.mr_prereq_owner("ns/app", raw="") == "site-owner"
+    finally:
+        os.environ.pop("MR_PREREQ_DEFAULT_OWNER", None)
+        if old is not None:
+            os.environ["MR_PREREQ_DEFAULT_OWNER"] = old
+    raw = "gate/*=gate-team, bad-entry ,Other/Repo=alice,*=bob"
+    assert routing.mr_prereq_owner("Gate/engine", raw=raw, default="dflt") == "gate-team"
+    assert routing.mr_prereq_owner("other/repo", raw=raw, default="dflt") == "alice"
+    assert routing.mr_prereq_owner("x/y", raw=raw, default="dflt") == "bob"
+    assert routing.mr_prereq_owner("x/y", raw="gate/*=g", default="dflt") == "dflt"
+    assert routing.mr_prereq_owner(None, raw="gate/*=g", default="dflt") == "dflt"
+    assert routing.parse_prereq_owner_map("a=1,=2,b=,c") == [("a", "1")]
+    text = open(os.path.join(ROOT, "prompts", "mr-review", "agent.md"), encoding="utf-8").read()
+    out = text[text.index("## Output"):]
+    for needle in ("Separate code defects from missing evidence", "prereq_owner", '"prereq"',
+                   "CHANGES REQUESTED"):
+        assert needle in out, f"mr-review Output section missing {needle!r}"
+    ok("PASS-WITH-PREREQ owner: per-repo MR_PREREQ_OWNERS globs, default fallback; prompt carries the rule")
+
+
 def test_cd_refuses_when_any_pipeline_at_sha_failed():
     """A green head_pipeline (e.g. the push pipeline) is not enough: a FAILED MR pipeline at the
     reviewed SHA refuses the merge (a failed MR pipeline once sat beside a passing push pipeline). A failed

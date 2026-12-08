@@ -9,6 +9,8 @@ read at CALL time), so an unset flag is byte-identical to a broker without this 
    repo on CD_REPO_ALLOWLIST (opt-in; empty = no repo): GitLab's own view of the MR is re-verified (head ==
    the SHA the reviewer saw, same project, default target, opened, not draft, bot-authored), then tier =
    max(reviewer-stated tier, path classifier). Any doubt (empty/truncated diff, lookup failure) = Full.
+   A PASS that carries a `prereq` (PASS-WITH-PREREQ: evidence the reviewer's sandbox could not produce) is
+   never merged: DM the operator and add a ticket comment naming it.
    Full: NO merge; DM the operator and add a ticket comment.
    Skip/Light with the MR pipeline green: merge via the GitLab API PINNED to the reviewed SHA (pipeline still
    running: set merge_when_pipeline_succeeds). Pipeline failed/absent, or ANY API failure: DM the operator and
@@ -40,6 +42,7 @@ logged, echoed into a comment, or put in a DM.
 import base64, collections, fnmatch, html, logging, os, re, threading, time, urllib.error, urllib.parse, uuid
 
 import gitlab_mr
+from envelope import normalize_prereq, prereq_text   # PASS-WITH-PREREQ hold (mr-review verdict field)
 from site_env import ticket_url, ticket_id_regex, gitlab_web_url   # site overlay, neutral defaults
 
 log = logging.getLogger("eph-broker.cd")
@@ -442,6 +445,16 @@ def _on_review_verdict(mr, env, run_id, comment, dm_ops, api, tier_cfg, redispat
         return None
 
     link = f'<a href="{html.escape(url)}">!{iid}</a>'
+    # PASS-WITH-PREREQ: the reviewer passed the code but named evidence it could not produce in its sandbox
+    # (envelope.normalize_prereq; any truthy shape counts, fail closed). Never self-merge it: the named owner
+    # runs that evidence and a human merges. Checked before any GitLab API call, like the harness gate below.
+    if env.get("prereq"):
+        text = prereq_text(normalize_prereq(env.get("prereq")))
+        say(f"reviewer PASS with prereq on {ref}: NOT auto-merging until it has run",
+            f"<p>⏳ <b>CD: held</b>: {link} passed review with a prerequisite "
+            f"(<b>prereq: {html.escape(text)}</b>), so the broker will not auto-merge it. Merge by hand once "
+            f"that has run.</p>")
+        return "prereq-held"
     # CD safety: only a verdict produced on the native "cc" harness auto-merges. envelope.EnvelopeParser
     # stamps env["harness"] from the reviewer route's Route.adapter at parse time; hermes (or any other/
     # unknown value, incl. a older envelope with no "harness" key at all - fail-open would be wrong there

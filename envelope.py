@@ -129,7 +129,7 @@ def _extract_inner(result_text):
             raise ValueError("no JSON object with 'status' in worker result")
     if "status" not in obj:
         raise NoStatusError("worker envelope missing 'status'")
-    return {
+    env = {
         "status": obj.get("status"),
         "summary": obj.get("summary", ""),
         "wake": list(obj.get("wake", []) or []),
@@ -137,6 +137,35 @@ def _extract_inner(result_text):
         # parked label). Strict `is True`: absent / false / a truthy non-bool never labels.
         "needs_operator": obj.get("needs_operator") is True,
     }
+    prereq = normalize_prereq(obj.get("prereq"))
+    if prereq is not None:                       # only set when present: older envelopes stay unchanged
+        env["prereq"] = prereq
+    return env
+
+
+_PREREQ_FIELD_CAP = 300
+
+
+def normalize_prereq(value):
+    """An mr-review PASS-WITH-PREREQ field ({"who": ..., "what": ...}: who runs which evidence the reviewer
+    could not get) as a {"who", "what"} dict of capped strings, or None when absent or empty. Fails CLOSED for
+    CD: any other truthy shape (a bare string, a list) still yields a prereq, so a malformed one never lets
+    a PASS auto-merge. The values are model output; every renderer must escape them."""
+    if value is None or value is False or value in ("", {}, []):
+        return None
+    if isinstance(value, dict):
+        who = str(value.get("who") or "").strip()[:_PREREQ_FIELD_CAP]
+        what = str(value.get("what") or "").strip()[:_PREREQ_FIELD_CAP]
+        return {"who": who, "what": what or "unspecified evidence"}
+    return {"who": "", "what": str(value).strip()[:_PREREQ_FIELD_CAP] or "unspecified evidence"}
+
+
+def prereq_text(prereq):
+    """Plain-text "<who> runs <what>" for a normalized prereq (unescaped: callers escape for HTML)."""
+    if not prereq:
+        return ""
+    who, what = prereq.get("who") or "", prereq.get("what") or ""
+    return f"{who} runs {what}" if who else what
 
 
 def parse_cli_json(raw):

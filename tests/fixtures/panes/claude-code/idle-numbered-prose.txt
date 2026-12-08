@@ -1,0 +1,14 @@
+⏺ Here is the plan:
+
+  1. Read the config
+  2. Add the setting
+  3. Update the docs
+
+  Reply with a number. Esc to cancel is just a phrase in this answer.
+
+❯ 1. this line is transcript, not a menu
+
+────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────
+  ? for shortcuts

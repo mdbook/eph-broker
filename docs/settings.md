@@ -688,3 +688,5 @@ reads the registry until both `BROKER_HOST` and `FLEETCTL_REGISTRY_PATH` are set
 | `FLEETCTL_SUPERVISE_ESCALATE_TO` | unset | Name to DM escalations to over the fleetctl bus. Unset, or no bus configured: escalations go to the broker log only. |
 | `FLEETCTL_SUPERVISE_STATUS_PATH` | unset | JSON status file replaced after every sweep. Unset: no file. |
 | `FLEETCTL_WATCHDOG` | unset (off) | `1`, `true`, `yes` or `on` makes the supervise thread send systemd `READY=1` after its first sweep and `WATCHDOG=1` after every sweep, so a hung sweep gets the broker restarted. Needs `FLEETCTL_SUPERVISE` and a `Type=notify` unit with `WatchdogSec`; without `NOTIFY_SOCKET` it logs and sends nothing ([fleetctl.md](fleetctl.md#watchdog-systemd)). |
+| `FLEETCTL_PANE_CLASSIFIER` | `claude-code` | Which harness's screen the pane gates read ([details](fleetctl.md#pane-classifier-and-gates)). Only `claude-code` ships. An unknown value refuses. |
+| `FLEETCTL_IDLE_WAIT_S` | `30` | Seconds the pane gate waits for an idle prompt before it refuses and pages. Invalid, non-positive or non-finite values log an error and use 30. |

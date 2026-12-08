@@ -1,0 +1,3 @@
+user@box-a:~/agents/helper$ claude --resume
+bash: claude: command not found
+user@box-a:~/agents/helper$

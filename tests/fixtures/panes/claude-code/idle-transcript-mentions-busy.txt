@@ -1,0 +1,13 @@
+⏺ The spinner line says (esc to interrupt) while the agent works.
+  That text is in the transcript here, well above the prompt.
+
+  More output.
+
+  Even more output.
+
+  Last line of the answer.
+
+────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────
+  ? for shortcuts

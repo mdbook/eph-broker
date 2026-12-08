@@ -1,0 +1,10 @@
+⏺ Done. The tests pass and the change is committed.
+
+✻ Worked for 1m 12s
+
+────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────
+  ⏵⏵ accept edits on (shift+tab to cycle)
+
+

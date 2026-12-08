@@ -10,6 +10,7 @@ Modules:
             authenticated address, never the message body (zulip_bus holds the shipped implementation).
   supervise the supervise loop: restarts this host's missing, not stood-down sessions with per-row backoff.
   watchdog  the Notifier interface: systemd READY/WATCHDOG pings from the supervise sweep thread (SdNotify).
+  panes     the pane classifier (idle, busy, dialog, unsent text) and the gates that type only fixed commands.
 
 The pieces are pluggable behind small interfaces. This file picks the session runtime from settings:
 

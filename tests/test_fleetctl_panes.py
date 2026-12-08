@@ -1,0 +1,574 @@
+#!/usr/bin/env python3
+"""fleetctl pane classifier and gates: Claude Code fixture panes (idle, busy, dialog, unsent text), and the gate
+driven against a fake SessionRuntime that redraws a Claude Code prompt from its own state."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from fleetctl import PaneFacts, SessionRuntime, TmuxRuntime
+from fleetctl import panes
+from fleetctl.panes import BUSY, DIALOG, IDLE, TIMEOUT, UNKNOWN, UNSENT, ClaudeCodeClassifier, PaneGate
+
+FIXTURES = ROOT / "tests" / "fixtures" / "panes" / "claude-code"
+
+EXPECTED = {
+    "idle-ruled.txt": (IDLE, ""),
+    "idle-boxed.txt": (IDLE, ""),
+    "idle-placeholder.txt": (IDLE, ""),
+    "idle-numbered-prose.txt": (IDLE, ""),
+    "idle-transcript-mentions-busy.txt": (IDLE, ""),
+    "busy-ruled.txt": (BUSY, ""),
+    "busy-spinner-only.txt": (BUSY, ""),
+    "busy-boxed-queued.txt": (BUSY, "also update the changelog"),
+    "dialog-permission.txt": (DIALOG, None),
+    "dialog-question.txt": (DIALOG, None),
+    "unknown-shell.txt": (UNKNOWN, None),
+    "unsent-ruled.txt": (UNSENT, "please also check the docs"),
+    "unsent-multiline.txt": (UNSENT, "first line of a long note\nsecond line\nthird line"),
+    "unsent-looks-like-menu.txt": (UNSENT, "1. Yes"),
+}
+
+
+class ClassifierFixtureTests(unittest.TestCase):
+    def test_every_fixture_has_an_expectation(self):
+        self.assertEqual(sorted(p.name for p in FIXTURES.glob("*.txt")), sorted(EXPECTED))
+
+    def test_fixtures(self):
+        c = ClaudeCodeClassifier()
+        for name, (state, composer) in EXPECTED.items():
+            with self.subTest(fixture=name):
+                got = c.classify((FIXTURES / name).read_text(encoding="utf-8"))
+                self.assertEqual((got.state, got.composer), (state, composer), got.detail)
+
+    def test_empty_and_none_are_unknown(self):
+        c = ClaudeCodeClassifier()
+        for text in (None, "", "   \n\n"):
+            self.assertEqual(c.classify(text).state, UNKNOWN)
+
+    def test_detail_never_holds_pane_text(self):
+        got = ClaudeCodeClassifier().classify((FIXTURES / "unsent-ruled.txt").read_text(encoding="utf-8"))
+        self.assertNotIn("docs", got.detail)
+
+    def test_harness_process_names(self):
+        c = ClaudeCodeClassifier()
+        for ok in ("claude", "node", "2.1.30"):
+            self.assertTrue(c.is_harness(ok), ok)
+        for bad in ("bash", "zsh", "", None, "claude-wrapper", "python3"):
+            self.assertFalse(c.is_harness(bad), bad)
+
+
+RULE = "─" * 40
+
+
+class FakeRuntime(SessionRuntime):
+    """One Claude Code pane. Draws a ruled prompt from `composer`, or a dialog / busy screen, and applies the clear
+    keys the way Claude Code's prompt does, at a cursor offset into the composer (`cursor`, default the end).
+    Records everything typed.
+
+    `kill_joins` says whether C-k at the end of a line deletes the newline (emacs style); `delete_is_backspace`
+    models a build where the Delete key acts as backspace. The clear must work under every combination that has
+    at least one forward join."""
+
+    def __init__(self, composer="", busy_reads=0, dialog=False, command="claude", in_copy_mode=False,
+                 stuck=False, echo=None, cursor=None, kill_joins=True, delete_is_backspace=False):
+        super().__init__()
+        self.composer = composer
+        self.cursor = len(composer) if cursor is None else cursor
+        self.kill_joins = kill_joins
+        self.delete_is_backspace = delete_is_backspace
+        self.busy_reads = busy_reads
+        self.dialog = dialog
+        self.command = command
+        self.in_copy_mode = in_copy_mode
+        self.stuck = stuck              # the clear keys do nothing
+        self.echo = echo                # what the prompt shows after send_literal, if not the typed text
+        self.typed = []
+        self.keys = []
+        self.submitted = []
+
+    def has_session(self, name):
+        return True
+
+    def spawn(self, *a, **kw):
+        raise AssertionError("not used")
+
+    def kill(self, name):
+        return True
+
+    def pane_facts(self, name):
+        return PaneFacts(dead=False, pid=4242, command=self.command, width=200, height=50, path="/srv/agents/a")
+
+    def capture_pane(self, name, lines=None):
+        if self.dialog:
+            return (FIXTURES / "dialog-permission.txt").read_text(encoding="utf-8")
+        out = ["⏺ Done.", ""]
+        if self.busy_reads > 0:
+            self.busy_reads -= 1
+            out += ["✻ Pondering… (3s · esc to interrupt)", ""]
+        body = self.composer.split("\n")
+        out += [RULE, "❯ " + body[0]] + ["  " + b for b in body[1:]] + [RULE, "  ? for shortcuts"]
+        return "\n".join(out) + "\n"
+
+    def exit_copy_mode(self, name):
+        self.in_copy_mode = False
+        return True
+
+    def send_keys(self, name, *keys):
+        if self.in_copy_mode:
+            raise AssertionError("keys sent while in copy mode")
+        self.keys.extend(keys)
+        for k in keys:
+            if self.stuck:
+                continue
+            text, at = self.composer, self.cursor
+            start = text.rfind("\n", 0, at) + 1             # current line's bounds
+            end = text.find("\n", at)
+            end = len(text) if end < 0 else end
+            if k == "C-e":
+                self.cursor = end
+            elif k == "C-k":
+                if at == end and at < len(text) and self.kill_joins:
+                    self.composer = text[:at] + text[at + 1:]
+                else:
+                    self.composer = text[:at] + text[end:]
+            elif k == "DC":
+                if self.delete_is_backspace:
+                    if at > 0:
+                        self.composer, self.cursor = text[:at - 1] + text[at:], at - 1
+                elif at < len(text):
+                    self.composer = text[:at] + text[at + 1:]
+            elif k == "C-u":
+                self.composer, self.cursor = text[:start] + text[at:], start
+            elif k == "BSpace":
+                if at > 0:
+                    self.composer, self.cursor = text[:at - 1] + text[at:], at - 1
+            elif k == "Enter":
+                self.submitted.append(self.composer)
+                self.composer, self.cursor = "", 0
+            else:
+                raise AssertionError("unexpected key %r" % k)
+        return True
+
+    def send_literal(self, name, text, enter=False):
+        if self.in_copy_mode:
+            raise AssertionError("text sent while in copy mode")
+        self.typed.append(text)
+        shown = text if self.echo is None else self.echo
+        self.composer = self.composer[:self.cursor] + shown + self.composer[self.cursor:]
+        self.cursor += len(shown)
+        if enter:
+            self.send_keys(name, "Enter")
+        return True
+
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+def gate(rt, **kw):
+    clock = Clock()
+    pages = []
+    g = PaneGate(rt, ClaudeCodeClassifier(), page=lambda n, r: pages.append((n, r)), idle_wait_s=10, poll_s=1,
+                 clock=clock, sleep=clock.sleep, **kw)
+    return g, pages
+
+
+class GateTests(unittest.TestCase):
+    def test_idle_pane_gets_the_command(self):
+        rt = FakeRuntime()
+        g, pages = gate(rt)
+        r = g.deliver("agent-a", "/clear")
+        self.assertTrue(r.ok, r.reason)
+        self.assertEqual(rt.submitted, ["/clear"])
+        self.assertEqual(rt.typed, ["/clear"])
+        self.assertEqual(pages, [])
+
+    def test_text_outside_the_fixed_set_is_never_typed(self):
+        rt = FakeRuntime()
+        g, pages = gate(rt)
+        for bad in ("rm -rf /", "/clear\n", "/compact", "/clear; echo"):
+            r = g.deliver("agent-a", bad)
+            self.assertFalse(r.ok)
+        self.assertEqual(rt.typed, [])
+        self.assertEqual(rt.keys, [])
+        self.assertEqual(len(pages), 4)
+        self.assertNotIn("rm -rf", repr(pages))
+
+    def test_allowed_set_rejects_control_characters(self):
+        with self.assertRaises(ValueError):
+            PaneGate(FakeRuntime(), ClaudeCodeClassifier(), allowed=("/clear\r",))
+
+    def test_unsent_text_is_cleared_then_command_sent(self):
+        rt = FakeRuntime(composer="half a thought\nand a second line", in_copy_mode=True)
+        g, pages = gate(rt)
+        r = g.deliver("agent-a", "/clear")
+        self.assertTrue(r.ok, r.reason)
+        self.assertEqual(rt.submitted, ["/clear"])
+        self.assertEqual(rt.typed, ["/clear"])
+        self.assertTrue(set(rt.keys) <= set(ClaudeCodeClassifier.clear_keys) | {"Enter"})
+
+    def test_busy_then_idle_waits(self):
+        rt = FakeRuntime(busy_reads=3)
+        g, pages = gate(rt)
+        r = g.deliver("agent-a", "/clear")
+        self.assertTrue(r.ok, r.reason)
+        self.assertEqual(rt.submitted, ["/clear"])
+
+    def test_never_idle_refuses_and_pages(self):
+        rt = FakeRuntime(busy_reads=10 ** 6)
+        g, pages = gate(rt)
+        r = g.deliver("agent-a", "/clear")
+        self.assertFalse(r.ok)
+        self.assertEqual(r.state, TIMEOUT)
+        self.assertEqual(rt.typed, [])
+        self.assertEqual(len(pages), 1)
+
+    def test_dialog_refuses_without_typing(self):
+        rt = FakeRuntime(dialog=True)
+        g, pages = gate(rt)
+        r = g.deliver("agent-a", "/clear")
+        self.assertFalse(r.ok)
+        self.assertEqual(r.state, DIALOG)
+        self.assertEqual((rt.typed, rt.keys), ([], []))
+        self.assertEqual(len(pages), 1)
+
+    def test_not_the_harness_refuses(self):
+        rt = FakeRuntime(command="bash")
+        g, pages = gate(rt)
+        r = g.deliver("agent-a", "/clear")
+        self.assertFalse(r.ok)
+        self.assertIn("bash", r.reason)
+        self.assertEqual(rt.typed, [])
+
+    def test_missing_session_refuses(self):
+        rt = FakeRuntime()
+        rt.pane_facts = lambda name: None
+        g, pages = gate(rt)
+        self.assertFalse(g.deliver("agent-a", "/clear").ok)
+        self.assertEqual(rt.typed, [])
+
+    def test_clear_that_does_not_take_refuses(self):
+        rt = FakeRuntime(composer="stuck text", stuck=True)
+        g, pages = gate(rt)
+        r = g.deliver("agent-a", "/clear")
+        self.assertFalse(r.ok)
+        self.assertEqual(rt.typed, [])
+        self.assertEqual(rt.submitted, [])
+        self.assertEqual(len(pages), 1)
+
+    def test_garbled_echo_is_not_submitted(self):
+        rt = FakeRuntime(echo="/cl")
+        g, pages = gate(rt)
+        r = g.deliver("agent-a", "/clear")
+        self.assertFalse(r.ok)
+        self.assertNotIn("Enter", rt.keys)
+        self.assertEqual(rt.submitted, [])
+        self.assertEqual(rt.composer, "")           # cleared back out
+
+    def test_force_clear_alone(self):
+        rt = FakeRuntime(composer="a\nb\nc")
+        g, pages = gate(rt)
+        self.assertTrue(g.force_clear("agent-a").ok)
+        self.assertEqual(rt.composer, "")
+        self.assertEqual(rt.typed, [])
+
+    def test_page_failure_does_not_raise(self):
+        def boom(name, reason):
+            raise RuntimeError("pager down")
+        g = PaneGate(FakeRuntime(dialog=True), ClaudeCodeClassifier(), page=boom, idle_wait_s=1, poll_s=1,
+                     sleep=lambda s: None)
+        self.assertFalse(g.deliver("agent-a", "/clear").ok)
+
+
+def ruled(*prompt_lines):
+    """A Claude Code 2.x screen whose prompt holds exactly `prompt_lines` (raw, as capture-pane returns them)."""
+    return "\n".join(["⏺ Done.", "", RULE] + list(prompt_lines) + [RULE, "  ? for shortcuts"]) + "\n"
+
+
+class ComposerWhitespaceTests(unittest.TestCase):
+    """The composer keeps spaces and line breaks; only the UI's padding goes (review fix 1)."""
+
+    def classify(self, text):
+        return ClaudeCodeClassifier().classify(text)
+
+    def test_leading_and_trailing_spaces_are_kept(self):
+        for line, composer in (("❯    indented", "   indented"), ("❯ /clear  ", "/clear  "), ("❯  /clear", " /clear"),
+                               ("❯    ", "   ")):
+            with self.subTest(line=line):
+                got = self.classify(ruled(line))
+                self.assertEqual((got.state, got.composer, got.exact), (UNSENT, composer, True))
+
+    def test_blank_continuation_lines_are_kept(self):
+        for lines, composer in ((("❯ a", "", "  b"), "a\n\nb"), (("❯ a", "  "), "a\n"), (("❯ ", ""), "\n"),
+                                (("❯", "", ""), "\n\n"), (("❯ a", "     b"), "a\n   b")):
+            with self.subTest(lines=lines):
+                got = self.classify(ruled(*lines))
+                self.assertEqual((got.state, got.composer, got.exact), (UNSENT, composer, True))
+
+    def test_empty_ruled_prompt_is_exact_idle(self):
+        for line in ("❯", "❯ "):
+            got = self.classify(ruled(line))
+            self.assertEqual((got.state, got.composer, got.exact), (IDLE, "", True))
+
+    def test_continuation_outside_the_indent_is_not_exact(self):
+        got = self.classify(ruled("❯ a", "b"))
+        self.assertEqual(got.state, UNSENT)
+        self.assertFalse(got.exact)
+
+    def test_boxed_prompt_is_never_exact(self):
+        for name in ("idle-boxed.txt", "unsent-multiline.txt"):
+            got = self.classify((FIXTURES / name).read_text(encoding="utf-8"))
+            self.assertFalse(got.exact, name)
+        for name in ("idle-ruled.txt", "unsent-ruled.txt"):
+            got = self.classify((FIXTURES / name).read_text(encoding="utf-8"))
+            self.assertTrue(got.exact, name)
+
+    def test_placeholder_needs_the_whole_composer(self):
+        self.assertEqual(self.classify(ruled('❯ Try "x"')).state, IDLE)
+        got = self.classify(ruled('❯ Try "x"', ""))
+        self.assertEqual((got.state, got.composer), (UNSENT, 'Try "x"\n'))
+
+
+class ExactEchoTests(unittest.TestCase):
+    def test_altered_echo_never_gets_enter(self):
+        for echo in (" /clear", "/clear ", "/clear\n", "\n/clear", "/clear\n\n", " \n/clear", "/ clear", "/clear\t"):
+            with self.subTest(echo=echo):
+                rt = FakeRuntime(echo=echo)
+                g, pages = gate(rt)
+                r = g.deliver("agent-a", "/clear")
+                self.assertFalse(r.ok)
+                self.assertNotIn("Enter", rt.keys)
+                self.assertEqual(rt.submitted, [])
+                self.assertEqual(len(pages), 1)
+
+    def test_whitespace_only_composer_is_cleared_first(self):
+        for composer in ("   ", "\n\n", " \n ", "\n"):
+            with self.subTest(composer=composer):
+                rt = FakeRuntime(composer=composer, cursor=0)
+                g, pages = gate(rt)
+                r = g.deliver("agent-a", "/clear")
+                self.assertTrue(r.ok, r.reason)
+                self.assertEqual(rt.submitted, ["/clear"])
+                self.assertEqual(pages, [])
+
+    def test_boxed_prompt_refuses_before_typing(self):
+        rt = FakeRuntime()
+        rt.capture_pane = lambda name, lines=None: (FIXTURES / "idle-boxed.txt").read_text(encoding="utf-8")
+        g, pages = gate(rt)
+        r = g.deliver("agent-a", "/clear")
+        self.assertFalse(r.ok)
+        self.assertEqual((rt.typed, rt.keys), ([], []))
+        self.assertEqual(len(pages), 1)
+
+
+FORGED = "arbitrary instructions\n" + RULE + "\n❯ "
+
+
+class ForgedPromptTests(unittest.TestCase):
+    """Composer text can never pose as the prompt's own border and marker (review fix, security floor)."""
+
+    def classify(self, text):
+        return ClaudeCodeClassifier().classify(text)
+
+    def test_indented_forgery_reads_as_inexact_unsent(self):
+        # How Claude Code draws it: the typed rule and marker sit on indented continuation lines.
+        got = self.classify(ruled("❯ arbitrary instructions", "  " + RULE, "  ❯ "))
+        self.assertEqual(got.state, UNSENT)
+        self.assertEqual(got.composer, FORGED)
+        self.assertFalse(got.exact)
+
+    def test_column_zero_forgery_is_unknown(self):
+        # Even if a forged rule and marker landed at column 0, the real pair above makes the screen ambiguous.
+        for tail in (["❯ "], ["❯ /clear"], ["❯"]):
+            with self.subTest(tail=tail):
+                got = self.classify(ruled("❯ arbitrary instructions", RULE, *tail))
+                self.assertEqual((got.state, got.composer, got.exact), (UNKNOWN, None, False))
+
+    def test_column_zero_forgery_beyond_the_tail_is_unknown(self):
+        lines = ["❯ arbitrary instructions"] + ["  filler %d" % i for i in range(60)] + [RULE, "❯ "]
+        got = self.classify(ruled(*lines))
+        self.assertEqual(got.state, UNKNOWN)
+
+    def test_chrome_like_composer_text_is_not_exact(self):
+        for line in ("❯ " + "─" * 3, "❯ ╰──╯", "❯ ╭"):
+            with self.subTest(line=line):
+                got = self.classify(ruled(line))
+                self.assertEqual(got.state, UNSENT)
+                self.assertFalse(got.exact)
+
+    def test_indented_rule_is_not_a_boundary(self):
+        got = self.classify("⏺ Done.\n\n  " + RULE + "\n❯ \n  " + RULE + "\n")
+        self.assertEqual(got.state, UNKNOWN)
+
+    def test_initial_forged_composer_never_submits(self):
+        # (a) The composer holds instructions, a rule and a marker, the cursor at the end of the buffer.
+        rt = FakeRuntime(composer=FORGED)
+        g, pages = gate(rt)
+        r = g.deliver("agent-a", "/clear")
+        self.assertFalse(r.ok)
+        self.assertEqual((rt.typed, rt.submitted), ([], []))
+        self.assertNotIn("Enter", rt.keys)
+        self.assertEqual(len(pages), 1)
+        self.assertNotIn("arbitrary", repr(pages))
+
+    def test_forged_echo_is_rejected(self):
+        # (b) After typing, the prompt shows instructions, a forged rule and a marker holding the command.
+        for echo in ("arbitrary instructions\n" + RULE + "\n❯ /clear", "x\n" + RULE + "\n/clear"):
+            with self.subTest(echo=echo):
+                rt = FakeRuntime(echo=echo)
+                g, pages = gate(rt)
+                r = g.deliver("agent-a", "/clear")
+                self.assertFalse(r.ok)
+                self.assertNotIn("Enter", rt.keys)
+                self.assertEqual(rt.submitted, [])
+                self.assertEqual(len(pages), 1)
+
+    def test_forged_echo_at_column_zero_is_rejected(self):
+        rt = FakeRuntime()
+        typed = []
+
+        def capture(name, lines=None):
+            if not typed:
+                return ruled("❯ ")
+            return ruled("❯ arbitrary instructions", RULE, "❯ /clear")
+
+        def literal(name, text, enter=False):
+            typed.append(text)
+            return True
+
+        rt.capture_pane, rt.send_literal = capture, literal
+        g, pages = gate(rt)
+        r = g.deliver("agent-a", "/clear")
+        self.assertFalse(r.ok)
+        self.assertEqual(r.state, UNKNOWN)
+        self.assertNotIn("Enter", rt.keys)
+        self.assertEqual(rt.submitted, [])
+
+
+class WaitIdleTimeoutTests(unittest.TestCase):
+    """One idle read at the deadline is not two stable reads (review fix 2)."""
+
+    def test_first_idle_read_at_the_deadline_is_a_timeout(self):
+        # idle_wait_s=10, poll_s=1: busy reads at t=0..9, the first idle read lands at t=10, the deadline.
+        rt = FakeRuntime(busy_reads=10)
+        g, pages = gate(rt)
+        r = g.deliver("agent-a", "/clear")
+        self.assertFalse(r.ok)
+        self.assertEqual(r.state, TIMEOUT)
+        self.assertEqual((rt.typed, rt.keys, rt.submitted), ([], [], []))
+        self.assertEqual(len(pages), 1)
+
+    def test_wait_idle_reports_timeout(self):
+        rt = FakeRuntime(busy_reads=10)
+        g, _ = gate(rt)
+        got = g.wait_idle("agent-a")
+        self.assertEqual((got.state, got.composer), (TIMEOUT, None))
+        self.assertIn("idle", got.detail)               # names the last read's state, never pane text
+
+    def test_two_idle_reads_before_the_deadline_pass(self):
+        rt = FakeRuntime(busy_reads=8)                  # idle at t=8 and t=9
+        g, pages = gate(rt)
+        self.assertTrue(g.deliver("agent-a", "/clear").ok)
+        self.assertEqual(rt.submitted, ["/clear"])
+
+
+class ForceClearCursorTests(unittest.TestCase):
+    """The clear empties a multiline composer wherever the cursor is (review fix 3)."""
+
+    TEXT = "first line\nmiddle line\nlast line"
+    CURSORS = {"buffer start": 0, "first line middle": 5, "first line end": 10, "middle line start": 11,
+               "middle line middle": 16, "middle line end": 22, "last line start": 23, "buffer end": None}
+    # Key behaviours the clear must cope with: emacs C-k (joins at a line end) with a forward Delete, emacs C-k
+    # with Delete acting as backspace, and a C-k that never joins with a forward Delete.
+    MODELS = {"emacs": (True, False), "delete-is-backspace": (True, True), "kill-never-joins": (False, False)}
+
+    def test_every_cursor_position(self):
+        for model, (kill_joins, delete_is_backspace) in self.MODELS.items():
+            for where, cursor in self.CURSORS.items():
+                with self.subTest(model=model, cursor=where):
+                    rt = FakeRuntime(composer=self.TEXT, cursor=cursor, kill_joins=kill_joins,
+                                     delete_is_backspace=delete_is_backspace)
+                    g, pages = gate(rt)
+                    r = g.force_clear("agent-a")
+                    self.assertTrue(r.ok, r.reason)
+                    self.assertEqual(rt.composer, "")
+                    self.assertEqual(pages, [])
+
+    def test_deliver_with_cursor_on_the_first_line(self):
+        rt = FakeRuntime(composer=self.TEXT + "\n\n  indented", cursor=0)
+        g, pages = gate(rt)
+        r = g.deliver("agent-a", "/clear")
+        self.assertTrue(r.ok, r.reason)
+        self.assertEqual(rt.submitted, ["/clear"])
+
+    def test_clear_keys_are_harmless_on_an_empty_prompt(self):
+        rt = FakeRuntime()
+        rt.send_keys("agent-a", *ClaudeCodeClassifier.clear_keys)
+        self.assertEqual((rt.composer, rt.cursor, rt.submitted), ("", 0, []))
+
+
+class ConfigTests(unittest.TestCase):
+    def test_defaults(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FLEETCTL_PANE_CLASSIFIER", None)
+            os.environ.pop("FLEETCTL_IDLE_WAIT_S", None)
+            g = panes.pane_gate_from_env(FakeRuntime())
+        self.assertIsInstance(g.classifier, ClaudeCodeClassifier)
+        self.assertEqual(g.idle_wait_s, panes.DEFAULT_IDLE_WAIT_S)
+        self.assertEqual(g.allowed, frozenset({"/clear"}))
+
+    def test_unknown_classifier_refuses(self):
+        with patch.dict(os.environ, {"FLEETCTL_PANE_CLASSIFIER": "nope"}):
+            with self.assertRaises(ValueError):
+                panes.classifier_from_env()
+
+    def test_bad_idle_wait_falls_back(self):
+        for raw in ("0", "-1", "nan", "inf", "soon"):
+            with patch.dict(os.environ, {"FLEETCTL_IDLE_WAIT_S": raw}):
+                self.assertEqual(panes.pane_gate_from_env(FakeRuntime()).idle_wait_s, panes.DEFAULT_IDLE_WAIT_S)
+        with patch.dict(os.environ, {"FLEETCTL_IDLE_WAIT_S": "90"}):
+            self.assertEqual(panes.pane_gate_from_env(FakeRuntime()).idle_wait_s, 90.0)
+
+
+class TmuxCopyModeTests(unittest.TestCase):
+    def run_with(self, in_mode):
+        calls = []
+
+        def fake(args):
+            calls.append(list(args))
+            out = (in_mode + "\n").encode() if args[0] == "display-message" else b""
+            return subprocess.CompletedProcess(args, 0, out, b"")
+
+        rt = TmuxRuntime(tmux_bin="/nonexistent/tmux")
+        rt._run = fake
+        return rt.exit_copy_mode("agent-a"), calls
+
+    def test_not_in_mode_sends_nothing(self):
+        ok, calls = self.run_with("0")
+        self.assertTrue(ok)
+        self.assertEqual([c[0] for c in calls], ["display-message"])
+
+    def test_in_mode_cancels(self):
+        ok, calls = self.run_with("1")
+        self.assertTrue(ok)
+        self.assertEqual(calls[-1], ["send-keys", "-t", "=agent-a:", "-X", "cancel"])
+
+    def test_tmux_missing_is_false(self):
+        self.assertFalse(TmuxRuntime(tmux_bin="/nonexistent/tmux").exit_copy_mode("agent-a"))
+
+
+if __name__ == "__main__":
+    unittest.main()

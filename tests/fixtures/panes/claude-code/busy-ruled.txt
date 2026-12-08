@@ -1,0 +1,11 @@
+⏺ Reading the files now.
+
+⏺ Read(fleetctl/runtime.py)
+  ⎿  Read 220 lines
+
+✻ Pondering… (34s · ↓ 1.2k tokens · esc to interrupt)
+
+────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────
+  ⏵⏵ accept edits on (shift+tab to cycle)

@@ -16,8 +16,9 @@ python3 tests/test_hermes_gate.py
 python3 tests/test_codex.py
 python3 tests/test_sandbox.py
 python3 tests/test_fleetctl_runtime.py
+python3 tests/test_fleetctl_panes.py
 # the RPM must ship fleetctl/: import it from a tree staged from the spec's own copy lines
-python3 tools/check-packaged-imports.py fleetctl fleetctl.registry fleetctl.runtime fleetctl.tmux fleetctl.watchdog
+python3 tools/check-packaged-imports.py fleetctl fleetctl.registry fleetctl.runtime fleetctl.tmux fleetctl.watchdog fleetctl.panes
 # codex OFFLINE real-binary probe: skips (and passes) with no codex binary on PATH / CODEX_BIN, so it runs safely
 # here with nothing installed; ops / a CI host with the binary present gets it exercised for real.
 python3 tests/test_codex_probe.py

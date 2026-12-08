@@ -222,6 +222,15 @@ class TmuxRuntime(SessionRuntime):
             return False
         return self.send_keys(name, "Enter") if enter else True
 
+    def exit_copy_mode(self, name):
+        r = self._safe("display-message", ["display-message", "-p", "-t", self._pane(name), "#{pane_in_mode}"])
+        if r is None or r.returncode != 0:
+            return False
+        if r.stdout.decode("utf-8", "replace").strip() != "1":
+            return True
+        c = self._safe("send-keys", ["send-keys", "-t", self._pane(name), "-X", "cancel"])
+        return c is not None and c.returncode == 0
+
     def pane_facts(self, name):
         r = self._safe("display-message", ["display-message", "-p", "-t", self._pane(name), _FACTS_FORMAT])
         if r is None or r.returncode != 0:

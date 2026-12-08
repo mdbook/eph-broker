@@ -114,6 +114,11 @@ class SessionRuntime(abc.ABC):
         default suits a runtime with no server process."""
         return False
 
+    def exit_copy_mode(self, name):
+        """Leave any scrollback or copy mode the pane is in, so typed keys reach the program. True when the pane
+        is (now) in no such mode. Runtimes without one keep this default."""
+        return True
+
     # Shared spawn helpers.
 
     def env_prefix(self, env):

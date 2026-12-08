@@ -7,7 +7,8 @@ runtime when the supervise loop is turned on (`FLEETCTL_SUPERVISE=1`), so instal
 until then.
 
 Each part is a small interface with one shipped implementation, so a site can swap it out. This page covers the
-session registry and its per-host filter, the session runtime, the message bus, and the supervise loop.
+session registry and its per-host filter, the session runtime, the message bus, the supervise loop, and the pane
+classifier and gates.
 
 ## The registry
 
@@ -346,6 +347,75 @@ means the start limit was hit after repeated watchdog kills or crashes; check yo
 `systemd.unit(5)` for whether it also fires on each automatic restart. A unit that hosts the agents' tmux server
 is a separate unit; the broker's unit must not start it.
 
+## Pane classifier and gates
+
+`fleetctl/panes.py` decides whether an agent's pane is safe to type into, and types only fixed text. Nothing in
+the broker uses it yet; the clear driver will.
+
+### States
+
+A `PaneClassifier` reads captured pane text and answers one of:
+
+| State | Meaning |
+|---|---|
+| `idle` | An empty prompt and nothing running. |
+| `busy` | The agent is working (Claude Code: an `esc to interrupt` hint or a spinner line just above the prompt). Text queued in the prompt while busy is still `busy`. |
+| `dialog` | A menu or permission prompt is up, so there is no prompt to type into. |
+| `unsent` | An idle prompt with text in it that was never sent. |
+| `unknown` | Anything else: an empty pane, a shell, a screen the classifier does not recognize. |
+
+`ClaudeCodeClassifier` handles both prompt styles Claude Code draws: the boxed prompt and the newer prompt
+between two horizontal rules. It only treats a screen as a dialog when no prompt is showing, since Claude Code
+hides the prompt while a dialog is up. So a numbered list in the transcript, or `1. Yes` typed into the prompt,
+is never read as a menu. It reads only the bottom of the pane, so transcript text that mentions `esc to
+interrupt` does not look busy. The dim `Try "..."` hint in a fresh session's prompt counts as empty.
+
+The prompt text keeps its spaces and line breaks: a prompt holding only spaces or blank lines is `unsent`, not
+`idle`. Only the UI's own padding is removed (the marker and its separator space, the continuation indent, the
+box border and fill). The boxed prompt pads every line out to its border, so typed trailing spaces cannot be told
+from the padding there; its readings are marked inexact, and `deliver` refuses on a boxed prompt.
+
+Text typed into the prompt can never pose as the prompt itself. The rules, box borders and the prompt marker only
+count at the start of a line, where Claude Code never puts typed text (it indents every line after the first). A
+prompt holding text that looks like a rule or a box corner is marked inexact, and a screen that shows a second
+rule-and-marker pair above the prompt is `unknown`. Either way `deliver` refuses and pages instead of guessing.
+
+It assumes Claude Code's default prompt keys. A vim-mode prompt is not supported. The clear keys (`C-e C-k DC
+C-u BSpace`) empty a multiline prompt wherever the cursor is.
+
+### The gate
+
+`PaneGate(runtime, classifier, page=...)` drives one session through the session runtime:
+
+- `observe(name)` refuses (`unknown`) when the session is missing, its pane is dead, or its foreground process is
+  not the harness (for Claude Code: `claude`, `node`, or a bare version number such as `2.1.30`), and otherwise
+  classifies the screen.
+- `wait_idle(name)` polls until two reads in a row agree on `idle` or `unsent`, returns early on a dialog seen
+  twice, and answers `timeout` after `FLEETCTL_IDLE_WAIT_S` unless two reads agreed. A single idle read at the
+  deadline is a timeout, and `deliver` refuses and pages on it.
+- `force_clear(name)` takes the pane out of copy mode and sends the classifier's fixed clear keys until the prompt
+  reads empty. If a pass changes nothing, it refuses.
+- `deliver(name, text)` is the whole sequence: refuse unless `text` is one of the fixed commands (`/clear` by
+  default), leave copy mode, wait for idle, clear unsent text, type the text, check the prompt holds exactly that
+  text, then press Enter. If the prompt holds anything else it is cleared and nothing is submitted.
+
+Every refusal calls `page(name, reason)` once and returns a `GateResult(ok=False, state, reason)`. The default
+`page` only logs; the caller wires it to the bus or a pager. Reasons never include pane text or the refused input.
+
+Unsent text and copy mode never block an action: they are cleared. A dialog, a busy pane that never goes idle, or
+anything unknown always refuses. Nothing read from a pane, a message or the registry is ever typed.
+
+Build one from settings with `fleetctl.panes.pane_gate_from_env(runtime, page=...)`.
+
+### Adding a harness
+
+Subclass `PaneClassifier`: set `harness`, `clear_keys` (keys that are harmless on an empty prompt) and
+`process_re`, implement `classify(text)`, and register it in `CLASSIFIERS` in `fleetctl/panes.py`. Add fixture
+panes under `tests/fixtures/panes/<harness>/` and their expected states to the test table.
+
+A runtime with a scrollback mode overrides `SessionRuntime.exit_copy_mode`; the tmux runtime cancels copy mode
+when `#{pane_in_mode}` is set.
+
 ## Settings
 
 These are the registry and session runtime settings; the bus settings are under [Bus settings](#bus-settings).
@@ -359,6 +429,8 @@ All of these have working defaults. They are listed with the rest in [settings.m
 | `FLEETCTL_TMUX_SOCKET` | unset (the server a bare `tmux` picks: `$TMUX`'s inside a pane, else the default) | tmux socket name, or a path when it has a `/`. |
 | `FLEETCTL_TMUX_TIMEOUT_S` | `5` | Seconds per runtime call. |
 | `FLEETCTL_SCOPE_CMD` | `systemd-run --user --scope --quiet --slice={slice} --` | The slice wrapper. |
+| `FLEETCTL_PANE_CLASSIFIER` | `claude-code` | Which harness's screen the pane gates read. |
+| `FLEETCTL_IDLE_WAIT_S` | `30` | Seconds the pane gate waits for an idle prompt before refusing. |
 
 `BROKER_HOST` and `FLEETCTL_REGISTRY_PATH` are read when used, so a config reload picks up changes. Example
 values are in `config/site.example.conf`.
@@ -381,6 +453,10 @@ message body.
 `tests/test_fleetctl_supervise.py` covers the supervise loop with a fake runtime: a dead session, a stood-down
 row, per-row backoff, a down or silent server, escalation and the status file. One case uses a real tmux on a
 throwaway socket to show that a down server is never started.
+`tests/test_fleetctl_panes.py` classifies the Claude Code fixture panes in `tests/fixtures/panes/claude-code/`
+(idle, busy, dialog, unsent text, and the look-alikes above) and drives the gate against a fake runtime: busy then
+idle, never idle, a first idle read at the deadline, a dialog, a clear that does not take, a garbled or
+whitespace-altered echo, a multiline clear from every cursor position, and text outside the fixed set.
 `tests/test_fleetctl_watchdog.py` covers the watchdog: a sweep that stalls stops the pings and they resume when
 it returns, readiness goes out once, `SdNotify` against a real datagram socket, the settings, and the refusal to
 run inside the supervised tmux server.

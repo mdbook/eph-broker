@@ -16,7 +16,7 @@ types only strings in its `allowed` set (by default just `/clear`) and the class
 
 Unsent text never blocks: it is cleared, not waited on. A pane left in tmux copy mode is taken out of it first.
 
-Off by default. Nothing in the broker builds a PaneGate yet; a later piece (the clear driver) will.
+Off by default. Only the clear driver (fleetctl/clear.py, FLEETCTL_CLEAR) builds a PaneGate.
 """
 import abc
 import collections
@@ -352,7 +352,11 @@ class PaneGate:
         self.sleep(min(self.poll_s, 0.2))       # let the harness redraw the prompt before reading it back
         typed = self.observe(name)
         if typed.state != UNSENT or not typed.exact or typed.composer != text:
-            self.force_clear(name)
+            reason = ("the prompt did not hold exactly the command after typing it (%s), did not submit"
+                      % typed.state)
+            cleared = self.force_clear(name)
+            if not cleared.ok:                  # force_clear has paged already: one page per refusal
+                return cleared._replace(reason=reason + "; " + cleared.reason)
             return self._refuse(name, typed.state, "the prompt did not hold exactly the command after typing it"
                                 " (%s), cleared it and did not submit" % typed.state)
         if not self.runtime.send_keys(name, "Enter"):

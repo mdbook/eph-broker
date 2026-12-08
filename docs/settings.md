@@ -669,7 +669,7 @@ for the original deployment and still experimental.
 ## Fleet control plane
 
 The `fleetctl/` package runs long-lived agent sessions. It is off by default: the broker only builds a session
-runtime when `FLEETCTL_SUPERVISE` is on, so these settings change nothing on their own. See [fleetctl.md](fleetctl.md). Nothing
+runtime when `FLEETCTL_SUPERVISE` or `FLEETCTL_CLEAR` is on, so these settings change nothing on their own. See [fleetctl.md](fleetctl.md). Nothing
 reads the registry until both `BROKER_HOST` and `FLEETCTL_REGISTRY_PATH` are set.
 
 | Variable | Default | Meaning |
@@ -690,3 +690,11 @@ reads the registry until both `BROKER_HOST` and `FLEETCTL_REGISTRY_PATH` are set
 | `FLEETCTL_WATCHDOG` | unset (off) | `1`, `true`, `yes` or `on` makes the supervise thread send systemd `READY=1` after its first sweep and `WATCHDOG=1` after every sweep, so a hung sweep gets the broker restarted. Needs `FLEETCTL_SUPERVISE` and a `Type=notify` unit with `WatchdogSec`; without `NOTIFY_SOCKET` it logs and sends nothing ([fleetctl.md](fleetctl.md#watchdog-systemd)). |
 | `FLEETCTL_PANE_CLASSIFIER` | `claude-code` | Which harness's screen the pane gates read ([details](fleetctl.md#pane-classifier-and-gates)). Only `claude-code` ships. An unknown value refuses. |
 | `FLEETCTL_IDLE_WAIT_S` | `30` | Seconds the pane gate waits for an idle prompt before it refuses and pages. Invalid, non-positive or non-finite values log an error and use 30. |
+| `FLEETCTL_CLEAR` | unset (off) | `1`, `true`, `yes` or `on` starts the clear driver: an agent on this host DMs `clear-request` over the fleetctl bus and gets `/clear` and a boot nudge typed into its pane behind the pane gates ([fleetctl.md](fleetctl.md#the-clear-driver)). Needs `FLEETCTL_BUS`; without it the driver stays off and logs an error. |
+| `FLEETCTL_CLEAR_COOLDOWN_S` | `600` | Seconds after a submitted `/clear` before the same agent may be cleared again. A request inside the window is refused and paged. |
+| `FLEETCTL_CLEAR_CONFIRM_S` | `30` | Seconds to wait, after `/clear` is submitted, for the pane to show an empty idle prompt (at least 1). |
+| `FLEETCTL_CLEAR_SUBMIT_S` | `10` | Seconds to wait for the boot nudge to leave the prompt after Enter, before one more Enter and then a page (at least 1). |
+| `FLEETCTL_CLEAR_NUDGE` | `Your context was cleared. Run your startup steps, then carry on with your work.` | The fixed line typed after a clear. It must be one printable line; anything else disables the driver and logs an error. |
+| `FLEETCTL_CLEAR_PAGE_TO` | unset | Name to DM every clear refusal to over the fleetctl bus. Unset, or no bus: refusals go to the broker log only. |
+| `FLEETCTL_CLEAR_MARKER_TO` | unset | Name to DM the compacting marker to once a clear is confirmed. Unset: no marker. |
+| `FLEETCTL_CLEAR_MARKER_TEXT` | `{name} is clearing its context (clear-request)` | The marker text. `{name}` becomes the agent's registry name. |

@@ -1,0 +1,507 @@
+#!/usr/bin/env python3
+"""fleetctl clear driver (fleetctl/clear.py), end to end: a fake bus delivers a `clear-request` DM, a fake session
+runtime redraws a Claude Code pane from its own state and acts on /clear and the boot nudge the way the harness
+does. Covers the happy path and every refusal path, each of which must page exactly once.
+
+No thread, tmux or real clock: requests run synchronously and a fake clock advances on every sleep."""
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from fleetctl import PaneFacts, SessionRuntime
+from fleetctl import clear as C
+from fleetctl.bus import Bus, BusMessage
+from fleetctl.panes import ClaudeCodeClassifier
+from fleetctl.supervise import LogEscalation
+
+RULE = "─" * 40
+NUDGE = C.DEFAULT_NUDGE
+HOST = "box-a"
+
+
+class FakeClock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += max(s, 0.01)
+
+
+class FakePane(SessionRuntime):
+    """One Claude Code pane with a transcript and a ruled prompt.
+
+    Enter on `/clear` empties the transcript (unless `clear_breaks`, which shows a dialog instead). Enter on any
+    other text submits it and the pane is busy for `busy_reads` reads. `enter_ignored` is how many Enter presses
+    on the nudge do nothing (a lost keypress); with `ignored_goes_busy` the agent starts working anyway, so the
+    pane shows a spinner with the nudge still queued in the prompt. `busy_forever` keeps the spinner up so the pane
+    never goes idle. `type_opens_dialog` puts a dialog up as soon as text is typed, `clear_keys_fail` makes the
+    force-clear keys fail to send."""
+
+    def __init__(self, composer="", busy_forever=False, command="claude", clear_breaks=False, enter_ignored=0,
+                 busy_reads=2, echo=None, dead=False, ignored_goes_busy=False, type_opens_dialog=False,
+                 clear_keys_fail=False):
+        super().__init__()
+        self.transcript = ["⏺ Long session, lots of context.", ""]
+        self.composer = composer
+        self.busy_forever = busy_forever
+        self.busy = 0
+        self.command = command
+        self.clear_breaks = clear_breaks
+        self.dialog = False
+        self.enter_ignored = enter_ignored
+        self.busy_reads = busy_reads
+        self.echo = echo
+        self.dead = dead
+        self.ignored_goes_busy = ignored_goes_busy
+        self.type_opens_dialog = type_opens_dialog
+        self.clear_keys_fail = clear_keys_fail
+        self.typed, self.keys, self.submitted = [], [], []
+
+    def has_session(self, name):
+        return True
+
+    def spawn(self, *a, **kw):
+        raise AssertionError("the clear driver never spawns")
+
+    def kill(self, name):
+        raise AssertionError("the clear driver never kills")
+
+    def pane_facts(self, name):
+        return PaneFacts(dead=self.dead, pid=4242, command=self.command, width=200, height=50, path="/srv/a")
+
+    def capture_pane(self, name, lines=None):
+        if self.dialog:
+            return "\n".join(["⏺ Something went wrong", "", " ❯ 1. Retry", "   2. Cancel", "",
+                              " Enter to confirm · Esc to cancel"]) + "\n"
+        out = list(self.transcript)
+        if self.busy_forever or self.busy > 0:
+            self.busy = max(self.busy - 1, 0)
+            out += ["✻ Pondering… (3s · esc to interrupt)", ""]
+        body = self.composer.split("\n")
+        out += [RULE, "❯ " + body[0]] + ["  " + b for b in body[1:]] + [RULE, "  ? for shortcuts"]
+        return "\n".join(out) + "\n"
+
+    def send_literal(self, name, text, enter=False):
+        self.typed.append(text)
+        self.composer += text if self.echo is None else self.echo
+        if self.type_opens_dialog:
+            self.dialog = True
+        return True
+
+    def send_keys(self, name, *keys):
+        if self.clear_keys_fail and "C-u" in keys:
+            return False
+        self.keys.extend(keys)
+        for k in keys:
+            if k == "Enter":
+                self._enter()
+            elif k in ("C-u", "C-k"):
+                self.composer = ""
+        return True
+
+    def _enter(self):
+        text = self.composer
+        if text == "/clear":
+            self.composer = ""
+            self.submitted.append(text)
+            if self.clear_breaks:
+                self.dialog = True
+            else:
+                self.transcript = ["╭───╮", "│ ✻ Welcome back │", "╰───╯", ""]
+            return
+        if text == NUDGE and self.enter_ignored > 0:
+            self.enter_ignored -= 1
+            if self.ignored_goes_busy:
+                self.busy_forever = True
+            return
+        if text:
+            self.submitted.append(text)
+            self.composer = ""
+            self.transcript += ["> " + text, ""]
+            self.busy = self.busy_reads
+
+
+class FakeBus(Bus):
+    def __init__(self):
+        self.on_message, self.dms, self.stopped = None, [], False
+
+    def send_dm(self, name, text):
+        self.dms.append((name, text))
+        return True
+
+    def start(self, on_message):
+        self.on_message = on_message
+
+    def stop(self):
+        self.stopped = True
+
+    def dm_from(self, sender, text="clear-request"):
+        self.on_message(BusMessage(sender, sender + "-bot@chat.example.com", text, "m1"))
+
+
+class FakeLoader:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def load(self):
+        return [dict(r) for r in self.rows]
+
+
+class Pager:
+    def __init__(self, deliver=True):
+        self.pages, self.deliver = [], deliver
+
+    def escalate(self, text, subject):
+        self.pages.append((subject, text))
+        if self.deliver == "raise":
+            raise RuntimeError("pager down")
+        return self.deliver
+
+
+def row(name, **kw):
+    r = {"name": name, "host": HOST, "cwd": "/srv/agents/" + name, "launch_cmd": "run-agent " + name}
+    r.update(kw)
+    return r
+
+
+def driver(pane, rows=None, marker=None, pager=None, **kw):
+    clock = FakeClock()
+    bus = FakeBus()
+    pager = pager or Pager()
+    drv = C.ClearDriver(FakeLoader(rows if rows is not None else [row("agent-a")]), pane, ClaudeCodeClassifier(),
+                        bus, page=pager, marker=marker, host=HOST, run=lambda fn: fn(), clock=clock,
+                        sleep=clock.sleep, idle_wait_s=kw.pop("idle_wait_s", 5), poll_s=1, **kw)
+    drv.start()
+    return drv, bus, pager, clock
+
+
+class HappyPathTests(unittest.TestCase):
+    def test_clear_request_clears_confirms_and_nudges(self):
+        pane = FakePane()
+        drv, bus, pager, _ = driver(pane)
+        bus.dm_from("agent-a")
+        self.assertEqual(drv.results["agent-a"], C.ClearResult(True, "cleared and nudged"))
+        self.assertEqual(pane.submitted, ["/clear", NUDGE])
+        self.assertEqual(pane.typed, ["/clear", NUDGE])
+        self.assertNotIn("Long session", pane.capture_pane("agent-a"))
+        self.assertEqual(pager.pages, [])
+
+    def test_unsent_text_is_force_cleared_first(self):
+        pane = FakePane(composer="half a thought")
+        drv, bus, pager, _ = driver(pane)
+        bus.dm_from("agent-a")
+        self.assertTrue(drv.results["agent-a"].ok)
+        self.assertEqual(pane.submitted, ["/clear", NUDGE])
+        self.assertNotIn("half a thought", pane.typed)
+        self.assertEqual(pager.pages, [])
+
+    def test_lost_enter_on_the_nudge_is_retried_once(self):
+        pane = FakePane(enter_ignored=1)
+        drv, bus, pager, _ = driver(pane)
+        bus.dm_from("agent-a")
+        self.assertTrue(drv.results["agent-a"].ok, drv.results["agent-a"])
+        self.assertEqual(pane.submitted, ["/clear", NUDGE])
+        self.assertEqual(pager.pages, [])
+
+    def test_verb_is_exact_but_case_and_space_tolerant(self):
+        pane = FakePane()
+        drv, bus, pager, _ = driver(pane)
+        bus.dm_from("agent-a", "  Clear-Request\n")
+        self.assertTrue(drv.results["agent-a"].ok)
+
+    def test_marker_posted_once_on_a_confirmed_clear(self):
+        posted = []
+        pane = FakePane()
+        drv, bus, pager, _ = driver(pane, marker=lambda n: posted.append(n) or True)
+        bus.dm_from("agent-a")
+        self.assertEqual(posted, ["agent-a"])
+
+    def test_failing_marker_does_not_refuse(self):
+        def marker(name):
+            raise RuntimeError("bus down")
+        pane = FakePane()
+        drv, bus, pager, _ = driver(pane, marker=marker)
+        bus.dm_from("agent-a")
+        self.assertTrue(drv.results["agent-a"].ok)
+        self.assertEqual(pager.pages, [])
+
+    def test_stop_stops_the_bus(self):
+        drv, bus, _, _ = driver(FakePane())
+        drv.stop()
+        self.assertTrue(bus.stopped)
+
+
+class RefusalTests(unittest.TestCase):
+    def assertRefusedOnce(self, drv, pager, name="agent-a"):
+        self.assertFalse(drv.results[name].ok)
+        self.assertEqual(len(pager.pages), 1, pager.pages)
+        self.assertEqual(pager.pages[0][0], "clear:" + name)
+        self.assertIn(name, pager.pages[0][1])
+
+    def test_prose_is_ignored_not_paged(self):
+        pane = FakePane()
+        drv, bus, pager, _ = driver(pane)
+        bus.dm_from("agent-a", "please clear-request me when you get a chance")
+        self.assertEqual((drv.results, pager.pages, pane.typed), ({}, [], []))
+
+    def test_session_on_another_host(self):
+        pane = FakePane()
+        drv, bus, pager, _ = driver(pane, rows=[row("agent-a")])
+        bus.dm_from("agent-b")
+        self.assertRefusedOnce(drv, pager, "agent-b")
+        self.assertIn("not a session on this host", pager.pages[0][1])
+        self.assertEqual(pane.typed, [])
+
+    def test_stood_down_session(self):
+        pane = FakePane()
+        drv, bus, pager, _ = driver(pane, rows=[row("agent-a", stood_down=True)])
+        bus.dm_from("agent-a")
+        self.assertRefusedOnce(drv, pager)
+        self.assertEqual(pane.typed, [])
+
+    def test_registry_read_raises(self):
+        class Broken:
+            def load(self):
+                raise OSError("gone")
+        pane = FakePane()
+        drv, bus, pager, _ = driver(pane)
+        drv.loader = Broken()
+        bus.dm_from("agent-a")
+        self.assertRefusedOnce(drv, pager)
+
+    def test_cooldown(self):
+        pane = FakePane()
+        drv, bus, pager, clock = driver(pane, cooldown_s=600)
+        bus.dm_from("agent-a")
+        self.assertTrue(drv.results["agent-a"].ok)
+        bus.dm_from("agent-a")
+        self.assertRefusedOnce(drv, pager)
+        self.assertIn("cooling down", pager.pages[0][1])
+        self.assertEqual(pane.submitted.count("/clear"), 1)
+        clock.t += 600
+        bus.dm_from("agent-a")
+        self.assertTrue(drv.results["agent-a"].ok)
+        self.assertEqual(pane.submitted.count("/clear"), 2)
+
+    def test_gate_refusal_does_not_start_the_cooldown(self):
+        pane = FakePane(busy_forever=True)
+        drv, bus, pager, _ = driver(pane, cooldown_s=600)
+        bus.dm_from("agent-a")
+        self.assertRefusedOnce(drv, pager)
+        pane.busy_forever = False
+        bus.dm_from("agent-a")
+        self.assertTrue(drv.results["agent-a"].ok)
+
+    def test_one_clear_at_a_time_per_agent(self):
+        pane = FakePane()
+        drv, bus, pager, _ = driver(pane)
+        inner = []
+        real_deliver = drv.gate.deliver
+
+        def deliver(name, text):
+            if not inner:
+                inner.append(drv.handle(name))  # a second request arrives mid-clear
+            return real_deliver(name, text)
+        drv.gate.deliver = deliver
+        bus.dm_from("agent-a")
+        self.assertEqual(inner[0].ok, False)
+        self.assertIn("already running", inner[0].reason)
+        self.assertTrue(drv.results["agent-a"].ok)
+        self.assertEqual(len(pager.pages), 1)
+
+    def test_busy_pane_never_goes_idle(self):
+        pane = FakePane(busy_forever=True)
+        drv, bus, pager, _ = driver(pane)
+        bus.dm_from("agent-a")
+        self.assertRefusedOnce(drv, pager)
+        self.assertEqual(pane.typed, [])
+
+    def test_not_the_harness(self):
+        pane = FakePane(command="bash")
+        drv, bus, pager, _ = driver(pane)
+        bus.dm_from("agent-a")
+        self.assertRefusedOnce(drv, pager)
+        self.assertEqual(pane.typed, [])
+
+    def test_dead_pane(self):
+        pane = FakePane(dead=True)
+        drv, bus, pager, _ = driver(pane)
+        bus.dm_from("agent-a")
+        self.assertRefusedOnce(drv, pager)
+
+    def test_dialog_up(self):
+        pane = FakePane()
+        pane.dialog = True
+        drv, bus, pager, _ = driver(pane)
+        bus.dm_from("agent-a")
+        self.assertRefusedOnce(drv, pager)
+        self.assertEqual(pane.keys, [])
+
+    def test_garbled_echo_is_not_submitted(self):
+        pane = FakePane(echo="/clea")
+        drv, bus, pager, _ = driver(pane)
+        bus.dm_from("agent-a")
+        self.assertRefusedOnce(drv, pager)
+        self.assertEqual(pane.submitted, [])
+
+    def test_clear_not_confirmed(self):
+        pane = FakePane(clear_breaks=True)
+        drv, bus, pager, _ = driver(pane)
+        bus.dm_from("agent-a")
+        self.assertRefusedOnce(drv, pager)
+        self.assertIn("did not come back to an empty prompt", pager.pages[0][1])
+        self.assertEqual(pane.submitted, ["/clear"])
+        self.assertNotIn("Enter", pane.keys[1:], "no Enter may be pressed on the dialog")
+
+    def test_nudge_never_submitted(self):
+        pane = FakePane(enter_ignored=5)
+        drv, bus, pager, _ = driver(pane)
+        bus.dm_from("agent-a")
+        self.assertRefusedOnce(drv, pager)
+        self.assertIn("still in the prompt", pager.pages[0][1])
+        self.assertEqual(pane.keys.count("Enter"), 3)      # /clear, the nudge, one retry
+
+    def test_busy_with_the_nudge_still_queued_is_not_submitted(self):
+        pane = FakePane(enter_ignored=5, ignored_goes_busy=True)
+        drv, bus, pager, _ = driver(pane)
+        bus.dm_from("agent-a")
+        self.assertRefusedOnce(drv, pager)
+        self.assertIn("still in the prompt", pager.pages[0][1])
+        self.assertEqual(pane.submitted, ["/clear"])
+        self.assertEqual(pane.keys.count("Enter"), 2)      # /clear and the nudge; no retry on a busy pane
+
+    def test_garbled_echo_with_failed_cleanup_pages_once(self):
+        for kw in ({"type_opens_dialog": True}, {"clear_keys_fail": True}):
+            with self.subTest(**kw):
+                pane = FakePane(echo="/clea", **kw)
+                drv, bus, pager, _ = driver(pane)
+                bus.dm_from("agent-a")
+                self.assertRefusedOnce(drv, pager)
+                self.assertNotIn("Enter", pane.keys)
+                self.assertEqual(pane.submitted, [])
+                self.assertIn("did not hold exactly the command", drv.results["agent-a"].reason)
+
+    def test_page_failure_never_raises(self):
+        for deliver in (False, "raise"):
+            pane = FakePane(command="bash")
+            drv, bus, pager, _ = driver(pane, pager=Pager(deliver))
+            bus.dm_from("agent-a")
+            self.assertFalse(drv.results["agent-a"].ok)
+
+    def test_internal_error_refuses_and_pages(self):
+        pane = FakePane()
+        drv, bus, pager, _ = driver(pane)
+        drv.gate.deliver = lambda name, text: 1 / 0
+        bus.dm_from("agent-a")
+        self.assertRefusedOnce(drv, pager)
+        self.assertIn("ZeroDivisionError", pager.pages[0][1])
+
+    def test_pages_never_hold_pane_text(self):
+        pane = FakePane(composer="secret draft", echo="nope")
+        drv, bus, pager, _ = driver(pane)
+        bus.dm_from("agent-a")
+        self.assertFalse(drv.results["agent-a"].ok)
+        self.assertTrue(pager.pages)
+        for _, text in pager.pages:
+            self.assertNotIn("secret draft", text)
+
+
+_ENV = ("FLEETCTL_CLEAR", "FLEETCTL_CLEAR_COOLDOWN_S", "FLEETCTL_CLEAR_CONFIRM_S", "FLEETCTL_CLEAR_SUBMIT_S",
+        "FLEETCTL_CLEAR_NUDGE", "FLEETCTL_CLEAR_PAGE_TO", "FLEETCTL_CLEAR_MARKER_TO", "FLEETCTL_CLEAR_MARKER_TEXT",
+        "FLEETCTL_BUS", "FLEETCTL_REGISTRY_PATH", "BROKER_HOST", "FLEETCTL_SESSION_RUNTIME",
+        "FLEETCTL_PANE_CLASSIFIER", "FLEETCTL_IDLE_WAIT_S")
+
+
+def env(**kw):
+    clean = {k: v for k, v in os.environ.items() if k not in _ENV}
+    clean.update(kw)
+    return patch.dict(os.environ, clean, clear=True)
+
+
+class SendBus:
+    def __init__(self, known):
+        self.known, self.dms = known, []
+
+    def send_dm(self, name, text):
+        self.dms.append((name, text))
+        return name in self.known()
+
+
+class ConfigTests(unittest.TestCase):
+    def test_off_by_default(self):
+        with env():
+            self.assertFalse(C.enabled())
+            self.assertIsNone(C.from_env(runtime=FakePane(), bus=FakeBus()))
+            self.assertIsNone(C.start_from_env())
+
+    def test_on_without_a_bus_is_disabled(self):
+        with env(FLEETCTL_CLEAR="1"):
+            self.assertIsNone(C.from_env(runtime=FakePane()))
+
+    def test_defaults(self):
+        with env(FLEETCTL_CLEAR="1", BROKER_HOST=HOST):
+            drv = C.from_env(runtime=FakePane(), bus=FakeBus())
+        self.assertEqual((drv.cooldown_s, drv.confirm_s, drv.submit_s, drv.nudge, drv.host),
+                         (C.DEFAULT_COOLDOWN_S, C.DEFAULT_CONFIRM_S, C.DEFAULT_SUBMIT_S, C.DEFAULT_NUDGE, HOST))
+        self.assertIsInstance(drv.page_sink, LogEscalation)
+        self.assertIsNone(drv.marker)
+        self.assertEqual(drv.gate.allowed, frozenset({"/clear", C.DEFAULT_NUDGE}))
+
+    def test_bad_numbers_fall_back(self):
+        with env(FLEETCTL_CLEAR="1", FLEETCTL_CLEAR_COOLDOWN_S="nan", FLEETCTL_CLEAR_CONFIRM_S="0",
+                 FLEETCTL_CLEAR_SUBMIT_S="soon"):
+            drv = C.from_env(runtime=FakePane(), bus=FakeBus())
+        self.assertEqual((drv.cooldown_s, drv.confirm_s, drv.submit_s),
+                         (C.DEFAULT_COOLDOWN_S, C.DEFAULT_CONFIRM_S, C.DEFAULT_SUBMIT_S))
+
+    def test_multiline_nudge_disables(self):
+        with env(FLEETCTL_CLEAR="1", FLEETCTL_CLEAR_NUDGE="line one\x1bline two"):
+            self.assertIsNone(C.from_env(runtime=FakePane(), bus=FakeBus()))
+
+    def test_unknown_classifier_disables(self):
+        with env(FLEETCTL_CLEAR="1", FLEETCTL_PANE_CLASSIFIER="vim"):
+            self.assertIsNone(C.from_env(runtime=FakePane(), bus=FakeBus()))
+
+    def test_page_and_marker_over_the_bus(self):
+        with tempfile.TemporaryDirectory() as d:
+            reg = os.path.join(d, "registry.json")
+            with open(reg, "w") as f:
+                json.dump({"sessions": [row("agent-a")]}, f)
+            made = []
+
+            def factory(known):
+                made.append(SendBus(known))
+                return made[-1]
+            with env(FLEETCTL_CLEAR="1", FLEETCTL_REGISTRY_PATH=reg, BROKER_HOST=HOST,
+                     FLEETCTL_CLEAR_PAGE_TO="Operator", FLEETCTL_CLEAR_MARKER_TO="fleet-log",
+                     FLEETCTL_CLEAR_MARKER_TEXT="{name} compacting"):
+                drv = C.from_env(runtime=FakePane(command="bash"), bus=FakeBus(), bus_factory=factory)
+                clock = FakeClock()
+                drv.gate.clock, drv.gate.sleep = clock, clock.sleep      # no real waiting on the refusal
+                self.assertTrue(drv.marker("agent-a"))
+                drv.handle("agent-a")
+        pages = [dm for b in made for dm in b.dms if dm[0] == "operator"]
+        markers = [dm for b in made for dm in b.dms if dm[0] == "fleet-log"]
+        self.assertEqual(markers, [("fleet-log", "agent-a compacting")])
+        self.assertEqual(len(pages), 1)
+        self.assertIn("agent-a: refused", pages[0][1])
+
+    def test_marker_off_without_recipient_or_bus(self):
+        with env():
+            self.assertIsNone(C.marker_from_env(lambda known: SendBus(known)))
+        with env(FLEETCTL_CLEAR_MARKER_TO="fleet-log"):
+            self.assertIsNone(C.marker_from_env(lambda known: None))
+
+
+if __name__ == "__main__":
+    unittest.main()

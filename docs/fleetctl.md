@@ -3,12 +3,12 @@
 `fleetctl/` is the start of a control plane for long-lived agent sessions: agents that run in a terminal
 multiplexer for hours or days, rather than the broker's one-ticket workers. It is off by default: with no
 fleetctl settings, the broker behaves exactly as it does without the package. The broker only builds a session
-runtime when the supervise loop is turned on (`FLEETCTL_SUPERVISE=1`), so installing this code changes nothing
-until then.
+runtime when the supervise loop (`FLEETCTL_SUPERVISE=1`) or the clear driver (`FLEETCTL_CLEAR=1`) is turned on,
+so installing this code changes nothing until then.
 
 Each part is a small interface with one shipped implementation, so a site can swap it out. This page covers the
-session registry and its per-host filter, the session runtime, the message bus, the supervise loop, and the pane
-classifier and gates.
+session registry and its per-host filter, the session runtime, the message bus, the supervise loop, the pane
+classifier and gates, and the clear driver.
 
 ## The registry
 
@@ -349,8 +349,8 @@ is a separate unit; the broker's unit must not start it.
 
 ## Pane classifier and gates
 
-`fleetctl/panes.py` decides whether an agent's pane is safe to type into, and types only fixed text. Nothing in
-the broker uses it yet; the clear driver will.
+`fleetctl/panes.py` decides whether an agent's pane is safe to type into, and types only fixed text. The clear
+driver ([below](#the-clear-driver)) is what uses it.
 
 ### States
 
@@ -416,6 +416,73 @@ panes under `tests/fixtures/panes/<harness>/` and their expected states to the t
 A runtime with a scrollback mode overrides `SessionRuntime.exit_copy_mode`; the tmux runtime cancels copy mode
 when `#{pane_in_mode}` is set.
 
+## The clear driver
+
+`fleetctl/clear.py` lets an agent ask for its own context to be cleared. The agent sends the control-plane bot a
+DM over the bus ([The bus](#the-bus)) whose whole text is `clear-request`, at a point where it is safe to lose its
+context. Turn it on with `FLEETCTL_CLEAR=1`. It needs a bus (`FLEETCTL_BUS` and its settings), `BROKER_HOST` and
+`FLEETCTL_REGISTRY_PATH`; without a bus it stays off and logs an error.
+
+For each request, in order:
+
+1. The requester is the registry name the bus took from the authenticated sender address. The text must be
+   exactly `clear-request` (case and surrounding spaces are ignored). Any other text is logged and ignored, not
+   paged, so a chatty DM never turns into a clear.
+2. The requester must be one of this host's registry rows and not stood down.
+3. No clear for that agent may already be running, and its last `/clear` must be more than
+   `FLEETCTL_CLEAR_COOLDOWN_S` ago.
+4. `/clear` goes in through the pane gate's `deliver`: copy mode left, an idle wait, unsent text cleared, the typed
+   command checked, Enter pressed ([The gate](#the-gate)).
+5. The clear is confirmed: within `FLEETCTL_CLEAR_CONFIRM_S` the pane must show an empty, idle prompt on two reads
+   in a row. A dialog seen twice ends the wait early. The cooldown starts as soon as `/clear` was submitted, so a
+   clear that went in but could not be confirmed still cools down.
+6. With `FLEETCTL_CLEAR_MARKER_TO` set, the compacting marker (`FLEETCTL_CLEAR_MARKER_TEXT`) is DMed to that name.
+   A marker that fails to send is logged and the clear carries on.
+7. The boot nudge (`FLEETCTL_CLEAR_NUDGE`, one fixed line) goes in through `deliver` too, and is then checked as
+   submitted: within `FLEETCTL_CLEAR_SUBMIT_S` the prompt must be empty, idle or busy. A busy pane that still shows
+   the nudge in its prompt has only queued it and does not count. If the prompt still holds exactly the nudge, Enter is pressed once more and checked again. Enter is
+   never pressed on anything else, a dialog included.
+
+Every refusal along the way pages once: a sender that is not this host's, a stood-down row, a clear already
+running, the cooldown, any gate refusal (busy, dialog, wrong process, dead pane, a garbled echo), a clear that is
+not confirmed, and a nudge that is not submitted. Pages go to `FLEETCTL_CLEAR_PAGE_TO` over the bus, or to the
+broker log when that is unset. They name the agent and the reason and never carry pane text.
+
+Only two strings are ever typed: `/clear` and the configured nudge. Nothing from a message, a pane or the registry
+is. Each request runs on its own thread, so a slow pane does not hold up the bus listener.
+
+A different page sink is a subclass of `fleetctl.supervise.Escalation`; a different marker is any callable that
+takes the agent name, passed as `marker=` to `ClearDriver`.
+
+### Clear settings
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FLEETCTL_CLEAR` | unset (off) | `1`, `true`, `yes` or `on` starts the clear driver. |
+| `FLEETCTL_CLEAR_COOLDOWN_S` | `600` | Seconds after a submitted `/clear` before the same agent may be cleared again. |
+| `FLEETCTL_CLEAR_CONFIRM_S` | `30` | Seconds to wait for the empty idle prompt after `/clear` (at least 1). |
+| `FLEETCTL_CLEAR_SUBMIT_S` | `10` | Seconds to wait for the nudge to leave the prompt, before one more Enter and then a page (at least 1). |
+| `FLEETCTL_CLEAR_NUDGE` | `Your context was cleared. Run your startup steps, then carry on with your work.` | The line typed after a clear. It must be one printable line, or the driver stays off. |
+| `FLEETCTL_CLEAR_PAGE_TO` | unset (log only) | Name to DM every refusal to over the bus. It does not have to be one of this host's rows. |
+| `FLEETCTL_CLEAR_MARKER_TO` | unset (no marker) | Name to DM the compacting marker to once a clear is confirmed. |
+| `FLEETCTL_CLEAR_MARKER_TEXT` | `{name} is clearing its context (clear-request)` | The marker text; `{name}` becomes the agent's registry name. |
+
+The pane gate's own settings (`FLEETCTL_PANE_CLASSIFIER`, `FLEETCTL_IDLE_WAIT_S`) apply too. A value that is not a
+number in range is logged and the default is used.
+
+A site whose agents DM a bot called `control` might set:
+
+```sh
+FLEETCTL_BUS=zulip
+FLEETCTL_BUS_DOMAIN=chat.example.com
+FLEETCTL_BUS_BOT_ENV=/etc/eph-broker/bots/.control-bot-env
+FLEETCTL_CLEAR=1
+FLEETCTL_CLEAR_PAGE_TO=operator
+```
+
+and tell each agent, in its own instructions: when you are at a clean stopping point and your context is large,
+DM `control-bot@chat.example.com` the text `clear-request`.
+
 ## Settings
 
 These are the registry and session runtime settings; the bus settings are under [Bus settings](#bus-settings).
@@ -457,6 +524,10 @@ throwaway socket to show that a down server is never started.
 (idle, busy, dialog, unsent text, and the look-alikes above) and drives the gate against a fake runtime: busy then
 idle, never idle, a first idle read at the deadline, a dialog, a clear that does not take, a garbled or
 whitespace-altered echo, a multiline clear from every cursor position, and text outside the fixed set.
+`tests/test_fleetctl_clear.py` runs the clear driver end to end with a fake bus and a fake Claude Code pane: a
+clear with its nudge, unsent text cleared first, a lost Enter on the nudge, the marker, and every refusal (another
+host, stood down, cooldown, a clear already running, busy, dialog, wrong process, dead pane, garbled echo, a clear
+not confirmed, a nudge never submitted), each paging exactly once, plus the settings and the off-by-default case.
 `tests/test_fleetctl_watchdog.py` covers the watchdog: a sweep that stalls stops the pings and they resume when
 it returns, readiness goes out once, `SdNotify` against a real datagram socket, the settings, and the refusal to
 run inside the supervised tmux server.

@@ -348,20 +348,26 @@ def _escalation_names(to):
     return names + [to]
 
 
-def escalation_from_env(bus_factory=None):
-    """BusEscalation to FLEETCTL_SUPERVISE_ESCALATE_TO when it is set and a bus is configured, else LogEscalation.
+def send_only_bus(to, bus_factory=None):
+    """A bus that may send to `to` (and every registry name), or None when no bus is configured. Never start()
+    it: adding the recipient to the known names is only safe because this instance never receives.
     `bus_factory(known_names)` defaults to fleetctl.bus.from_env (tests pass a fake)."""
-    to = os.environ.get("FLEETCTL_SUPERVISE_ESCALATE_TO", "").strip().lower()
-    if not to:
-        return LogEscalation()
     if bus_factory is None:
         from fleetctl import bus as _bus
         bus_factory = _bus.from_env
-    # This bus instance only sends, so adding the recipient to the known names cannot admit a sender.
-    bus = bus_factory(lambda: _escalation_names(to))
+    return bus_factory(lambda: _escalation_names(to))
+
+
+def escalation_from_env(bus_factory=None, key="FLEETCTL_SUPERVISE_ESCALATE_TO"):
+    """BusEscalation to the name in `key` (FLEETCTL_SUPERVISE_ESCALATE_TO by default) when it is set and a bus is
+    configured, else LogEscalation."""
+    to = os.environ.get(key, "").strip().lower()
+    if not to:
+        return LogEscalation()
+    bus = send_only_bus(to, bus_factory)
     if bus is None:
-        log.error("fleetctl config: FLEETCTL_SUPERVISE_ESCALATE_TO is set but no bus is configured "
-                  "(FLEETCTL_BUS), escalations go to the log only")
+        log.error("fleetctl config: %s is set but no bus is configured (FLEETCTL_BUS), escalations go to the "
+                  "log only", key)
         return LogEscalation()
     return BusEscalation(bus, to)
 

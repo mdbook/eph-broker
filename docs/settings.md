@@ -677,7 +677,7 @@ reads the registry until both `BROKER_HOST` and `FLEETCTL_REGISTRY_PATH` are set
 | `BROKER_HOST` | unset | This broker's host name as registry rows spell it in their `host` field. Only matching rows are this broker's sessions; rows with no `host` are never its own. Also filters the chat wake registry. Unset: owns no sessions, and chat wake reads the registry as before. |
 | `FLEETCTL_REGISTRY_PATH` | unset | The standing-session registry JSON. Unset: no sessions. |
 | `FLEETCTL_SESSION_RUNTIME` | `tmux` | Which session runtime to build. An unknown value refuses. |
-| `FLEETCTL_TMUX_SOCKET` | unset | tmux server socket. A value containing `/` is a socket path (`tmux -S`), anything else a socket name (`tmux -L`). Unset uses tmux's default server. |
+| `FLEETCTL_TMUX_SOCKET` | unset | tmux server socket. A value containing `/` is a socket path (`tmux -S`), anything else a socket name (`tmux -L`). Unset uses the server a bare `tmux` would pick (the `$TMUX` server inside a pane, else the default), passed explicitly as `-S`. |
 | `FLEETCTL_TMUX_TIMEOUT_S` | `5` | Seconds allowed for each tmux call, for the scope probe, and for a scoped session to acknowledge it started under the wrapper. Invalid, non-positive or non-finite (`nan`, `inf`) values log an error and use 5. |
 | `FLEETCTL_SCOPE_CMD` | `systemd-run --user --scope --quiet --slice={slice} --` | Wrapper used when a spawn asks for a resource slice. `{slice}` is replaced with the slice name and the agent command follows. Probed with `true` before every scoped spawn; a failing probe, a missing binary, an empty value or a value without `{slice}` refuses the spawn. |
 | `FLEETCTL_SUPERVISE` | unset (off) | `1`, `true`, `yes` or `on` starts the supervise loop, which restarts this host's missing, not stood-down sessions ([fleetctl.md](fleetctl.md#the-supervise-loop)). |
@@ -687,3 +687,4 @@ reads the registry until both `BROKER_HOST` and `FLEETCTL_REGISTRY_PATH` are set
 | `FLEETCTL_SUPERVISE_ESCALATE_AFTER` | `3` | Restart attempts without staying up before a crash loop is escalated. |
 | `FLEETCTL_SUPERVISE_ESCALATE_TO` | unset | Name to DM escalations to over the fleetctl bus. Unset, or no bus configured: escalations go to the broker log only. |
 | `FLEETCTL_SUPERVISE_STATUS_PATH` | unset | JSON status file replaced after every sweep. Unset: no file. |
+| `FLEETCTL_WATCHDOG` | unset (off) | `1`, `true`, `yes` or `on` makes the supervise thread send systemd `READY=1` after its first sweep and `WATCHDOG=1` after every sweep, so a hung sweep gets the broker restarted. Needs `FLEETCTL_SUPERVISE` and a `Type=notify` unit with `WatchdogSec`; without `NOTIFY_SOCKET` it logs and sends nothing ([fleetctl.md](fleetctl.md#watchdog-systemd)). |

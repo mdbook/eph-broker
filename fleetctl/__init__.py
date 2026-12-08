@@ -9,6 +9,7 @@ Modules:
   bus       the Bus interface: DMs to and from agents by registry name, with the sender taken from the
             authenticated address, never the message body (zulip_bus holds the shipped implementation).
   supervise the supervise loop: restarts this host's missing, not stood-down sessions with per-row backoff.
+  watchdog  the Notifier interface: systemd READY/WATCHDOG pings from the supervise sweep thread (SdNotify).
 
 The pieces are pluggable behind small interfaces. This file picks the session runtime from settings:
 

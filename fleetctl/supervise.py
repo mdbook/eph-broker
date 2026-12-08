@@ -27,6 +27,10 @@ becoming stable), a server that is down, and a registry that fails to read. Each
 re-armed when it clears; a send that fails is retried after ESCALATE_RETRY_S. The shipped sinks log
 (LogEscalation, the default) or DM a configured name over the fleetctl bus (BusEscalation).
 
+WATCHDOG: with a Notifier (fleetctl/watchdog.py, FLEETCTL_WATCHDOG), the sweep thread sends readiness after its first
+sweep and a watchdog ping after every sweep, and nothing else pings, so a hung sweep stops the pings. from_env()
+also refuses to start when the broker itself runs inside the session server it would supervise.
+
 STATUS: each sweep's result is kept in memory (status()) and, when a path is configured, written atomically to a
 JSON status file for dashboards and watchdogs.
 
@@ -88,8 +92,9 @@ class Supervisor:
 
     def __init__(self, loader, runtime, escalation=None, status_path="", period=DEFAULT_PERIOD_S,
                  backoff_s=DEFAULT_BACKOFF_S, backoff_max_s=DEFAULT_BACKOFF_MAX_S,
-                 escalate_after=DEFAULT_ESCALATE_AFTER, host=""):
+                 escalate_after=DEFAULT_ESCALATE_AFTER, host="", notifier=None):
         self.loader = loader
+        self.notifier = notifier    # fleetctl.watchdog.Notifier, or None: readiness + watchdog pings
         self.runtime = runtime
         self.escalation = escalation or LogEscalation()
         self.status_path = status_path or ""
@@ -105,6 +110,7 @@ class Supervisor:
         self._status_error = ""
         self._stop = threading.Event()
         self._thread = None
+        self._ready_sent = False
 
     # ---- lifecycle (same shape as liveness.LivenessDriver) ----
     def start(self):
@@ -123,8 +129,22 @@ class Supervisor:
                 self.sweep()
             except Exception as e:                       # a sweep bug must never kill the thread
                 log.exception("fleetctl supervise sweep error: %s", e)
+            self._notify()
             if self._stop.wait(self.period):
                 return
+
+    def _notify(self):
+        """Readiness once, then a watchdog ping, after every sweep that returned (or raised: the thread is still
+        sweeping). Only this thread pings, so a sweep that hangs stops the pings and the service manager's
+        watchdog restarts the broker."""
+        if self.notifier is None:
+            return
+        try:
+            if not self._ready_sent:
+                self._ready_sent = self.notifier.ready() is True
+            self.notifier.ping()
+        except Exception as e:                           # a notifier bug must never kill the sweep thread
+            log.warning("fleetctl supervise: watchdog notify failed: %s", e)
 
     def status(self):
         """The last sweep's status (a dict; {} before the first sweep)."""
@@ -346,9 +366,10 @@ def escalation_from_env(bus_factory=None):
     return BusEscalation(bus, to)
 
 
-def from_env(runtime=None, escalation=None):
-    """The configured Supervisor, or None when FLEETCTL_SUPERVISE is off (the default) or the runtime config is
-    invalid. Not started: call start()."""
+def from_env(runtime=None, escalation=None, notifier=None):
+    """The configured Supervisor, or None when FLEETCTL_SUPERVISE is off (the default), the runtime config is
+    invalid, or this process runs inside the session server it would supervise. Not started: call start().
+    `notifier` defaults to fleetctl.watchdog.from_env() (None unless FLEETCTL_WATCHDOG is on)."""
     if not enabled():
         return None
     if runtime is None:
@@ -358,15 +379,30 @@ def from_env(runtime=None, escalation=None):
         except ValueError as e:
             log.error("%s, supervise loop disabled", e)
             return None
+    if runtime.hosts_current_process():
+        # A control plane inside a server it supervises dies with that server and is restarted by nobody, and
+        # its agents' sessions can kill it. Run the broker from its own systemd unit instead.
+        log.error("fleetctl supervise: this broker runs inside the session server it would supervise, supervise "
+                  "loop disabled. Start the broker from its own unit, not from an agent session")
+        return None
+    if notifier is None:
+        from fleetctl import watchdog as _watchdog
+        notifier = _watchdog.from_env()
+    period = _num("FLEETCTL_SUPERVISE_PERIOD_S", DEFAULT_PERIOD_S, 1)
+    wd = getattr(notifier, "watchdog_s", None)
+    if wd and period * 2 > wd:
+        log.error("fleetctl watchdog: FLEETCTL_SUPERVISE_PERIOD_S=%.0fs is more than half the unit's WatchdogSec "
+                  "(%.0fs), so the watchdog will restart the broker between healthy sweeps. Raise WatchdogSec "
+                  "or lower the period", period, wd)
     backoff_s = _num("FLEETCTL_SUPERVISE_BACKOFF_S", DEFAULT_BACKOFF_S, 0)
     return Supervisor(RegistryLoader(), runtime,
                       escalation=escalation or escalation_from_env(),
                       status_path=os.environ.get("FLEETCTL_SUPERVISE_STATUS_PATH", "").strip(),
-                      period=_num("FLEETCTL_SUPERVISE_PERIOD_S", DEFAULT_PERIOD_S, 1),
+                      period=period,
                       backoff_s=backoff_s,
                       backoff_max_s=_num("FLEETCTL_SUPERVISE_BACKOFF_MAX_S", DEFAULT_BACKOFF_MAX_S, 0),
                       escalate_after=_num("FLEETCTL_SUPERVISE_ESCALATE_AFTER", DEFAULT_ESCALATE_AFTER, 1, int),
-                      host=os.environ.get("BROKER_HOST", "").strip())
+                      host=os.environ.get("BROKER_HOST", "").strip(), notifier=notifier)
 
 
 def start_from_env():

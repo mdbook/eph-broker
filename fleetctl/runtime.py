@@ -108,6 +108,12 @@ class SessionRuntime(abc.ABC):
         from the broker's own context. The default suits a runtime with no server process."""
         return True
 
+    def hosts_current_process(self):
+        """True when this very process runs inside the runtime's server (for tmux: a pane of the same server).
+        The supervise loop refuses to start then: a control plane must never run inside what it supervises. The
+        default suits a runtime with no server process."""
+        return False
+
     # Shared spawn helpers.
 
     def env_prefix(self, env):

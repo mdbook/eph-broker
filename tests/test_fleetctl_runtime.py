@@ -51,9 +51,26 @@ class CommandTests(unittest.TestCase):
                 rt.has_session(bad)
 
     def test_socket_flag(self):
-        self.assertEqual(TmuxRuntime()._base(), ["tmux"])
+        with patch.dict(os.environ, {"TMUX_TMPDIR": "/tmp/fleetctl-test"}):
+            os.environ.pop("TMUX", None)
+            self.assertEqual(TmuxRuntime()._base(),
+                             ["tmux", "-S", "/tmp/fleetctl-test/tmux-%d/default" % os.getuid()])
         self.assertEqual(TmuxRuntime(socket="fleet")._base(), ["tmux", "-L", "fleet"])
         self.assertEqual(TmuxRuntime(socket="/run/x/fleet.sock")._base(), ["tmux", "-S", "/run/x/fleet.sock"])
+
+    def test_unset_socket_inside_a_pane_targets_and_checks_the_same_server(self):
+        # A bare `tmux` inside a pane talks to the server in $TMUX, named or custom-path, not tmux-<uid>/default.
+        # The command path and the self-supervision check must both resolve to that server.
+        other = "/tmp/fleetctl-test/custom/elsewhere.sock"
+        env = {"TMUX": other + ",4242,0", "TMUX_TMPDIR": "/tmp/fleetctl-test"}
+        with patch.dict(os.environ, env):
+            rt = TmuxRuntime()
+            self.assertEqual(rt.socket_path(), other)
+            self.assertEqual(rt._base(), ["tmux", "-S", other])
+            self.assertTrue(rt.hosts_current_process())
+            # A configured socket is never overridden by $TMUX.
+            self.assertEqual(TmuxRuntime(socket="fleet")._base(), ["tmux", "-L", "fleet"])
+            self.assertFalse(TmuxRuntime(socket="fleet").hosts_current_process())
 
 
 class ScopeFailClosedTests(unittest.TestCase):

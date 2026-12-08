@@ -261,8 +261,90 @@ Set `FLEETCTL_SUPERVISE_STATUS_PATH` and every sweep replaces that file (atomica
 | `FLEETCTL_SUPERVISE_ESCALATE_AFTER` | `3` | Attempts without becoming stable before a crash loop is escalated. |
 | `FLEETCTL_SUPERVISE_ESCALATE_TO` | unset (log only) | Name to DM escalations to over the bus. Without a bus, escalations stay in the log. |
 | `FLEETCTL_SUPERVISE_STATUS_PATH` | unset (no file) | JSON status file, replaced every sweep. |
+| `FLEETCTL_WATCHDOG` | unset (off) | `1`, `true`, `yes` or `on` sends systemd `READY=1` after the first sweep and `WATCHDOG=1` after every sweep, from the sweep thread only ([Watchdog](#watchdog-systemd)). Needs `FLEETCTL_SUPERVISE` and a `Type=notify` unit. |
 
 A value that is not a number in range is logged and the default is used.
+
+### Watchdog (systemd)
+
+A broker that supervises agent sessions is itself something to supervise. `fleetctl/watchdog.py` lets a
+systemd unit do that. Turn it on with `FLEETCTL_WATCHDOG=1` next to `FLEETCTL_SUPERVISE=1`. Then the supervise
+thread, and only that thread, talks to systemd over `NOTIFY_SOCKET` (sd_notify(3), plain socket code, no
+libsystemd):
+
+- `READY=1` once, after the first sweep has finished, so `Type=notify` counts the broker as started only when the
+  control plane has swept once.
+- `WATCHDOG=1` after every sweep. A sweep that hangs (a stuck runtime call, a deadlock) never returns, so the
+  pings stop and systemd kills and restarts the broker after `WatchdogSec`. Nothing else pings, so an HTTP
+  thread that still answers cannot hide a control plane that has stopped. A sweep that raises an error is
+  logged and still pings: the thread is alive and the next sweep runs.
+
+With `FLEETCTL_WATCHDOG` on but no `NOTIFY_SOCKET` (the broker was not started by a `Type=notify` unit), the
+broker logs a warning and sends nothing. With no `WATCHDOG_USEC` (no `WatchdogSec`), it sends readiness only. A
+`FLEETCTL_SUPERVISE_PERIOD_S` above half of `WatchdogSec` is logged as an error at startup, since the watchdog
+would then restart a healthy broker between sweeps. Pick `WatchdogSec` well above the period plus the longest
+sweep: each row can take a few runtime calls of up to `FLEETCTL_TMUX_TIMEOUT_S` each.
+
+**The control plane never runs inside a tmux server it supervises.** A broker started from an agent's pane dies
+with that server and is restarted by nobody, and its own agents can kill it. So the supervise loop refuses to
+start (and logs an error) when the broker's `$TMUX` points at the same server as `FLEETCTL_TMUX_SOCKET`. With
+`FLEETCTL_TMUX_SOCKET` unset, the runtime talks to the server a bare `tmux` would, which inside a pane is the
+`$TMUX` server, so a broker started from any pane is refused. Run the
+broker from its own unit, and start the agents' tmux server from a separate unit or login session.
+
+An example unit, for a broker installed under `/opt/eph-broker` with its state on a separate mount. Adjust the
+paths, user and page command for your site:
+
+```ini
+# /etc/systemd/system/eph-broker.service (example)
+[Unit]
+Description=eph-broker with the fleetctl control plane
+After=network-online.target
+Wants=network-online.target
+# Do not start until the state and registry mount is there.
+RequiresMountsFor=/var/lib/eph-broker
+# Page someone when the unit fails for good (see the note below).
+OnFailure=fleetctl-page@%n.service
+# Five restarts in ten minutes counts as failed and fires OnFailure.
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=notify
+# Only the broker's own pid may notify, not the workers it starts (they inherit NOTIFY_SOCKET).
+NotifyAccess=main
+User=eph-broker
+ExecStart=/usr/bin/python3 /opt/eph-broker/app.py
+Environment=BROKER_CONFIG_DIR=/etc/eph-broker
+Environment=FLEETCTL_SUPERVISE=1 FLEETCTL_WATCHDOG=1 FLEETCTL_SUPERVISE_PERIOD_S=30
+# Several times the sweep period: two missed sweeps in a row and then some.
+WatchdogSec=120
+# READY=1 comes after the first sweep.
+TimeoutStartSec=120
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```ini
+# /etc/systemd/system/fleetctl-page@.service (example page hook)
+[Unit]
+Description=Page the operator: %i failed
+
+[Service]
+Type=oneshot
+# Any command that reaches a person: a chat webhook, a mail, a pager CLI.
+ExecStart=/usr/local/bin/page-operator "%i failed on %H, see journalctl -u %i"
+```
+
+`Type=notify` needs both `FLEETCTL_SUPERVISE=1` and `FLEETCTL_WATCHDOG=1`. Without them `READY=1` never comes and
+systemd gives up on the start after `TimeoutStartSec`. A broker without the control plane keeps the packaged
+`Type=simple` unit. `OnFailure=` runs when the unit ends up in the failed state, which with `Restart=always`
+means the start limit was hit after repeated watchdog kills or crashes; check your systemd version's
+`systemd.unit(5)` for whether it also fires on each automatic restart. A unit that hosts the agents' tmux server
+is a separate unit; the broker's unit must not start it.
 
 ## Settings
 
@@ -274,7 +356,7 @@ All of these have working defaults. They are listed with the rest in [settings.m
 | `BROKER_HOST` | unset | This broker's host name in registry `host` fields. |
 | `FLEETCTL_REGISTRY_PATH` | unset | The registry file. |
 | `FLEETCTL_SESSION_RUNTIME` | `tmux` | Which session runtime to build. |
-| `FLEETCTL_TMUX_SOCKET` | unset (tmux's default server) | tmux socket name, or a path when it has a `/`. |
+| `FLEETCTL_TMUX_SOCKET` | unset (the server a bare `tmux` picks: `$TMUX`'s inside a pane, else the default) | tmux socket name, or a path when it has a `/`. |
 | `FLEETCTL_TMUX_TIMEOUT_S` | `5` | Seconds per runtime call. |
 | `FLEETCTL_SCOPE_CMD` | `systemd-run --user --scope --quiet --slice={slice} --` | The slice wrapper. |
 
@@ -299,3 +381,6 @@ message body.
 `tests/test_fleetctl_supervise.py` covers the supervise loop with a fake runtime: a dead session, a stood-down
 row, per-row backoff, a down or silent server, escalation and the status file. One case uses a real tmux on a
 throwaway socket to show that a down server is never started.
+`tests/test_fleetctl_watchdog.py` covers the watchdog: a sweep that stalls stops the pings and they resume when
+it returns, readiness goes out once, `SdNotify` against a real datagram socket, the settings, and the refusal to
+run inside the supervised tmux server.

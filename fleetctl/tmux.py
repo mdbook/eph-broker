@@ -1,7 +1,8 @@
 """fleetctl/tmux.py: the tmux SessionRuntime, on a configurable server socket.
 
 Every call is one `tmux` subprocess with a timeout. The socket is either a name (`-L name`, under tmux's own
-socket directory) or a path (`-S /path`); empty means tmux's default server. Session names are limited to
+socket directory) or a path (`-S /path`); empty means the server a bare `tmux` would pick (the one named by
+`$TMUX` inside a pane, else the default), always passed to tmux as an explicit `-S` path. Session names are limited to
 letters, digits, `_` and `-`, and targets use tmux's `=` exact-match prefix, so `agent` never matches
 `agent-2` and a name can't smuggle in a window or pane selector.
 
@@ -51,10 +52,11 @@ class TmuxRuntime(SessionRuntime):
         self.height = height
 
     def _base(self):
-        argv = [self.tmux_bin]
-        if self.socket:
-            argv += ["-S" if "/" in self.socket else "-L", self.socket]
-        return argv
+        # With no socket configured, pass the resolved path explicitly rather than a bare `tmux`, so the server
+        # every command reaches is exactly the one socket_path() names (and hosts_current_process() checks).
+        if self.socket and "/" not in self.socket:
+            return [self.tmux_bin, "-L", self.socket]
+        return [self.tmux_bin, "-S", self.socket_path()]
 
     def _run(self, args):
         """Run one tmux command. Lets TimeoutExpired and OSError through for the caller to classify."""
@@ -103,6 +105,28 @@ class TmuxRuntime(SessionRuntime):
             log.warning("tmux list-sessions: %s", e)
             return False
         return r.returncode == 0
+
+    def socket_path(self, environ=None):
+        """The server socket this runtime talks to, resolved the way tmux does: a path as given; with no socket
+        configured, the server named by `$TMUX` (its first field) when run inside a pane, as a bare `tmux` would
+        pick; else `$TMUX_TMPDIR` (or /tmp) / `tmux-<uid>` / the name (`default` when empty)."""
+        environ = os.environ if environ is None else environ
+        if "/" in self.socket:
+            return self.socket
+        if not self.socket:
+            inside = environ.get("TMUX", "").split(",", 1)[0].strip()
+            if inside:
+                return inside
+        base = environ.get("TMUX_TMPDIR") or "/tmp"
+        return os.path.join(base, "tmux-%d" % os.getuid(), self.socket or "default")
+
+    def hosts_current_process(self, environ=None):
+        # Inside a tmux pane, $TMUX is "<socket path>,<server pid>,<session>": same socket, same server.
+        environ = os.environ if environ is None else environ
+        inside = environ.get("TMUX", "").split(",", 1)[0].strip()
+        if not inside:
+            return False
+        return os.path.realpath(inside) == os.path.realpath(self.socket_path(environ))
 
     def spawn(self, name, command, cwd=None, env=None, scope=None, start_server=True):
         target = self._session(name)

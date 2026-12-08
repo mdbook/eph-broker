@@ -35,6 +35,7 @@ import stream                         # BROKER_STREAM_ENABLED gate for --session
 from gitlab_mr import open_mr   # open the MR for a code proposer's pushed feature branch
 import gitlab_mr                      # break_refs for GitLab-bound worker text
 import events                         # outbound mr.opened (EVENTS_WEBHOOK_URL; no-op when unset)
+import notify                         # notify.delivered: ack a try-stop alert only on a real delivery
 import test_environment
 import sandbox
 from worktree import PushTargetRefused   # fail-closed push target (BROKER_PUSH_HOSTS only)
@@ -310,6 +311,24 @@ def _detect_turn_cap(raw):
     except (ValueError, TypeError):
         return False
     return isinstance(w, dict) and (w.get("subtype") == "error_max_turns" or w.get("terminal_reason") == "max_turns")
+
+
+def classify_try(worker, last_env, error):
+    """How one finished run counts toward the per-ticket try limit (ticket 4043): None (not a try), or
+    (failed, reason). Only a launched harness process is a try: a spawn-time reject, a drain park or a
+    ticket-done drop never started one. An API-overload give-up is transient and not counted. A failed try is a
+    crash (the run raised), a wall-clock kill, or an exit without a result envelope (a turn-cap stop included).
+    Any parsed result, done or blocked, is a success."""
+    if worker is None or not getattr(worker, "process_started", False) or getattr(worker, "api_overloaded", False):
+        return None
+    if error is not None:
+        return True, f"crash: {type(error).__name__}"
+    if getattr(worker, "had_hard_kill", False):
+        return True, "timeout: wall-clock kill"
+    if last_env is None:
+        return True, ("turn cap hit without a result" if getattr(worker, "turn_capped", False)
+                      else "exit without a result")
+    return False, ""
 
 
 # A transient Anthropic API failure (429 rate-limit / 529 overloaded) makes a turn fail with 0 tokens and no
@@ -2847,6 +2866,54 @@ class CCAdapter(Adapter):
         if self.coalescer is not None:
             self.coalescer.mark_idle(key)
 
+    def _record_try(self, key, worker, last_env, error, run_id):
+        """Count this run toward the ticket's try limit (ticket 4043), then announce any stop on this ticket not
+        yet announced. The coalescer's claim makes every stop post exactly once, whether this failure caused it
+        or the live limit changed (tick() announces those). The dash shows the stopped row from the ledger."""
+        verdict = classify_try(worker, last_env, error)
+        if self.coalescer is None or verdict is None:
+            return
+        failed, reason = verdict
+        self.coalescer.record_try(key, failed, reason)
+        self.coalescer.deliver_try_stops(self.coalescer.claim_try_stops(key), run_id)
+
+    def announce_try_stop(self, key, failed, reason, sinks=("comment", "alert"), run_id=None):
+        """Say loudly that the try limit stopped `key` on each sink asked for: "comment" (the ticket comment) and
+        "alert" (the ops alert). Returns the set of sinks delivered. A raising sink and a False comment post are
+        not delivered. The alert counts only on a real delivery (notify.delivered, i.e. True): a False failure,
+        a rate-limited notify.SUPPRESSED or any other outcome stays pending, so the coalescer retries only that
+        sink. The caller holds the stop's claim (Coalescer.claim_try_stops), so this never races a second one."""
+        delivered = set()
+        if "comment" in sinks:
+            ref = _ops_ref(key)
+            try:
+                if ref is None or self._tracker_comment(ref, self._try_stop_note(failed, reason),
+                                                        run_id or "-") is not False:
+                    delivered.add("comment")
+            except Exception as e:
+                log.warning("try limit key=%s: stop comment failed: %s", key, e)
+        if "alert" in sinks:
+            try:
+                if notify.delivered(self._alert_ops(f"worker {key}: stopped after {failed} failed tries (last: "
+                                                    f"{reason or 'unknown'})", subject=f"worker:{key}")):
+                    delivered.add("alert")
+            except Exception as e:
+                log.warning("try limit key=%s: stop alert failed: %s", key, e)
+        return delivered
+
+    @staticmethod
+    def _try_stop_note(failed, reason):
+        return (
+            f"<p><b>Stopped: {failed} failed tries.</b> The broker will not start a worker on this ticket again "
+            "on its own.</p>"
+            f"<p>Last try: {html.escape(reason or 'unknown')}. A failed try is a worker run that crashed, hit the "
+            "wall-clock timeout, or ended without a result (a PASS, a verdict or a done/blocked envelope), "
+            "including a turn-cap stop. A run that returns any result is not a failure and clears the count. "
+            "A rerun ops starts on purpose with a reset is not counted against earlier tries.</p>"
+            "<p>Next step: rewrite the ticket, fix what blocks it, or drop it. To run it again on purpose, use "
+            "<i>Reset and run again</i> on the dashboard, or POST /rerun with <code>reset_tries</code> (or "
+            "<code>try_limit</code> for this ticket's own limit). That rerun starts a fresh count.</p>")
+
     def _settle_self(self, key, mark_completed=True):
         # A worker exiting under its OWN power (finished / max-forwards / raised) settles its own
         # coalescer entry so the LivenessDriver never force-closes an already-dead thread (the spurious
@@ -4125,6 +4192,7 @@ class CCAdapter(Adapter):
         publish_completed = False                       # A failed push must also get commit recovery
         salvage_ran = False                             # Salvage owns recovery notifications, even on failure
         last_env = None                                 # A parse miss/forced close is not clean completion
+        run_error = None                                 # the exception a crashed run raised (try limit)
         recovered_commit = False                         # stopped after a clean commit, eligible for normal MR
         continuation = None                             # broker-owned salvage seed, never ticket instructions
         inbox_posture = None                             # this account's runtime posture text, if an inbox route
@@ -4993,6 +5061,7 @@ class CCAdapter(Adapter):
             log.info("DRAIN parked setup key=%s run_id=%s", key, run_id)
         except Exception as e:                           # a worker failure must never wedge the broker
             log.exception("worker key=%s run_id=%s failed: %s", key, run_id, e)
+            run_error = e
             failed_start = continuation and not getattr(worker, "process_started", False)
             if failed_start:
                 # Keep the spent retry budget, but never seed an operator rerun with broken WIP context.
@@ -5266,6 +5335,10 @@ class CCAdapter(Adapter):
             # leaving it unstamped would re-fetch and re-drop on every future webhook for the same ticket.
             if worker:
                 worker.done = True
+            try:
+                self._record_try(key, worker, last_env, run_error, run_id)
+            except Exception as e:                       # the try ledger must never wedge worker teardown
+                log.warning("try limit key=%s: could not record this try: %s", key, e)
             try:
                 # An API-overload give-up (every 429/529 retry failed) is transient, not terminal, so it is un-stamped.
                 # So is a skipped MR review (diff unavailable / cut not at the MR head): no verdict exists,

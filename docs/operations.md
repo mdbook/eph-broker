@@ -213,6 +213,23 @@ live or pending on it, the call returns 409 and arms nothing. The note is passed
 the ticket. Add `"model": "opus"` (any name a `model:` label accepts) to run just this run on that model; a row that
 pins its model refuses it with 409.
 
+A ticket with `WORKER_TRY_LIMIT` (default 2) failed tries in a row is stopped: the broker no longer dispatches
+it, comments on it once, alerts ops, and lists it under **Needs you** on the dashboard as
+`stopped: N failed tries`. A failed try is a launched worker that crashed, hit the wall-clock timeout, or ended
+without a result envelope (a turn-cap stop included). Any result, `done` or `blocked`, clears the count. A plain
+`/rerun` on a stopped ticket returns 409. After you rewrite or fix the ticket, add `"reset_tries": true` to start
+a fresh count, or `"try_limit": 5` to also give this ticket its own limit (`0` = no limit) until a run returns a
+result. The dashboard's **Reset and run again** button sends `reset_tries`. The log lines are `TRY`, `TRY-STOP`
+and `TRY-RESET`, and `GET /runs/<key>` answers `status: stopped` with the reason. A stop caused by a change to the
+limit itself (a lowered `WORKER_TRY_LIMIT`, the limit turned back on, or a per-ticket limit the count already
+reaches) gets the same single comment and alert on the next scheduler pass. The ledger records a delivery ack
+for the comment and for the alert separately. The comment goes first and its ack is written as soon as it went
+out, before the alert is tried, so a restart in the middle of the alert repeats only the alert. The alert counts
+only as a real delivery: a send the notify rate limiter suppressed stays pending. A sink that fails is
+retried on a later pass (backoff 1, 5, 15, then every 60 minutes, logged as `TRY-STOP ... not delivered`)
+without repeating the one that worked, and a stop still undelivered at a restart is delivered after it. Only Vikunja tickets are counted for now, since `/rerun` and the
+dashboard reset reach only those; GitLab and GitHub issue keys are never stopped.
+
 ## Settling an interrupted launch (`/reconcile`)
 
 A restart between a committed worker launch and its external effect leaves the launch held in

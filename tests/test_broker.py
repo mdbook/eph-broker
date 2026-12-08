@@ -25529,6 +25529,393 @@ def test_ops_rerun_effects_and_no_double_spawn():
        "worker -> 409 no double-spawn; done/ineligible/unreadable ticket or bad id -> refused")
 
 
+def test_try_limit_classifies_failed_tries():
+    from adapters.cc import classify_try
+    W = lambda **kw: type("W", (), {"process_started": True, "api_overloaded": False, "had_hard_kill": False,
+                                    "turn_capped": False, **kw})()
+    assert classify_try(None, None, None) is None, "no worker -> not a try"
+    assert classify_try(W(process_started=False), None, RuntimeError()) is None, "spawn-time reject never launched"
+    assert classify_try(W(api_overloaded=True), None, None) is None, "API overload give-up is transient"
+    assert classify_try(W(), None, RuntimeError("x")) == (True, "crash: RuntimeError")
+    assert classify_try(W(had_hard_kill=True), {"status": "done"}, None) == (True, "timeout: wall-clock kill")
+    assert classify_try(W(turn_capped=True), None, None) == (True, "turn cap hit without a result")
+    assert classify_try(W(), None, None) == (True, "exit without a result")
+    assert classify_try(W(), {"status": "blocked"}, None) == (False, ""), "a blocked result is a result"
+    ok("try limit: crash, wall-clock kill and exit without a result are failed tries; results, rejects and "
+       "API overload are not")
+
+
+def test_try_limit_stops_third_dispatch_and_reset_or_override_dispatches():
+    from broker_state import BrokerState
+    stopped, live = "vikunja:task:9601", "vikunja:task:9602"
+    with tempfile.TemporaryDirectory(dir=ROOT) as d, _Env(WORKER_TRY_LIMIT=None):
+        path = os.path.join(d, "state.sqlite3")
+        state = BrokerState(path)
+        spawned = []
+        c = Coalescer(adapter=type("A", (), {"spawn": lambda s, k, b: spawned.append(k)})(), state_store=state)
+        def arm(key):
+            c.pending[key] = {"events": [{"source": "vikunja", "event_name": "task.updated",
+                                          "task_id": int(key.rsplit(":", 1)[1])}], "armed_at": 0, "spawn_at": 0}
+        def run_once(key, failed):
+            arm(key)
+            c.tick()
+            assert key in c.live, f"{key} should dispatch"
+            c.live.pop(key)
+            c.active_intents.pop(key, None)
+            return c.record_try(key, failed, "exit without a result" if failed else "")
+        assert run_once(stopped, True) == 0, "first failure does not stop"
+        assert run_once(stopped, True) == 2, "second failure stops, reported exactly once"
+        assert c.record_try(stopped, True, "again") == 0, "a later failure never re-announces"
+        arm(stopped)
+        c.tick()
+        assert stopped not in c.live and stopped not in c.pending and spawned.count(stopped) == 2, \
+            "a ticket with two failed tries is not dispatched a third time"
+        view = c.stopped_view()
+        assert [v["key"] for v in view] == [stopped] and view[0]["reason"] == "stopped: 3 failed tries", view
+        assert c.record_try("mr:group/app!7", True) == 0 and "mr:group/app!7" not in c.tries, "tickets only"
+        # A result clears the count, so failures must be consecutive.
+        assert run_once(live, True) == 0 and run_once(live, False) == 0 and live not in c.tries
+        assert run_once(live, True) == 0 and not c.try_stopped(live)
+        # Survives a restart through the durable scheduler checkpoint.
+        state.close()
+        state = BrokerState(path)
+        try:
+            c = Coalescer(adapter=type("A", (), {"spawn": lambda s, k, b: spawned.append(k)})(), state_store=state)
+            assert c.try_stopped(stopped) and c.tries[live]["failed"] == 1
+            # Reset: the deliberate rerun dispatches and counts from zero.
+            c.reset_tries(stopped)
+            assert run_once(stopped, True) == 0 and c.tries[stopped]["failed"] == 1
+            assert run_once(stopped, True) == 2
+            # Override: this ticket's own limit lets it dispatch again; 0 means no limit.
+            c.reset_tries(stopped, 3)
+            assert run_once(stopped, True) == 0 and run_once(stopped, True) == 0 and run_once(stopped, True) == 3
+            c.reset_tries(stopped, 0)
+            for _ in range(4):
+                assert run_once(stopped, True) == 0
+            # The global knob: 0 turns the limit off, a bad value keeps the default.
+            c.reset_tries(stopped)
+            run_once(stopped, True), run_once(stopped, True)
+            assert c.try_stopped(stopped)
+            with _Env(WORKER_TRY_LIMIT="0"):
+                assert not c.try_stopped(stopped)
+            with _Env(WORKER_TRY_LIMIT="junk"):
+                assert C.worker_try_limit() == 2 and c.try_stopped(stopped)
+        finally:
+            state.close()
+    ok("try limit: two failed tries stop dispatch (announced once, listed for the dash, durable across restart); "
+       "a reset or a per-ticket override dispatches again; a result clears the count; WORKER_TRY_LIMIT=0 is off")
+
+
+def test_try_limit_lowered_live_limit_announces_stop_once():
+    from broker_state import BrokerState
+    key = "vikunja:task:9604"
+    W = lambda: type("W", (), {"process_started": True, "api_overloaded": False, "had_hard_kill": False,
+                               "turn_capped": False})()
+    with tempfile.TemporaryDirectory(dir=ROOT) as d, _Env(WORKER_TRY_LIMIT="3", DISPATCH_PRIORITY="fifo"):
+        path = os.path.join(d, "state.sqlite3")
+        state = BrokerState(path)
+        alerts, notes = [], []
+        def make():
+            a = cc.CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=None,
+                             alert_ops=lambda msg, subject=None: alerts.append((msg, subject)) or True)
+            a._tracker_comment = lambda ref, body, run_id: notes.append((ref, body)) or True
+            a.spawn = lambda k, brief: (_ for _ in ()).throw(AssertionError(k + " must not dispatch"))
+            c = Coalescer(adapter=a, state_store=state)
+            a.set_coalescer(c)
+            return a, c
+        def tick(c):
+            c.pending[key] = {"events": [{"source": "vikunja", "event_name": "task.updated", "task_id": 9604}],
+                              "armed_at": 0, "spawn_at": 0}
+            c.try_notice_thread = None
+            c.tick()
+            if c.try_notice_thread is not None:
+                c.try_notice_thread.join(5)
+        try:
+            a, c = make()
+            # Two failures through the worker teardown path at limit 3: counted, not stopped, nothing posted.
+            a._record_try(key, W(), None, None, "run-1")
+            a._record_try(key, W(), None, RuntimeError("boom"), "run-2")
+            assert c.tries[key]["failed"] == 2 and not c.try_stopped(key) and notes == [] and alerts == []
+            # Lower the live limit to 2: the next tick refuses dispatch and announces exactly once.
+            os.environ["WORKER_TRY_LIMIT"] = "2"
+            tick(c)
+            assert key not in c.live and key not in c.pending, "a ticket stopped by a lowered limit is not dispatched"
+            assert len(notes) == 1 and len(alerts) == 1, (notes, alerts)
+            assert notes[0][0] == key and "Stopped: 2 failed tries" in notes[0][1]
+            assert "crash: RuntimeError" in notes[0][1]
+            assert "stopped after 2 failed tries" in alerts[0][0] and alerts[0][1] == "worker:" + key
+            # Later ticks, another failure and a restart never announce the same stop again.
+            tick(c)
+            a._record_try(key, W(), None, None, "run-3")
+            state.close()
+            state = BrokerState(path)
+            a, c = make()
+            tick(c)
+            assert len(notes) == 1 and len(alerts) == 1, (notes, alerts)
+            # Turning the limit off un-stops; the stop after re-enabling it is announced once more.
+            os.environ["WORKER_TRY_LIMIT"] = "0"
+            c.tick()
+            assert not c.try_stopped(key) and "notice" not in c.tries[key]
+            os.environ["WORKER_TRY_LIMIT"] = "2"
+            tick(c)
+            assert key not in c.live and len(notes) == 2 and len(alerts) == 2, (notes, alerts)
+            # A per-ticket limit the count reaches is a stop too, announced once through the teardown path.
+            c.reset_tries(key, 1)
+            a._record_try(key, W(), None, None, "run-4")
+            assert c.try_stopped(key) and len(notes) == 3 and len(alerts) == 3, (notes, alerts)
+            tick(c)
+            assert len(notes) == 3 and len(alerts) == 3
+        finally:
+            state.close()
+    ok("try limit: a stop caused by lowering WORKER_TRY_LIMIT, re-enabling it or a per-ticket limit refuses "
+       "dispatch and posts exactly one ticket comment and one ops alert, durable across a restart")
+
+
+def test_try_limit_stop_notice_acks_each_sink_after_delivery():
+    """The stop notice is acked per sink only after that sink delivered: a failed (False or raising) comment or
+    alert is retried on a later tick without re-sending the sink that went out, and a stop claimed but never
+    acked before a restart is delivered after it (MR !564 review: the claim was persisted as delivered)."""
+    from broker_state import BrokerState
+    key = "vikunja:task:9605"
+    W = lambda: type("W", (), {"process_started": True, "api_overloaded": False, "had_hard_kill": False,
+                               "turn_capped": False})()
+    with tempfile.TemporaryDirectory(dir=ROOT) as d, _Env(WORKER_TRY_LIMIT="2", DISPATCH_PRIORITY="fifo"):
+        path = os.path.join(d, "state.sqlite3")
+        state = BrokerState(path)
+        notes, alerts = [], []
+        fail = {"comment": None, "alert": None}   # None = deliver; False = sink returns False; "raise" = raises
+        def comment(ref, body, run_id):
+            if fail["comment"] == "raise":
+                raise OSError("tracker down")
+            notes.append((ref, body))
+            return fail["comment"] is None
+        def alert(msg, subject=None):
+            if fail["alert"] == "raise":
+                raise RuntimeError("bus down")
+            alerts.append(msg)
+            return fail["alert"] is None
+        def make():
+            a = cc.CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=None,
+                             alert_ops=alert)
+            a._tracker_comment = comment
+            a.spawn = lambda k, brief: (_ for _ in ()).throw(AssertionError(k + " must not dispatch"))
+            c = Coalescer(adapter=a, state_store=state)
+            a.set_coalescer(c)
+            return a, c
+        def tick(c, due=True):
+            if due:                                # skip the retry backoff, as if its delay had passed
+                c._try_notice_retry = {k: (n, 0) for k, (n, _t) in c._try_notice_retry.items()}
+            c.try_notice_thread = None
+            c.tick()
+            if c.try_notice_thread is not None:
+                c.try_notice_thread.join(5)
+        def acks(c):
+            return dict(c.tries[key]["notice"])
+        try:
+            # 1) A failed comment (returns False, then raises): the alert is delivered and acked once, the
+            # comment stays pending and is retried after the backoff, never resending the alert.
+            a, c = make()
+            fail["comment"] = False
+            a._record_try(key, W(), None, None, "run-1")
+            a._record_try(key, W(), None, None, "run-2")
+            assert c.try_stopped(key) and acks(c) == {"comment": False, "alert": True}, acks(c)
+            assert len(notes) == 1 and len(alerts) == 1
+            tick(c, due=False)
+            assert len(notes) == 1, "a failed sink waits out its backoff"
+            fail["comment"] = "raise"
+            tick(c)
+            assert acks(c) == {"comment": False, "alert": True} and len(alerts) == 1 and not c._try_notice_inflight
+            fail["comment"] = None
+            tick(c)
+            assert acks(c) == {"comment": True, "alert": True} and len(notes) == 2 and len(alerts) == 1
+            tick(c)
+            assert len(notes) == 2 and len(alerts) == 1, "a fully delivered stop is never posted again"
+            # 2) A failed alert (raises, then returns False): the comment goes out once, the alert is retried.
+            c.reset_tries(key)
+            notes.clear(), alerts.clear()
+            fail["alert"] = "raise"
+            a._record_try(key, W(), None, None, "run-3")
+            a._record_try(key, W(), None, None, "run-4")
+            assert acks(c) == {"comment": True, "alert": False} and len(notes) == 1 and alerts == []
+            fail["alert"] = False
+            tick(c)
+            assert acks(c) == {"comment": True, "alert": False} and len(notes) == 1 and len(alerts) == 1
+            # The pending alert survives a restart; delivered after it without a second comment.
+            state.close()
+            state = BrokerState(path)
+            a, c = make()
+            assert acks(c) == {"comment": True, "alert": False}
+            fail["alert"] = None
+            tick(c)
+            assert acks(c) == {"comment": True, "alert": True} and len(notes) == 1 and len(alerts) == 2
+            # 3) A stop claimed but never delivered (the process died between the claim and the delivery): the
+            # claim is not an ack, so the restored scheduler claims and delivers both sinks.
+            c.reset_tries(key)
+            notes.clear(), alerts.clear()
+            c.record_try(key, True, "exit without a result")
+            c.record_try(key, True, "exit without a result")
+            claims = c.claim_try_stops()
+            assert [cl[0] for cl in claims] == [key] and c.claim_try_stops() == [], "a claim in flight is exclusive"
+            assert acks(c) == {"comment": False, "alert": False} and notes == [] and alerts == []
+            state.close()
+            state = BrokerState(path)
+            a, c = make()
+            assert c.try_stopped(key) and acks(c) == {"comment": False, "alert": False}
+            tick(c)
+            assert acks(c) == {"comment": True, "alert": True} and len(notes) == 1 and len(alerts) == 1
+            assert "Stopped: 2 failed tries" in notes[0][1] and notes[0][0] == key
+            # A delivery that lands after a reset never acks the stop that replaced it.
+            c.reset_tries(key)
+            c.record_try(key, True, "x"), c.record_try(key, True, "x")
+            stale = c.claim_try_stops()
+            c.reset_tries(key)
+            c.record_try(key, True, "y"), c.record_try(key, True, "y")
+            c.deliver_try_stops(stale)
+            assert c.tries[key].get("notice") in (None, {"comment": False, "alert": False}), \
+                "a stale ack must not mark the new stop"
+            tick(c)
+            assert acks(c) == {"comment": True, "alert": True}
+        finally:
+            state.close()
+    ok("try limit: each stop-notice sink is acked only after it delivered; a failed comment or alert is retried "
+       "without resending the other; a claimed-but-undelivered stop is delivered after a restart")
+
+
+def test_try_limit_stop_alert_acks_real_delivery_only_and_comment_ack_lands_first():
+    """MR !565 review: (1) a rate-limited notify.SUPPRESSED alert is not a delivery, so it stays pending until a
+    real one, and the delivered comment is never repeated; (2) the comment's ack is checkpointed BEFORE the alert
+    is tried, so a process that dies mid-alert repeats only the alert after a restart."""
+    import notify
+    from broker_state import BrokerState
+    key = "vikunja:task:9606"
+
+    class _Crash(BaseException):                  # the process dying in the middle of the alert call
+        pass
+    with tempfile.TemporaryDirectory(dir=ROOT) as d, _Env(WORKER_TRY_LIMIT="2", DISPATCH_PRIORITY="fifo"):
+        path = os.path.join(d, "state.sqlite3")
+        state = BrokerState(path)
+        notes, alerts = [], []
+        outcome = {"alert": True, "seen": []}
+        def comment(ref, body, run_id):
+            notes.append((ref, body))
+            return True
+        def make():
+            a = cc.CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=None,
+                             alert_ops=lambda msg, subject=None: alert(c_box[0], msg))
+            a._tracker_comment = comment
+            a.spawn = lambda k, brief: (_ for _ in ()).throw(AssertionError(k + " must not dispatch"))
+            c = Coalescer(adapter=a, state_store=state)
+            a.set_coalescer(c)
+            c_box[0] = c
+            return a, c
+        def alert(c, msg):
+            outcome["seen"].append(dict(c.tries[key]["notice"]))   # the acks as they stand during the alert
+            alerts.append(msg)
+            if outcome["alert"] == "crash":
+                raise _Crash()
+            return outcome["alert"]
+        def tick(c):
+            c._try_notice_retry = {k: (n, 0) for k, (n, _t) in c._try_notice_retry.items()}   # backoff elapsed
+            c.try_notice_thread = None
+            c.tick()
+            if c.try_notice_thread is not None:
+                c.try_notice_thread.join(5)
+        acks = lambda c: dict(c.tries[key]["notice"])
+        c_box = [None]
+        try:
+            # 1) The real notify.SUPPRESSED sentinel (rate limited, nothing sent) leaves the alert pending.
+            a, c = make()
+            outcome["alert"] = notify.SUPPRESSED
+            c.record_try(key, True, "exit without a result")
+            c.record_try(key, True, "exit without a result")
+            c.deliver_try_stops(c.claim_try_stops())
+            assert acks(c) == {"comment": True, "alert": False}, acks(c)
+            assert len(notes) == 1 and len(alerts) == 1
+            tick(c)
+            assert acks(c) == {"comment": True, "alert": False} and len(notes) == 1 and len(alerts) == 2
+            outcome["alert"] = True
+            tick(c)
+            assert acks(c) == {"comment": True, "alert": True} and len(notes) == 1 and len(alerts) == 3
+            tick(c)
+            assert len(notes) == 1 and len(alerts) == 3, "a fully delivered stop is never posted again"
+            # 2) Die in the middle of the alert, after the comment went out: its ack is already durable.
+            c.reset_tries(key)
+            notes.clear(), alerts.clear(), outcome["seen"].clear()
+            outcome["alert"] = "crash"
+            c.record_try(key, True, "exit without a result")
+            c.record_try(key, True, "exit without a result")
+            try:
+                c.deliver_try_stops(c.claim_try_stops())
+                raise AssertionError("the alert must have been attempted")
+            except _Crash:
+                pass
+            assert outcome["seen"] == [{"comment": True, "alert": False}], \
+                "the comment's ack is recorded before the alert is tried"
+            state.close()
+            state = BrokerState(path)
+            outcome["alert"] = True
+            a, c = make()
+            assert acks(c) == {"comment": True, "alert": False}, "only the alert is pending after the restart"
+            claims = c.claim_try_stops()
+            assert [(cl[0], cl[3]) for cl in claims] == [(key, ("alert",))], claims
+            c.deliver_try_stops(claims)
+            assert acks(c) == {"comment": True, "alert": True} and len(notes) == 1 and len(alerts) == 2
+        finally:
+            state.close()
+    ok("try limit: a SUPPRESSED stop alert stays pending until delivered without a repeated comment, and the "
+       "comment's ack is durable before the alert, so a restart mid-alert retries only the alert")
+
+
+def test_try_limit_never_stops_non_vikunja_tickets():
+    import tickets
+    keys = ["gitlab:group/app#12", "github:group/app#7"]
+    with _Env(WORKER_TRY_LIMIT="1"):
+        spawned = []
+        c = Coalescer(adapter=type("A", (), {"spawn": lambda s, k, b: spawned.append(k)})())
+        for key in keys:
+            assert tickets.ref_from_key(key) == key, "a real tracker ticket key"
+            for _ in range(3):
+                assert c.record_try(key, True, "exit without a result") == 0
+            assert key not in c.tries and not c.try_stopped(key)
+            c.pending[key] = {"events": [{"source": "gitlab", "event_name": "issue.updated"}], "armed_at": 0,
+                              "spawn_at": 0}
+            c.tick()
+            assert key in c.live, key + " must still dispatch"
+        assert spawned == keys and c.stopped_view() == [] and c.claim_try_stops() == []
+    ok("try limit: GitLab and GitHub issue keys are never counted or stopped (no reset path reaches them yet)")
+
+
+def test_try_limit_ops_rerun_needs_reset_and_dash_shows_stop():
+    import app as A
+    import dash as D
+    key = "vikunja:task:9603"
+    b = A.Broker(); armed = []; b.adapter._repo_parked_path = None
+    b.coalescer._save_completed = lambda: None
+    b.adapter._ticket_fetcher = lambda tid: _respawn_blob(assignees=["dev"])
+    b.coalescer.on_event = armed.append
+    with _Env(WORKER_TRY_LIMIT=None):
+        b.coalescer.record_try(key, True, "crash: RuntimeError")
+        assert b.coalescer.record_try(key, True, "timeout: wall-clock kill") == 2
+        code, out = b.ops_rerun(9603, "")
+        assert code == 409 and "stopped: 2 failed tries" in out["error"] and armed == [], out
+        assert b.ops_rerun(9603, "", reset_tries="yes")[0] == 400
+        assert b.ops_rerun(9603, "", try_limit=-1)[0] == 400 and b.ops_rerun(9603, "", try_limit=True)[0] == 400
+        snap = D.snapshot(b)
+        assert snap["stopped"][0]["key"] == key and snap["stopped"][0]["reason"] == "stopped: 2 failed tries"
+        assert snap["stopped"][0]["last"] == "timeout: wall-clock kill"
+        code, body = D.run_status(b, key)
+        assert code == 200 and body["status"] == "stopped" and body["reason"] == "stopped: 2 failed tries", body
+        assert "Reset and run again" in D.PAGE and "reset_tries: true" in D.PAGE and "d.stopped" in D.PAGE
+        code, out = b.ops_rerun(9603, "rewritten", reset_tries=True)
+        assert code == 200 and len(armed) == 1 and key not in b.coalescer.tries, out
+        assert D.snapshot(b)["stopped"] == []
+        b.coalescer.record_try(key, True), b.coalescer.record_try(key, True)
+        code, out = b.ops_rerun(9603, "", try_limit=4)
+        assert code == 200 and len(armed) == 2 and b.coalescer.tries[key] == {"failed": 0, "limit": 4}, out
+    ok("try limit: a plain /rerun on a stopped ticket is refused with the reason; reset_tries or try_limit reruns it "
+       "with a fresh count; /dash state and /runs show 'stopped: 2 failed tries'")
+
+
 def _status_registry(d):
     """Fixture registry: claude-api (first-party), deepseek, plus lookalike/http/local/non-cloud entries."""
     reg = os.path.join(d, "spawn-models.json")

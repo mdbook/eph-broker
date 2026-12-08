@@ -852,7 +852,8 @@ class Broker:
                     result = self._ingest(payload["event"], internal=payload["internal"])
                 elif kind == "rerun":
                     result = self._ops_rerun(payload["task_id"], payload["note"], payload.get("caller"),
-                                             payload.get("model"))
+                                             payload.get("model"), payload.get("reset_tries") is True,
+                                             payload.get("try_limit"))
                     code, body = result
                     if code not in (200, 400, 409):
                         raise StateError("unexpected durable rerun outcome")
@@ -1490,14 +1491,18 @@ class Broker:
             return False
         return True
 
-    def ops_rerun(self, task_id, note="", caller=None, model=None):
+    def ops_rerun(self, task_id, note="", caller=None, model=None, reset_tries=False, try_limit=None):
         if model is not None:
             why = routing.model_choice_error(model)
             if why:
                 return 400, {"ok": False, "error": why}
             model = model.strip()
+        if type(reset_tries) is not bool:
+            return 400, {"ok": False, "error": "reset_tries must be a boolean"}
+        if try_limit is not None and (type(try_limit) is not int or try_limit < 0):
+            return 400, {"ok": False, "error": "try_limit must be a non-negative integer"}
         if self.state is None:
-            return self._ops_rerun(task_id, note, caller, model)
+            return self._ops_rerun(task_id, note, caller, model, reset_tries, try_limit)
         with self.coalescer.lock:
             self._state_ready()
             try:
@@ -1511,12 +1516,16 @@ class Broker:
                 payload["caller"] = caller
             if model:
                 payload["model"] = model
+            if reset_tries:
+                payload["reset_tries"] = True
+            if try_limit is not None:
+                payload["try_limit"] = try_limit
             item_id = self.state.enqueue("rerun", payload)
             if blocked:
                 return 202, {"ok": True, "queued": True, "queue_id": item_id, "subject_key": f"vikunja:task:{tid}"}
             return self._dispatch_intake(item_id, "rerun", payload)
 
-    def _ops_rerun(self, task_id, note="", caller=None, model=None):
+    def _ops_rerun(self, task_id, note="", caller=None, model=None, reset_tries=False, try_limit=None):
         """Operator-only re-arm of a parked / spun-down subject (caller auth is checked by the Handler BEFORE
         this runs). Returns (http_code, body). Never double-spawns: a live OR pending worker on the subject returns
         409, nothing armed (and coalescer.on_event would forward/collect a racing one anyway, never spawn a
@@ -1524,7 +1533,9 @@ class Broker:
         comment-respawn row. `note` (e.g. the operator's resolution of the worker's ASK) feeds the next spawn
         exactly like the triggering comment does on the human paths. Audited: one OPS-RERUN line. `caller` names who
         asked (the dashboard passes web:<user>); unset means the token holder, RERUN_CALLER. `model` (validated by
-        ops_rerun) runs this one spawn on that model; a row that pins its model refuses it."""
+        ops_rerun) runs this one spawn on that model; a row that pins its model refuses it.
+        A ticket stopped by the try limit (ticket 4043) is refused unless `reset_tries` or `try_limit` is set:
+        that marks the rerun as deliberate, so it starts a fresh count (try_limit also sets this ticket's limit)."""
         caller = caller or RERUN_CALLER
         def audit(result, key="-", domain="-"):
             log.info("OPS-RERUN key=%s caller=%s domain=%s result=%s ts=%d", key, caller, domain, result,
@@ -1563,6 +1574,14 @@ class Broker:
         if model and routing.row_pinned(domain):
             audit("refused-row-pinned", key, domain)
             return 409, {"ok": False, "error": f"row {domain} pins its model; change the row in Settings instead"}
+        deliberate = reset_tries or try_limit is not None
+        if not deliberate and self.coalescer.try_stopped(key):
+            audit("refused-tries-stopped", key, domain)
+            n = self.coalescer.tries.get(key, {}).get("failed", 0)
+            return 409, {"ok": False, "error": f"stopped: {n} failed tries; rewrite or fix the ticket, then rerun "
+                                               "with reset_tries (or try_limit)"}
+        if deliberate:
+            self.coalescer.reset_tries(key, try_limit)
         if model:
             self.adapter.queue_model_choice(key, model)
         if parked:
@@ -1576,7 +1595,7 @@ class Broker:
         self.route_stamps[key] = domain
         self.coalescer.on_event({"source": "vikunja", "event_name": "task.comment.rerun", "task_id": tid,
                                  "doer": caller, "comment": note})
-        audit("re-armed" + (f" model={model}" if model else ""), key, domain)
+        audit("re-armed" + (f" model={model}" if model else "") + (" tries-reset" if deliberate else ""), key, domain)
         out = {"ok": True, "subject_key": key, "domain": domain, "parked": bool(parked)}
         if model:
             out["model"] = model
@@ -1836,7 +1855,7 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(body, dict):
             return self._reply(400, {"error": "body must be a JSON object"})
         code, out = BROKER.ops_rerun(body.get("task_id"), body.get("note"),
-                                     **({"model": body["model"]} if "model" in body else {}))
+                                     **{k: body[k] for k in ("model", "reset_tries", "try_limit") if k in body})
         self._reply(code, out)
 
     def _reconcile(self):

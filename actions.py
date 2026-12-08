@@ -24,7 +24,8 @@ Verbs (JSON bodies):
   message    {"subject_key", "text"}             hand a live worker a message at its next turn boundary,
                                                  framed exactly like a forwarded ticket comment (UNTRUSTED)
   rerun      {"task_id", "note"?, "model"?}      Broker.ops_rerun, the same path as POST /rerun; `model` runs that
-                                                 one run on a model or registry backend (refused on a pinned row)
+                                                 one run on a model or registry backend (refused on a pinned row);
+                                                 "reset_tries"?/"try_limit"? rerun a ticket the try limit stopped
   drain      {"enabled": bool}                   Broker.set_drain, the same path as POST /drain
   move-to-front {"subject_key"}                  select the next eligible waiting subject (one-shot)
   reconcile  {"subject_key", "decision", "note"?} Broker.reconcile_recovery, the same path as POST /reconcile
@@ -160,7 +161,8 @@ def run(broker, verb, body, user):
         return 200, {"ok": True, "subject_key": key, "queued": True}
     if verb == "rerun":
         return broker.ops_rerun(body.get("task_id"), body.get("note"), caller=f"web:{_safe(user, 64)}",
-                                model=body.get("model"))
+                                model=body.get("model"),
+                                **{k: body[k] for k in ("reset_tries", "try_limit") if k in body})
     if verb == "drain":
         if type(body.get("enabled")) is not bool:
             return 400, {"ok": False, "error": "enabled must be a boolean"}

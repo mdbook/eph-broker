@@ -69,6 +69,26 @@ COMPLETED_PATH = os.getenv("COMPLETED_PATH") or (
 PENDING_MAX_AGE = float(os.getenv("PENDING_MAX_AGE", "3600"))
 # Clock-skew tolerance for an armed_at slightly in the future; beyond it the row is dropped (never ages out).
 PENDING_FUTURE_SKEW = 300.0
+# Per-ticket try limit (ticket 4043). After WORKER_TRY_LIMIT failed worker tries in a row on one ticket, tick()
+# stops dispatching it until an operator rerun resets the count or sets a per-ticket limit. A failed try is a
+# launched worker that crashed, hit the wall-clock kill, or ended without a result envelope (the adapter
+# decides, see adapters/cc.classify_try). A run that returns any result resets the count. 0 turns it off.
+WORKER_TRY_LIMIT_DEFAULT = 2
+# A stop is announced on each of these sinks (a ticket comment, an ops alert), each acked on its own delivery.
+# A failed sink is retried after these delays (seconds, the last repeats), never dropped.
+TRY_NOTICE_SINKS = ("comment", "alert")
+TRY_NOTICE_BACKOFF = (60, 300, 900, 3600)
+
+
+def worker_try_limit():
+    """WORKER_TRY_LIMIT, read at call time. Unset means the default; a bad value logs and keeps the default."""
+    raw = os.getenv("WORKER_TRY_LIMIT", "").strip()
+    if not raw:
+        return WORKER_TRY_LIMIT_DEFAULT
+    if raw.isascii() and raw.isdigit():
+        return int(raw)
+    log.error("config: WORKER_TRY_LIMIT=%r is not a non-negative integer; using %d", raw, WORKER_TRY_LIMIT_DEFAULT)
+    return WORKER_TRY_LIMIT_DEFAULT
 
 
 # Per-ROW concurrency cap. ROW_CONCURRENCY="<group>=<n>,..." (read at call time; empty = no cap, the
@@ -348,6 +368,13 @@ class Coalescer:
         # subject_key to completion ts, for "one completed run per subject" dedup. FIFO-capped
         # (MAX_COMPLETED) under self.lock alongside pending/live; see on_event/tick/finish_close.
         self.completed = collections.OrderedDict()
+        # ticket key -> {"failed": n, "limit": per-ticket override or None, "reason", "at", "notice"} (ticket
+        # 4043). "notice" is a stop's per-sink delivery acks ({"comment": bool, "alert": bool}). Durable with the
+        # scheduler checkpoint; in memory only without a state store.
+        self.tries = {}
+        self._try_notice_inflight = set()   # keys whose notice delivery is running now (never persisted)
+        self._try_notice_retry = {}         # key -> (failed delivery attempts, next attempt ts); in memory
+        self.try_notice_thread = None   # the last off-lock stop announcement tick() started (tests join it)
         # Optional on-disk copy of `completed` (None or "" means in-memory only, the original behaviour).
         self.completed_path = completed_path or None
         saved = state_store.get("scheduler") if state_store else None
@@ -367,6 +394,8 @@ class Coalescer:
             # No age expiry for accepted durable work, including a long planned drain.
             # Restore route stamps before the first tick, including comment-respawn subjects.
             self.restored_rows = saved.get("rows", {})
+            self.tries = {str(k): dict(v) for k, v in saved.get("tries", [])
+                          if isinstance(v, dict) and tickets.vikunja_id(str(k)) is not None}
         self.deduped = 0   # observability counter, surfaced on /health
         self.dedup_cleared = 0   # human re-engagements that re-armed a completed subject
         self.adapter = adapter   # None means Phase-0 shadow behaviour (log only); patchable seam kept
@@ -392,6 +421,7 @@ class Coalescer:
             self.state_store.put("scheduler", {
                 "pending": list(self.pending.items()), "completed": list(self.completed.items()),
                 "active": list({**self.recovery, **self.active_intents}.items()),
+                "tries": list(self.tries.items()),
                 "rows": {k: (self.row_of(k) or self.pending.get(k, {}).get("row"))
                          for k in keys} if self.row_of else {}})
 
@@ -565,6 +595,14 @@ class Coalescer:
                         self.deduped += 1
                         log.info("DEDUP-DROP (pending) key=%s: subject already completed a run", key)
                         continue
+                    if self.try_stopped(key):      # ticket 4043: no third try after two failed ones
+                        self.pending.pop(key, None)
+                        if self.slots:
+                            self.slots.discard(key)
+                        log.warning("TRY-STOP key=%s: %d failed tries (limit %d), not dispatched; an operator "
+                                    "rerun with reset_tries or try_limit starts it again",
+                                    key, self.tries[key]["failed"], self.try_limit(key))
+                        continue
                     if key in held:              # this repo's pending/live review or fix goes first
                         if key in held_by and key not in self._followup_held:
                             self._followup_held.add(key)
@@ -611,6 +649,7 @@ class Coalescer:
                             self._checkpoint()
                         raise
             self._followup_held.intersection_update(self.pending)
+            self._announce_try_stops()   # a stop the live limit caused (lowered/re-enabled) is announced too
             if len(self.pending) != n_pending:
                 self._save_pending()                     # fired/dropped spawns leave the on-disk set
             for key in list(self.live):
@@ -1077,6 +1116,162 @@ class Coalescer:
         self._emit_finished(key, "exited" if mark_completed else "rejected", popped)
         self._notify_close(key)   # prune route_stamps etc. OUTSIDE the lock (mirror finish_close/force_pop)
         return popped
+
+    # ---- per-ticket try limit (ticket 4043). Only Vikunja ticket subjects count: /rerun and the dash reset
+    # reach only those, so a GitLab/GitHub issue key is never counted or stopped. ----
+    def try_limit(self, key):
+        """The limit that applies to `key`: its per-ticket override, else WORKER_TRY_LIMIT. 0 means no limit."""
+        with self.lock:
+            limit = (self.tries.get(key) or {}).get("limit")
+        return worker_try_limit() if limit is None else limit
+
+    def try_stopped(self, key):
+        """True when `key` has used up its failed tries and tick() must not dispatch it."""
+        with self.lock:
+            failed = (self.tries.get(key) or {}).get("failed", 0)
+        limit = self.try_limit(key)
+        return limit > 0 and failed >= limit
+
+    def record_try(self, key, failed, reason=""):
+        """Count one finished worker try. A failure adds one; a result clears the count (and any override).
+        Returns the failed count when THIS failure is the one that stops the ticket, else 0, so the caller
+        announces the stop exactly once."""
+        if tickets.vikunja_id(key) is None:
+            return 0
+        with self.lock:
+            if not failed:
+                self._try_notice_retry.pop(key, None)
+                if self.tries.pop(key, None) is not None:
+                    self._checkpoint()
+                return 0
+            was_stopped = self.try_stopped(key)
+            entry = self.tries.setdefault(key, {"failed": 0, "limit": None})
+            entry.update(failed=int(entry.get("failed", 0)) + 1, reason=str(reason or "")[:200], at=time.time())
+            self._checkpoint()
+            stopped = self.try_stopped(key)
+            log.info("TRY key=%s failed=%d limit=%d reason=%s%s", key, entry["failed"], self.try_limit(key),
+                     entry["reason"], " -> STOPPED" if stopped and not was_stopped else "")
+            return entry["failed"] if stopped and not was_stopped else 0
+
+    def claim_try_stops(self, key=None):
+        """Reconcile the stop notices with the limit that applies NOW, and claim every stop with a sink still to
+        deliver, as (key, failed, last reason, sinks, token). A stop comes from a new failure, or from a lowered
+        WORKER_TRY_LIMIT, a changed per-ticket limit or the global limit re-enabled after failures. It gets a
+        durable notice holding one delivery ack per sink (TRY_NOTICE_SINKS), all False until delivered. An entry
+        no longer stopped (limit raised) loses its notice, so a later stop is announced again.
+
+        A claim lives in memory only. It keeps a second claimer off a delivery in flight, and a restart forgets
+        it, so a stop claimed but never acked is claimed again. A sink whose delivery failed waits out its
+        backoff. Pass the claims to deliver_try_stops, which records the per-sink acks. `key` limits the claim to
+        one ticket (the worker's own teardown)."""
+        out, changed, now = [], False, time.time()
+        with self.lock:
+            for k, v in self.tries.items():
+                if key is not None and k != key:
+                    continue
+                stopped, notice = self.try_stopped(k), v.get("notice")
+                if not stopped:
+                    if notice is not None:
+                        v.pop("notice")
+                        self._try_notice_retry.pop(k, None)
+                        changed = True
+                    continue
+                if not isinstance(notice, dict):
+                    notice = v["notice"] = {s: False for s in TRY_NOTICE_SINKS}
+                    changed = True
+                sinks = tuple(s for s in TRY_NOTICE_SINKS if not notice.get(s))
+                if (sinks and k not in self._try_notice_inflight
+                        and self._try_notice_retry.get(k, (0, 0))[1] <= now):
+                    self._try_notice_inflight.add(k)
+                    out.append((k, int(v.get("failed", 0)), str(v.get("reason") or ""), sinks, notice))
+            if changed:
+                self._checkpoint()
+        return out
+
+    def deliver_try_stops(self, claims, run_id=None):
+        """Deliver claimed stop notices through adapter.announce_try_stop, one sink at a time in TRY_NOTICE_SINKS
+        order (the ticket comment, then the ops alert), and checkpoint each sink's ack as soon as it delivered,
+        before the next sink is tried. A restart in the middle of the alert then finds the comment already acked
+        and repeats only the alert. A sink that failed (or raised) stays pending and is retried on a later tick
+        after a backoff; a delivered sink is never posted again for the same stop.
+        Call it off the coalescer lock: a ticket comment is network I/O."""
+        announce = getattr(self.adapter, "announce_try_stop", None)
+        for k, failed, reason, sinks, token in claims:
+            try:
+                for sink in sinks:
+                    delivered = False
+                    try:
+                        if callable(announce):
+                            delivered = sink in set(announce(k, failed, reason, sinks=(sink,), run_id=run_id) or ())
+                    except Exception as e:       # still try the next sink, then release the claim
+                        log.warning("TRY-STOP key=%s: %s announcement raised: %s", k, sink, e)
+                    if delivered and not self._ack_try_sink(k, token, sink):
+                        break                    # the stop was reset or replaced meanwhile: post nothing more
+            finally:
+                self._release_try_claim(k, token)
+
+    def _ack_try_sink(self, key, token, sink):
+        """Persist one delivered sink of `key`'s stop notice now, so a restart never repeats it. Returns False
+        when the stop no longer owns the notice (a reset, a result or a raised limit while the delivery was in
+        flight); that stale ack is dropped and never marks the stop that replaced it."""
+        with self.lock:
+            if (self.tries.get(key) or {}).get("notice") is not token:
+                return False
+            token[sink] = True
+            self._checkpoint()
+            return True
+
+    def _release_try_claim(self, key, token):
+        """Release the claim on `key`. A sink still pending waits out a backoff before the next claim. A notice
+        the stop no longer owns is left alone."""
+        with self.lock:
+            self._try_notice_inflight.discard(key)
+            notice = (self.tries.get(key) or {}).get("notice")
+            if notice is not token:
+                return
+            pending = [s for s in TRY_NOTICE_SINKS if not notice.get(s)]
+            if pending:
+                n = self._try_notice_retry.get(key, (0, 0))[0] + 1
+                delay = TRY_NOTICE_BACKOFF[min(n, len(TRY_NOTICE_BACKOFF)) - 1]
+                self._try_notice_retry[key] = (n, time.time() + delay)
+                log.warning("TRY-STOP key=%s: stop notice not delivered to %s (attempt %d); retrying in %ds",
+                            key, ",".join(pending), n, delay)
+            else:
+                self._try_notice_retry.pop(key, None)
+                log.info("TRY-STOP key=%s: stop notice delivered", key)
+
+    def _announce_try_stops(self):
+        """tick() side of the reconcile: claim stops with an undelivered sink and deliver them on a daemon
+        thread, since tick() runs under the coalescer (and broker) lock and a ticket comment is network I/O."""
+        if not callable(getattr(self.adapter, "announce_try_stop", None)) or not self.tries:
+            return
+        claims = self.claim_try_stops()
+        if not claims:
+            return
+        self.try_notice_thread = threading.Thread(target=self.deliver_try_stops, args=(claims,),
+                                                  name="try-stop-notice", daemon=True)
+        self.try_notice_thread.start()
+
+    def reset_tries(self, key, limit=None):
+        """An operator's deliberate rerun: forget the failed tries, so that run is not counted against the old
+        ones. `limit` sets this ticket's own limit (0 = none) until a run returns a result; None drops it."""
+        with self.lock:
+            prior = self.tries.pop(key, None)
+            self._try_notice_retry.pop(key, None)
+            if limit is not None:
+                self.tries[key] = {"failed": 0, "limit": int(limit)}
+            if prior is not None or limit is not None:
+                self._checkpoint()
+            log.info("TRY-RESET key=%s prior_failed=%d limit=%s", key, (prior or {}).get("failed", 0),
+                     "default" if limit is None else limit)
+
+    def stopped_view(self):
+        """Stopped tickets for the dash, oldest stop first: key, failed, limit, reason, last (failure), at."""
+        with self.lock:
+            rows = [(k, dict(v)) for k, v in self.tries.items() if self.try_stopped(k)]
+        return sorted(({"key": k, "failed": v.get("failed", 0), "limit": self.try_limit(k),
+                        "reason": f"stopped: {v.get('failed', 0)} failed tries", "last": v.get("reason") or "",
+                        "at": v.get("at")} for k, v in rows), key=lambda r: r["at"] or 0)
 
     def _retirement_transaction(self):
         return self.state_store.atomic() if self.state_store else contextlib.nullcontext()

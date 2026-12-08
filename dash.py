@@ -645,6 +645,8 @@ def snapshot(broker, cap=None, hist=HISTORY_PAGE):
         live = [_live_view(key, w, now) for key, w in broker.coalescer.live.items()]
         held_by = broker.coalescer.pending_held_by()
         pending = [_pending_view(key, p, now, held_by.get(key)) for key, p in broker.coalescer.pending.items()]
+        stopped_view = getattr(broker.coalescer, "stopped_view", None)
+        stopped = stopped_view() if callable(stopped_view) else []
 
     workers = [_worker_view(key, wk, now) for key, wk in _worker_items(broker)]
     waiting = _waiting_items(broker)
@@ -665,6 +667,9 @@ def snapshot(broker, cap=None, hist=HISTORY_PAGE):
         "live": sorted(live, key=lambda r: r["key"]),
         "pending": sorted(pending, key=lambda r: r["key"]),
         "workers": sorted(workers, key=lambda r: r["key"]),
+        # Tickets the try limit stopped (ticket 4043): key, failed, limit, reason ("stopped: N failed tries"),
+        # last (the last failure) and at. The page lists them under "Needs you".
+        "stopped": stopped,
         # Previous (and current) stream sessions, newest first: key, 8-char prefix and start ts only.
         # Capped server-side (newest `hist`, default 25) so the 5s poll stays light; the page asks for
         # more via /state?hist=N. history_total = how many exist.
@@ -803,7 +808,8 @@ _RUN_KEY_RE = re.compile(r"[\x21-\x7e]{1,512}")   # printable ASCII, no spaces; 
 
 def run_status(broker, key):
     """(http code, body) for GET /runs/<key>. Pure read, same lock discipline as snapshot (one lock at a time).
-    status: pending (collecting a burst), waiting (repo lock / turn cap), running / idle / closing (live), completed (finished cleanly
+    status: pending (collecting a burst), waiting (repo lock / turn cap), running / idle / closing (live), stopped (the
+    try limit stopped it, with reason and last failure), completed (finished cleanly
     and not re-armed since), else 404 unknown. completed_at is kept for the last MAX_COMPLETED subjects only."""
     if not isinstance(key, str) or not _RUN_KEY_RE.fullmatch(key):
         return 400, {"ok": False, "error": "bad subject key"}
@@ -813,6 +819,7 @@ def run_status(broker, key):
         w, p, done = c.live.get(key), c.pending.get(key), c.completed.get(key)
         live = _live_view(key, w, now) if w else None
         pend = _pending_view(key, p, now, c.pending_held_by().get(key)) if p else None
+        stopped = next((s for s in (c.stopped_view() if hasattr(c, "stopped_view") else []) if s["key"] == key), None)
     worker = next((_worker_view(k, wk, now) for k, wk in _worker_items(broker) if k == key), None)
     if live:
         status = _RUN_STATUS.get(live["state"], live["state"])
@@ -821,6 +828,9 @@ def run_status(broker, key):
             live["waiting"], status = reason, "waiting"
     elif pend:
         status = "pending"
+    elif stopped:
+        return 200, {"ok": True, "subject_key": key, "status": "stopped", "reason": stopped["reason"],
+                     "last": stopped["last"], "live": None, "pending": None, "worker": worker, "completed_at": done}
     elif done:
         status = "completed"
     else:
@@ -1787,6 +1797,9 @@ function needsYou(d){
     sub: String(dr.error) + '. New runs cannot start until it is fixed.'});
   for(const key of dr.recovery_subjects || []) out.push({k: 'block', key: String(key),
     head: 'Launch outcome unknown after a restart', sub: 'New runs are blocked until you settle this one.'});
+  // A ticket the try limit stopped (ticket 4043) never starts again on its own: rewrite, fix or drop it.
+  for(const s of d.stopped || []) out.push({k: 'block', key: String(s.key), stopped: true, head: String(s.reason),
+    sub: 'Last try: ' + (s.last || 'unknown') + '. Rewrite, fix or drop the ticket, then reset and run it again.'});
   return out;
 }
 function derive(d){
@@ -1870,7 +1883,10 @@ function needRow(n){
   const url = n.key ? ticketUrl(n.key) : '';
   return '<div>' + stIcon(n.k) + '<div><div class="h">' + (n.key ? '<span class="ref">' + esc(runName(n.key).ref) + '</span>' : '')
     + '<b>' + esc(n.head) + '</b></div><div class="s">' + esc(n.sub) + '</div></div><span></span>'
-    + '<span class="acts' + (can && n.key ? ' keep' : '') + '">' + (can && n.key ? actBtn('Retry', 'reconcile', {subject_key: n.key, decision: 'retry'},
+    + '<span class="acts' + (can && n.key ? ' keep' : '') + '">' + (n.stopped ? (can && tid(n.key) ? actBtn('Reset and run again',
+        'rerun', {task_id: Number(tid(n.key)), reset_tries: true}, {done: 'Queued ' + runName(n.key).ref + ' with a fresh try count',
+        confirm: 'Run ' + runName(n.key).ref + ' again with a fresh try count? Rewrite or fix the ticket first.'}) : '')
+      : can && n.key ? actBtn('Retry', 'reconcile', {subject_key: n.key, decision: 'retry'},
         {done: 'Retrying ' + runName(n.key).ref,
         confirm: 'Retry ' + runName(n.key).ref + '? If the last launch did start, this runs it a second time.'})
       + actBtn('Abandon', 'reconcile', {subject_key: n.key, decision: 'abandon'}, {bad: true, done: 'Abandoned ' + runName(n.key).ref,

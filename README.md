@@ -124,6 +124,17 @@ open an MR. Remove the label when the dependency is ready: the assigned ticket t
 dispatch and dedup path. Configure top-level `hold_labels: [blocked]` in `broker.yaml` (or JSON), or `[]`
 to disable holds. Restart after config changes. See [hold labels](docs/configuration.md#hold-labels).
 
+**A failing ticket stops after two tries.** `WORKER_TRY_LIMIT` (default `2`, `0` turns it off, read live) caps
+failed worker tries in a row on one Vikunja ticket (other trackers' tickets are not counted yet). A failed try is a launched worker that crashed, hit the wall-clock
+timeout, or ended without a result (no PASS, verdict or result envelope, a turn-cap stop included). A run that
+returns any result, even `blocked`, clears the count; spawn-time rejects and API-overload give-ups never count.
+When the limit is reached the broker stops dispatching that ticket, comments on it and alerts ops once (also when a
+lowered or re-enabled limit causes the stop; a comment or alert that fails is retried until it goes out), and the
+dashboard lists it under **Needs you** as `stopped: 2 failed tries`. Rewrite, fix or drop the ticket, then use
+**Reset and run again** or `POST /rerun` with `"reset_tries": true`. Add `"try_limit": N` to set that ticket's own
+limit (`0` = none) until a run returns a result. Either one marks the rerun as deliberate, so it starts a fresh
+count. The count is kept in the durable broker state. See [re-running a ticket](docs/operations.md#re-running-a-ticket).
+
 | What | Where |
 |---|---|
 | Every environment variable and its default | [docs/settings.md](docs/settings.md) |

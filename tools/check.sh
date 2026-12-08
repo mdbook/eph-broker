@@ -34,6 +34,7 @@ python3 tests/test_fleetctl.py
 python3 tests/test_fleetctl_bus.py
 python3 tests/test_fleetctl_supervise.py
 python3 tests/test_fleetctl_clear.py
+python3 tests/test_fleetctl_context.py
 python3 tests/test_fleetctl_watchdog.py
 python3 tools/check-packaging.py fleetctl.zulip_bus
 python3 tests/test_events.py

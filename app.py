@@ -53,6 +53,7 @@ import modhost          # optional UI subprocesses, isolated from worker dispatc
 import zulip_wake        # Zulip DM wake and retired-agent auto-reply (ZULIP_WAKE_ENABLED / ZULIP_AUTOREPLY_ENABLED)
 from fleetctl import supervise as fleet_supervise   # standing-session supervise loop (FLEETCTL_SUPERVISE, off by default)
 from fleetctl import clear as fleet_clear           # clear-request driver over the fleetctl bus (FLEETCTL_CLEAR, off by default)
+from fleetctl import context as fleet_context       # context floor nudge / idle force-clear (FLEETCTL_CONTEXT, off by default)
 from broker_state import BrokerState, StateError
 
 log = logging.getLogger("eph-broker.app")
@@ -2135,6 +2136,7 @@ def main():
     BROKER.zulip_wake.start()                                         # no-op unless a ZULIP_* flag is on
     BROKER.fleet_supervisor = fleet_supervise.start_from_env()        # None unless FLEETCTL_SUPERVISE is on
     BROKER.fleet_clear = fleet_clear.start_from_env()                 # None unless FLEETCTL_CLEAR is on
+    BROKER.fleet_context = fleet_context.start_from_env(BROKER.fleet_clear)   # None unless FLEETCTL_CONTEXT is on
     if not site_env.push_hosts():   # fail closed, but say why every worker push will be refused
         log.warning("BROKER_PUSH_HOSTS unset (no %s): every worker branch push will be refused", site_env.SITE_ENV)
     if site_env.bad_push_hosts():   # e.g. "https://h" or "h:443" never equals a URL hostname, so it allows nothing

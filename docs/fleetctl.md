@@ -3,12 +3,12 @@
 `fleetctl/` is the start of a control plane for long-lived agent sessions: agents that run in a terminal
 multiplexer for hours or days, rather than the broker's one-ticket workers. It is off by default: with no
 fleetctl settings, the broker behaves exactly as it does without the package. The broker only builds a session
-runtime when the supervise loop (`FLEETCTL_SUPERVISE=1`) or the clear driver (`FLEETCTL_CLEAR=1`) is turned on,
-so installing this code changes nothing until then.
+runtime when the supervise loop (`FLEETCTL_SUPERVISE=1`), the clear driver (`FLEETCTL_CLEAR=1`) or the context
+watcher (`FLEETCTL_CONTEXT=1`) is turned on, so installing this code changes nothing until then.
 
 Each part is a small interface with one shipped implementation, so a site can swap it out. This page covers the
 session registry and its per-host filter, the session runtime, the message bus, the supervise loop, the pane
-classifier and gates, and the clear driver.
+classifier and gates, the clear driver, and the context watcher.
 
 ## The registry
 
@@ -483,6 +483,73 @@ FLEETCTL_CLEAR_PAGE_TO=operator
 and tell each agent, in its own instructions: when you are at a clean stopping point and your context is large,
 DM `control-bot@chat.example.com` the text `clear-request`.
 
+## The context watcher
+
+`fleetctl/context.py` watches how full each agent's context is and acts at two thresholds read from a floors file.
+Turn it on with `FLEETCTL_CONTEXT=1`. It needs `BROKER_HOST` and `FLEETCTL_REGISTRY_PATH` (it only watches this
+host's rows), a floors file, a bus for the nudge, and the clear driver (`FLEETCTL_CLEAR=1`) for the force-clear.
+Without a bus it sends no nudges; without the clear driver it never force-clears. Each logs an error saying so.
+
+Every `FLEETCTL_CONTEXT_PERIOD_S`, for each of this host's agents that is not stood down:
+
+1. Its context size is read from a context source (below). No reading, or no floors row for the agent: it is left
+   alone.
+2. Below its floor: nothing happens, and its nudge and force-clear are re-armed.
+3. Above its floor, with the pane idle (an empty prompt, [States](#states)) for at least `FLEETCTL_CONTEXT_IDLE_S`
+   while the token count did not change, and a clean working tree in the row's `cwd`: one force-clear. It runs
+   through the clear driver exactly as a `clear-request` would ([The clear driver](#the-clear-driver)), so the
+   same gates, cooldown, boot nudge and pages apply. A busy pane, a dialog, unsent text or a token count that moved
+   restarts the idle clock.
+4. At or above its ceiling: one DM to the agent over the bus (`FLEETCTL_CONTEXT_NUDGE`) asking it to save its state
+   and send `clear-request`. A DM that fails to send is tried again on the next sweep. When the force-clear fires in
+   the same sweep, the nudge is skipped.
+
+Each action happens at most once per climb above the floor. A force-clear the clear driver refuses is paged by the
+driver and not retried until the agent's context has gone below its floor again.
+
+A clean tree means `git status --porcelain` in the row's `cwd` prints nothing, untracked files included. A `cwd`
+that is not a git work tree, or a `git` that fails or takes longer than 10 seconds, counts as not clean, so that
+agent is nudged but never force-cleared.
+
+### The floors file
+
+One agent per line: its registry name, its floor and its ceiling, separated by spaces. Counts are tokens, written
+`120000`, `120k` or `1.2M`. `#` starts a comment. A `*` row applies to every agent without its own row; with no
+`*` row, unlisted agents are not watched.
+
+```
+# name    floor  ceiling
+helper    120k   200k
+archivist 300k   600k
+*         150k   250k
+```
+
+The file is read on every sweep, so edits apply without a restart. A bad line (wrong field count, a count that is
+not a number, a floor above its ceiling, a name listed twice) fails the whole read: the error names the line, it
+is logged once, and the last good copy stays in use. A starting point is in `config/context-floors.example.conf`.
+
+### Context sources
+
+A context source is a subclass of `fleetctl.context.ContextSource` with one method, `read(name)`, returning a
+`ContextReading(tokens, limit)` or `None`. The shipped `PaneRegexContextSource` reads the agent's pane through the
+session runtime and matches `FLEETCTL_CONTEXT_PANE_REGEX` against its bottom 8 lines. The lowest match wins, so
+text further up in the transcript does not count. The default matches the claude-hud status line, for example
+`Context 45% (90k/200k)`. A custom regex must have a `(?P<used>...)` group for the token count and may have a
+`(?P<limit>...)` group; both take the `120k` forms above.
+
+### Context settings
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FLEETCTL_CONTEXT` | unset (off) | `1`, `true`, `yes` or `on` starts the context watcher. |
+| `FLEETCTL_CONTEXT_FLOORS_PATH` | `context-floors.conf` in the config directory | The floors file. Missing: no agent is watched, and an error is logged once. |
+| `FLEETCTL_CONTEXT_PERIOD_S` | `60` | Seconds between sweeps (at least 1). |
+| `FLEETCTL_CONTEXT_IDLE_S` | `600` | Seconds an agent above its floor must sit idle, with an unchanged token count, before the force-clear. `0` means the first idle read is enough. |
+| `FLEETCTL_CONTEXT_NUDGE` | `Your context is at {tokens} tokens, past your ceiling of {ceiling}. Reach a clean stopping point, save your state, then send clear-request.` | The ceiling DM. `{name}`, `{tokens}`, `{floor}` and `{ceiling}` are filled in. |
+| `FLEETCTL_CONTEXT_PANE_REGEX` | the claude-hud status line | The pane source's regex. One that does not compile or has no `used` group keeps the watcher off and logs an error. |
+
+A value that is not a number in range is logged and the default is used.
+
 ## Settings
 
 These are the registry and session runtime settings; the bus settings are under [Bus settings](#bus-settings).
@@ -528,6 +595,10 @@ whitespace-altered echo, a multiline clear from every cursor position, and text 
 clear with its nudge, unsent text cleared first, a lost Enter on the nudge, the marker, and every refusal (another
 host, stood down, cooldown, a clear already running, busy, dialog, wrong process, dead pane, garbled echo, a clear
 not confirmed, a nudge never submitted), each paging exactly once, plus the settings and the off-by-default case.
+`tests/test_fleetctl_context.py` covers the context watcher: the floors file (default row, bad lines, last good
+copy), the claude-hud pane source, below the floor, one nudge at the ceiling, one force-clear when idle with a
+clean tree, a busy pane, a dirty tree, the idle clock restarting, a force-clear run through the real clear driver
+against a fake pane, the settings and the off-by-default case.
 `tests/test_fleetctl_watchdog.py` covers the watchdog: a sweep that stalls stops the pings and they resume when
 it returns, readiness goes out once, `SdNotify` against a real datagram socket, the settings, and the refusal to
 run inside the supervised tmux server.

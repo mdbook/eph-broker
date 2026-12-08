@@ -669,7 +669,7 @@ for the original deployment and still experimental.
 ## Fleet control plane
 
 The `fleetctl/` package runs long-lived agent sessions. It is off by default: the broker only builds a session
-runtime when `FLEETCTL_SUPERVISE` or `FLEETCTL_CLEAR` is on, so these settings change nothing on their own. See [fleetctl.md](fleetctl.md). Nothing
+runtime when `FLEETCTL_SUPERVISE`, `FLEETCTL_CLEAR` or `FLEETCTL_CONTEXT` is on, so these settings change nothing on their own. See [fleetctl.md](fleetctl.md). Nothing
 reads the registry until both `BROKER_HOST` and `FLEETCTL_REGISTRY_PATH` are set.
 
 | Variable | Default | Meaning |
@@ -698,3 +698,9 @@ reads the registry until both `BROKER_HOST` and `FLEETCTL_REGISTRY_PATH` are set
 | `FLEETCTL_CLEAR_PAGE_TO` | unset | Name to DM every clear refusal to over the fleetctl bus. Unset, or no bus: refusals go to the broker log only. |
 | `FLEETCTL_CLEAR_MARKER_TO` | unset | Name to DM the compacting marker to once a clear is confirmed. Unset: no marker. |
 | `FLEETCTL_CLEAR_MARKER_TEXT` | `{name} is clearing its context (clear-request)` | The marker text. `{name}` becomes the agent's registry name. |
+| `FLEETCTL_CONTEXT` | unset (off) | `1`, `true`, `yes` or `on` starts the context watcher: one nudge DM when an agent's context reaches its ceiling, and one force-clear through the clear driver when it sits idle above its floor with a clean working tree ([fleetctl.md](fleetctl.md#the-context-watcher)). Nudges need `FLEETCTL_BUS`, force-clears need `FLEETCTL_CLEAR`. |
+| `FLEETCTL_CONTEXT_FLOORS_PATH` | `context-floors.conf` in the config directory | The floors file: `name floor ceiling` per line, a `*` row as the default ([format](fleetctl.md#the-floors-file)). Missing: no agent is watched. |
+| `FLEETCTL_CONTEXT_PERIOD_S` | `60` | Seconds between context sweeps (at least 1). |
+| `FLEETCTL_CONTEXT_IDLE_S` | `600` | Seconds an agent above its floor must sit idle, with an unchanged token count, before the force-clear. `0`: the first idle read is enough. |
+| `FLEETCTL_CONTEXT_NUDGE` | `Your context is at {tokens} tokens, past your ceiling of {ceiling}. Reach a clean stopping point, save your state, then send clear-request.` | The ceiling DM. `{name}`, `{tokens}`, `{floor}` and `{ceiling}` are filled in. |
+| `FLEETCTL_CONTEXT_PANE_REGEX` | the claude-hud status line (`Context 45% (90k/200k)`) | Regex the pane context source matches against the pane's bottom 8 lines. Needs a `(?P<used>...)` group; an invalid one keeps the watcher off and logs an error. |

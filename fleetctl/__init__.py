@@ -12,6 +12,8 @@ Modules:
   watchdog  the Notifier interface: systemd READY/WATCHDOG pings from the supervise sweep thread (SdNotify).
   panes     the pane classifier (idle, busy, dialog, unsent text) and the gates that type only fixed commands.
   clear     the clear driver: a `clear-request` DM from an agent gets /clear and a boot nudge behind the gates.
+  context   the ContextSource interface (PaneRegexContextSource ships) and the context watcher: one nudge DM at the
+            ceiling, one force-clear (through the clear driver) when idle with a clean tree above the floor.
 
 The pieces are pluggable behind small interfaces. This file picks the session runtime from settings:
 
@@ -20,8 +22,9 @@ The pieces are pluggable behind small interfaces. This file picks the session ru
 - `FLEETCTL_TMUX_TIMEOUT_S` (default 5): seconds per runtime call. Invalid values fall back to 5, logged.
 - `FLEETCTL_SCOPE_CMD` (default systemd-run, see runtime.DEFAULT_SCOPE_CMD): the slice wrapper, `{slice}` filled in.
 
-Only the supervise loop (supervise.py) and the clear driver (clear.py) call session_runtime_from_env, and only
-when FLEETCTL_SUPERVISE or FLEETCTL_CLEAR is on, so these settings change nothing on their own.
+Only the supervise loop (supervise.py), the clear driver (clear.py) and the context watcher (context.py) call
+session_runtime_from_env, and only when FLEETCTL_SUPERVISE, FLEETCTL_CLEAR or FLEETCTL_CONTEXT is on, so these
+settings change nothing on their own.
 """
 import logging
 import math

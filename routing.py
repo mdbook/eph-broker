@@ -444,12 +444,19 @@ def parse_repo_ref(text):
     wrapping backticks/quotes/trailing punctuation stripped. FIRST well-formed token wins. Used ONLY when
     REPO_INFER_ENABLED is on."""
     for val in _repo_token_values(text):
-        if val.startswith("/"):
-            return val
-        word = re.sub(r"^[`'\"(]+|[`'\".,;:)]+$", "", (val.split() or [""])[0])
-        if re.match(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$", word):
-            return word
+        ref = _repo_ref_value(val)
+        if ref:
+            return ref
     return None
+
+
+def _repo_ref_value(val):
+    """One `repo:` line value as parse_repo_ref reads it: an absolute path verbatim, else a well-formed
+    catalog reference (first word, wrapping backticks/quotes/trailing punctuation stripped), else None."""
+    if val.startswith("/"):
+        return val
+    word = re.sub(r"^[`'\"(]+|[`'\".,;:)]+$", "", (val.split() or [""])[0])
+    return word if re.match(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$", word) else None
 
 
 _DESCRIPTION_LABEL_RE = re.compile(r'(?i)^\*\*description:\*\*\s*')
@@ -628,12 +635,40 @@ def _line_token_values(text, prefix):
                 yield clean[len(prefix):].strip()
 
 
-def resolve_infra_repo(ticket_text, default, allowed_fn):
+def infra_repo_map():
+    """The infra rows' GitLab-slug to local-path map (env INFRA_REPO_MAP, read at call time), keyed lowercase.
+    Same `<slug>=<abs-path>` comma-separated format as ISSUE_REPO_MAP, e.g.
+    `group/infra=/srv/infra,group/ansible=/srv/ansible`. Empty by default: every slug then fails closed."""
+    return {k.lower(): v for k, v in parse_issue_repo_map(os.getenv("INFRA_REPO_MAP", "")).items()}
+
+
+def resolve_infra_repo(ticket_text, default, allowed_fn, repo_map=None):
     """The worktree-target repo for an INFRA row ticket. Unlike the code row, a missing `repo:` token is
     NOT a reject: the infra row has one natural target (its default, the infra repo), so nothing declared gives `default`.
-    A declared token still wins IFF allowlisted. FAIL-CLOSED either way: the resolved repo (declared OR default)
-    must pass `allowed_fn` or this RAISES ValueError (the caller cuts NO worktree). No inference ladder."""
-    target = resolve_target_repo(parse_repo_token(ticket_text), default, allowed_fn)
+    A declared token still wins IFF allowlisted. The token may be an absolute path or a GitLab slug
+    (`repo: group/ansible`), which resolves through `repo_map` (default: infra_repo_map()). A slug the map does
+    not know RAISES ValueError: a declared repo never falls back to the row default. FAIL-CLOSED either way: the
+    resolved repo (declared OR default) must pass `allowed_fn` or this RAISES ValueError (the caller cuts NO
+    worktree). The row default applies ONLY when the ticket has no bare `repo:` line at all. No inference ladder."""
+    # Presence is decided by the bare `repo:` line itself, not by whether its value parses: the FIRST line
+    # wins, and a present-but-unsupported value (a URL, an empty line, garbage) raises instead of quietly
+    # meaning "nothing declared" and cutting the row default (ticket 4085 FR1).
+    lines = list(_repo_token_values(ticket_text))
+    declared = _repo_ref_value(lines[0]) if lines else None
+    if lines and not declared:
+        raise ValueError(f"infra ticket has a repo: line with an unsupported value {lines[0]!r}; use an "
+                         f"absolute path or a GitLab slug mapped in INFRA_REPO_MAP (fail-closed)")
+    if declared and not declared.startswith("/"):
+        repo_map = infra_repo_map() if repo_map is None else repo_map
+        slug = declared.lower()
+        slug = slug[:-len(".git")] if slug.endswith(".git") else slug
+        path = repo_map.get(slug)
+        if not path:
+            known = ", ".join(sorted(repo_map)) or "(none configured)"
+            raise ValueError(f"infra ticket names repo {declared!r}, which is not in INFRA_REPO_MAP "
+                             f"(known: {known}); use an absolute repo: path or ask ops to map it (fail-closed)")
+        declared = path
+    target = resolve_target_repo(declared, default, allowed_fn)
     if not allowed_fn(target):
         raise ValueError(f"infra target repo {target!r} is not in the allowlist (fail-closed)")
     return target

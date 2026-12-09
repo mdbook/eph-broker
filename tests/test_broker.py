@@ -23977,6 +23977,43 @@ def test_resolve_infra_repo_defaults_to_docker():
     ok("resolve_infra_repo -> /srv/infra by default, declared token if allowlisted, fail-closed otherwise")
 
 
+def test_resolve_infra_repo_slug_maps_or_parks():
+    # ticket 4085: a GitLab slug on the repo: line resolves through INFRA_REPO_MAP; an unknown slug raises
+    # (the caller parks the ticket) and NEVER falls back to the row default.
+    import routing as R
+    allowed = {"/srv/infra", "/srv/ansible"}.__contains__
+    m = {"group/ansible": "/srv/ansible", "group/infra": "/srv/infra"}
+    for tok in ("group/ansible", "Group/Ansible", "`group/ansible`", "group/ansible.git"):
+        assert R.resolve_infra_repo(f"**description:** <p>repo: {tok}</p>", "/srv/infra", allowed,
+                                    repo_map=m) == "/srv/ansible", tok
+    for text, rmap in (("<p>repo: group/unknown</p>", m), ("<p>repo: group/ansible</p>", {})):
+        try:
+            R.resolve_infra_repo(text, "/srv/infra", allowed, repo_map=rmap)
+            assert False, "an unmapped slug must raise, never fall back to the default"
+        except ValueError as e:
+            assert "INFRA_REPO_MAP" in str(e)
+    # FR1: a PRESENT repo: line whose value is unsupported (a URL, empty, garbage) raises too; only a ticket
+    # with no repo: line at all gets the row default. The first repo: line decides, a later one cannot rescue it.
+    for val in ("https://gitlab.example.com/group/ansible", "", "!!", "https://x/y</p><p>repo: /srv/ansible"):
+        try:
+            R.resolve_infra_repo(f"**description:** <p>repo: {val}</p>", "/srv/infra", allowed, repo_map=m)
+            assert False, f"an unsupported repo: value must raise, never fall back: {val!r}"
+        except ValueError as e:
+            assert "unsupported" in str(e), (val, e)
+    assert R.resolve_infra_repo("<p>no repo line</p>", "/srv/infra", allowed, repo_map=m) == "/srv/infra"
+    old = os.environ.get("INFRA_REPO_MAP")
+    os.environ["INFRA_REPO_MAP"] = "group/ansible=/srv/ansible, bad=relative"
+    try:
+        assert R.infra_repo_map() == {"group/ansible": "/srv/ansible"}
+        assert R.resolve_infra_repo("<p>repo: group/ansible</p>", "/srv/infra", allowed) == "/srv/ansible"
+    finally:
+        if old is None:
+            os.environ.pop("INFRA_REPO_MAP", None)
+        else:
+            os.environ["INFRA_REPO_MAP"] = old
+    ok("resolve_infra_repo: mapped slug -> its path; unknown slug raises (parks), never the default")
+
+
 def test_infra_branch_naming_eph_infra():
     import worktree as W
     import routing as R
@@ -24003,9 +24040,9 @@ def test_infra_branch_naming_eph_infra():
 
 
 def _run_infra_worker(publish_result, allowed=True, ticket="**title:** t\n**description:** <p>x</p>\n",
-                          row=None):
+                          row=None, labels=None):
     """Drive _run_worker end-to-end on the infra row (or `row`) with a fake claude (one done turn).
-    Returns (calls, made_kw, dms, alerts, comments)."""
+    Returns (calls, made_kw, dms, alerts, comments); pass a `labels` list to collect parked-label task ids."""
     import adapters.cc as CCM
     import routing as RT
     row = row or RT._INFRA_ROW
@@ -24029,6 +24066,7 @@ def _run_infra_worker(publish_result, allowed=True, ticket="**title:** t\n**desc
                       envelope_parser=EnvelopeParser(), claude_bin=fake, cmd_poll_s=0.05,
                       ticket_fetcher=lambda tid: ticket,
                       comment_poster=lambda tid, html_, rid: comments.append((tid, html_)),
+                      label_poster=lambda tid: (labels if labels is not None else []).append(tid) or True,
                       alert_ops=lambda msg, subject=None: alerts.append(msg),
                       agent_dm=lambda handle, text: dms.append((handle, text)))
         saved = (RT.code_repo_allowed, CCM.resolve_default_branch, CCM.open_mr)
@@ -24087,6 +24125,24 @@ def test_infra_worker_rejected_when_docker_not_allowlisted():
     assert any("infra worker" in m and "rejected" in m for m in alerts), alerts
     assert dms == []
     ok("infra row fails closed (no worktree, ops alerted) when /srv/infra is not in CODE_REPO_ALLOWLIST")
+
+
+def test_infra_worker_unresolvable_repo_line_parks_without_worktree():
+    # ticket 4085 FR1: the adapter's infra branch must PARK (comment + parked label) and cut no worktree when
+    # the repo: line names an unmapped slug or an unsupported value; raising alone is not proof of parking.
+    for val in ("group/unknown", "https://gitlab.example.com/group/ansible"):
+        labels = []
+        with _Env(INFRA_REPO_MAP=None):
+            calls, made_kw, dms, alerts, comments = _run_infra_worker(
+                "eph/infra/x", ticket=f"**title:** t\n**description:** <p>repo: {val}</p>\n", labels=labels)
+        assert "make" not in calls and not [c for c in calls if isinstance(c, tuple)], (val, calls)
+        assert len(comments) == 1 and comments[0][0] == 9361, (val, comments)
+        note = comments[0][1]
+        assert "WAITING ON YOU" in note and "no worker was spawned" in note and "INFRA_REPO_MAP" in note, note
+        assert val in note, (val, note)   # the comment names the offending value
+        assert labels == [9361], (val, labels)
+        assert any("infra worker" in m and "rejected" in m for m in alerts) and dms == [], (val, alerts, dms)
+    ok("infra row: unmapped slug or unsupported repo: value -> parked comment + label, no worktree, no MR")
 
 
 def test_concurrency_default_5():

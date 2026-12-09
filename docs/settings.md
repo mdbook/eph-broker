@@ -578,6 +578,7 @@ prompt ([configuration.md](configuration.md#built-in-rows)). Each one has `*_REP
 | `INFRA_GENERAL_LABEL` | `infra:general` | Label enabling the infrastructure generalist. |
 | `INFRA_REPO` | unset | Infrastructure repository reference. |
 | `INFRA_REPO_PATH` | unset | Local infrastructure checkout. |
+| `INFRA_REPO_MAP` | unset | Comma-separated `<gitlab-slug>=<absolute-path>` entries (e.g. `group/ansible=/srv/ansible`) so an infrastructure ticket can name its repo by slug (`repo: group/ansible`). A slug that is not mapped parks the ticket with a comment instead of falling back to `INFRA_REPO_PATH`. The resolved path must still pass `CODE_REPO_ALLOWLIST`. |
 | `INFRA_TEST_RUNNER` | `none` | Proposer's granted test runner. |
 | `INFRA_MR_TARGET_REF` | `master` | Fallback MR target, resolved per repo at spawn. |
 | `INFRA_BRANCH_PREFIX` | `eph/infra` | Infrastructure feature branch prefix. |

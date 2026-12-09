@@ -4585,6 +4585,14 @@ class CCAdapter(Adapter):
                                 ticket_text, pub["code_repo_path"], routing.code_repo_allowed)
                         except ValueError as e:
                             log.warning("infra spawn REJECTED key=%s: %s (fail-closed, no worker cut)", key, e)
+                            # Park with a comment so the author sees why, instead of only an ops alert.
+                            self._post_ticket_note(key, (
+                                "<p><b>⏳ WAITING ON YOU:</b> the infra row could not resolve this ticket's "
+                                "target repo, so no worker was spawned (fail-closed).</p>"
+                                f"<p><code>{html.escape(str(e))}</code></p>"
+                                "<p>Fix the bare <code>repo:</code> line (an absolute path, or a GitLab slug "
+                                "mapped in <code>INFRA_REPO_MAP</code>), then re-trigger.</p>"), run_id,
+                                parked=True)
                             self._alert_ops(f"infra worker {key} rejected: {e}", subject=f"reject:{key}")
                             return
                     elif issue and issue.get("source") in ("github", "gitlab"):

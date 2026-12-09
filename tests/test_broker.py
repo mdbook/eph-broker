@@ -24516,6 +24516,109 @@ def test_write_grant_protected_commands_derived_from_floors():
     ok("every independent code/adjudicated/hook floor command rejects the whole wrapper override")
 
 
+def _render_infra_with(**settings):
+    """Render the infra prompts in a fresh process with these write-wrapper settings (as a restart would).
+    -> (returncode, {class: text}, stderr)."""
+    probe = '''import json, pathlib, importlib.util
+spec = importlib.util.spec_from_file_location("rp", "tools/render-prompts.py")
+rp = importlib.util.module_from_spec(spec); spec.loader.exec_module(rp)
+out = {}
+for cls in ("general", "stack-proposer"):
+    out[cls] = rp.render(pathlib.Path("workers/infra/%s.json" % cls))[1]
+print(json.dumps(out))
+'''
+    keep = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "TMPDIR")}
+    env = {**keep, "BROKER_SITE_ENV": os.devnull, "PYTHONPATH": ROOT, **_FIXTURE_ROSTERS}
+    env.update({k: v for k, v in settings.items() if v is not None})
+    out = subprocess.run([sys.executable, "-c", probe], cwd=ROOT, env=env,
+                         capture_output=True, text=True, timeout=60)
+    rendered = json.loads(out.stdout.strip().splitlines()[-1]) if out.returncode == 0 else {}
+    return out.returncode, rendered, out.stderr
+
+
+def test_write_grant_prompt_vars_name_every_configured_wrapper():
+    # Generic slot rendering, no lane files needed: runs in the public export too.
+    import write_grant as WG
+    from adapters import cc as C
+    usage = json.dumps({"stack-rw.sh": {"usage": "`stack-rw.sh apply <stack> <service>`",
+                                        "bundles": ["stack-cycle", "stack-apply"]}})
+    clean = {"EPH_WRITE_WRAPPERS": None, "EPH_WRITE_WRAPPER_USAGE": None, "EPH_WRITE_BUNDLES": None}
+    with _Env(**clean):
+        # Default config (only mcp-rw.sh): the slots carry the original wording.
+        assert WG.prompt_vars(WG.wrappers(C._WRITE_PROTECTED_COMMANDS)) == {
+            "write_wrappers": "`mcp-rw.sh`", "write_wrapper_calls": "`mcp-rw.sh <bridge> …`",
+            "write_wrapper_usage": ""}
+    with _Env(EPH_WRITE_WRAPPERS="mcp-rw.sh,stack-rw.sh", EPH_WRITE_BUNDLES="grafana-edit,stack-apply",
+              EPH_WRITE_WRAPPER_USAGE=usage):
+        got = WG.prompt_vars(WG.wrappers(C._WRITE_PROTECTED_COMMANDS))
+        assert got["write_wrappers"] == "`mcp-rw.sh` or `stack-rw.sh`", got
+        assert got["write_wrapper_calls"] == "`mcp-rw.sh <bridge> …` or `stack-rw.sh …`", got
+        # Only the wrapper's granted bundles are listed.
+        assert got["write_wrapper_usage"].endswith(
+            "\n- `stack-rw.sh` (bundles `stack-apply`): `stack-rw.sh apply <stack> <service>`"), got
+    with _Env(EPH_WRITE_WRAPPERS="mcp-rw.sh,stack-rw.sh", EPH_WRITE_BUNDLES="grafana-edit",
+              EPH_WRITE_WRAPPER_USAGE=usage):
+        got = WG.prompt_vars(WG.wrappers(C._WRITE_PROTECTED_COMMANDS))
+        assert "stack-rw.sh" not in "".join(got.values()), got        # no bundle granted: not offered
+    for settings, needle in (({"EPH_WRITE_WRAPPERS": "mcp-rw.sh,stack-rw.sh"}, "no usage line"),
+                             ({"EPH_WRITE_WRAPPER_USAGE": "{not json"}, "not JSON"),
+                             ({"EPH_WRITE_WRAPPER_USAGE": json.dumps({"bad;id": {"usage": "x"}})}, "invalid"),
+                             ({"EPH_WRITE_WRAPPERS": "mcp-rw.sh,bad;id", "EPH_WRITE_WRAPPER_USAGE": usage},
+                              "not a granted write wrapper")):
+        with _Env(**{**clean, **settings}):
+            try:
+                WG.prompt_vars(WG.wrappers(C._WRITE_PROTECTED_COMMANDS))
+            except ValueError as e:
+                assert needle in str(e), (settings, e)
+            else:
+                raise AssertionError(f"rendered despite bad config {settings}")
+    ok("write-wrapper prompt slots: default wording; extra wrappers with usage + granted bundles; "
+       "ungranted wrapper hidden; bad config refused")
+
+
+@_needs("prompts/infra/general.md", "prompts/infra/stack-proposer.md",
+        "workers/infra/general.json", "workers/infra/stack-proposer.json")
+def test_write_grant_infra_prompts_name_every_configured_wrapper():
+    committed = {cls: open(os.path.join(ROOT, "prompts", "infra", cls + ".md"), encoding="utf-8").read()
+                 for cls in ("general", "stack-proposer")}
+    # Default config (only mcp-rw.sh): the rendered infra prompts are byte-identical to the committed ones.
+    rc, rendered, err = _render_infra_with()
+    assert rc == 0, err
+    assert rendered == committed, "default write-wrapper config changed the rendered infra prompts"
+    usage = json.dumps({"stack-rw.sh": {"usage": "`stack-rw.sh restart <stack> <service>` or "
+                                                 "`stack-rw.sh apply <stack> <service>`",
+                                        "bundles": ["stack-cycle", "stack-apply"]}})
+    rc, rendered, err = _render_infra_with(EPH_WRITE_WRAPPERS="mcp-rw.sh,stack-rw.sh",
+                                           EPH_WRITE_BUNDLES="grafana-edit,stack-cycle,stack-apply",
+                                           EPH_WRITE_WRAPPER_USAGE=usage)
+    assert rc == 0, err
+    for cls, text in rendered.items():
+        assert "through `mcp-rw.sh` or `stack-rw.sh` ONLY.**" in text, cls
+        assert "`mcp-rw.sh <bridge> tools/call" in text, cls          # MCP text kept for the MCP bundles
+        assert ("- `stack-rw.sh` (bundles `stack-cycle` and `stack-apply`): `stack-rw.sh restart <stack> "
+                "<service>` or `stack-rw.sh apply <stack> <service>`") in text, cls
+        assert "(+ `mcp-rw.sh` or `stack-rw.sh` under a grant) ONLY**" in text, cls
+        assert "`mcp-rw.sh <bridge> …` or `stack-rw.sh …` only when your brief carries `write_grant`" in text, cls
+        assert "If your runtime brief carries `write_grant`" in text, cls  # still offered only under a grant
+        assert "live write goes ONLY through `mcp-rw.sh` or `stack-rw.sh`, ONLY when" in text, cls
+    # None of the wrapper's bundles granted: the wrapper is not offered at all.
+    rc, rendered, err = _render_infra_with(EPH_WRITE_WRAPPERS="mcp-rw.sh,stack-rw.sh",
+                                           EPH_WRITE_BUNDLES="grafana-edit", EPH_WRITE_WRAPPER_USAGE=usage)
+    assert rc == 0, err
+    assert all("stack-rw.sh" not in t for t in rendered.values())
+    # A granted wrapper with no usage line, an invalid usage config, and an invalid wrapper name all refuse
+    # to render rather than silently dropping a wrapper the worker could call.
+    for settings, needle in (({"EPH_WRITE_WRAPPERS": "mcp-rw.sh,stack-rw.sh"}, "no usage line"),
+                             ({"EPH_WRITE_WRAPPER_USAGE": "{not json"}, "not JSON"),
+                             ({"EPH_WRITE_WRAPPER_USAGE": json.dumps({"bad;id": {"usage": "x"}})}, "invalid"),
+                             ({"EPH_WRITE_WRAPPERS": "mcp-rw.sh,bad;id", "EPH_WRITE_WRAPPER_USAGE": usage},
+                              "not a granted write wrapper")):
+        rc, _, err = _render_infra_with(**settings)
+        assert rc != 0 and needle in err, (settings, err)
+    ok("infra prompts: default renders unchanged; extra wrappers listed with usage + owned bundles; "
+       "ungranted bundles hide the wrapper; bad config refuses to render")
+
+
 def test_write_grant_lifts_only_wrapper_added_denies():
     # Bypass config validation to test the second, independent defense: floor construction must track
     # which denies predated wrappers, not remove anything matching an allow rule by value.

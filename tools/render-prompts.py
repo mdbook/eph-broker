@@ -11,6 +11,9 @@ that external doc is inlined VERBATIM (no {{var}} replace), under `heading`. Ren
 source's sha256 in prompts/<domain>/<class>.sources.json; --check fails when a source has changed since (re-render
 and re-sign). A manifest whose inline source is unreadable (e.g. in CI) is skipped by --check.
 
+A few slots (CONFIG_VARS) come from the broker's config rather than a manifest: the infra live-write wrapper
+names and usage lines (write_grant.prompt_vars). Changing that config means re-rendering and re-signing.
+
 modules/site/<section>.md, when present, replaces modules/<section>.md: a deployment keeps its own wording
 (tools, memory, review rules) there while modules/ stays generic. The public export drops modules/site/.
 
@@ -45,6 +48,29 @@ def source_hashes(paths):
     return {p: hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest() for p in paths}
 
 
+CONFIG_VARS = ("write_wrappers", "write_wrapper_calls", "write_wrapper_usage")
+_config_vars = None
+
+
+def config_vars():
+    """Slots rendered from the broker's config instead of a manifest: the infra live-write wrappers
+    (EPH_WRITE_WRAPPERS, EPH_WRITE_WRAPPER_USAGE, EPH_WRITE_BUNDLES). Read the way the broker reads them
+    (site_env, then the tool grant's own wrapper snapshot), so the prompt names what a granted worker may call.
+    Loaded once, and only when a module uses one of these slots."""
+    global _config_vars
+    if _config_vars is None:
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        import site_env  # noqa: F401  (loads site.conf / broker config into the environment first)
+        import write_grant
+        from adapters import cc
+        try:
+            _config_vars = write_grant.prompt_vars(cc._WRITE_WRAPPERS)
+        except ValueError as e:
+            raise SystemExit(f"write-wrapper config cannot be rendered: {e}")
+    return _config_vars
+
+
 def render(manifest_path: pathlib.Path):
     m = json.loads(manifest_path.read_text(encoding="utf-8"))
     vars_ = m.get("vars", {})
@@ -61,6 +87,8 @@ def render(manifest_path: pathlib.Path):
         text = (site if site.exists() else ROOT / "modules" / f"{sec}.md").read_text(encoding="utf-8")
         def sub(mo):
             k = mo.group(1)
+            if k not in vars_ and k in CONFIG_VARS:
+                return config_vars()[k]
             if k not in vars_:
                 raise SystemExit(f"{manifest_path.name}: module {sec} needs var '{k}' not in manifest")
             return str(vars_[k])

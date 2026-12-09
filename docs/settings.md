@@ -593,6 +593,7 @@ prompt ([configuration.md](configuration.md#built-in-rows)). Each one has `*_REP
 | `EPH_WRITE_GRANT_FILE`, `EPH_WRITE_GRANT_NONCE` | broker-managed | Worker-only wrapper contract for all harnesses: absolute grant path and matching nonce read from that file. Both absent without a grant; inherited or route/backend values cannot supply authority. |
 | `EPH_WRITE_BUNDLES` | `grafana-edit,n8n-workflow-edit` | Comma-separated bundle names in new live-write grants. Replaces defaults; Proxmox is not a default bundle. |
 | `EPH_WRITE_WRAPPERS` | `mcp-rw.sh` | Comma-separated bare script names. Allow-listed only for granted code routes; path forms always denied. Independent deny-floor command collisions reject the override, log an error and use the default list. Restart required. |
+| `EPH_WRITE_WRAPPER_USAGE` | unset | JSON object giving each extra write wrapper a one-line `usage` and the `bundles` it owns, so the infra prompts name it. Read at prompt render time; re-render and re-sign after a change. See [configuration.md](configuration.md#naming-extra-wrappers-in-the-infra-prompts). |
 | `EPH_WRITE_AUDIT_TAGS` | `mcp-rw` | Comma-separated journal tags read for closing-comment audits; one shared 50-line cap. |
 | `INBOX_ROW_SOURCE` | unset | Event source enabling mail triage. |
 | `INBOX_REPO` | unset | Persistent mail ledger checkout. |

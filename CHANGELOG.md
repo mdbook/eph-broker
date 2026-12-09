@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- The infra prompts now name every granted write wrapper, not only `mcp-rw.sh`. A site gives each extra wrapper in
+  `EPH_WRITE_WRAPPERS` a usage line and its bundles in the new `EPH_WRITE_WRAPPER_USAGE` setting, and
+  `tools/render-prompts.py` lists them in the live-write section and the shell constraint lines. A wrapper none of
+  whose bundles are granted is not offered, and a granted wrapper without a usage line stops the render. The
+  default config renders the infra prompts unchanged, so no re-sign is needed until a site adds a wrapper. See
+  [docs/configuration.md](docs/configuration.md#naming-extra-wrappers-in-the-infra-prompts).
+
 - The infra generalist row (`infra/general`) can now measure the network for read-only diagnosis: `openssl
   s_client`, `ssh-keyscan`, `nmap` and `curl` are allowed. The probes are granted only when an armed Portcullis
   judges each call; otherwise the row keeps its restricted grant. `ssh` stays denied for this row in both the

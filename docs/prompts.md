@@ -114,7 +114,11 @@ A manifest is a small JSON file. This is the code worker's, minus its comment.
 `_comment` key is allowed and ignored.
 
 Rendering reads each module, replaces every `{{name}}` with `vars[name]`, and joins the sections with a blank
-line. A slot with no matching var stops the render with an error naming the module and the var. There are no
+line. A slot with no matching var stops the render with an error naming the module and the var. Three slots
+come from the broker's config instead of a manifest: `write_wrappers`, `write_wrapper_calls` and
+`write_wrapper_usage` name the infra live-write wrappers
+([configuration.md](configuration.md#naming-extra-wrappers-in-the-infra-prompts)). Rendering reads them the way
+the broker does, so re-render and re-sign after changing that config. There are no
 conditionals or loops. If two workers need different wording, they use different modules.
 
 Per-ticket details (the ticket text, the target repo, the granted test runner) never go into the prompt. The

@@ -90,6 +90,30 @@ Restart after changing these settings. Wrapper permission floors are snapshotted
 audit tags are read when used. These knobs are not hot-reload settings. This example does not turn on the
 master flag or authorize any new creator/assigner.
 
+### Naming extra wrappers in the infra prompts
+
+A worker only uses a wrapper its prompt tells it about. The infra prompts (`infra/general` and
+`infra/stack-proposer`) describe `mcp-rw.sh` for the MCP bundles and list every other granted wrapper with a
+usage line you supply. Give each extra wrapper in `EPH_WRITE_WRAPPERS` an entry in `EPH_WRITE_WRAPPER_USAGE`,
+a JSON object keyed by wrapper name:
+
+```ini
+EPH_WRITE_WRAPPER_USAGE='{"docker-rw.sh": {"usage": "`docker-rw.sh restart <stack> <service>` or `docker-rw.sh apply <stack> <service>`", "bundles": ["docker-cycle"]}}'
+```
+
+- `usage` is required: one line, at most 300 characters, shown to the worker as written.
+- `bundles` is optional: the bundles this wrapper owns. The prompt lists the ones also in
+  `EPH_WRITE_BUNDLES`. If none of them are, the wrapper is not offered at all.
+
+The prompts are rendered and signed ahead of time, so these settings are read by
+`python3 tools/render-prompts.py`, not at worker start. After changing `EPH_WRITE_WRAPPERS`,
+`EPH_WRITE_WRAPPER_USAGE` or `EPH_WRITE_BUNDLES`, re-render in the deployment's config and re-sign the two infra
+prompts ([prompts.md](prompts.md)). The render refuses, naming the problem, when a granted wrapper has no usage
+line, the usage value is malformed, or `mcp-rw.sh` is not a granted wrapper (for example an invalid
+`EPH_WRITE_WRAPPERS`). To drop `mcp-rw.sh`, override the infra modules under `modules/site/` instead. With the
+defaults (only `mcp-rw.sh`) the prompts render exactly as shipped. In every case a wrapper is still offered only
+when the worker's brief carries a `write_grant`, and the tool grant allows it only then.
+
 ## The config file
 
 Paths below use the source checkout layout. The RPM service instead uses `BROKER_CONFIG_DIR=/etc/eph-broker`:

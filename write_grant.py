@@ -61,6 +61,86 @@ def wrappers(protected_commands):
     return names
 
 
+MCP_WRAPPER = "mcp-rw.sh"     # The wrapper the infra modules describe for the MCP bundles
+_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+_USAGE_MAX = 300
+
+
+def wrapper_usage():
+    """EPH_WRITE_WRAPPER_USAGE: a JSON object {"<wrapper>": {"usage": "<one line>", "bundles": [...]}}.
+
+    The site layer names what each extra write wrapper does, so the infra prompts can say which wrapper owns
+    which bundle. Core ships no entries. -> {name: (usage, bundles)}. Raises ValueError on a malformed value:
+    it is read at prompt render time, an operator step that should fail loudly rather than drop a wrapper."""
+    raw = os.getenv("EPH_WRITE_WRAPPER_USAGE", "").strip()
+    if not raw:
+        return {}
+    try:
+        doc = json.loads(raw)
+    except ValueError as e:
+        raise ValueError(f"EPH_WRITE_WRAPPER_USAGE is not JSON: {e}")
+    if not isinstance(doc, dict):
+        raise ValueError("EPH_WRITE_WRAPPER_USAGE must be a JSON object keyed by wrapper name")
+    out = {}
+    for name, entry in doc.items():
+        if not _NAME_RE.fullmatch(name):
+            raise ValueError(f"EPH_WRITE_WRAPPER_USAGE: invalid wrapper name {name!r}")
+        usage = entry.get("usage") if isinstance(entry, dict) else None
+        if not isinstance(usage, str) or not usage.strip() or "\n" in usage or len(usage) > _USAGE_MAX:
+            raise ValueError(f"EPH_WRITE_WRAPPER_USAGE: {name} needs a one-line \"usage\" of at most "
+                             f"{_USAGE_MAX} characters")
+        owned = entry.get("bundles", [])
+        if not isinstance(owned, list) or any(not isinstance(b, str) or not _NAME_RE.fullmatch(b) for b in owned):
+            raise ValueError(f"EPH_WRITE_WRAPPER_USAGE: {name} \"bundles\" must be a list of bundle names")
+        out[name] = (usage.strip(), tuple(dict.fromkeys(owned)))
+    return out
+
+
+def _code_list(items, sep):
+    items = [f"`{i}`" for i in items]
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + f" {sep} " + items[-1]
+
+
+def prompt_vars(granted_wrappers):
+    """The {{var}} slots the infra prompt modules use to name the live-write wrappers.
+
+    `granted_wrappers` is the startup snapshot the tool grant allows (adapters.cc._WRITE_WRAPPERS), so the prompt
+    offers exactly the wrappers a granted worker can call. `mcp-rw.sh` keeps the modules' own MCP text. Every
+    other wrapper needs a usage line in EPH_WRITE_WRAPPER_USAGE and is listed with the bundles it owns; a wrapper
+    whose declared bundles are all absent from EPH_WRITE_BUNDLES is never granted a bundle, so it is not offered.
+    With only `mcp-rw.sh` (the default) the slots render the original text exactly. Raises ValueError when the
+    config cannot be rendered truthfully."""
+    usage, granted_bundles = wrapper_usage(), set(bundles())
+    if MCP_WRAPPER not in granted_wrappers:
+        raise ValueError(f"the infra prompt modules describe {MCP_WRAPPER} for the MCP bundles, but it is not a "
+                         "granted write wrapper (EPH_WRITE_WRAPPERS invalid, empty or without it); keep it or "
+                         "override the infra modules under modules/site/")
+    extra = []
+    for name in granted_wrappers:
+        if name == MCP_WRAPPER:
+            continue
+        if name not in usage:
+            raise ValueError(f"EPH_WRITE_WRAPPERS grants {name} but EPH_WRITE_WRAPPER_USAGE has no usage line for it")
+        line, owned = usage[name]
+        if owned:
+            owned = tuple(b for b in owned if b in granted_bundles)
+            if not owned:
+                continue                    # None of its bundles are granted: never offer it
+        extra.append((name, line, owned))
+    names = [MCP_WRAPPER] + [n for n, _, _ in extra]
+    calls = [f"{MCP_WRAPPER} <bridge> …"] + [f"{n} …" for n in names[1:]]
+    block = ""
+    if extra:
+        rows = [f"- `{n}`" + (f" (bundles {_code_list(owned, 'and')})" if owned else "") + f": {line}"
+                for n, line, owned in extra]
+        block = ("\n\nOther write wrappers own the bundles listed with them. Use each one ONLY for its own "
+                 "bundles, on ordinary Bash, one call per command; the same grant, audit, and refusal rules "
+                 "apply:\n" + "\n".join(rows))
+    return {"write_wrappers": _code_list(names, "or"),
+            "write_wrapper_calls": " or ".join(f"`{c}`" for c in calls),
+            "write_wrapper_usage": block}
+
+
 def audit_tags():
     return _env_list("EPH_WRITE_AUDIT_TAGS", (AUDIT_TAG,))
 

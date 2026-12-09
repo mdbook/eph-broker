@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The public source export passes its own test suite again. Tests that need a lane or overlay the export leaves
+  out now skip there, and tests of generic behaviour no longer borrow a lane's routing row or site modules.
+  `tools/check.sh` now exports `HEAD` and runs `tests/test_broker.py` in that tree, so a test that breaks the
+  export fails the gate.
+
 - The infra prompts now name every granted write wrapper, not only `mcp-rw.sh`. A site gives each extra wrapper in
   `EPH_WRITE_WRAPPERS` a usage line and its bundles in the new `EPH_WRITE_WRAPPER_USAGE` setting, and
   `tools/render-prompts.py` lists them in the live-write section and the shell constraint lines. A wrapper none of

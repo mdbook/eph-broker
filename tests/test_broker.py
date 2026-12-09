@@ -84,6 +84,12 @@ def _needs(*rels):
     return deco
 
 
+def _module_variants():
+    """Module prefixes to check: the generic modules always, plus the site overrides (modules/site/) where they
+    ship. The public export drops modules/site/ whole, so there only the generic variant is checked."""
+    return ("", "site/") if os.path.isdir(os.path.join(ROOT, "modules", "site")) else ("",)
+
+
 # ---- fake claude CLI (writes a JSON wrapper; honours FAKE_SLEEP) ----
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 import json, os, sys, time
@@ -5237,10 +5243,11 @@ def test_code_prompt_handles_runner_none_without_contradicting_must_pass():
         "new/changed tests pass",
     ):
         assert needle in text, needle
-    for mod in ("modules/capabilities/code-change.md", "modules/site/capabilities/code-change.md"):
+    variants = _module_variants()
+    for mod in (f"modules/{v}capabilities/code-change.md" for v in variants):
         m = open(os.path.join(ROOT, mod), encoding="utf-8").read()
         assert "test runner is `none`" in m and "untested locally, CI verifies" in m, mod
-    for mod in ("modules/constraints/code-change.md", "modules/site/constraints/code-change.md"):
+    for mod in (f"modules/{v}constraints/code-change.md" for v in variants):
         m = open(os.path.join(ROOT, mod), encoding="utf-8").read()
         assert "no runner was granted" in m and "Never fake a test result" in m, mod
     approved = json.load(open(os.path.join(ROOT, "approved-prompts.json")))
@@ -6289,7 +6296,7 @@ def test_code_oss_export_settings_merge_passes_portcullis():
     src = pathlib.Path(cc.__file__).read_text()
     live = re.compile(r"_code_hook_settings\(worktree_root, judged_bash, bypass_classifier, portcullis, write_grant,"
                       r"\s*(?:#\s*)?network_probes, ssh_floored\)")
-    assert len(live.findall(src)) == 2, live.findall(src)   # live line + its '# ' public-variant comment
+    assert len(live.findall(src)) == 1, live.findall(src)   # the public tree keeps only the public line
     ok("oss-export settings merge passes portcullis")
 
 
@@ -22405,7 +22412,8 @@ def test_inbox_chat_grant_repo_stewardship_ops_dm_only():
     argv = a.build_argv("p", "m", "sys", capability="inbox-chat", mcp_config_path=cfg)
     assert argv[argv.index("--permission-mode") + 1] == "acceptEdits"
     assert "--strict-mcp-config" in argv
-    assert json.loads(argv[argv.index("--settings") + 1])["hooks"]["PreToolUse"][:-1] == _INBOX_CHAT_HOOK_SETTINGS["hooks"]["PreToolUse"]
+    from adapters.cc import _INBOX_HOOK_SETTINGS   # the public settings merge gives inbox-chat triage's hooks
+    assert json.loads(argv[argv.index("--settings") + 1])["hooks"]["PreToolUse"][:-1] == _INBOX_HOOK_SETTINGS["hooks"]["PreToolUse"]
     ok("/inbox-chat grant = Gmail (every account's own connector) + recall-only Hindsight, ops DM only, "
        "no push, triage repo edits + stage/commit, send denied, strict combined MCP config (fail-closed), TRASH hook on")
 
@@ -25381,9 +25389,16 @@ def _mk_thread_adapter(thread_lookback, route, turn_fn, zulip_row_admits=None):
                   worktree_mgr=None, prompt_loader=type("_PL", (), {"load": lambda self, cls, domain: "SYS"})(),
                   envelope_parser=EnvelopeParser(), alert_ops=lambda *a, **k: None, claude_bin="/bin/true",
                   cmd_poll_s=0.01, zulip_row_admits=zulip_row_admits or (lambda bot, sid, row: True),
-                  zulip_thread_lookback=thread_lookback)
+                  zulip_thread_lookback=thread_lookback, zulip_account=lambda bot, sid=None: "owner")
     a._turn = turn_fn
     return a
+
+
+def _thread_chat_route(repo):
+    """The generic Zulip DM row (inbox-chat) on a throwaway repo. cc writes the thread file for any chat route,
+    so the tests use the row the public export keeps rather than a lane's chat row."""
+    import routing as RT
+    return Route(**{**RT._ZULIP_INBOX_ROW.__dict__, "model": "m", "backend": "", "repo": repo})
 
 
 def test_thread_file_lives_outside_repo_atomic_cleanup_and_per_sender():
@@ -25392,12 +25407,11 @@ def test_thread_file_lives_outside_repo_atomic_cleanup_and_per_sender():
     happen with no manual chmod/remove in between (each gets its own directory, so there is nothing to
     EACCES on); two different sender keys get two different directories; the directory is gone once the
     worker closes (shutil.rmtree in _run_worker's finally)."""
-    import routing as RT
     import coalescer as CO
     _, restore_root = _thread_root()                # never the real ~/.cache
     try:
         shared_repo = tempfile.mkdtemp()                 # stands in for route.repo / worker_cwd
-        route = Route(**{**RT._DIVING_CHAT_ROW.__dict__, "model": "m", "backend": "", "repo": shared_repo})
+        route = _thread_chat_route(shared_repo)
         dm = lambda mid, c, sid: {"source": "zulip", "event_name": "zulip.dm", "bot": "chat-bot",
                                   "sender_id": sid, "msg_id": str(mid), "content": c}
 
@@ -25446,11 +25460,10 @@ def test_thread_file_fail_soft_no_path_in_brief_no_dir():
     """a failing / empty / unset lookback leaves the brief with NO
     "zulip_thread_file" key at all (the prompt must never promise a file that doesn't exist) and
     worker.thread_dir stays None (nothing for build_argv to --add-dir, nothing to clean up)."""
-    import routing as RT
     import coalescer as CO
     _, restore_root = _thread_root()                # never the real ~/.cache
     try:
-        route = Route(**{**RT._DIVING_CHAT_ROW.__dict__, "model": "m", "backend": "", "repo": tempfile.mkdtemp()})
+        route = _thread_chat_route(tempfile.mkdtemp())
         dm = lambda mid, c: {"source": "zulip", "event_name": "zulip.dm", "bot": "chat-bot", "sender_id": "9",
                              "msg_id": str(mid), "content": c}
         briefs, dirs = [], []
@@ -25467,6 +25480,7 @@ def test_thread_file_fail_soft_no_path_in_brief_no_dir():
             raise RuntimeError("down")
         for sink in (boom, lambda *a, **k: [], None):
             mk(sink)._run_worker("zulip:chat-bot:9", CO.collapse([dm(8, "new q")]), "run-9190-fail")
+        assert len(briefs) == 3, briefs                   # every start reached its turn (not a vacuous pass)
         assert all("zulip_thread_file" not in b for b in briefs), briefs
         assert all(d is None for d in dirs), dirs
     finally:
@@ -25482,12 +25496,11 @@ def test_write_thread_file_replace_failure_leaves_no_dir():
     start survives under the thread root, worker.thread_dir ends up None, and the brief carries no
     zulip_thread_file path, the mkdtemp'd dir + its partial temp file never leak forever (the bug this
     fix closes: thread_dir used to be assigned only AFTER a successful write)."""
-    import routing as RT
     import coalescer as CO
     from unittest import mock
     thread_root, restore_root = _thread_root()      # never the real ~/.cache
     try:
-        route = Route(**{**RT._DIVING_CHAT_ROW.__dict__, "model": "m", "backend": "", "repo": tempfile.mkdtemp()})
+        route = _thread_chat_route(tempfile.mkdtemp())
         dm = lambda mid, c: {"source": "zulip", "event_name": "zulip.dm", "bot": "chat-bot", "sender_id": "9",
                              "msg_id": str(mid), "content": c}
 
@@ -25503,6 +25516,7 @@ def test_write_thread_file_replace_failure_leaves_no_dir():
         a = _mk_thread_adapter(lookback, route, turn)
         with mock.patch("os.replace", side_effect=OSError("disk full")):
             a._run_worker("zulip:chat-bot:9", CO.collapse([dm(8, "new q")]), "run-9198-replace-fail")
+        assert len(briefs) == 1, briefs                   # the start reached its turn (not a vacuous pass)
         assert all("zulip_thread_file" not in b for b in briefs), briefs
         assert all(d is None for d in dirs), dirs
         leftovers = [n for n in os.listdir(thread_root) if n.startswith("eph-thread-")]
@@ -27610,7 +27624,7 @@ def test_worker_test_dependencies_provision_and_preserve_environment_gaps():
 
 
 def test_code_contract_edited_tree_first_and_environment_preservation():
-    for variant in ("", "site/"):
+    for variant in _module_variants():
         cap = pathlib.Path(ROOT, "modules", variant, "capabilities/code-change.md").read_text()
         constraint = pathlib.Path(ROOT, "modules", variant, "constraints/code-change.md").read_text()
         output = pathlib.Path(ROOT, "modules", variant, "outputs/tickets/code.md").read_text()
@@ -30615,6 +30629,7 @@ def test_mail_rearm_singleflight_and_spawn_accounting():
     ok("mail re-arms after clean close/self-settle, coalesces bursts and single-flights with shared spawn accounting")
 
 
+@_needs("prompts/inbox/triage.md")   # the mail row runs the inbox lane's signed triage prompt
 def test_mail_argv_has_no_mailbox_tools_or_ambient_mcp():
     import routing as RT
     from dataclasses import replace
@@ -30891,6 +30906,7 @@ def test_mail_read_command_brief_reads_supplied_message_id():
     ok("mail read-command brief reads the supplied message_id directly and keeps list as a fallback")
 
 
+@_needs("prompts/inbox/triage.md")
 def test_mail_read_only_command_list_exit2_still_reaches_read_by_message_id():
     # A read-only operator command answers exit 2 (unknown verb) to `list`. With a supplied message_id
     # that must not stop the pass: the signed scope and the runtime brief both carve it out, and the
@@ -31696,6 +31712,8 @@ def _canary_transcript(worktree, sid, mode='success'):
     return path
 
 
+# The release canary reuses the signed ansible/read-report prompt (cc.run_canary), a lane the export drops.
+@_needs("prompts/ansible/read-report.md")
 def test_release_canary_uses_real_code_launch_policy_and_env():
     """Exercise the real launch builder with only Popen and worktree I/O replaced, not a live gate run."""
     from unittest.mock import Mock
@@ -31766,6 +31784,7 @@ def test_release_canary_uses_real_code_launch_policy_and_env():
     ok('release canary uses normal code argv, Portcullis hook, worker env, sandbox and signed prompt loader')
 
 
+@_needs("prompts/ansible/read-report.md")
 def test_release_canary_done_requires_successful_own_tool_results():
     from unittest.mock import Mock
     with tempfile.TemporaryDirectory(dir=ROOT) as d, \
@@ -31803,6 +31822,7 @@ def test_release_canary_done_requires_successful_own_tool_results():
     ok('canary done claims require all four successful own-session tool results')
 
 
+@_needs("prompts/ansible/read-report.md")
 def test_release_canary_failure_receipts_never_retry_or_publish():
     from unittest.mock import Mock
     with tempfile.TemporaryDirectory(dir=ROOT) as d, \

@@ -4799,6 +4799,7 @@ def test_phase2b_wiki_docs_manifest_reuses_role_and_output_adds_scope_and_capabi
     assert mf["domain"] == "wiki" and mf["class"] == "docs", mf
     assert mf["sections"] == [
         "role/ephemeral-oneshot",       # REUSED
+        "scopes/fleet-names",
         "scopes/fleet-rules",
         "scopes/ui-controls",
         "capabilities/file-access",     # REUSED: harness-specific file tools
@@ -4844,7 +4845,7 @@ def test_phase2b_wiki_write_capability_is_direct_push_no_mr_and_scoped_to_wiki()
     frontmatter. These invariants live in the rendered prompt (owner-signed)."""
     rendered = open(os.path.join(ROOT, "prompts", "wiki", "docs.md"), encoding="utf-8").read().lower()
     # direct push, NO merge-request
-    assert "direct" in rendered and "no merge-request" in rendered
+    assert "direct" in rendered and "no merge-request" in rendered and "operator decision" in rendered
     # scoped to the wiki content tree ONLY
     assert "/wiki/content/" in rendered
     assert "and nowhere else" in rendered
@@ -7270,6 +7271,7 @@ def test_phase2c_manifest_is_single_class_no_vars():
     assert mf["domain"] == "inbox" and mf["class"] == "triage", mf
     assert mf["sections"] == [
         "role/ephemeral-inbox",
+        "scopes/fleet-names",
         "scopes/fleet-rules",
         "scopes/ui-controls",
         "capabilities/inbox-file-access",
@@ -9525,6 +9527,7 @@ def test_mr_review_manifest_renders_and_matches_committed_prompt():
     assert mf["domain"] == "mr-review" and mf["class"] == "agent", mf
     assert mf["sections"] == [
         "role/ephemeral-oneshot",       # REUSED
+        "scopes/fleet-names",
         "scopes/fleet-rules",
         "capabilities/file-access",     # REUSED: harness-specific file tools
         "scopes/mr-review",             # NEW: read-only adversarial scope
@@ -9750,6 +9753,7 @@ def test_general_manifest_reuses_role_and_renders_matches_committed():
     assert mf["domain"] == "general" and mf["class"] == "agent", mf
     assert mf["sections"] == [
         "role/ephemeral-oneshot",       # REUSED
+        "scopes/fleet-names",
         "scopes/fleet-rules",
         "scopes/ui-controls",
         "capabilities/file-access",     # REUSED: harness-specific file tools
@@ -27893,6 +27897,59 @@ def test_shared_fleet_rules_cover_every_worker_manifest():
                 assert "You loaded the fleet rules" not in text, key
                 assert "your session inherited the fleet charter" not in text, key
     ok("all worker manifests include shared fleet rules and UI policy once; generic/site renders and approvals checked")
+
+
+def test_fleet_names_glossary_in_every_worker_prompt():
+    """Every row carries the fleet-names glossary (ticket 4089). The generic module is an empty slot, so the
+    public render has no glossary and no stray blank section; the site layer supplies the entries."""
+    rp = _load_render_module()
+    root = pathlib.Path(ROOT)
+    module = "scopes/fleet-names"
+    assert (root / "modules" / (module + ".md")).read_text(encoding="utf-8").strip() == ""
+    site = root / "modules/site" / (module + ".md")
+    site_body = site.read_text(encoding="utf-8").rstrip("\n") if site.exists() else None
+    if site_body is not None:
+        assert site_body.startswith("## Fleet names\n"), site_body[:40]
+        assert chr(0x2014) not in site_body
+    manifests = sorted((root / "workers").rglob("*.json"))
+    assert manifests
+    for mf in manifests:
+        manifest = json.loads(mf.read_text(encoding="utf-8"))
+        key = manifest["domain"] + "/" + manifest["class"]
+        sections = manifest["sections"]
+        assert sections.count(module) == 1, key
+        assert sections.index(module) < sections.index("scopes/fleet-rules"), key
+        committed = (root / "prompts" / (key + ".md")).read_text(encoding="utf-8")
+        if site_body is not None:
+            assert committed.count(site_body) == 1, key
+            assert committed.index(site_body) < committed.index("## Shared fleet rules"), key
+        else:
+            assert "## Fleet names" not in committed, key
+    # The empty generic slot adds nothing: a render with it equals the render without it.
+    with tempfile.TemporaryDirectory(dir=ROOT) as d:
+        public = pathlib.Path(d)
+        for name, text in (("role/one", "Role line.\n"), (module, ""), ("scopes/two", "## Two\n\nBody.\n")):
+            target = public / "modules" / (name + ".md")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+        with_slot = public / "with.json"
+        with_slot.write_text(json.dumps({"domain": "d", "class": "c",
+                                         "sections": ["role/one", module, "scopes/two"]}), encoding="utf-8")
+        without = public / "without.json"
+        without.write_text(json.dumps({"domain": "d", "class": "c",
+                                       "sections": ["role/one", "scopes/two"]}), encoding="utf-8")
+        with patch.object(rp, "ROOT", public):
+            _, a = rp.render(with_slot)
+            _, b = rp.render(without)
+            assert a == b == "Role line.\n\n## Two\n\nBody.\n", (a, b)
+            # A site file fills the slot.
+            filled = public / "modules/site" / (module + ".md")
+            filled.parent.mkdir(parents=True, exist_ok=True)
+            filled.write_text("## Fleet names\n\n- **x**: y\n", encoding="utf-8")
+            _, c = rp.render(with_slot)
+            assert c == "Role line.\n\n## Fleet names\n\n- **x**: y\n\n## Two\n\nBody.\n", c
+    ok("every worker prompt carries the site fleet-names glossary once, before the shared rules; "
+       "the empty generic slot renders nothing")
 
 
 def test_code_and_general_discover_repo_rules_without_assuming_inheritance():

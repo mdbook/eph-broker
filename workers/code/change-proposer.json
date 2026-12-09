@@ -4,6 +4,7 @@
   "class": "change-proposer",
   "sections": [
     "role/ephemeral-oneshot",
+    "scopes/fleet-names",
     "scopes/fleet-rules",
     "capabilities/file-access",
     "capabilities/fleet-dm",

@@ -4,6 +4,7 @@
   "class": "agent",
   "sections": [
     "role/ephemeral-oneshot",
+    "scopes/fleet-names",
     "scopes/fleet-rules",
     "scopes/ui-controls",
     "capabilities/file-access",

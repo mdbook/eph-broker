@@ -16,6 +16,8 @@ names and usage lines (write_grant.prompt_vars). Changing that config means re-r
 
 modules/site/<section>.md, when present, replaces modules/<section>.md: a deployment keeps its own wording
 (tools, memory, review rules) there while modules/ stays generic. The public export drops modules/site/.
+A module that renders empty is left out, so an empty generic module is a slot only a site fills: the fleet-names
+glossary (scopes/fleet-names) works this way, its entries live in modules/site/scopes/fleet-names.md.
 
 Usage:
   render-prompts.py                 # render every workers/**/*.json into prompts/**
@@ -92,7 +94,9 @@ def render(manifest_path: pathlib.Path):
             if k not in vars_:
                 raise SystemExit(f"{manifest_path.name}: module {sec} needs var '{k}' not in manifest")
             return str(vars_[k])
-        parts.append(SLOT.sub(sub, text).rstrip("\n"))
+        text = SLOT.sub(sub, text).rstrip("\n")
+        if text.strip():  # an empty module adds nothing: a generic slot the site layer may fill
+            parts.append(text)
     out = ROOT / "prompts" / m["domain"] / f"{m['class']}.md"
     return out, "\n\n".join(parts) + "\n"
 

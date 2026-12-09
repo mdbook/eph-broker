@@ -169,6 +169,13 @@ This keeps your local rules (your tools, your review policy, your house style) i
 touches, so pulling a new release doesn't mean resolving conflicts in the generic modules. No site files ship.
 Overrides apply to module sections only; inline sources (below) are used as they are.
 
+A module that renders to nothing is left out of the prompt. An empty generic module is therefore a slot that
+only a site fills. `scopes/fleet-names` works this way: every manifest includes it before the shared fleet
+rules, the generic file is empty, and a site defines the names its prompts use (its coordinator agent, its
+operator, its memory service, its gates) in `modules/site/scopes/fleet-names.md`, one line each, under a
+`## Fleet names` heading. A fresh worker then knows who and what each name means. Without a site file the
+section does not appear.
+
 ## Inline sources
 
 A section can also be an object that pulls in a file from outside the repo, verbatim.

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Every worker prompt now has a `scopes/fleet-names` section for a site glossary. The generic module is empty
+  and `tools/render-prompts.py` leaves out a module that renders to nothing, so a site defines its fleet names
+  in `modules/site/scopes/fleet-names.md` and a tree without one renders no glossary. The quick review prompt now
+  says what the standard and full tiers and the sensitive-path list are. See
+  [docs/prompts.md](docs/prompts.md#site-overrides).
+
 - The public source export passes its own test suite again. Tests that need a lane or overlay the export leaves
   out now skip there, and tests of generic behaviour no longer borrow a lane's routing row or site modules.
   `tools/check.sh` now exports `HEAD` and runs `tests/test_broker.py` in that tree, so a test that breaks the

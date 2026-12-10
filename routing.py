@@ -912,10 +912,19 @@ def _row_pin(name, default=False):
 
 
 # The infra/general row's default read-only network probes (INFRA_GENERAL_NETWORK_PROBES overrides; "" = none).
-# TLS and SSH key exchange are measured without logging in (openssl s_client, ssh-keyscan, nmap
-# --script ssh2-enum-algos), so Bash(ssh:*) is deliberately NOT here and stays on the floor.
+# TLS and SSH key exchange are measured without logging in (openssl s_client, ssh-keyscan), so Bash(ssh:*) is
+# deliberately NOT here and stays on the floor. nmap --script is floored for the row (cc._PROBE_NARROWED) and curl
+# is held to an option allowlist (DEFAULT_CURL_PROBE_OPTIONS), so the nmap and curl allows stay read-only.
 INFRA_GENERAL_DEFAULT_NETWORK_PROBES = ("Bash(openssl s_client:*)", "Bash(ssh-keyscan:*)", "Bash(nmap:*)",
                                         "Bash(curl:*)")
+
+# The read-only curl options a probe row allows when its <ROW>_CURL_PROBE_OPTIONS knob is unset. The floor hook
+# (hooks/code_floor_guard.py) accepts only `curl -q <these> <http(s) URL>`: any other option, abbreviation or
+# spelling is denied. `-o` takes only /dev/null and `-w` never %output{}; the hook's table lists every option a
+# site may add.
+DEFAULT_CURL_PROBE_OPTIONS = ("--silent", "--show-error", "--fail", "--head", "--location", "--max-time",
+                              "--connect-timeout", "--header", "--output", "--write-out", "--insecure",
+                              "--verbose", "--resolve")
 
 
 def _row_network_probes(name, default=()):
@@ -925,6 +934,15 @@ def _row_network_probes(name, default=()):
     raw = os.getenv(name)
     rules = tuple(default) if raw is None else tuple(r.strip() for r in raw.split(",") if r.strip())
     return tuple(dict.fromkeys(rules))
+
+
+def _row_curl_probe_options(name, default=DEFAULT_CURL_PROBE_OPTIONS):
+    """A built-in row's allowed curl probe options from its <ROW>_CURL_PROBE_OPTIONS env knob: comma-separated
+    option spellings (`-s` or `--silent`). Unset = `default`; set but empty = none (only `curl -q URL`).
+    cc.build_argv refuses the spawn on an option the floor hook does not know (fail-closed)."""
+    raw = os.getenv(name)
+    opts = tuple(default) if raw is None else tuple(o.strip() for o in raw.split(",") if o.strip())
+    return tuple(dict.fromkeys(opts))
 
 
 def _model_adapter(backend):
@@ -1107,6 +1125,10 @@ class Route:
     # other code rows leave ssh to Portcullis. Independent of network_probes, so emptying the probes never
     # drops it. False (every row but infra/general) = unchanged.
     ssh_floored: bool = False
+    # The read-only curl options this row's curl probe may use (_row_curl_probe_options). The floor hook accepts
+    # only `curl -q <these> <http(s) URL>` once Bash(curl:*) is reachable on a probe/ssh-floored row. None = the
+    # generic DEFAULT_CURL_PROBE_OPTIONS; ignored by rows with neither network_probes nor ssh_floored.
+    curl_probe_options: Optional[tuple] = None
 
     @property
     def row_key(self):
@@ -1183,7 +1205,8 @@ class Route:
                      self.from_config, self.site_capability, self.browser_mcp_config, self.repo_lock_scope, self.pin,
                      self.cc_disable_thinking_local, self.cc_fail_fast, self.inbox_input_token_limit,
                      self.repo_model_pin, self.mail_event_only, self.workdir, self.wall_clock_s,
-                     tuple(self.network_probes), self.ssh_floored)
+                     tuple(self.network_probes), self.ssh_floored,
+                     None if self.curl_probe_options is None else tuple(self.curl_probe_options))
 
 
 # Per-ticket model selection via a `model:<name>` label. The name is either a native
@@ -1859,9 +1882,11 @@ _INFRA_GENERAL_ROW = Route(
     adapter=_row_adapter("INFRA_GENERAL_ADAPTER", _INFRA_ROW.adapter),
     row_id="infra/general",
     # Read-only live diagnosis needs to measure the network: openssl s_client / ssh-keyscan / nmap / curl are
-    # allowed (adjudicated turns only); ssh stays floored whatever the probe setting (ssh_floored).
+    # allowed (adjudicated turns only); ssh and the rest of the remote-exec class stay floored whatever the probe
+    # setting (ssh_floored).
     network_probes=_row_network_probes("INFRA_GENERAL_NETWORK_PROBES", INFRA_GENERAL_DEFAULT_NETWORK_PROBES),
     ssh_floored=True,
+    curl_probe_options=_row_curl_probe_options("INFRA_GENERAL_CURL_PROBE_OPTIONS"),
 )
 
 # The event SOURCE strings that DEFINE the two issue rows (env-overridable, same spirit as MR_REVIEW_ROW_SOURCE).

@@ -20,7 +20,7 @@ The 7 constraints:
                                           max-forwards/resumes 10 (counter).
   7. session rotation                  -> after 20 turns OR ~120k tokens: drop --resume, start fresh session.
 """
-import html, inspect, json, os, queue, re, shlex, shutil, stat, subprocess, sys, tempfile, threading, time, uuid, logging, weakref
+import html, importlib.util, inspect, json, os, queue, re, shlex, shutil, stat, subprocess, sys, tempfile, threading, time, uuid, logging, weakref
 from contextlib import contextmanager
 from datetime import datetime
 from urllib.parse import urlsplit
@@ -1358,21 +1358,63 @@ _CODE_TEST_SHAPED_GUARD = os.path.join(os.path.dirname(os.path.dirname(os.path.a
                                        "hooks", "code_test_shaped_guard.py")
 
 
-def _code_floor(portcullis=None, write_grant=False, network_probes=(), ssh_floored=False):
+def _code_floor(portcullis=None, write_grant=False, network_probes=(), ssh_floored=False, curl_probe_options=None):
     """The deny-floor in force for a code turn: the adjudicated floor when Portcullis is armed, else the legacy
     one; only wrapper-added entries are lifted iff the route has a write grant, exactly as the
     --disallowedTools filter in capability_tool_grant does, so the floor hooks and the grant never diverge.
     A row with network probes (Route.network_probes) or an ssh floor (Route.ssh_floored) gets the same
-    _probe_floor edit _with_network_probes applies to its grant."""
+    _probe_floor edit _with_network_probes applies to its grant, and when its floor leaves curl reachable the
+    hooks also get the row's curl allowlist (_curl_probe_floor_entry; the grant has no allowlist form)."""
     liftable = _WRITE_WRAPPER_LIFTABLE if write_grant is True else ()
     floor = _CODE_DENIED if portcullis is None else _CODE_ADJUDICATED_DENIED
-    return _probe_floor([d for d in floor if d not in liftable], network_probes, ssh_floored)
+    out = _probe_floor([d for d in floor if d not in liftable], network_probes, ssh_floored)
+    if (network_probes or ssh_floored) and "Bash(curl:*)" not in out:
+        out.append(_curl_probe_floor_entry(curl_probe_options))
+    return out
+
+
+_CURL_GUARD_MOD = []
+
+
+def _curl_guard():
+    """hooks/code_floor_guard.py loaded once: it owns curl's option table, so grant-side validation and the hook
+    can never disagree on what an option name means."""
+    if not _CURL_GUARD_MOD:
+        spec = importlib.util.spec_from_file_location("_cc_code_floor_guard", _CODE_FLOOR_GUARD)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _CURL_GUARD_MOD.append(mod)
+    return _CURL_GUARD_MOD[0]
+
+
+def _curl_probe_options(spellings=None):
+    """A probe row's allowed curl options (Route.curl_probe_options, from <ROW>_CURL_PROBE_OPTIONS) as the long
+    names the floor hook matches, `-s` and `--silent` alike. None = routing.DEFAULT_CURL_PROBE_OPTIONS.
+    Fail-closed (ValueError, the spawn is refused) on an option the hook does not know: its arity and value
+    limits would be unknown."""
+    if spellings is None:
+        spellings = routing.DEFAULT_CURL_PROBE_OPTIONS
+    names = []
+    for s in spellings:
+        name = _curl_guard().curl_option(s)
+        if name is None:
+            raise ValueError(f"refusing to spawn: curl probe option {s!r} is not a known read-only curl option "
+                             f"(known: {', '.join(sorted(_curl_guard()._CURL_OPTIONS))}) (fail-closed)")
+        names.append(name)
+    return list(dict.fromkeys(names))
+
+
+def _curl_probe_floor_entry(spellings=None):
+    """The floor hook's curl allowlist entry for a probe row: every curl call must be `curl -q <these options>
+    <http(s) URL>` (hooks/code_floor_guard.py curl_denied). Ignored by code_test_shaped_guard (not a Bash rule)."""
+    return {"curl_probe_options": _curl_probe_options(spellings)}
 
 
 def _probe_floor(floor, network_probes, ssh_floored=False):
     """`floor` for a row with network probes and/or an ssh floor: liftable probes (_PROBE_UNFLOORABLE) removed
-    and every _PROBE_ROW_FLOORED rule (Bash(ssh *)) present, even on the adjudicated floor that otherwise leaves
-    ssh to Portcullis; a floor already holding the equivalent `:*` spelling (the legacy one) keeps it as is.
+    and every _PROBE_ROW_FLOORED rule (ssh and the rest of the remote-exec class, plus the nmap narrowing)
+    present, even on the adjudicated floor that otherwise leaves ssh to Portcullis; a floor already holding the
+    equivalent `:*` spelling (the legacy one's Bash(ssh:*)) keeps it as is.
     The ssh floor does not depend on the probes: a row with ssh_floored keeps it when its probe list is empty.
     Neither -> `floor` unchanged (every other row)."""
     probes = tuple(network_probes or ())
@@ -1383,7 +1425,7 @@ def _probe_floor(floor, network_probes, ssh_floored=False):
 
 
 def _code_judged_hook_settings(worktree_root=None, portcullis=None, write_grant=False, network_probes=(),
-                               ssh_floored=False):
+                               ssh_floored=False, curl_probe_options=None):
     # F4/F5 (fix round 7): invoke with `python3 -I` so the hook runs free of the worker env's PYTHON* /
     # cwd-on-sys.path influence (the worker keeps PYTHONPATH; `-I` isolates the interpreter exactly as
     # codex.hook_command already does), and pass the broker's OWN worktree root on argv[2] as the
@@ -1393,7 +1435,7 @@ def _code_judged_hook_settings(worktree_root=None, portcullis=None, write_grant=
     # default None keeps the call valid for a caller that has no worktree (e.g. the public export's variant).
     # `portcullis` is the (hook_cmd, gate_dir) pair build_argv read ONCE for this spawn (None = not adjudicated)
     argv = ["python3", "-I", _CODE_TEST_SHAPED_GUARD,
-            json.dumps(_code_floor(portcullis, write_grant, network_probes, ssh_floored))]
+            json.dumps(_code_floor(portcullis, write_grant, network_probes, ssh_floored, curl_probe_options))]
     if worktree_root:
         argv.append(str(worktree_root))
     cmd = " ".join(shlex.quote(a) for a in argv)
@@ -1405,7 +1447,7 @@ _CODE_FLOOR_GUARD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath
 
 
 def _code_hook_settings(worktree_root=None, judged_bash=False, bypass_classifier=False, portcullis=None,
-                        write_grant=False, network_probes=(), ssh_floored=False):
+                        write_grant=False, network_probes=(), ssh_floored=False, curl_probe_options=None):
     """Combine the code lane's PreToolUse(Bash) guards into ONE "hooks" dict for --settings.
 
     A code turn gets the git-rm guard ALWAYS (as on main; it does not depend on judged mode), and a
@@ -1421,13 +1463,15 @@ def _code_hook_settings(worktree_root=None, judged_bash=False, bypass_classifier
     entries = _code_rm_hook_settings()["hooks"]["PreToolUse"]
     if judged_bash and not bypass_classifier:
         entries = entries + _code_judged_hook_settings(worktree_root, portcullis, write_grant, network_probes,
-                                                       ssh_floored)["hooks"]["PreToolUse"]
+                                                       ssh_floored, curl_probe_options)["hooks"]["PreToolUse"]
     if not bypass_classifier:
-        entries = entries + _code_portcullis_entries(portcullis, write_grant, network_probes, ssh_floored)
+        entries = entries + _code_portcullis_entries(portcullis, write_grant, network_probes, ssh_floored,
+                                                     curl_probe_options)
     return {"hooks": {"PreToolUse": entries}}
 
 
-def _code_portcullis_entries(portcullis, write_grant=False, network_probes=(), ssh_floored=False):
+def _code_portcullis_entries(portcullis, write_grant=False, network_probes=(), ssh_floored=False,
+                             curl_probe_options=None):
     """The adjudicated-turn PreToolUse(Bash) entries for a code turn, or [] when `portcullis` (the
     (hook_cmd, gate_dir) pair from routing.code_portcullis, read once per spawn) is None: [floor guard,
     Portcullis].
@@ -1444,7 +1488,8 @@ def _code_portcullis_entries(portcullis, write_grant=False, network_probes=(), s
     hook_cmd, gate_dir = cfg
     floor_cmd = " ".join(shlex.quote(a) for a in
                          ["python3", "-I", _CODE_FLOOR_GUARD,
-                          json.dumps(_code_floor(cfg, write_grant, network_probes, ssh_floored))])
+                          json.dumps(_code_floor(cfg, write_grant, network_probes, ssh_floored,
+                                                 curl_probe_options))])
     cmd = f"env PORTCULLIS_GATE_DIR={shlex.quote(gate_dir)} {hook_cmd}"
     return [{"matcher": "Bash", "hooks": [{"type": "command", "command": floor_cmd}]},
             {"matcher": "Bash", "hooks": [{"type": "command", "command": cmd}]}]
@@ -1508,7 +1553,7 @@ _CODE_NETWORK_UNFLOORED = ("Bash(curl:*)", "Bash(wget:*)", "Bash(ssh:*)")
 # The ONLY floor entries a row's network probes (Route.network_probes) may lift. Probes are granted only on an
 # adjudicated (Portcullis-armed) code turn; build_argv drops them otherwise. Bash(ssh:*) is deliberately absent:
 # the worker holds the broker user's keys and Kerberos ticket, so `ssh host cmd` is remote exec, not a probe
-# (ssh-keyscan / nmap ssh2-enum-algos measure key exchange).
+# (ssh-keyscan measures key exchange).
 _PROBE_UNFLOORABLE = ("Bash(curl:*)", "Bash(wget:*)")
 # ...and what a probe row (or a Route.ssh_floored row) always floors, in BOTH the legacy and the adjudicated
 # grant (where other code rows leave ssh to Portcullis): a Portcullis hook "allow" would otherwise reach a
@@ -1517,7 +1562,32 @@ _PROBE_UNFLOORABLE = ("Bash(curl:*)", "Bash(wget:*)")
 # probe. `ssh *` gives them ^ssh .* at a piece start, and their word-bounded token scan still denies bare `ssh`,
 # `/usr/bin/ssh`, `command ssh`, `x | ssh`. A floor that already holds the equivalent `Bash(ssh:*)` (the legacy
 # one) is left byte-identical (_probe_floor).
-_PROBE_ROW_FLOORED = ("Bash(ssh *)",)
+#
+# The rest of the remote-exec class rides the same keys, so it is floored with ssh: scp/sftp/rsync/sshfs (and
+# the ssh wrappers slogin, autossh, mosh, pdsh, pssh, parallel-ssh) run a remote command or
+# write a remote file; rsync is floored whole because `-e`/`--rsh` and `--rsync-path` pick the remote command
+# and local copies have cp. git reaches remote exec through --upload-pack/--receive-pack/--exec (clone and
+# ls-remote also spell it -u) and through the GIT_SSH*/GIT_PROXY_COMMAND/GIT_CONFIG* variables (git -c is
+# already on the floor). Program rules use the `prog *` form so the hooks' word-bounded token scan sees them.
+# Ticket 3986.
+_REMOTE_EXEC_FLOORED = ("Bash(ssh *)", "Bash(scp *)", "Bash(sftp *)", "Bash(rsync *)", "Bash(sshfs *)",
+                        "Bash(slogin *)", "Bash(autossh *)", "Bash(mosh *)", "Bash(pdsh *)", "Bash(pssh *)",
+                        "Bash(parallel-ssh *)",
+                        "Bash(*git*--upload-pack*)", "Bash(*git*--receive-pack*)", "Bash(*git*--exec*)",
+                        "Bash(*git*clone* -u*)", "Bash(*git*ls-remote* -u*)",
+                        "Bash(*GIT_SSH*)", "Bash(*GIT_PROXY_COMMAND*)", "Bash(*GIT_CONFIG*)")
+# nmap stays read-only by flooring its code-running options (ticket 3986). The leading `*` catches wrappers
+# (`env nmap`, `/usr/bin/nmap`); code_floor_guard also matches each command with bundled short options split
+# (`-sVC` as `-s -V -C`), so `-sC` and `-vA` hit the single-letter rules. This over-matches on purpose: any
+# single-dash nmap token holding an A or C (the ACK scan -sA, the ACK ping -PA, -oA) is denied too, as is a
+# command that merely quotes one of these spellings. Probe with a plain nmap port/version scan.
+#  nmap: --script and every abbreviation of it (-scr..., which also covers -script, --script-args), -sC, -A,
+#        and --resume (replays a saved command line that may hold --script). All of them run NSE Lua.
+# curl is NOT narrowed by deny patterns: curl accepts any unambiguous long-option abbreviation, so a prefix list
+# always misses a spelling. A probe row's curl is held to an ALLOWLIST instead (_curl_probe_floor_entry, enforced
+# by hooks/code_floor_guard.py curl_denied): `curl -q <row's allowed options> <http(s) URL>`.
+_PROBE_NARROWED = ("Bash(*nmap*-scr*)", "Bash(*nmap* -C*)", "Bash(*nmap* -A*)", "Bash(*nmap*-resu*)")
+_PROBE_ROW_FLOORED = _REMOTE_EXEC_FLOORED + _PROBE_NARROWED
 _CODE_ADJUDICATED_DENIED = ([d for d in _WRITE_DENIED if d not in _CODE_NETWORK_UNFLOORED]
                             + [d for d in _GENERAL_DENIED if d not in _WRITE_DENIED])
 
@@ -2090,7 +2160,9 @@ def _check_network_probes(capability, probes):
                 or routing._BROAD_BASH_RE.fullmatch(r) or routing._allows_a_shell(r)):
             raise ValueError(f"refusing to spawn: network probe {r!r} is not a named Bash command rule "
                              "like \"Bash(nmap:*)\" (fail-closed)")
-    floored = set(_CODE_DENIED) | set(_CODE_ADJUDICATED_DENIED) | set(_PROBE_ROW_FLOORED)
+    # `prog *` and `prog:*` name the same command to Claude Code, so a probe spelled either way is refused.
+    floored = (set(_CODE_DENIED) | set(_CODE_ADJUDICATED_DENIED) | set(_PROBE_ROW_FLOORED)
+               | {d.replace(" *)", ":*)") for d in _PROBE_ROW_FLOORED})
     stuck = [r for r in probes if r in floored and r not in _PROBE_UNFLOORABLE]
     if stuck:
         raise ValueError(f"refusing to spawn: network probe(s) {stuck} are on the deny floor and cannot be lifted "
@@ -2100,7 +2172,7 @@ def _check_network_probes(capability, probes):
 def _with_network_probes(grant, capability, probes, ssh_floored=False):
     """`grant` with a row's read-only network probe rules (Route.network_probes) appended to --allowedTools, any
     _PROBE_UNFLOORABLE probe (curl/wget) removed from --disallowedTools so the allow is not dead, and every
-    _PROBE_ROW_FLOORED rule (Bash(ssh *)) added to --disallowedTools when there are probes or `ssh_floored`
+    _PROBE_ROW_FLOORED rule (ssh, the remote-exec class, the nmap narrowing) added to --disallowedTools when there are probes or `ssh_floored`
     (Route.ssh_floored) is set. Every other deny stays. build_argv passes probes only on an adjudicated turn.
     Fail-closed (ValueError, the spawn is refused) on: a non-code capability, a malformed / broad /
     shell-admitting rule, or a probe the floor denies that is not liftable (e.g. Bash(ssh:*)). Portcullis and
@@ -3553,7 +3625,7 @@ class CCAdapter(Adapter):
                    mcp_config_path=None, test_runner=None, setting_sources=None, effort=None,
                    bypass_classifier=False, session_uuid=None, test_repo=None, write_grant=False,
                    site_capability="", thread_dir=None, judged_bash=False, worktree_root=None, network_probes=(),
-                   ssh_floored=False,
+                   ssh_floored=False, curl_probe_options=None,
                    browser_config=None, steer_hook=None, companions=False, bus_enabled=None, mail_event_only=False,
                    mail_account=None, workdir_row=False, require_portcullis=False):
         if not system_prompt:
@@ -3598,6 +3670,8 @@ class CCAdapter(Adapter):
                                       # the allow-list is never removed without an adjudicator in its place.
                                       adjudicated=portcullis is not None, bus_enabled=bus_enabled,
                                       mail_event_only=mail_event_only, mail_account=mail_account)
+        if network_probes or ssh_floored:
+            _curl_probe_options(curl_probe_options)   # an unknown curl probe option refuses, armed or not
         if network_probes and portcullis is None:
             # Probes are prefix allows (curl/nmap with ANY arguments); only a per-call adjudicator makes them
             # read-only. No armed Portcullis (absent, incomplete, unarmed, or a classifier-bypass turn) -> keep the
@@ -3704,7 +3778,7 @@ class CCAdapter(Adapter):
         settings = {**_ATTRIBUTION_OFF_SETTINGS,
                     **(_INBOX_HOOK_SETTINGS if capability in ("inbox", "inbox-chat") else {}),
                     **(_code_hook_settings(worktree_root, judged_bash, bypass_classifier, portcullis, write_grant,
-                                           network_probes, ssh_floored)
+                                           network_probes, ssh_floored, curl_probe_options)
                        if capability == "code" else {})}
         # Append, never overwrite any capability-specific hooks.
         if mail_event_only and mail_account is not None:
@@ -5878,6 +5952,8 @@ class CCAdapter(Adapter):
             stream_kw["network_probes"] = tuple(route.network_probes)
         if getattr(route, "ssh_floored", False):         # infra/general: ssh floored even with no probes
             stream_kw["ssh_floored"] = True
+        if getattr(route, "curl_probe_options", None) is not None:   # infra/general's curl allowlist (site config)
+            stream_kw["curl_probe_options"] = tuple(route.curl_probe_options)
         if getattr(route, "workdir", "") or getattr(worker, "readonly_cwd", False):
             stream_kw["workdir_row"] = True              # contain the agent home's project settings (build_argv)
         if getattr(route, "mail_event_only", False):

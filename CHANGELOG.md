@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- The infra generalist row (`infra/general`) now floors the rest of the remote-exec class next to `ssh`: `scp`,
+  `sftp`, `rsync`, `sshfs`, the ssh wrappers, git's `--upload-pack`/`--receive-pack`/`--exec`/`-u` and the
+  `GIT_SSH*`, `GIT_PROXY_COMMAND` and `GIT_CONFIG*` variables. The network probes stay read-only: nmap's Lua
+  options (`--script`, `-sC`, `-A`, `--resume`) are floored in the grant and both floor hooks, and
+  `hooks/code_floor_guard.py` now also matches bundled short options (`-sVC` as `-s -V -C`). curl is held to an
+  allowlist in the floor hook instead of a deny-list, because curl accepts abbreviated long options (`--upl`,
+  `--data-b`): every curl call must be `curl -q <allowed options> <http(s) URL>`, with `-q` (or `--disable`)
+  first so curl never reads a `~/.curlrc`. Any other option, abbreviation or shape is denied, and so is a curl
+  call with anything the shell would change before curl runs (`$`, backticks, redirections, globs, braces,
+  escapes), so quote headers and `-w` formats in single or double quotes. A command line that mentions curl
+  must be exactly one simple curl call: no group, subshell, pipe, `;`/`&&` list or redirection around it, and
+  a line that only mentions curl as data (`grep -rn curl docs`, a commit message) is denied too. The allowed options
+  are a per-row setting, `INFRA_GENERAL_CURL_PROBE_OPTIONS` (default `-s -S -f -I -L -m --connect-timeout -H -o
+  -w -k -v --resolve`; `-o` takes only `/dev/null`). The probe set (`curl -q` GET, `openssl s_client`,
+  `ssh-keyscan`, a plain nmap scan) still works; `nmap --script ssh2-enum-algos` and a curl probe without `-q`
+  no longer do. See [docs/settings.md](docs/settings.md).
+
 - New read-only worker class `portcullis/triage`: it investigates Portcullis gate denials and false asks named on
   a ticket, finds the config line behind each verdict, and reports a fix per class for the gate owner to decide.
   It runs from a site `routes.json` read row once the operator signs its prompt. It is a deployment lane, so the

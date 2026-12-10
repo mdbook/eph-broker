@@ -27,8 +27,16 @@ is the accepted cost:
   * git global options: `git -c ...`, `-C`, `--git-dir`, `--work-tree` (any `--x`) and a GIT_DIR=/GIT_WORK_TREE=
     assignment anywhere deny; harmless globals (--no-pager, -P, --bare, ...) are skipped before matching the
     floored subcommand, so `git --no-pager push origin HEAD` denies;
+  * pieces are matched as written AND with single-dash option bundles split one letter per option
+    (`curl -sSo f` is also seen as `curl -s -S -o f`, `nmap -sVC` as `nmap -s -V -C`), so an option floor
+    catches the bundled spelling;
   * a command with a dynamic construct (`$(`, backtick, `<(`, `-c`, `eval`) is further denied when ALL the
-    literal parts of ANY floor pattern appear in order anywhere in it (covers the mid-star patterns).
+    literal parts of ANY floor pattern appear in order anywhere in it (covers the mid-star patterns);
+  * a floor carrying a {"curl_probe_options": [...]} entry (a probe row that lifts Bash(curl:*)) also denies
+    every curl call that is not `curl -q <allowed options> <http(s) URL>`; this one is an ALLOWLIST, see
+    curl_denied. A command line that mentions curl must be exactly that one simple, shell-literal call (no
+    group, subshell, pipe, list, expansion, redirection or glob around or inside it), so the argv checked is
+    the argv executed.
 
 FAILS CLOSED: any internal error (import failure, bad argv, parse error, non-string command) answers deny.
 Reuses the pattern matcher of code_test_shaped_guard.
@@ -64,6 +72,17 @@ def _forms(cmd):
         if c not in out:
             out.append(c)
     return out
+
+
+_BUNDLE = re.compile(r"(?<!\S)-([A-Za-z0-9]{2,})")
+
+
+def _split_bundles(form):
+    """`form` with every single-dash option bundle split into one option per letter (`-sSo f` -> `-s -S -o f`,
+    `-sVC` -> `-s -V -C`), so an option floor such as `curl * -o*` or `nmap * -C*` also catches the bundled
+    spelling getopt accepts. Over-matches on single-dash long options (`-connect`); only option-shaped floor
+    patterns can newly match, and a false deny is the accepted cost."""
+    return _BUNDLE.sub(lambda m: " ".join("-" + c for c in m.group(1)), form)
 
 
 def _patterns(floor):
@@ -226,6 +245,147 @@ def _program_data_scan(cmd):
     return "".join(scan)
 
 
+# ---- curl probe allowlist (ticket 3986) ----------------------------------------------------------------------
+# A probe row that lifts Bash(curl:*) puts {"curl_probe_options": [<long option>, ...]} in its floor (adapters/cc.py
+# _code_floor, from the row's <ROW>_CURL_PROBE_OPTIONS setting). Every curl call must then be exactly
+# `curl -q|--disable <allowed options> <http(s) URL>...`. A deny-list of option prefixes cannot work: curl takes any
+# unambiguous long-option abbreviation (`--upl`, `--data-b`, `--outp`), so options are matched exactly against the
+# allowlist and anything else (an abbreviation, a `--no-` form, an unknown option, `--`, a non-URL word, a shell
+# redirection token) denies. `-q`/`--disable` must be the FIRST argument: only then does curl skip its startup
+# config file (~/.curlrc, $XDG_CONFIG_HOME/.curlrc, $CURL_HOME/.curlrc), which could add a body, upload or output
+# file this guard never sees. This table holds curl's own facts (short letter, whether a value follows) and the
+# value limits that keep an option read-only; the row's setting picks which of these options it allows.
+_CURL_OPTIONS = {
+    "--silent": ("s", False), "--show-error": ("S", False), "--fail": ("f", False), "--head": ("I", False),
+    "--location": ("L", False), "--insecure": ("k", False), "--verbose": ("v", False), "--include": ("i", False),
+    "--ipv4": ("4", False), "--ipv6": ("6", False), "--compressed": ("", False),
+    "--max-time": ("m", True), "--connect-timeout": ("", True), "--header": ("H", True),
+    "--user-agent": ("A", True), "--resolve": ("", True), "--output": ("o", True), "--write-out": ("w", True),
+}
+_CURL_NUMBER = re.compile(r"\d+(?:\.\d+)?").fullmatch
+_CURL_VALUE_OK = {
+    "--max-time": _CURL_NUMBER, "--connect-timeout": _CURL_NUMBER,
+    "--output": lambda v: v == "/dev/null",                              # discard the body, never a file
+    "--header": lambda v: not v.startswith("@"),                         # no header file
+    "--write-out": lambda v: not v.startswith("@") and "%output" not in v.lower(),   # no format file, no %output{}
+    "--resolve": re.compile(r"[\w.*+-]+:\d+:[\w.:\[\],-]+").fullmatch,
+}
+_CURL_LEAD = ("-q", "--disable")
+_CURL_URL = re.compile(r"https?://\S+", re.IGNORECASE).fullmatch
+_CURL_WORD = re.compile(r"(?<![\w.-])curl(?![\w-])")
+
+
+def curl_option(spelling):
+    """The long name of a curl option this guard knows (`-s` or `--silent` -> `--silent`), else None."""
+    if spelling in _CURL_OPTIONS:
+        return spelling
+    return next((name for name, (short, _) in _CURL_OPTIONS.items()
+                 if short and spelling == "-" + short), None)
+
+
+def _curl_policy(floor):
+    """The allowed long option names from the floor's curl_probe_options entry, or None when there is none (curl
+    is then left to the Bash floor patterns and the adjudicator). Raises on a malformed entry (deny)."""
+    for entry in floor:
+        if isinstance(entry, dict) and "curl_probe_options" in entry:
+            opts = entry["curl_probe_options"]
+            if not isinstance(opts, list) or any(not isinstance(o, str) or o not in _CURL_OPTIONS for o in opts):
+                raise ValueError("bad curl_probe_options")
+            return frozenset(opts)
+    return None
+
+
+def _curl_argv_ok(args, allowed):
+    """True iff `args` (curl's argv after the program name) is `-q|--disable`, then only allowed options with
+    acceptable values, then at least one http(s) URL. Bundled short options and attached values are parsed as
+    curl does (`-sSm5`)."""
+    if not args or args[0] not in _CURL_LEAD:
+        return False
+    shorts = {_CURL_OPTIONS[n][0]: n for n in allowed if _CURL_OPTIONS[n][0]}
+    rest, urls = list(args[1:]), 0
+    while rest:
+        tok = rest.pop(0)
+        if tok.startswith("--"):
+            if tok not in allowed:
+                return False
+            opts = [(tok, None)]
+        elif tok.startswith("-") and len(tok) > 1:
+            opts = []
+            for j, ch in enumerate(tok[1:], 1):
+                name = shorts.get(ch)
+                if name is None:
+                    return False
+                if _CURL_OPTIONS[name][1]:
+                    opts.append((name, tok[j + 1:] or None))
+                    break
+                opts.append((name, None))
+        else:
+            if not _CURL_URL(tok):
+                return False
+            urls += 1
+            continue
+        for name, value in opts:
+            if not _CURL_OPTIONS[name][1]:
+                continue
+            if value is None:
+                if not rest:
+                    return False
+                value = rest.pop(0)
+            check = _CURL_VALUE_OK.get(name)
+            if check is not None and not check(value):
+                return False
+    return urls > 0
+
+
+# Outside quotes: expansion ($, backtick), escapes, redirection and process substitution (< >), job/pipe/list
+# syntax, globs and brace expansion, history, comments and zsh extended-glob characters. Inside double quotes:
+# expansion, escapes and history. Word-initial ~ (tilde) and = (zsh =cmd) also expand.
+_SHELL_ACTIVE = frozenset("$`\\!<>&|;()*?[]{}#^")
+_SHELL_ACTIVE_DQ = frozenset("$`\\!")
+
+
+def _shell_literal(piece):
+    """True iff the shell would pass `piece`'s words to the program unchanged, apart from removing quotes: only
+    plain characters and single- or double-quoted strings with no expansion inside. Anything else, including an
+    unbalanced quote, is uncertain and answers False, so the argv shlex sees is the argv curl runs with."""
+    quote, word_start = None, True
+    for c in piece:
+        if quote == "'":
+            quote = None if c == "'" else quote
+        elif quote == '"':
+            if c in _SHELL_ACTIVE_DQ:
+                return False
+            quote = None if c == '"' else quote
+        elif c in "'\"":
+            quote, word_start = c, False
+        elif c.isspace():
+            word_start = True
+        elif c in _SHELL_ACTIVE or (word_start and c in "~="):
+            return False
+        else:
+            word_start = False
+    return quote is None
+
+
+def curl_denied(cmd, allowed):
+    """True iff `cmd` runs curl outside the allowlist `allowed` (None = no curl policy, never denies here).
+    A command line that mentions curl anywhere must be exactly ONE simple curl call and nothing else: shell-literal
+    as a whole (_shell_literal: no unquoted ( ) { } ; & | < > $ backtick, glob, escape or comment), no newline or
+    other control character anywhere, curl itself as the command word and an argv _curl_argv_ok accepts. The line
+    is never cut into pieces, so no group, subshell, pipe, list or redirection around the call can slip past the
+    check. A line that mentions curl only as data (`grep -rn curl docs`, a commit message) denies too: failing
+    closed is cheaper than telling data from a call."""
+    if allowed is None or not any(_CURL_WORD.search(f) for f in _forms(cmd)):
+        return False
+    if any((ord(c) < 32 and c != "\t") or ord(c) == 127 for c in cmd) or not _shell_literal(cmd):
+        return True
+    try:
+        toks = shlex.split(cmd)
+    except ValueError:
+        return True
+    return not (toks and toks[0] == "curl" and _curl_argv_ok(toks[1:], allowed))
+
+
 def violates(cmd, floor):
     """True iff `cmd` hits the floor under the over-matching rules in the module docstring."""
     programs, other = [], []
@@ -254,7 +414,9 @@ def _violates(cmd, floor):
             if rx and rx.search(scan):
                 return True
     for form in forms:
-        pieces = [form] + [_OPENERS.sub("", p).strip() for p in _PIECE_SPLIT.split(form)]
+        pieces = []
+        for f in dict.fromkeys((form, _split_bundles(form))):   # as written, then with bundles split
+            pieces += [f] + [_OPENERS.sub("", p).strip() for p in _PIECE_SPLIT.split(f)]
         for p in pieces:
             if not p:
                 continue
@@ -283,6 +445,9 @@ def decide(raw, floor_patterns):
         raise ValueError("no command string")
     if violates(cmd, floor_patterns):
         return _deny("code worker hard floor: this command matches the deny-floor (not adjudicable by Portcullis).")
+    if curl_denied(cmd, _curl_policy(floor_patterns)):
+        return _deny("code worker hard floor: curl probes must be `curl -q <allowed read-only options> <http(s) "
+                     "URL>`; this call uses an option, spelling or shape outside the row's allowlist.")
     return None
 
 

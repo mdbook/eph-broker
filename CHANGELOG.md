@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- New read-only worker class `portcullis/triage`: it investigates Portcullis gate denials and false asks named on
+  a ticket, finds the config line behind each verdict, and reports a fix per class for the gate owner to decide.
+  It runs from a site `routes.json` read row once the operator signs its prompt. It is a deployment lane, so the
+  public export leaves it out.
+
 - Every worker prompt now has a `scopes/fleet-names` section for a site glossary. The generic module is empty
   and `tools/render-prompts.py` leaves out a module that renders to nothing, so a site defines its fleet names
   in `modules/site/scopes/fleet-names.md` and a tree without one renders no glossary. The quick review prompt now

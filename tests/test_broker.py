@@ -27854,7 +27854,6 @@ def test_shared_fleet_rules_cover_every_worker_manifest():
                  "one runnable check", "When the change touches UI"):
         assert rule in body, rule
     assert "`vetted` or `upstream` means do not edit" not in body
-    loader = PromptLoader(str(root / "prompts"), str(root / "approved-prompts.json"))
     manifests = sorted((root / "workers").rglob("*.json"))
     assert manifests
     for mf in manifests:
@@ -27865,10 +27864,10 @@ def test_shared_fleet_rules_cover_every_worker_manifest():
         ui_module = "scopes/mr-review-ui" if manifest["domain"] == "mr-review" else "scopes/ui-controls"
         assert sections.count(ui_module) == 1, key
         ui_body = (root / "modules" / (ui_module + ".md")).read_text(encoding="utf-8").rstrip("\n")
-        # The changed triage prompt awaits human re-signing. Still prove the runtime gate fails
-        # closed and a fixture approval loads the exact text, without changing real approvals.
-        committed = (_assert_prompt_hash_gate("triage", "inbox") if key == "inbox/triage"
-                     else loader.load(manifest["class"], manifest["domain"]))
+        # A new or changed prompt may await human signing in its source MR. A signed prompt loads through
+        # the real gate; an unsigned one must be refused, then a fixture approval loads the exact text,
+        # without changing real approvals.
+        committed = _assert_prompt_hash_gate(manifest["class"], manifest["domain"])
         assert committed.count(body) == 1 and committed.count(ui_body) == 1, key
         with tempfile.TemporaryDirectory(dir=ROOT) as d:
             public = pathlib.Path(d)

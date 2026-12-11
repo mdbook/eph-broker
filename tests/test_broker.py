@@ -16372,21 +16372,47 @@ def _g18_save_wip_body(key):
         with open(os.path.join(path, "staged.py"), "w") as f:      # the worker's OWN git add: must survive
             f.write("x = 1\n")
         subprocess.run(["git", "-C", path, "add", "staged.py"], check=True)
-        with open(os.path.join(path, "scratch.py"), "w") as f:      # never added by the worker: must NOT ship
+        with open(os.path.join(path, "new_module.py"), "w") as f:   # never git-added: still a real source file
             f.write("y = 2\n")
-        branch = wm.save_wip(key)
+        with open(os.path.join(path, ".gitignore"), "w") as f:
+            f.write("*.log\n")
+        with open(os.path.join(path, "debug.log"), "w") as f:       # gitignored scratch: must NOT ship
+            f.write("noise\n")
+        with open(os.path.join(path, "big.bin"), "wb") as f:        # over the size cap: listed, not committed
+            f.write(b"\0" * 2048)
+        with open(os.path.join(path, "CODER-AGENT.md"), "w") as f:  # a root charter name: excluded
+            f.write("charter\n")
+        with _Env(WIP_INCLUDE_UNTRACKED=None, WIP_UNTRACKED_MAX_BYTES="1024", WORKER_SALVAGE_EXCLUDE_GLOBS=None):
+            branch = wm.save_wip(key)
         assert branch and branch.startswith("eph/vikunja_task_9335-wip-"), branch
         show = lambda spec: subprocess.run(["git", "--git-dir", bare, "show", spec],
                                            capture_output=True, text=True)
         assert show(f"{branch}:f.txt").stdout == "v2 half-done\n", "tracked edit (git add -u) must be committed"
         assert show(f"{branch}:staged.py").stdout == "x = 1\n", "a file the worker git-added must be committed"
-        assert show(f"{branch}:scratch.py").returncode != 0, \
-            "an untracked scratch file the worker never git-added must NOT be swept into the WIP commit"
-        assert os.path.exists(os.path.join(path, "scratch.py")), "left in the worktree, just not committed"
-        st = subprocess.run(["git", "-C", path, "status", "--porcelain", "scratch.py"],
-                            capture_output=True, text=True).stdout
-        assert st.strip() == "?? scratch.py", "scratch.py stays untracked after save_wip"
+        assert show(f"{branch}:new_module.py").stdout == "y = 2\n", "(a) a never-added new source file is saved"
+        assert show(f"{branch}:.gitignore").returncode == 0
+        assert show(f"{branch}:debug.log").returncode != 0, "(b) gitignored scratch must NOT be committed"
+        assert show(f"{branch}:big.bin").returncode != 0, "(c) an oversized new file must NOT be committed"
+        assert show(f"{branch}:CODER-AGENT.md").returncode != 0, "(d) a root charter file is excluded"
         assert show(f"{branch}:CLAUDE.md").stdout == "charter\n", "charter deletion must not be committed"
+        skipped = wm.wip_skipped(key)
+        assert [p for p, _ in skipped] == ["big.bin"], skipped
+        assert "2048 bytes" in skipped[0][1] and "WIP_UNTRACKED_MAX_BYTES=1024" in skipped[0][1], skipped
+        message = subprocess.run(["git", "--git-dir", bare, "log", "-1", "--format=%B", branch],
+                                 capture_output=True, text=True).stdout
+        assert "- big.bin (" in message and "NOT saved" in message, message
+        assert "debug.log" not in message and "CODER-AGENT.md" not in message, message
+        # WIP_INCLUDE_UNTRACKED=0 restores tracked-only staging: a new file stays untracked
+        with open(os.path.join(path, "later.py"), "w") as f:
+            f.write("z = 3\n")
+        with open(os.path.join(path, "f.txt"), "w") as f:
+            f.write("v2b\n")
+        with _Env(WIP_INCLUDE_UNTRACKED="0"):
+            branch = wm.save_wip(key)
+        assert show(f"{branch}:f.txt").stdout == "v2b\n" and show(f"{branch}:later.py").returncode != 0
+        st = subprocess.run(["git", "-C", path, "status", "--porcelain", "later.py"],
+                            capture_output=True, text=True).stdout
+        assert st.strip() == "?? later.py" and wm.wip_skipped(key) == [], (st, wm.wip_skipped(key))
         # push failure -> raises
         subprocess.run(["git", "-C", path, "remote", "set-url", "origin", os.path.join(d, "nope.git")], check=True)
         with open(os.path.join(path, "f.txt"), "w") as f:
@@ -16397,8 +16423,41 @@ def _g18_save_wip_body(key):
         except RuntimeError as e:
             assert "push failed" in str(e), e
         wm.remove(key)
-    ok("G18: save_wip commits tracked edits (git add -u) and files the worker itself git-added, never a "
-       "blanket add -A of untracked scratch, and pushes eph/<key>-wip-<sha8>; clean -> None; push failure raises")
+    ok("G18: save_wip commits tracked edits, staged and non-ignored new files; skips gitignored, charter and "
+       "over-cap files (listed in the message); opt-out knob; pushes eph/<key>-wip-<sha8>; clean -> None; "
+       "push failure raises")
+
+
+def test_g18_save_wip_reports_skipped_without_wip_commit():
+    """save_wip records skipped new files even when it makes no WIP commit: (1) skipped-only work returns
+    None but wip_skipped still names the file; (2) worker commits plus a skipped file push the branch with
+    no WIP commit and wip_skipped still names the file (the adapter reports both on the ticket + ops DM)."""
+    key = "vikunja:task:9336"
+    import worktree as W
+    orig_url = W._gitlab_push_url
+    W._gitlab_push_url = lambda path, remote: W._git(path, "remote", "get-url", "--push", remote)
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            bare, wm, path = _g18_origin_and_worktree(d, key)
+            with open(os.path.join(path, "big.bin"), "wb") as f:
+                f.write(b"\0" * 2048)
+            with _Env(WIP_INCLUDE_UNTRACKED=None, WIP_UNTRACKED_MAX_BYTES="1024", WORKER_SALVAGE_EXCLUDE_GLOBS=None):
+                assert wm.save_wip(key) is None, "skipped-only: no commit, nothing pushed"
+                assert [p for p, _ in wm.wip_skipped(key)] == ["big.bin"], wm.wip_skipped(key)
+                with open(os.path.join(path, "f.txt"), "w") as f:
+                    f.write("worker commit\n")
+                subprocess.run(["git", "-C", path, "add", "f.txt"], check=True)
+                subprocess.run(["git", "-C", path, "commit", "-q", "-m", "worker commit"], check=True)
+                branch = wm.save_wip(key)
+            assert branch, "worker commits are pushed"
+            message = subprocess.run(["git", "--git-dir", bare, "log", "-1", "--format=%s", branch],
+                                     capture_output=True, text=True).stdout.strip()
+            assert message == "worker commit", "no WIP commit when only a skipped file is left"
+            assert [p for p, _ in wm.wip_skipped(key)] == ["big.bin"], wm.wip_skipped(key)
+            wm.remove(key)
+    finally:
+        W._gitlab_push_url = orig_url
+    ok("G18: save_wip lists skipped new files with no WIP commit (skipped-only and commits-plus-skipped)")
 
 
 def test_g18_adapter_save_wip_notifies_and_fails_safe():
@@ -16425,7 +16484,29 @@ def test_g18_adapter_save_wip_notifies_and_fails_safe():
     assert comments == [] and len(alerts) == 1 and "FAILED" in alerts[0][0], alerts
     alerts.clear(); wm.result = None
     assert a._save_wip("vikunja:task:9335", "run-3") is None and alerts == [] and comments == []
-    ok("G18: _save_wip names the WIP branch on the ticket + ops DM; a failed save is DM'd and never raises")
+    # New files save_wip skipped are named in both the ticket comment and the ops DM
+    wm.result = "eph/vikunja_task_9335-wip-abcd1234"
+    wm.wip_skipped = lambda key: [("data/<big>.bin", "2048 bytes, over WIP_UNTRACKED_MAX_BYTES=1024")]
+    assert a._save_wip("vikunja:task:9335", "run-4") == wm.result
+    assert "<code>data/&lt;big&gt;.bin</code>" in comments[0][1] and "NOT saved" in comments[0][1], comments
+    assert "- data/<big>.bin (2048 bytes" in alerts[0][0], alerts
+    # Skipped-only work: no branch, but the ticket comment and ops DM still name what is missing
+    comments.clear(); alerts.clear()
+    wm.result = None
+    assert a._save_wip("vikunja:task:9335", "run-5") is None
+    assert len(comments) == 1 and "No WIP branch" in comments[0][1], comments
+    assert "<code>data/&lt;big&gt;.bin</code>" in comments[0][1] and "NOT saved" in comments[0][1], comments
+    assert len(alerts) == 1 and "nothing saved" in alerts[0][0], alerts
+    assert "- data/<big>.bin (2048 bytes" in alerts[0][0], alerts
+    # A long list is bounded: first WIP_SKIPPED_LIST_MAX paths, then "and N more"
+    comments.clear(); alerts.clear()
+    import worktree as W
+    wm.wip_skipped = lambda key: [(f"f{i}.bin", "big") for i in range(W.WIP_SKIPPED_LIST_MAX + 3)]
+    a._save_wip("vikunja:task:9335", "run-6")
+    assert "and 3 more" in comments[0][1] and "- and 3 more" in alerts[0][0], (comments, alerts)
+    assert f"f{W.WIP_SKIPPED_LIST_MAX}.bin" not in comments[0][1], comments
+    ok("G18: _save_wip names the WIP branch and any skipped new files on the ticket + ops DM; a failed save "
+       "is DM'd and never raises")
 
 
 def test_g18_turn_capped_worker_saves_wip_no_mr_end_to_end():

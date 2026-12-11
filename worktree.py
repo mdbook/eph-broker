@@ -42,6 +42,68 @@ def _fetch_branch_sha(repo, remote, ref, *pre, env=None):
 _CHARTER_NAMES = ("CLAUDE.md", "AGENTS.md")
 _CHARTER_SUFFIX = "-AGENT.md"          # e.g. CODER-AGENT.md
 _REPO_RULES_DIR = ".eph/repo-rules"
+_SALVAGE_EXCLUDE_DEFAULT = ("scratch/**,*/scratch/**,.scratch/**,*/.scratch/**,tmp/**,*/tmp/**,"
+                            ".env,*/.env,.env.*,*/.env.*,.*-env,*/.*-env")
+WIP_UNTRACKED_MAX_BYTES_DEFAULT = 1024 * 1024
+WIP_SKIPPED_LIST_MAX = 50                # skipped paths named in a WIP message/escalation before "and N more"
+
+
+def _salvage_exclude_globs():
+    """WORKER_SALVAGE_EXCLUDE_GLOBS: new-file globs kept out of salvage and turn-cap WIP commits."""
+    return [g.strip() for g in os.getenv("WORKER_SALVAGE_EXCLUDE_GLOBS", _SALVAGE_EXCLUDE_DEFAULT).split(",")
+            if g.strip()]
+
+
+def _wip_include_untracked():
+    """WIP_INCLUDE_UNTRACKED (default on): stage never-added, non-ignored new files in a turn-cap WIP."""
+    return os.getenv("WIP_INCLUDE_UNTRACKED", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _wip_untracked_max_bytes():
+    """WIP_UNTRACKED_MAX_BYTES: per-file size cap for new files in a turn-cap WIP; 0 means no cap."""
+    raw = os.getenv("WIP_UNTRACKED_MAX_BYTES", "").strip()
+    try:
+        return max(0, int(raw)) if raw else WIP_UNTRACKED_MAX_BYTES_DEFAULT
+    except ValueError:
+        log.warning("WIP_UNTRACKED_MAX_BYTES=%r is not an integer; using %d", raw, WIP_UNTRACKED_MAX_BYTES_DEFAULT)
+        return WIP_UNTRACKED_MAX_BYTES_DEFAULT
+
+
+def _wip_untracked_split(path, env):
+    """Split the worktree's new, non-ignored files into (to_add, skipped[(path, reason)]).
+
+    Gitignored files never appear (ls-files --exclude-standard), so they are neither added nor listed.
+    Root charters and broker metadata are dropped silently: the broker made them, not the worker."""
+    out = subprocess.run(_wt_argv(path, "ls-files", "-z", "--others", "--exclude-standard"),
+                         check=True, capture_output=True, text=True, env=env).stdout
+    globs, cap = _salvage_exclude_globs(), _wip_untracked_max_bytes()
+    add, skipped = [], []
+    for p in sorted(filter(None, out.split("\0"))):
+        if ("/" not in p and (p in _CHARTER_NAMES or p.endswith(_CHARTER_SUFFIX))) or p.startswith(".eph/"):
+            continue
+        if p.endswith("/"):                               # an embedded git repository, not a file
+            skipped.append((p, "nested repository"))
+        elif any(fnmatch.fnmatchcase(p, g) for g in globs):
+            skipped.append((p, "excluded by WORKER_SALVAGE_EXCLUDE_GLOBS"))
+        else:
+            try:
+                size = os.lstat(os.path.join(path, p)).st_size
+            except OSError:
+                continue                                  # vanished since listing
+            if cap and size > cap:
+                skipped.append((p, f"{size} bytes, over WIP_UNTRACKED_MAX_BYTES={cap}"))
+            else:
+                add.append(p)
+    return add, skipped
+
+
+def format_wip_skipped(skipped, limit=WIP_SKIPPED_LIST_MAX):
+    """Plain-text list of new files a turn-cap WIP commit left out (commit message body, escalations)."""
+    lines = [f"New files NOT saved by the turn-cap WIP save ({len(skipped)}):"]
+    lines += [f"- {p} ({reason})" for p, reason in skipped[:limit]]
+    if len(skipped) > limit:
+        lines.append(f"- and {len(skipped) - limit} more")
+    return "\n".join(lines)
 
 
 def _safe(key):
@@ -453,6 +515,7 @@ class WorktreeManager:
         # key -> the worktree's `.git` gitdir pointer as make() created it (see _checked()).
         self._gitdirs = {}
         self._git_identities = {}        # key -> row identity for broker WIP commits and wiki rebases
+        self._wip_skipped = {}           # key -> [(path, reason)] new files the last save_wip left out
 
     def path_for(self, key, worktrees_root=None):
         # Long issue/repository subjects must not consume the AF_UNIX socket path budget.
@@ -600,6 +663,7 @@ class WorktreeManager:
         repo, path, _ = self._made.pop(key, (self.base_repo, self.path_for(key), None))
         self._gitdirs.pop(key, None)
         self._git_identities.pop(key, None)
+        self._wip_skipped.pop(key, None)
         import repo_companions
         repo_companions.prepare_remove(path)
         # `--force` because we stripped tracked charter files (dirty worktree).
@@ -844,10 +908,7 @@ class WorktreeManager:
             # Keep it under the same checkpoint recovery guard as snapshot creation.
             tracked = names("ls-tree", "-r", "--name-only", "-z", "HEAD")
             candidates = tracked | names("ls-files", "-z", "--cached", "--others", "--exclude-standard")
-            globs = [g.strip() for g in os.getenv("WORKER_SALVAGE_EXCLUDE_GLOBS",
-                                                "scratch/**,*/scratch/**,.scratch/**,*/.scratch/**,tmp/**,*/tmp/**,"
-                                                ".env,*/.env,.env.*,*/.env.*,.*-env,*/.*-env"
-                                                ).split(",") if g.strip()]
+            globs = _salvage_exclude_globs()
             paths = sorted(p for p in candidates if not (
                 "/" not in p and (p in ("CLAUDE.md", "AGENTS.md") or p.endswith(_CHARTER_SUFFIX)))
                 and not p.startswith(".eph/")
@@ -894,22 +955,34 @@ class WorktreeManager:
         records their deletion. Returns the pushed branch, or None when there is nothing to save (clean tree
         AND HEAD == the cut sha). Raises on a git/push failure; the caller logs it and continues teardown.
 
-        `git add -u` (update), NOT `-A` (all): `-u` stages tracked-file changes (edits + deletions) only;
-        a brand-new UNTRACKED file (worker scratch the turn cap caught mid-edit, never `git add`ed by the
-        worker itself) is left exactly as untracked and is never swept into the WIP commit. A file the
-        worker DID `git add` is already staged by that point and is unaffected either way (`-u` touches
-        the working-tree-vs-index diff for tracked paths; it never un-stages an already-staged new file)."""
+        Staging: `git add -u` for tracked edits and deletions (a file the worker already `git add`ed stays
+        staged), plus, with WIP_INCLUDE_UNTRACKED (default on), brand-new files the worker never added.
+        Only files git does not ignore are candidates (`ls-files --others --exclude-standard`), so
+        gitignored scratch never ships. Root charters and broker metadata (.eph/) are dropped silently;
+        WORKER_SALVAGE_EXCLUDE_GLOBS matches, nested repositories and files over WIP_UNTRACKED_MAX_BYTES
+        are skipped AND listed in the WIP commit message and via wip_skipped(key) for the caller's
+        escalation, so nobody mistakes a partial branch for a complete one."""
         repo, path, cut_sha = self._checked(key)        # fail closed on a repointed .git
         env = _wt_env(path)                              # no global/system config in the worker worktree
         env.update(self._git_identities.get(key, {}))
+        self._wip_skipped.pop(key, None)
         _git(path, "add", "-u", "--", ".", ":(top,exclude)CLAUDE.md", ":(top,exclude)AGENTS.md",
              f":(top,exclude,glob)*{_CHARTER_SUFFIX}", env=env)
+        skipped = []
+        if _wip_include_untracked():
+            add, skipped = _wip_untracked_split(path, env)
+            for start in range(0, len(add), 100):
+                _git(path, "--literal-pathspecs", "add", "--", *add[start:start + 100], env=env)
+        self._wip_skipped[key] = skipped
         staged = subprocess.run(_wt_argv(path, "diff", "--cached", "--quiet", *_NO_EXT_DIFF),
                                 capture_output=True, text=True, env=env)
         if staged.returncode == 1:                       # 1 = staged changes present (0 = none)
+            message = f"WIP: turn-cap save ({key})"
+            if skipped:
+                message += "\n\n" + format_wip_skipped(skipped)
             # Identity passed explicitly (_wt_env drops ~/.gitconfig); never run a planted gpg.program
             _git(path, *_wt_identity_args(env), "-c", "commit.gpgSign=false",
-                 "commit", "-q", "--no-verify", "-m", f"WIP: turn-cap save ({key})", env=env)
+                 "commit", "-q", "--no-verify", "-m", message, env=env)
         head = _git(path, "rev-parse", "HEAD", env=env)
         if head == cut_sha:
             log.info("save_wip key=%s: nothing to save (clean, no commits)", key)
@@ -920,8 +993,13 @@ class WorktreeManager:
                                     f"HEAD:refs/heads/{branch}"), capture_output=True, text=True, env=env)
         if r.returncode != 0:
             raise RuntimeError(f"save_wip key={key}: WIP branch push failed: {r.stderr.strip()}")
-        log.info("save_wip key=%s: pushed WIP branch %s/%s", key, remote, branch)
+        log.info("save_wip key=%s: pushed WIP branch %s/%s (%d new file(s) skipped)",
+                 key, remote, branch, len(skipped))
         return branch
+
+    def wip_skipped(self, key):
+        """[(path, reason)] of new files the last save_wip(key) left out of its WIP commit."""
+        return list(self._wip_skipped.get(key, ()))
 
     def save_patch(self, key):
         """A worker that edited files but made NO commit (e.g. its commit was refused) would lose that

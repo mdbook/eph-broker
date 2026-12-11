@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A turn-cap WIP save no longer drops new files the worker never `git add`ed. Besides tracked edits it now
+  commits every new file git does not ignore, except root charters and `.eph/`. Files matched by
+  `WORKER_SALVAGE_EXCLUDE_GLOBS`, nested repositories and files over `WIP_UNTRACKED_MAX_BYTES` (default 1 MiB)
+  are left out and listed by path in the WIP commit message, the ticket comment and the ops alert.
+  `WIP_INCLUDE_UNTRACKED=0` restores the old tracked-only staging.
 - The infra stack-proposer prompt (`infra/stack-proposer`) now has the same read-only live diagnosis over
   `mcp-ro.sh` as `infra/general` (every read bridge that row lists, now plus gitlab, and n8n, playwright or
   LibreNMS when the wrapper has a bridge for them), so stack workers read logs instead of stopping.

@@ -64,6 +64,15 @@ See [wall-clock recovery](wall-clock-recovery.md) for cap precedence and recover
 | `WORKER_AUTO_SALVAGE_ON_WALL_CLOCK` | off | If normal clean-commit publication did not succeed, snapshot killed `code` workers, including new source files, and push an unreviewed WIP branch before teardown. Salvage itself never opens an MR. |
 | `WORKER_AUTO_CONTINUE_ON_WALL_CLOCK` | off | With auto-salvage and a durable journal, continue a ticket once from its saved SHA. A second kill alerts the owner instead. |
 | `WORKER_SALVAGE_EXCLUDE_GLOBS` | `scratch/**,*/scratch/**,.scratch/**,*/.scratch/**,tmp/**,*/tmp/**,.env,*/.env,.env.*,*/.env.*,.*-env,*/.*-env` | Comma-separated, case-sensitive repo-relative globs for new salvage paths, including staged additions. Defaults exclude scratch directories and secret-looking files at any depth. Tracked edits/deletions are preserved regardless of these globs. Empty includes all new paths except broker metadata and root charters. |
+| `WIP_INCLUDE_UNTRACKED` | on | Turn-cap WIP saves also commit new files the worker never `git add`ed, as long as git does not ignore them (`git ls-files --others --exclude-standard`). Root charters and `.eph/` are never included; `WORKER_SALVAGE_EXCLUDE_GLOBS` matches and nested repositories are skipped. Set `0` to commit tracked edits and already-staged files only. |
+| `WIP_UNTRACKED_MAX_BYTES` | `1048576` | Per-file size cap for those new files. A larger file is left out. Set `0` for no cap. |
+
+New files a turn-cap WIP save leaves out (over the size cap, matched by an exclude glob, or a nested
+repository) are named by path and reason in the WIP commit message, the ticket comment and the ops alert,
+so the next run and the operator know what is missing. The list is bounded: the first 50 paths, then
+"and N more". It names what is missing; it is not a full manifest. The ticket comment and ops alert carry
+the list even when no WIP commit is made, for example when the skipped files were the only new work, or
+when the worker had already committed everything else. Gitignored files are neither saved nor listed.
 
 `WORKER_SALVAGE_EXCLUDE_GLOBS` replaces the entire default list. Globs use Python `fnmatch` semantics:
 `*` also matches `/`, so a root pattern plus its `*/` variant covers every depth. These are generic

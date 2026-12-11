@@ -39,6 +39,7 @@ import notify                         # notify.delivered: ack a try-stop alert o
 import test_environment
 import sandbox
 from worktree import PushTargetRefused   # fail-closed push target (BROKER_PUSH_HOSTS only)
+from worktree import format_wip_skipped, WIP_SKIPPED_LIST_MAX   # turn-cap WIP: name new files left out
 import tickets                        # ticket ref grammar (ref_from_key, vikunja_ref, vikunja_id)
 import ticket_fetch                   # fail-closed rendered metadata diagnostics (deny-only)
 from trackers import Registry         # ticket reads and write-back by ref (docs/trackers.md)
@@ -3362,20 +3363,44 @@ class CCAdapter(Adapter):
             if isinstance(e, PushTargetRefused):
                 self._nag_push_refused(key, run_id, e)
             return None
-        if not branch:
-            return None                                   # nothing edited/committed -> nothing to save
+        # New files save_wip left out (size cap, exclude globs): name them so the next run and ops
+        # know what is missing, even when nothing else was saved (no WIP commit, no branch). A manager
+        # without wip_skipped (older/fake) reports none.
+        try:
+            skipped = list(getattr(self.worktree_mgr, "wip_skipped", lambda k: [])(key) or [])
+        except Exception as e:
+            log.warning("wip_skipped key=%s failed: %s", key, e)
+            skipped = []
+        if not branch and not skipped:
+            return None                                   # nothing edited/committed/skipped -> stay silent
+        skipped_text = format_wip_skipped(skipped) if skipped else ""
+        if branch:
+            head_html = (f"<p><b>Turn cap hit</b>: the worker ran out of turns before finishing. Its work in "
+                         f"progress is saved on branch <code>{html.escape(branch)}</code> (no MR opened).</p>")
+            alert = f"turn-cap WIP saved{ticket_link} -> branch {branch} (no MR)"
+        else:
+            head_html = ("<p><b>Turn cap hit</b>: the worker ran out of turns before finishing. No WIP branch "
+                         "was saved: the only work left was new files the save could not include.</p>")
+            alert = f"turn-cap WIP: nothing saved{ticket_link}, new files left out (no branch, no MR)"
         if ref is not None:
+            skipped_html = ""
+            if skipped:
+                shown = skipped[:WIP_SKIPPED_LIST_MAX]
+                more = len(skipped) - len(shown)
+                where = "on this branch" if branch else "anywhere"
+                skipped_html = (f"<p>New files NOT saved {where} ({len(skipped)}):</p><ul>"
+                                + "".join(f"<li><code>{html.escape(p)}</code> ({html.escape(r)})</li>"
+                                          for p, r in shown)
+                                + (f"<li>and {more} more</li>" if more else "") + "</ul>")
             try:
-                self._tracker_comment(ref, (
-                    f"<p><b>Turn cap hit</b>: the worker ran out of turns before finishing. Its work in "
-                    f"progress is saved on branch <code>{html.escape(branch)}</code> (no MR opened).</p>"), run_id)
+                self._tracker_comment(ref, head_html + skipped_html, run_id)
             except Exception as e:                         # never let a poster failure wedge teardown
                 log.warning("wip ticket comment failed task_id=%s run_id=%s: %s", task_id, run_id, e)
         try:
-            self._alert_ops(f"turn-cap WIP saved{ticket_link} -> branch {branch} (no MR)", subject=f"worker:{key}")
+            self._alert_ops(alert + (f"\n{skipped_text}" if skipped_text else ""), subject=f"worker:{key}")
         except Exception as e:
             log.warning("wip ops DM failed key=%s: %s", key, e)
-        return branch
+        return branch or None
 
     def _save_patch(self, key, run_id):
         """A code worker that made NO commit (e.g. its `git commit` was refused) may still have edited

@@ -980,6 +980,10 @@ _BASH_N_DENIED = [
 # `--inventory`, `-e @file`/`--extra-vars`, `--vault-password-file`/`--vault-id`/`-J`, `-M`, combined short
 # flags...), so only bare playbook paths remain. Same residual as pytest: ansible.cfg in the worktree is
 # honoured (the cred-free worktree and human MR gate bound it). A no-op for every other runner.
+# Exception (ticket 4150): on an adjudicated turn hooks/code_floor_guard.py lifts this one rule for literal
+# `-e key=value` / `--extra-vars key=value` pairs (no @file, JSON, braces or shell syntax), since a playbook that
+# needs an extra var to parse cannot be checked otherwise; every other option stays denied there too. The
+# --disallowedTools pattern cannot express that exception, so a legacy (non-adjudicated) turn keeps the full deny.
 _ANSIBLE_SYNTAX_PREFIX = "ansible-playbook --syntax-check -i /dev/null"
 _ANSIBLE_SYNTAX_DENIED = [f"Bash({_ANSIBLE_SYNTAX_PREFIX}* -*)"]
 
@@ -1069,7 +1073,13 @@ _WRITE_DENIED = ["Bash(git push:*)", "Bash(git remote:*)", "Bash(git config:*)",
                  # (any uppercase F in a merge command, fail closed): a ref whose name has an `F` is merged by
                  # SHA instead. `git merge-file` (writes to an arbitrary path) and the other `git merge-*`
                  # plumbing are denied outright, as is `git cherry-pick` reading a commit list from stdin/file.
-                 "Bash(git merge*F*)", "Bash(git merge* --fi*)", "Bash(git merge-*)",
+                 # `git merge-base` (prints commit ids only) is NOT denied, so workers can diff against the fork
+                 # point (ticket 4150): the merge rules need the space after `merge`, and the plumbing is named;
+                 # hooks/code_floor_guard.py also denies any other `git merge-<x>` (PATH-dispatched ones too).
+                 "Bash(git merge *F*)", "Bash(git merge --fi*)", "Bash(git merge * --fi*)",
+                 "Bash(git merge-file*)", "Bash(git merge-index*)", "Bash(git merge-one-file*)",
+                 "Bash(git merge-tree*)", "Bash(git merge-recursive*)", "Bash(git merge-ours*)",
+                 "Bash(git merge-octopus*)", "Bash(git merge-resolve*)", "Bash(git merge-subtree*)",
                  "Bash(git cherry-pick* --stdin*)",
                  ] + _GITDIR_EDIT_DENIED + _mcp_abs("mcp.sh") + _SECRET_READ_DENIED + _BASH_N_DENIED + _ANSIBLE_SYNTAX_DENIED   # See above. See the _SECRET_READ_DENIED note above; covers write/code/inbox (_CODE_DENIED/_INBOX_DENIED reuse this list). _BASH_N_DENIED: see comment above its definition; only the code lane's bash-n runner ever grants `Bash(bash -n:*)`, so these are a no-op everywhere else.
 
@@ -1149,7 +1159,8 @@ _CODE_TEST_HINTS = {
     "bash-n": "bash -n <file.sh>  (one tracked *.sh per call; no chaining)",
     "bash-n+unittest": ("python3 -m unittest <test module or path>  for Python, and  bash -n <file.sh>  for "
                         "shell (one per call; no chaining)"),
-    "ansible-syntax": f"{_ANSIBLE_SYNTAX_PREFIX} <playbook.yml>  (no other flags; no chaining)",
+    "ansible-syntax": (f"{_ANSIBLE_SYNTAX_PREFIX} <playbook.yml>  (no other flags, except literal "
+                       "-e key=value extra vars on a gated turn; no chaining)"),
     "venv":   "{python} -m pytest",
 }
 

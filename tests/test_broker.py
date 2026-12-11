@@ -6158,9 +6158,17 @@ def test_code_floor_guard_denies_before_portcullis_allows():
     floor = shlex.split(cmds[fi])[3]
     assert json.loads(floor) == cc._CODE_ADJUDICATED_DENIED
 
+    # The git secret floor checks names in the payload's cwd (else the process cwd, which other tests may move): pin
+    # it to a two-commit repo with no `src` directory anywhere in its history.
+    repo = _guard_repo({"README.md": "hi\n"})
+    with open(os.path.join(repo, "README.md"), "a") as f:
+        f.write("more\n")
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qam", "x"], cwd=repo,
+                   env=dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1"), check=True)
+
     def run(command, floor_arg=floor, payload=None):
         r = subprocess.run([sys.executable, "-I", guard, floor_arg], input=(
-            payload if payload is not None else json.dumps({"tool_input": {"command": command}})),
+            payload if payload is not None else json.dumps({"tool_input": {"command": command}, "cwd": repo})),
             capture_output=True, text=True)
         assert r.returncode == 0, r.stderr
         return json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] if r.stdout.strip() else None
@@ -6188,8 +6196,10 @@ def test_code_floor_guard_denies_before_portcullis_allows():
                    # quoted text is data: floor words inside it are not commands
                    'git commit -m "fix: truncate long titles"', 'git commit -m "drop sudo usage"',
                    'grep -rn "rm" src', "git commit -m 'git push is blocked, use git reset docs'",
-                   "git --no-pager log -3", "git --version", "git -P diff HEAD~1"):
+                   "git --no-pager log -3", "git --version", "git -P diff --stat HEAD~1"):
         assert run(ok_cmd) is None, ok_cmd   # no answer: network moved to Portcullis, not floored
+    # ticket 4150: an unscoped content diff over a revision range is on the git secret floor
+    assert run("git -P diff HEAD~1") == "deny"
     # FAIL CLOSED: any internal error on a Bash payload is a deny, never "no answer"
     assert run("git status", payload="not json") == "deny"
     assert run("git status", payload=json.dumps({"tool_input": {"command": 5}})) == "deny"
@@ -6206,6 +6216,7 @@ def test_code_floor_guard_denies_before_portcullis_allows():
     r = subprocess.run([sys.executable, "-I", os.path.join(lone, "code_floor_guard.py"), floor],
                        input=json.dumps({"tool_input": {"command": "git status"}}), capture_output=True, text=True)
     shutil.rmtree(lone, ignore_errors=True)
+    shutil.rmtree(repo, ignore_errors=True)
     assert json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny", r.stdout
     ok("floor guard: denies floor commands under any shell syntax, fails closed on error, silent on the rest")
 
@@ -24547,6 +24558,229 @@ def _infra_general_floor_hook(curl_probe_options=None):
         assert r.returncode == 0, r.stderr
         return bool(r.stdout.strip()) and json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
     return hook_cmd, denied
+
+
+def _guard_repo(files):
+    """A throwaway git repo with `files` (path -> text) committed; returns its path."""
+    d = tempfile.mkdtemp(prefix="eph-guard-repo-")
+    env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+    for path, text in files.items():
+        os.makedirs(os.path.dirname(os.path.join(d, path)) or d, exist_ok=True)
+        with open(os.path.join(d, path), "w") as f:
+            f.write(text)
+    for args in (["init", "-q"], ["add", "-A"],
+                 ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "init"]):
+        subprocess.run(["git"] + args, cwd=d, env=env, check=True, capture_output=True)
+    return d
+
+
+def test_code_floor_guard_git_secret_floor():
+    """Ticket 4150: workers can review their own change. git merge-base, name/stat diffs, content diffs with an
+    explicit non-env file list, diffs carrying the three env excludes, and a plain index/HEAD diff in a repo that
+    tracks no env file get no floor answer. Unscoped content diffs, env-file pathspecs, directories, globs, partial
+    excludes and shapes the shell or a wrapper could change are denied with a message naming the passing forms."""
+    from hooks import code_floor_guard as G
+    import routing as R
+    excl = "':(exclude).env' ':(exclude)*.env' ':(exclude)*-env'"
+    floors = (list(cc._CODE_ADJUDICATED_DENIED),
+              cc._code_floor(("python3 /opt/gate/gate-hook.py", "/tmp/gd"), False,
+                             R._INFRA_GENERAL_ROW.network_probes, True))
+    clean = _guard_repo({"src/a.py": "x = 1\n", "README.md": "hi\n"})
+    tracked = _guard_repo({"src/a.py": "x = 1\n", "stack.env": "K=v\n"})
+    try:
+        def answer(cmd, floor, cwd=clean):
+            out = G.decide(json.dumps({"tool_input": {"command": cmd}, "cwd": cwd}), floor)
+            return out and out["hookSpecificOutput"]
+        allowed = (
+            "git merge-base origin/main HEAD", "git merge-base --is-ancestor HEAD origin/main",
+            "git merge-base --fork-point origin/main",
+            "git diff --stat origin/main...HEAD", "git diff --name-only HEAD~1", "git diff --name-status origin/main",
+            "git diff --numstat origin/main", "git log --stat -3", "git log --oneline origin/main..HEAD",
+            "git log --name-only -5", "git diff --stat 2>&1 | head -20", "git -P diff --stat HEAD~1",
+            "git diff origin/main -- src/a.py README.md", "git diff origin/main...HEAD -- src/a.py",
+            "git diff $(git merge-base origin/main HEAD) -- src/a.py",
+            "git diff `git merge-base origin/main HEAD` -- README.md",
+            "git log -p -3 -- src/a.py", "git diff HEAD~1 -- src/deleted_since.py",
+            "git diff origin/main -- . " + excl, "git diff origin/main -- " + excl,
+            "git diff HEAD~1 -- . ':!.env' ':!*.env' ':^*-env'",
+            "git log -p -- . " + excl, "git diff $(git merge-base origin/main HEAD) -- . " + excl,
+            "git diff", "git diff --cached", "git diff --staged", "git diff HEAD", "git diff --cached 2>&1",
+            "git --no-pager diff --cached", "git diff --cached -- src/a.py",
+            "git commit -m 'reviewed the git diff'", "grep -rn 'git diff' docs", "git status", "git show --stat HEAD")
+        for floor in floors:
+            for cmd in allowed:
+                assert answer(cmd, floor) is None, (cmd, answer(cmd, floor))
+        denied = (
+            # unscoped content over a revision range / history
+            "git diff origin/main", "git diff HEAD~1", "git diff origin/main...HEAD", "git log -p", "git log -p -3",
+            "git log --patch origin/main..HEAD", "git log -U3", "git log --cc", "git -P diff HEAD~1",
+            "git diff --stat -p origin/main", "git diff --pat --stat origin/main", "git diff -U5 --stat origin/main",
+            # env files, directories, globs, magic
+            "git diff origin/main -- .env", "git diff origin/main -- config/app.env", "git diff -- deploy/.db-env",
+            "git diff HEAD -- stack-env", "git diff origin/main -- src/a.py .env", "git diff HEAD~1 -- src",
+            "git diff HEAD~1 -- src/", "git diff HEAD~1 -- .", "git diff HEAD~1 -- '*.py'",
+            "git diff HEAD~1 -- ':(top)src/a.py'", "git diff HEAD~1 -- .netrc", "git diff HEAD~1 -- x/.pii-store",
+            # partial excludes, pathspec-mode globals that change what the excludes match
+            "git diff origin/main -- . ':(exclude).env'", "git diff origin/main -- . ':(exclude).env' ':(exclude)*.env'",
+            "git --literal-pathspecs diff origin/main -- . " + excl,
+            "git --glob-pathspecs diff origin/main -- . " + excl,
+            # the shell or a wrapper could change the argv; cwd or GIT_* changes what is read
+            "git diff --stat $(echo -p)", "git diff --stat `echo -p`", "git diff -- $(echo .env)",
+            "git diff --stat $X", "echo origin/main | xargs git diff", "xargs git diff --stat < revs",
+            "bash -c 'git diff origin/main'", "sh -c \"git log -p\"", "env git diff",
+            "GIT_INDEX_FILE=/tmp/i git diff --cached", "export GIT_INDEX_FILE=/tmp/i; git diff --cached",
+            "cd /tmp && git diff HEAD -- a.py", "cd .. ; git diff", "git diff -- 'src/a.py",
+            "git diff -- src/a.py > out; git diff origin/main")
+        for floor in floors:
+            for cmd in denied:
+                out = answer(cmd, floor)
+                assert out and out["permissionDecision"] == "deny", (cmd, out)
+        msg = answer("git diff origin/main", floors[0])["permissionDecisionReason"]
+        assert "--stat" in msg and "--name-only" in msg and "':(exclude).env' ':(exclude)*.env' ':(exclude)*-env'" in msg
+        # a repo that TRACKS an env file: the plain index/HEAD forms are denied too; scoped and name forms pass
+        for cmd in ("git diff --cached", "git diff", "git diff HEAD"):
+            assert answer(cmd, floors[0], tracked)["permissionDecision"] == "deny", cmd
+        for cmd in ("git diff --cached --stat", "git diff --cached -- src/a.py", "git diff --cached -- . " + excl):
+            assert answer(cmd, floors[0], tracked) is None, cmd
+        # not a git repo: the tracked-file check fails closed
+        assert answer("git diff --cached", floors[0], tempfile.gettempdir())["permissionDecision"] == "deny"
+        # the rule rides the secret Read floor: a floor without it gives no git-diff answer
+        assert G.decide(json.dumps({"tool_input": {"command": "git diff origin/main"}}), ["Bash(rm:*)"]) is None
+    finally:
+        shutil.rmtree(clean, ignore_errors=True)
+        shutil.rmtree(tracked, ignore_errors=True)
+    ok("floor guard git secret floor: merge-base, name/stat, explicit files and env excludes pass; "
+       "unscoped/env/dir/glob/expanded content diffs denied with the passing forms named")
+
+
+def test_code_floor_guard_git_secret_floor_history_and_spelling():
+    """Ticket 4150 fix round 1: in a repo whose history tracks env files, options that widen the patch past the
+    pathspec (--full-diff, --follow), a path that was a directory holding an env file before it was deleted, a
+    log.follow reach-back across a secret file's rename, and quoted/escaped/unresolvable spellings of git all deny.
+    A plain explicit-file log/diff over the same history still passes."""
+    from hooks import code_floor_guard as G
+    excl = "':(exclude).env' ':(exclude)*.env' ':(exclude)*-env'"
+    floor = list(cc._CODE_ADJUDICATED_DENIED)
+    repo = _guard_repo({"src.py": "x = 1\n", "stack.env": "K=v\n", "olddir/app.env": "S=1\n",
+                        "secret.env": "T=2\n"})
+    env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+
+    def git(*args):
+        subprocess.run(["git"] + list(args), cwd=repo, env=env, check=True, capture_output=True)
+    try:
+        # one commit touches an allowed source file and an env file together; olddir/ is deleted; the secret file
+        # is renamed to an innocent name
+        with open(os.path.join(repo, "src.py"), "a") as f:
+            f.write("y = 2\n")
+        with open(os.path.join(repo, "stack.env"), "a") as f:
+            f.write("K2=w\n")
+        git("rm", "-rq", "olddir")
+        git("mv", "secret.env", "notes.txt")
+        git("add", "-A")
+        git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "second")
+
+        def answer(cmd):
+            out = G.decide(json.dumps({"tool_input": {"command": cmd}, "cwd": repo}), floor)
+            return out and out["hookSpecificOutput"]
+        for cmd in ("git log -p -- src.py", "git log -p -3 -- src.py", "git diff HEAD~1 -- src.py",
+                    "git diff HEAD~1 HEAD -- src.py", "git log -p -n 2 HEAD -- src.py", "git log -p --stat -- src.py",
+                    "git diff HEAD~1 -- . " + excl, "git log -p -- . " + excl, "git log --full-diff --stat -- src.py",
+                    "git log --follow --name-only -- notes.txt"):
+            assert answer(cmd) is None, (cmd, answer(cmd))
+        denied = (
+            # 1: scope-widening log options (prefixes too), excludes form included
+            "git log -p --full-diff -- src.py", "git log -p --full-d -- src.py", "git log --patch --full-diff -- src.py",
+            "git log -p --full-diff -- . " + excl, "git log -p --pickaxe-all -S x -- src.py",
+            # 3: a deleted directory that held an env file; --follow across the secret file's rename
+            "git diff HEAD~1 -- olddir", "git log -p -- olddir", "git diff HEAD~1 HEAD -- olddir src.py",
+            "git log -p --follow -- notes.txt", "git log -p --fol -- notes.txt",
+            # 2: quoted/escaped/unresolvable spellings of git doing an unscoped content diff
+            'g"i"t diff HEAD~1', "\\git diff HEAD~1", "'git' diff HEAD~1", '"git" log -p', "gi''t log -p",
+            "/usr/bin/g'i't diff HEAD~1", "$G diff HEAD~1", "${G} -P log -p", "$(printf git) diff HEAD~1",
+            "git $SUB HEAD~1", 'git "$SUB" -p')
+        for cmd in denied:
+            out = answer(cmd)
+            assert out and out["permissionDecision"] == "deny", (cmd, out)
+        # the secret floor itself (not only the structural floor) denies every spelling
+        for cmd in ('g"i"t diff HEAD~1', "\\git diff HEAD~1", "'git' diff HEAD~1", "$G diff HEAD~1",
+                    "git $SUB HEAD~1", "git log -p --full-diff -- src.py", "git diff HEAD~1 -- olddir"):
+            assert G.git_secret_denied(cmd, repo), cmd
+        # log.follow in the repo config makes a plain one-path log follow the rename back to secret.env
+        assert answer("git log -p -- notes.txt") is None
+        git("config", "log.follow", "true")
+        assert answer("git log -p -- notes.txt")["permissionDecision"] == "deny"
+        assert answer("git log -p -- src.py") is None
+    finally:
+        shutil.rmtree(repo, ignore_errors=True)
+    ok("floor guard git secret floor: --full-diff/--follow, deleted env directories, followed secret renames and "
+       "quoted or unresolvable git spellings deny; explicit-file history diffs still pass")
+
+
+def test_code_floor_guard_merge_base_lifted_plumbing_still_denied():
+    """Ticket 4150: `git merge-base` is no longer caught by the merge floor; the merge -F/--file closers, the named
+    merge plumbing and any other `git merge-<x>` still deny, in the grant patterns and the floor hook."""
+    import fnmatch
+    from hooks.code_floor_guard import violates
+    floor = list(cc._CODE_ADJUDICATED_DENIED)
+    for cmd in ("git merge-base origin/main HEAD", "git merge-base --is-ancestor HEAD origin/Feature",
+                "git diff $(git merge-base origin/main HEAD) -- a.py", "git merge origin/main", "git merge --abort"):
+        assert not violates(cmd, floor), cmd
+    for cmd in ("git merge-file a b c", "git merge-tree --write-tree a b", "git merge-index -a git-merge-one-file",
+                "git merge-recursive-ours a -- b c", "git merge-custom x", "echo $(git merge-octopus a)",
+                "bash -c 'git merge-evil'", "git merge -F f origin/main", "git merge -qF f origin/main",
+                "git merge --fil f x", "git merge --no-ff --file=f x", "true; git merge --file f x"):
+        assert violates(cmd, floor), cmd
+    pats = [d[len("Bash("):-1] for d in cc._CODE_DENIED if d.startswith("Bash(git merge")]
+    assert not any(fnmatch.fnmatchcase("git merge-base origin/main HEAD", p) for p in pats), pats
+    assert not any(fnmatch.fnmatchcase("git merge-base origin/Feature HEAD", p) for p in pats), pats
+    ok("floor: git merge-base lifted; merge -F/--file and every other git merge-<x> still denied")
+
+
+def test_infra_general_floor_hook_probe_exact_forms():
+    """Ticket 4150: on the armed infra/general row `ssh -V` (client version, no host) and openssl s_client with
+    -servername/-brief/-showcerts and stdin from /dev/null pass the floor hook; any ssh with a host stays denied."""
+    _, denied = _infra_general_floor_hook()
+    for cmd in ("ssh -V", " ssh -V ", "openssl s_client -connect host.example:443",
+                "openssl s_client -connect host.example:443 -servername host.example -brief < /dev/null",
+                "openssl s_client -connect 192.0.2.10:8443 -showcerts </dev/null",
+                "openssl s_client -brief -connect host.example:993 -servername host.example < /dev/null"):
+        assert not denied(cmd), cmd
+    for cmd in ("ssh host.example", "ssh -V host.example", "ssh -V; ssh host.example", "ssh -V && ssh host.example id",
+                "ssh -v host.example", "/usr/bin/ssh -V host.example", "ssh -Vv host.example", "ssh",
+                "ssh -V | ssh host.example", "echo $(ssh host.example id)"):
+        assert denied(cmd), cmd
+    ok("infra/general floor hook: exactly `ssh -V` and openssl s_client probes pass; ssh to a host stays floored")
+
+
+def test_ansible_syntax_extra_vars_floor_hook():
+    """Ticket 4150: the floor hook lets literal `-e key=value` / `--extra-vars key=value` through on the ansible-syntax
+    runner's empty-inventory call; @file, JSON, Jinja, shell syntax, vault and every other option stay denied, and
+    `-i /dev/null` stays mandatory."""
+    from hooks import code_floor_guard as G
+    assert G.ANSIBLE_SYNTAX_PREFIX == cc._ANSIBLE_SYNTAX_PREFIX
+    floor = list(cc._CODE_ADJUDICATED_DENIED)
+    p = cc._ANSIBLE_SYNTAX_PREFIX
+    for cmd in (p + " site.yml", p + " -e env=prod site.yml", p + " --extra-vars stack=web site.yml other.yml",
+                p + " site.yml -e a=1 -e b=x.example:8080/path", p + " -e 'target=host.example' site.yml",
+                p + " -e empty= site.yml"):
+        assert not G.violates(cmd, floor), cmd
+    for cmd in (p + " -e @vars.yml site.yml", p + " --extra-vars @vars.yml site.yml", p + " -e '{\"a\":1}' site.yml",
+                p + " -e 'a={{ lookup(\"pipe\",\"id\") }}' site.yml", p + " -e 'a=1 b=2' site.yml",
+                p + " -e a=$(id) site.yml", p + " -e a=`id` site.yml", p + " -e a=$HOME site.yml",
+                p + " -e a site.yml", p + " -e", p + " -e a=1", p + " --extra-vars=a=1 site.yml",
+                p + " --vault-password-file pw site.yml", p + " -e a=1 --vault-password-file pw site.yml",
+                p + " --vault-id x@pw site.yml", p + " --ask-vault-pass site.yml", p + " -J site.yml",
+                p + " -v site.yml", p + " -e a=1 -vvv site.yml", p + " -i inv site.yml", p + " -e a=1 -i inv site.yml",
+                p + " -ea=1 site.yml", p + " -e a=1 site.yml; rm -rf x", p + " -e a=1 site.yml && git push",
+                p + " -e a=1 site.yml > out", "ansible-playbook --syntax-check -e a=1 site.yml",
+                "ansible-playbook --syntax-check -i inv -e a=1 site.yml"):
+        assert G.violates(cmd, floor) or not G._ansible_syntax_extra_vars_ok(cmd), cmd
+    # The rows that matter: every must-still-deny form is denied by the hook on the real floor.
+    for cmd in (p + " -e @vars.yml site.yml", p + " --vault-password-file pw site.yml",
+                p + " -e a=1 --vault-password-file pw site.yml", p + " -e '{\"a\":1}' site.yml", p + " -v site.yml",
+                p + " -e a=1 -i inv site.yml", p + " -e a=$(id) site.yml"):
+        assert G.violates(cmd, floor), cmd
+    ok("floor hook: ansible syntax-check takes literal -e key=value; @file/JSON/vault/other options stay denied")
 
 
 def test_infra_general_curl_probe_is_an_allowlist():

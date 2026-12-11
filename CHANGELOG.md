@@ -18,6 +18,16 @@
   `repo:` word that resolves to nothing parks with that comment rather than falling through to inference; only
   an empty `repo:` line counts as nothing declared. The infra row's refusal comment quotes the line too.
   Exact-form lines behave as before.
+- Three false denies in the code floor hook (`hooks/code_floor_guard.py`) are fixed. `git merge-base` (any
+  arguments) is no longer caught by the merge floor; the merge `-F`/`--file` closers and every other
+  `git merge-<x>` still deny. The floor hook now keeps env-file contents out of `git diff` and `git log -p`
+  directly: name/stat forms, an explicit non-env file list after `--`, the three env excludes
+  (`':(exclude).env' ':(exclude)*.env' ':(exclude)*-env'`) and a plain index/HEAD diff in a repo that tracks no
+  env file pass, and the deny message names those forms. An unscoped content diff over a revision range
+  (`git diff origin/main`) is denied. On the infra generalist row the exact command `ssh -V` passes (any ssh
+  with a host stays floored), and the ansible-syntax runner accepts literal `-e key=value` /
+  `--extra-vars key=value` pairs on a gated turn (no `@file`, JSON or shell syntax; `--vault-*`, `-v` and every
+  other option stay denied).
 - The infra generalist row (`infra/general`) now floors the rest of the remote-exec class next to `ssh`: `scp`,
   `sftp`, `rsync`, `sshfs`, the ssh wrappers, git's `--upload-pack`/`--receive-pack`/`--exec`/`-u` and the
   `GIT_SSH*`, `GIT_PROXY_COMMAND` and `GIT_CONFIG*` variables. The network probes stay read-only: nmap's Lua

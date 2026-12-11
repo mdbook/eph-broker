@@ -36,7 +36,15 @@ is the accepted cost:
     every curl call that is not `curl -q <allowed options> <http(s) URL>`; this one is an ALLOWLIST, see
     curl_denied. A command line that mentions curl must be exactly that one simple, shell-literal call (no
     group, subshell, pipe, list, expansion, redirection or glob around or inside it), so the argv checked is
-    the argv executed.
+    the argv executed;
+  * a floor carrying the secret-file Read denies also denies a `git diff` / `git log -p` that could print an env
+    file's content (git_secret_denied, ticket 4150): name/stat forms, an explicit non-env file list after `--`, the
+    three env exclude pathspecs, and a plain index/HEAD diff in a repo that tracks no env file pass; the deny
+    message names those forms;
+  * a few exact forms are lifted from one floor rule (ticket 4150): the whole command `ssh -V` (client version, no
+    host), `git merge-base` (any git `merge-<x>` other than merge-base still denies while the floor names merge
+    plumbing), and literal `-e|--extra-vars key=value` pairs on the ansible-syntax runner's
+    `ansible-playbook --syntax-check -i /dev/null` call (every other floor rule still applies to that call).
 
 FAILS CLOSED: any internal error (import failure, bad argv, parse error, non-string command) answers deny.
 Reuses the pattern matcher of code_test_shaped_guard.
@@ -179,11 +187,22 @@ def _git_normalized(text):
     return False, " ".join(["git"] + toks[i:])
 
 
+def _merge_plumbing_denied(norm, floor):
+    """True iff `norm` ('git <subcommand> ...') runs git merge plumbing other than `git merge-base` while the floor
+    carries a `git merge-<x>` rule (ticket 4150). The grant names the plumbing it floors (merge-file, merge-tree,
+    ...); this catches any other `git merge-<x>` too (git also dispatches a `git-merge-<x>` found on PATH), so only
+    the read-only merge-base, which prints commit ids, is lifted."""
+    words = norm.split()
+    if len(words) < 2 or not words[1].startswith("merge-") or words[1] == "merge-base":
+        return False
+    return any(isinstance(e, str) and e.startswith("Bash(git merge-") for e in floor)
+
+
 def _git_denied(text, floor):
     denies = _shaped()._floor_denies
     for m in _GIT_WORD.finditer(text):
         redirect, norm = _git_normalized(text[m.start():])
-        if redirect or (norm and denies(norm, floor)):
+        if redirect or (norm and (denies(norm, floor) or _merge_plumbing_denied(norm, floor))):
             return True
     return False
 
@@ -386,8 +405,322 @@ def curl_denied(cmd, allowed):
     return not (toks and toks[0] == "curl" and _curl_argv_ok(toks[1:], allowed))
 
 
+# ---- git diff/log secret floor (ticket 4150) -------------------------------------------------------------------------
+# A floor that carries the secret-file Read denies (Read(//**/*-env)) also keeps env-file bytes out of `git diff` and
+# `git log -p` output. What passes:
+#   * `git merge-base` (any args) and name/stat forms: `git diff --stat|--numstat|--shortstat|--name-only|
+#     --name-status|--dirstat`, `git log` without a patch option. They print paths and counts, never content;
+#   * a content diff with an explicit file list after `--`, none of which is an env/secret file name, a directory,
+#     a glob or other pathspec magic (a directory or glob could take an env file in with it). "Not a directory" is
+#     proven with names-only git calls, not only today's worktree: every name the index and the history (the
+#     command's own revisions plus --all --reflog, with the repo's config, so log.follow is honoured) ever held
+#     under those paths must be exactly one of the listed files. A path that was a directory in a deleted tree, or
+#     that a followed rename reaches back from, fails the check;
+#   * any content diff carrying all three exclude pathspecs ':(exclude).env' ':(exclude)*.env' ':(exclude)*-env'
+#     (`:!` and `:^` spell exclude too). Git's default pathspec `*` crosses `/`, so these cover nested files and
+#     `.*-env`;
+#   * plain `git diff`, `git diff --cached|--staged` and `git diff HEAD` (no revision range) when neither the index
+#     nor HEAD tracks an env/secret file name: those forms only ever print tracked files.
+# Everything else that prints file content is denied, as is a content form the shell would expand (`$`, backtick,
+# glob, redirection...) apart from a literal `$(git merge-base ...)`, which prints only commit ids; one with a
+# `GIT_*` variable or a pathspec-mode global option (--literal-/--glob-/--noglob-pathspecs change what the excludes
+# match); and one after a `cd`/`pushd` (the file checks run in the worker's cwd). Any content form with an option
+# that widens the patch past the pathspec or makes the pathspec pick commits (--full-diff, --follow, --pickaxe-all,
+# ...) is denied, the excludes form included. git is recognised however the shell spells it (`g"i"t`, `\git`,
+# `'git'`); a command word or subcommand the guard cannot resolve (`$G diff`, `git $SUB`) next to diff/log denies.
+_SECRET_NAMES = (".env", "*.env", "*-env", ".pii-store", ".vault-password*", ".git-credentials", ".netrc", ".npmrc",
+                 ".credentials.json")
+_ENV_EXCLUDES = frozenset({".env", "*.env", "*-env"})
+_EXCLUDE_MAGIC = (":(exclude)", ":!", ":^")
+_PATHSPEC_GLOBALS = frozenset({"--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs"})
+_NAMES_LONG = frozenset({"stat", "numstat", "shortstat", "name-only", "name-status", "dirstat"})
+_CONTENT_LONG = ("patch", "patch-with-stat", "patch-with-raw", "unified", "cc", "dd", "word-diff", "word-diff-regex",
+                 "color-words", "function-context", "binary", "remerge-diff", "diff-merges")
+_NOT_CONTENT_LONG = frozenset({"color"})   # exact names that are also a prefix of a content option
+_CONTENT_SHORT = frozenset("puUcmL")
+# Options that let a pathspec select commits instead of limiting the patch, or that widen the patch past it, or that
+# feed revisions the history check cannot see. Matched as git does, an unambiguous prefix included.
+_WIDENING_LONG = ("full-diff", "follow", "pickaxe-all", "find-copies-harder", "stdin", "alternate-refs",
+                  "indexed-objects")
+_GIT_ANY = re.compile(r"(?<![\w.-])git(?![\w-])")
+_DIFF_LOG_WORD = re.compile(r"(?<![\w.-])(?:diff|log)(?![\w.-])")
+_UNRESOLVED = re.compile(r"[$`(){}*?\[]")
+_CD_WORD = re.compile(r"(?:^|[;&|(){}`\n!])\s*(?:builtin\s+|command\s+)?(?:cd|pushd)(?![\w.-])")
+_MERGE_BASE_SUB = re.compile(r"\$\(\s*git\s+merge-base(?:\s+[\w./~@:+-]+)+\s*\)"
+                             r"|`\s*git\s+merge-base(?:\s+[\w./~@:+-]+)+\s*`")
+# Redirections that change no argument: stderr folded into stdout, output or input to/from /dev/null.
+_HARMLESS_REDIRECT = re.compile(r"(?<=\s)(?:[12]?>&[12]|[12]?>\s*/dev/null|<\s*/dev/null)(?=\s|$)")
+GIT_SECRET_DENY = ("code worker hard floor: this git diff/log prints file contents that could include an env file. "
+                   "Use --stat, --name-only or --name-status; or list the files after `--` (no env files, "
+                   "directories or globs); or end the command with `--`, `.` and the excludes "
+                   "':(exclude).env' ':(exclude)*.env' ':(exclude)*-env'. A listed file must never have been a "
+                   "directory or a followed rename in history, and --full-diff, --follow and the other options "
+                   "that widen the patch past the pathspec deny any content form. git merge-base is allowed, also "
+                   "as a literal $(git merge-base ...).")
+
+
+def _secret_floor(floor):
+    return any(isinstance(e, str) and e.startswith("Read(") and e.endswith("-env)") for e in floor)
+
+
+def _secret_path(path):
+    import fnmatch
+    return any(fnmatch.fnmatchcase(part, pat) for part in path.split("/") for pat in _SECRET_NAMES)
+
+
+def _segments(cmd):
+    """`cmd` cut on unquoted ; & | ( ) { } backtick and newline. Quoted text stays whole, so `':(exclude).env'`
+    survives; an unbalanced quote leaves a segment shlex cannot parse (denied by the caller). The segment before
+    a backtick keeps it."""
+    out, cur, quote, i = [], [], None, 0
+    while i < len(cmd):
+        c = cmd[i]
+        if quote:
+            cur.append(c)
+            if c == quote:
+                quote = None
+            elif c == "\\" and quote == '"' and i + 1 < len(cmd):
+                i += 1
+                cur.append(cmd[i])
+        elif c in "'\"":
+            quote = c
+            cur.append(c)
+        elif c == "\\" and i + 1 < len(cmd):
+            cur += [c, cmd[i + 1]]
+            i += 1
+        elif c in ";&|(){}`\n":
+            # A backtick stays on the segment it closes or opens (as `$` of `$(` does), so that segment is not
+            # shell-literal: `git diff --stat \`echo -p\`` must not look like a plain stat diff.
+            out.append("".join(cur) + ("`" if c == "`" else ""))
+            cur = []
+        else:
+            cur.append(c)
+        i += 1
+    out.append("".join(cur))
+    return out
+
+
+def _shows_content(sub, opts):
+    """True iff `git <sub> <opts>` prints file content. Long options are matched as git does, an unambiguous prefix
+    included (`--pat` is --patch); a short-option token holding any patch letter counts (over-matches on purpose)."""
+    names = quiet = content = False
+    for t in opts:
+        if t in ("-s", "--no-patch"):
+            quiet = True
+        elif t.startswith("--"):
+            n = t[2:].split("=", 1)[0]
+            if n in _NAMES_LONG:
+                names = True
+            elif n and n not in _NOT_CONTENT_LONG and any(c.startswith(n) for c in _CONTENT_LONG):
+                content = True
+        elif t.startswith("-") and len(t) > 1 and _CONTENT_SHORT.intersection(t[1:]):
+            content = True
+    if content:
+        return True
+    return sub == "diff" and not names and not quiet
+
+
+def _widens(opts):
+    """True iff an option in `opts` widens the patch past the pathspec (see _WIDENING_LONG)."""
+    for t in opts:
+        if t.startswith("--"):
+            n = t[2:].split("=", 1)[0]
+            if n and any(w.startswith(n) for w in _WIDENING_LONG):
+                return True
+    return False
+
+
+def _safe_path(path, cwd):
+    """An explicit file pathspec that cannot pull an env file in: no magic, glob or escape, not an env/secret name
+    and not an existing directory. History is checked separately (_names_only_safe)."""
+    if not path or path.startswith(":") or any(c in path for c in "*?[\\") or path.endswith("/"):
+        return False
+    norm = os.path.normpath(path)
+    return not _secret_path(norm) and not os.path.isdir(os.path.join(cwd, norm))
+
+
+def _git_names(cwd, args):
+    """stdout of a names-only `git <args>` at `cwd` split on NUL, or None when it fails (callers fail closed).
+    GIT_* is dropped from the env and fsmonitor pinned off; the callers pass no option that runs a configured
+    program (no diff driver, textconv or pager runs for a names-only listing)."""
+    import subprocess
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        r = subprocess.run(["git", "-c", "core.fsmonitor=false"] + args, cwd=cwd, env=env, capture_output=True,
+                           timeout=10)
+    except Exception:
+        return None
+    if r.returncode:
+        return None
+    return [os.fsdecode(n) for n in r.stdout.split(b"\0") if n]
+
+
+def _names_only_safe(paths, revs, cwd):
+    """True iff every name the index or the history ever held under `paths` (cwd-relative literal file names) is
+    exactly one of those files. History is the command's own revisions (`revs`, resolved by rev-parse so option
+    values drop out) plus --all and --reflog; the repo's config applies, so log.follow reaches back across renames
+    and the old name fails the check. Names only; no content is read. Any failed call answers False."""
+    prefix = _git_names(cwd, ["rev-parse", "--show-prefix"])
+    if prefix is None:
+        return False
+    prefix = prefix[0].strip() if prefix else ""
+    want = set()
+    for p in paths:
+        top = os.path.normpath(os.path.join(prefix, p))
+        if top.startswith("..") or top == ".":
+            return False
+        want.add(top)
+    shas = []
+    if revs:
+        out = _git_names(cwd, ["rev-parse", "--revs-only", "--no-flags"] + revs)
+        if out is None:
+            return False
+        shas = [s.lstrip("^") for line in out for s in line.split()]
+        if any(not re.fullmatch(r"[0-9a-f]{40,64}", s) for s in shas):
+            return False
+    listings = (["ls-files", "--cached", "-z", "--full-name", "--"] + paths,
+                ["log", "--format=", "--name-only", "-z", "-m", "--no-relative", "--no-textconv", "--no-ext-diff",
+                 "--all", "--reflog"] + shas + ["--"] + paths)
+    for args in listings:
+        names = _git_names(cwd, args)
+        if names is None or any(n.strip("\n") and n.strip("\n") not in want for n in names):
+            return False
+    return True
+
+
+def _tracked_secret(cwd):
+    """True iff the index or HEAD of the repo at `cwd` tracks an env/secret file name, or the check fails (fail
+    closed). Names only; no content is read (_git_names)."""
+    for args in (["ls-files", "--cached", "-z", "--full-name", "--", ":/"],
+                 ["ls-tree", "-r", "-z", "--name-only", "--full-tree", "HEAD"]):
+        names = _git_names(cwd, args)
+        if names is None or any(_secret_path(n) for n in names):
+            return True
+    return False
+
+
+def _unresolved_git(text):
+    """True iff a diff/log word in `text` follows a command word the guard cannot resolve to (or rule out as) git:
+    one with an expansion, substitution, brace or glob (`$G diff`, `${G} -P log`, `$(printf git) diff`). Option
+    words between the two are skipped. Over-matches (`grep $X diff`) on purpose."""
+    for form in _forms(text):
+        for m in _DIFF_LOG_WORD.finditer(form):
+            words = form[:m.start()].split()
+            while words and words[-1].startswith("-"):
+                words.pop()
+            if words and _UNRESOLVED.search(words[-1]) and not re.fullmatch(r"(?:\S*/)?git", words[-1]):
+                return True
+    return False
+
+
+def _git_call_secret_denied(toks, i, seg, cwd, risky):
+    """The decision for the git invocation starting at toks[i] (see the section comment). `risky`: the command
+    changes directory or sets a GIT_* variable somewhere."""
+    j = i + 1
+    while j < len(toks) and toks[j].startswith("-"):
+        if toks[j] not in _GIT_SKIP:
+            return False   # -c/-C/--git-dir/... deny through violates(); --version/--help print no content
+        j += 1
+    if j < len(toks) and _UNRESOLVED.search(toks[j]):
+        return True   # `git $SUB ...`: the subcommand could be diff or log
+    if j >= len(toks) or toks[j] not in ("diff", "log"):
+        return False
+    sub, args = toks[j], toks[j + 1:]
+    opts, paths = (args[:args.index("--")], args[args.index("--") + 1:]) if "--" in args else (args, [])
+    # A word before git (xargs, env, sudo, an assignment...) or a shell expansion may add arguments (`-p`, a path),
+    # so even a name/stat form must be literal and in command position.
+    if i or not _shell_literal(seg):
+        return True
+    if not _shows_content(sub, opts):
+        return False
+    if risky or _PATHSPEC_GLOBALS.intersection(toks[i + 1:j]) or _widens(opts):
+        return True
+    excludes = {p[len(m):] for p in paths for m in _EXCLUDE_MAGIC if p.startswith(m)}
+    if _ENV_EXCLUDES <= excludes:
+        return False
+    includes = [p for p in paths if not p.startswith(_EXCLUDE_MAGIC)]
+    if includes:
+        revs = [o for o in opts if not o.startswith("-")]
+        return not (all(_safe_path(p, cwd) for p in includes) and _names_only_safe(includes, revs, cwd))
+    if sub == "diff" and not paths and all(o.startswith("-") or o == "HEAD" for o in opts):
+        return _tracked_secret(cwd)
+    return True
+
+
+def git_secret_denied(cmd, cwd, depth=0):
+    """True iff `cmd` runs a git diff/log that could print an env file's content (see the section comment). Every
+    git word in every segment counts, not only a command-position one (`echo git diff` over-matches). With an
+    interpreter construct (_INTERP) the quoted strings are checked as commands too (`bash -c 'git diff x'`). git is
+    found after the same quote/backslash removal the structural floor uses (_forms: `g"i"t`, `\\git`); a command
+    word it cannot resolve before diff/log denies (_unresolved_git)."""
+    text = _HARMLESS_REDIRECT.sub(" ", _MERGE_BASE_SUB.sub(" MERGE_BASE ", cmd))
+    if _unresolved_git(text):
+        return True
+    if not any(_GIT_ANY.search(f) for f in _forms(cmd)):
+        return False
+    risky = bool(_CD_WORD.search(text)) or "GIT_" in text
+    for seg in _segments(text):
+        if not any(_GIT_ANY.search(f) for f in _forms(seg)):
+            continue
+        try:
+            toks = shlex.split(seg)
+        except ValueError:
+            return True
+        for i, t in enumerate(toks):
+            if (t == "git" or t.endswith("/git")) and _git_call_secret_denied(toks, i, seg, cwd, risky):
+                return True
+    if depth < 3 and _INTERP.search(cmd):
+        for m in _QUOTED.finditer(cmd):
+            if git_secret_denied(m.group(0)[1:-1], cwd, depth + 1):
+                return True
+    return False
+
+
+# ---- exact forms lifted from a floor rule (ticket 4150) -----------------------------------------------------------
+# `ssh -V` prints the local client version and reaches no host; the remote-exec floor (`Bash(ssh *)`) otherwise
+# denies it. Only that exact whole command is lifted; any other ssh word anywhere still denies.
+_EXACT_LIFTED = frozenset({"ssh -V"})
+
+# The ansible-syntax runner's empty-inventory prefix (kept equal to adapters/cc.py _ANSIBLE_SYNTAX_PREFIX, a test
+# checks it). Its floor rule denies any option after the prefix; a playbook that needs an extra var to parse may also
+# pass literal `-e key=value` / `--extra-vars key=value` pairs. No @file, JSON, Jinja braces, spaces or shell syntax:
+# the value is a plain word, so ansible never reads a file or templates it.
+ANSIBLE_SYNTAX_PREFIX = "ansible-playbook --syntax-check -i /dev/null"
+_ANSIBLE_EXTRA_VAR = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_.,:/+-]*").fullmatch
+
+
+def _ansible_syntax_extra_vars_ok(cmd):
+    """True iff `cmd` is ONE shell-literal `ansible-playbook --syntax-check -i /dev/null` call whose further
+    arguments are only `-e|--extra-vars key=value` pairs and at least one playbook path (no option of any other
+    kind, so --vault-*, --ask-vault*, -v, a second -i and the rest stay on the floor)."""
+    if any(ord(c) < 32 or ord(c) == 127 for c in cmd) or not _shell_literal(cmd):
+        return False
+    try:
+        toks = shlex.split(cmd)
+    except ValueError:
+        return False
+    if toks[:4] != ANSIBLE_SYNTAX_PREFIX.split():
+        return False
+    rest, playbooks = toks[4:], 0
+    while rest:
+        tok = rest.pop(0)
+        if tok in ("-e", "--extra-vars"):
+            if not rest or not _ANSIBLE_EXTRA_VAR(rest.pop(0)):
+                return False
+        elif tok.startswith("-"):
+            return False
+        else:
+            playbooks += 1
+    return playbooks > 0
+
+
 def violates(cmd, floor):
     """True iff `cmd` hits the floor under the over-matching rules in the module docstring."""
+    if cmd.strip() in _EXACT_LIFTED:
+        return False
+    if _ansible_syntax_extra_vars_ok(cmd):
+        # Lift only the ansible syntax-check rule; every other floor rule still sees the command.
+        floor = [e for e in floor if not (isinstance(e, str) and e.startswith("Bash(" + ANSIBLE_SYNTAX_PREFIX))]
     programs, other = [], []
     for entry in floor:
         inner = next(_patterns([entry]), "")
@@ -421,7 +754,7 @@ def _violates(cmd, floor):
             if not p:
                 continue
             redirect, norm = _git_normalized(p)   # piece-start git: global options skipped / denied
-            if denies(p, floor) or redirect or (norm and denies(norm, floor)):
+            if denies(p, floor) or redirect or (norm and (denies(norm, floor) or _merge_plumbing_denied(norm, floor))):
                 return True
         if _DYNAMIC.search(form):
             for inner in pats:
@@ -440,11 +773,15 @@ def decide(raw, floor_patterns):
     """None = no answer; else the deny payload. Raises on anything unparseable (main() turns that into deny)."""
     if not isinstance(floor_patterns, list) or not floor_patterns:
         raise ValueError("floor patterns missing")
-    cmd = (json.loads(raw).get("tool_input") or {}).get("command")
+    payload = json.loads(raw)
+    cmd = (payload.get("tool_input") or {}).get("command")
     if not isinstance(cmd, str):
         raise ValueError("no command string")
     if violates(cmd, floor_patterns):
         return _deny("code worker hard floor: this command matches the deny-floor (not adjudicable by Portcullis).")
+    cwd = payload.get("cwd")
+    if _secret_floor(floor_patterns) and git_secret_denied(cmd, cwd if isinstance(cwd, str) and cwd else os.getcwd()):
+        return _deny(GIT_SECRET_DENY)
     if curl_denied(cmd, _curl_policy(floor_patterns)):
         return _deny("code worker hard floor: curl probes must be `curl -q <allowed read-only options> <http(s) "
                      "URL>`; this call uses an option, spelling or shape outside the row's allowlist.")

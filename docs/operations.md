@@ -278,8 +278,17 @@ Code workers may run `git merge` and `git cherry-pick` on refs that are already 
 worktree. They still cannot fetch, pull, push, reset, rebase or check out. The broker's push rules are unchanged:
 it pushes only a fresh feature branch or an eligible `continue-mr:` branch. To resolve a merge conflict, the worker
 edits the files, then runs `git add` and `git commit -m`. Forms of `git merge` that read a file into the commit
-message (`-F` / `--file`) are denied, as is `git merge-file`. Because that deny is a plain pattern, any `git merge`
-command with an uppercase `F` in it is refused, so merge a ref with an `F` in its name by its SHA instead.
+message (`-F` / `--file`) are denied, as is `git merge-file` and the other merge plumbing. Because that deny is a
+plain pattern, any `git merge` command with an uppercase `F` in it is refused, so merge a ref with an `F` in its name
+by its SHA instead. `git merge-base` is allowed with any arguments.
+
+On a gated (Portcullis) turn the floor hook also keeps env-file contents out of `git diff` and `git log -p`. These
+pass: `--stat`, `--name-only` and `--name-status` forms; a content diff with an explicit file list after `--` that
+names no env file, directory or glob; any content diff that ends with `--`, `.` and the three env exclude
+pathspecs `':(exclude).env' ':(exclude)*.env' ':(exclude)*-env'`; and plain
+`git diff`, `git diff --cached` or `git diff HEAD` when the repo tracks no env file. A literal
+`$(git merge-base origin/main HEAD)` may stand in for a revision. Other content diffs over a revision range are
+denied, and the deny message names the forms that pass.
 
 ## Refreshing the repo catalog
 

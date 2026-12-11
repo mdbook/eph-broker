@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- A ticket's bare `repo:` or `base:` line now reads only its first word and ignores trailing prose, so
+  `repo: /srv/app (the live stack)` targets `/srv/app` instead of being rejected. When that word still does
+  not resolve (a repo outside the allowlist or catalog, an invalid or missing branch), the broker posts one
+  ticket comment quoting the line it read, the word it used and why it failed, instead of an ops-only reject.
+  An absolute path is taken literally (`/srv/app.` stays `/srv/app.`). With the inference ladder on, a declared
+  `repo:` word that resolves to nothing parks with that comment rather than falling through to inference; only
+  an empty `repo:` line counts as nothing declared. The infra row's refusal comment quotes the line too.
+  Exact-form lines behave as before.
 - The infra generalist row (`infra/general`) now floors the rest of the remote-exec class next to `ssh`: `scp`,
   `sftp`, `rsync`, `sshfs`, the ssh wrappers, git's `--upload-pack`/`--receive-pack`/`--exec`/`-u` and the
   `GIT_SSH*`, `GIT_PROXY_COMMAND` and `GIT_CONFIG*` variables. The network probes stay read-only: nmap's Lua

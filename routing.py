@@ -432,8 +432,9 @@ def parse_repo_token(text):
     opening `<p>the repo:/x</p>` yields the fragment `the repo:/x`, which does NOT start with `repo:`). FIRST
     match wins."""
     for val in _repo_token_values(text):
-        if val.startswith("/"):
-            return val
+        tok = _raw_first_token(val)                    # an absolute path is taken literally (no stripping)
+        if tok.startswith("/"):
+            return tok
     return None
 
 
@@ -451,12 +452,45 @@ def parse_repo_ref(text):
 
 
 def _repo_ref_value(val):
-    """One `repo:` line value as parse_repo_ref reads it: an absolute path verbatim, else a well-formed
-    catalog reference (first word, wrapping backticks/quotes/trailing punctuation stripped), else None."""
-    if val.startswith("/"):
-        return val
-    word = re.sub(r"^[`'\"(]+|[`'\".,;:)]+$", "", (val.split() or [""])[0])
+    """One `repo:` line value as parse_repo_ref reads it: an absolute path is its first whitespace-delimited
+    token taken LITERALLY (no punctuation stripping, so `/srv/app.` stays `/srv/app.` and fails the allowlist
+    instead of quietly becoming `/srv/app`); anything else is a well-formed catalog reference read through
+    _first_token, else None."""
+    raw = _raw_first_token(val)
+    if raw.startswith("/"):
+        return raw
+    word = _first_token(val)
     return word if re.match(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$", word) else None
+
+
+def _raw_first_token(val):
+    """The first whitespace-delimited token of a declaration line's value, verbatim. Trailing prose is
+    ignored, so `repo: /srv/app (the live stack)` reads as `/srv/app`."""
+    return (str(val or "").split() or [""])[0]
+
+
+def _first_token(val):
+    """_raw_first_token with wrapping backticks/quotes/parens and trailing punctuation stripped, for NAMES
+    (catalog refs, branches), never absolute paths. The allowlist/catalog/branch gates downstream stay the
+    fail-closed line."""
+    return re.sub(r"^[`'\"(]+|[`'\".,;:)]+$", "", _raw_first_token(val))
+
+
+def declared_line(text, prefix):
+    """The first bare-line `<prefix>` declaration (e.g. `repo:`) as the parser read it, rebuilt as
+    `<prefix> <value>`, else None. Lets a refusal comment name the exact line it read."""
+    for val in _line_token_values(text, prefix):
+        return f"{prefix} {val}".rstrip()
+    return None
+
+
+def declared_repo_token(text):
+    """The first bare-line `repo:` declaration's first token as the resolvers read it (see _repo_ref_value),
+    else its raw first word when that is not well formed; "" for an empty `repo:` line, None with no line.
+    Pairs with declared_line(text, "repo:") so a refusal can quote both the line and the token."""
+    for val in _repo_token_values(text):
+        return _repo_ref_value(val) or _raw_first_token(val)
+    return None
 
 
 _DESCRIPTION_LABEL_RE = re.compile(r'(?i)^\*\*description:\*\*\s*')
@@ -515,7 +549,7 @@ def parse_continue_mr(text):
     The value is its first word with wrapping backticks/quotes/trailing punctuation stripped. Eligibility is
     NOT checked here (see continue_mr_refusal); a mid-sentence mention never matches."""
     for val in _line_token_values(text, "continue-mr:"):
-        word = re.sub(r"^[`'\"(]+|[`'\".,;:)]+$", "", (val.split() or [""])[0])
+        word = _first_token(val)
         if word:
             return word
     return None
@@ -599,7 +633,7 @@ def parse_base_branch(text):
     its first word with wrapping backticks/quotes/trailing punctuation stripped; a leading `origin/` is dropped
     (the cut is always from the remote). Validity is NOT checked here (see base_branch_refusal)."""
     for val in _line_token_values(text, "base:"):
-        word = re.sub(r"^[`'\"(]+|[`'\".,;:)]+$", "", (val.split() or [""])[0])
+        word = _first_token(val)
         if word.startswith("origin/"):
             word = word[len("origin/"):]
         if word.startswith("refs/heads/"):

@@ -18675,9 +18675,29 @@ def test_cc_ladder_enabled():
                 assert made == [] and labels == [9356] and "WAITING ON YOU" in comments[0][1], (made, comments)
             finally:
                 RI.infer = o_inf
-            # ...while `repo: <prose>` naming nothing listed still infers (title names music-mcp)
+            # ticket 4146 FR1: an explicit repo: first token that resolves to nothing (a bare unlisted name, with or
+            # without trailing prose, or a malformed token) parks with ONE comment quoting the line and the reason;
+            # it never falls through to inference, even when the title names a listed repo
+            import html
+            RI.infer = lambda *a, **k: (_ for _ in ()).throw(AssertionError("a declared repo must not infer"))
+            try:
+                for i, (line, tok, why) in enumerate((
+                        ("repo: whichever", "whichever", "not in the repo catalog"),
+                        ("repo: missing-app (the live stack)", "missing-app", "not in the repo catalog"),
+                        ("repo: <none> yet", "&lt;none&gt;", "not a well-formed repo reference"))):
+                    comments, labels, alerts, made = [], [], [], []
+                    _triage_adapter("**title:** music-mcp: x\n**done:** false\n**description:** <p>"
+                                    f"{html.escape(line)}</p>", comments, labels, alerts, made)._run_worker(
+                        f"vikunja:task:{9357 + i}", {"task_id": 9357 + i}, "r")
+                    assert made == [] and labels == [9357 + i] and len(comments) == 1, (line, made, comments)
+                    body = comments[0][1]
+                    assert (f"Read the line <code>{html.escape(line)}</code> as <code>{tok}</code>" in body
+                            and why in body), (line, body)
+            finally:
+                RI.infer = o_inf
+            # ...while an EMPTY repo: line declares nothing and still infers (title names music-mcp)
             comments, labels, alerts, made = [], [], [], []
-            _triage_adapter("**title:** music-mcp: x\n**done:** false\n**description:** <p>repo: whichever</p>",
+            _triage_adapter("**title:** music-mcp: x\n**done:** false\n**description:** <p>repo:</p>",
                          comments, labels, alerts, made)._run_worker("vikunja:task:9355", {"task_id": 9355}, "r")
             assert labels == [] and len(made) == 1, (made, labels, comments)
     finally:
@@ -24144,6 +24164,8 @@ def test_infra_worker_unresolvable_repo_line_parks_without_worktree():
         note = comments[0][1]
         assert "WAITING ON YOU" in note and "no worker was spawned" in note and "INFRA_REPO_MAP" in note, note
         assert val in note, (val, note)   # the comment names the offending value
+        # ticket 4146 FR1: it also quotes the declaration line and the token read from it
+        assert f"Read the line <code>repo: {val}</code> as <code>{val}</code>" in note, (val, note)
         assert labels == [9361], (val, labels)
         assert any("infra worker" in m and "rejected" in m for m in alerts) and dms == [], (val, alerts, dms)
     ok("infra row: unmapped slug or unsupported repo: value -> parked comment + label, no worktree, no MR")
@@ -27853,6 +27875,91 @@ def test_base_branch_adapter_refuses_bad_or_missing_base():
     assert [c[0] for c in calls if c[0] in ("make", "publish_mr")] == ["make"], calls
     assert any("could not fetch base branch" in h and "gone-branch" in h for _, h in comments), comments
     ok("an invalid or missing base: branch is refused with a ticket comment (no default-branch fallback)")
+
+
+def test_repo_and_base_lines_tolerate_trailing_prose():
+    """Ticket 4146: a `repo:`/`base:` line with trailing prose reads its first token; exact forms unchanged."""
+    from routing import (parse_repo_token, parse_repo_ref, parse_base_branch, declared_line,
+                         resolve_infra_repo)
+    assert parse_repo_token("repo: /srv/app (the live stack)") == "/srv/app"
+    assert parse_repo_token("<p>repo: /srv/app - the live stack</p>") == "/srv/app"
+    # an absolute path is the first token taken LITERALLY (ticket 4146 FR1): no punctuation/quote stripping
+    assert parse_repo_token("repo: `/srv/app` - see notes") is None, "a wrapped path is not an absolute path"
+    assert parse_repo_token("repo: /srv/app. (live)") == "/srv/app." and parse_repo_ref("repo: /srv/app,") \
+        == "/srv/app,"
+    assert parse_repo_ref("repo: `owner/app`, see notes") == "owner/app", "names still lose wrapping/punctuation"
+    assert parse_repo_ref("repo: /srv/app (the live stack)") == "/srv/app"
+    assert parse_repo_ref("repo: owner/app (main service)") == "owner/app"
+    assert parse_repo_token("repo: relative/path (prose)") is None, "still absolute-only"
+    assert parse_base_branch("base: release-2 (the stable line)") == "release-2"
+    assert parse_base_branch("<p>base: dev, cut from here</p>") == "dev"
+    # exact forms are byte-identical to before
+    assert parse_repo_token("repo:/srv/git/a") == "/srv/git/a" and parse_repo_token("repo: /srv/git/a") == "/srv/git/a"
+    assert parse_repo_ref("repo: owner/app") == "owner/app" and parse_base_branch("base: main") == "main"
+    assert resolve_infra_repo("repo: /srv/infra (live)", "/srv/default", lambda p: p == "/srv/infra") \
+        == "/srv/infra"
+    assert declared_line("<p>x</p><p>repo: /srv/app (live)</p>", "repo:") == "repo: /srv/app (live)"
+    assert declared_line("no line", "repo:") is None and declared_line(None, "base:") is None
+    ok("repo:/base: lines read their first token and ignore trailing prose; exact forms unchanged")
+
+
+def test_unknown_repo_token_comments_on_the_ticket():
+    """Ticket 4146: a declared repo that fails the allowlist posts one ticket comment naming the line it read and
+    why, instead of a journal-only reject. An allowlisted repo with trailing prose reaches the worktree cut."""
+    import routing
+    ticket = ("**title:** x\n**done:** false\n"
+              "**description:** <p>repo: /srv/git/unknown (the live stack)</p><p>fix it</p>")
+    o_allow, o_runners = routing.CODE_REPO_ALLOWLIST, routing.CODE_REPO_RUNNERS
+    try:
+        routing.CODE_REPO_ALLOWLIST = {"/srv/git/sample-app"}
+        routing.CODE_REPO_RUNNERS = {}
+        comments, labels, alerts, made = [], [], [], []
+        with _Env(REPO_INFER_ENABLED=None, REPO_INFER_SHADOW=None):
+            _triage_adapter(ticket, comments, labels, alerts, made)._run_worker(
+                "vikunja:task:9446", {"task_id": 9446, "n_events": 1}, "run-9446")
+        assert made == [], made
+        assert len(comments) == 1 and comments[0][0] == 9446, comments
+        body = comments[0][1]
+        assert "<code>repo: /srv/git/unknown (the live stack)</code>" in body, body
+        assert "<code>/srv/git/unknown</code>" in body and "not in the allowlist" in body, body
+        assert len(alerts) == 1 and "rejected" in alerts[0], alerts
+        # the same prose on an allowlisted repo is accepted and cut
+        comments, labels, alerts, made = [], [], [], []
+        ok_ticket = ticket.replace("/srv/git/unknown", "/srv/git/sample-app")
+        with _Env(REPO_INFER_ENABLED=None, REPO_INFER_SHADOW=None):
+            try:
+                _triage_adapter(ok_ticket, comments, labels, alerts, made)._run_worker(
+                    "vikunja:task:9447", {"task_id": 9447, "n_events": 1}, "run-9447")
+            except _StopTriageSpawn:
+                pass
+        assert made == ["/srv/git/sample-app"] and not [m for m in alerts if "rejected" in m], (made, alerts)
+        assert not comments, comments
+        # ticket 4146 FR1: an absolute path is taken literally. With both `/x` and `/x.` allowed, each line cuts
+        # exactly the path it wrote; trailing punctuation is never stripped onto the other repo.
+        routing.CODE_REPO_ALLOWLIST = {"/srv/git/sample-app", "/srv/git/sample-app."}
+        for path in ("/srv/git/sample-app", "/srv/git/sample-app."):
+            comments, labels, alerts, made = [], [], [], []
+            with _Env(REPO_INFER_ENABLED=None, REPO_INFER_SHADOW=None):
+                try:
+                    _triage_adapter(ticket.replace("/srv/git/unknown", path), comments, labels, alerts,
+                                    made)._run_worker("vikunja:task:9448", {"task_id": 9448, "n_events": 1}, "r")
+                except _StopTriageSpawn:
+                    pass
+            assert made == [path] and not comments, (path, made, comments)
+    finally:
+        routing.CODE_REPO_ALLOWLIST, routing.CODE_REPO_RUNNERS = o_allow, o_runners
+    ok("an unknown repo: token gives one ticket comment naming the line read; trailing prose on a known repo cuts")
+
+
+def test_base_refusal_comment_names_the_line_read():
+    calls, comments, alerts = _run_continue_code_worker(
+        "<p>base: gone-branch (the release line)</p>",
+        make_raises=subprocess.CalledProcessError(128, "git fetch", stderr="couldn't find remote ref"))
+    make = [kw for n, kw in calls if n == "make"]
+    assert make and make[0]["publish_ref"] == "gone-branch", calls
+    assert any("<code>base: gone-branch (the release line)</code>" in h and "<code>gone-branch</code>" in h
+               for _, h in comments), comments
+    ok("a base: refusal comment names the line it read and the branch token it used")
 
 
 def test_worker_test_environment_short_socket_and_private_tmpdir():

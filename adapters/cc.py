@@ -3880,15 +3880,37 @@ class CCAdapter(Adapter):
             "the <code>continue-mr:</code> line to open a new MR, then re-trigger.</p>"), run_id)
         self._alert_ops(f"code worker {key} rejected: {reason}", subject=f"reject:{key}")
 
-    def _refuse_base_branch(self, key, run_id, reason):
+    @staticmethod
+    def _read_line_html(line, token):
+        """`<p>Read the line <code>…</code> as <code>…</code>.</p>` for a refusal comment, or "" with no line."""
+        if not line:
+            return ""
+        return (f"<p>Read the line <code>{html.escape(line)}</code> as <code>{html.escape(token or '')}</code> "
+                "(only the first word after the key counts; the rest of the line is ignored).</p>")
+
+    def _refuse_base_branch(self, key, run_id, reason, line=None, branch=None):
         """A `base:` line that cannot be honoured -> no worker (fail closed, never the default branch).
-        Say why on the ticket and alert ops. Never raises."""
+        Say why on the ticket (naming the line it read, when given) and alert ops. Never raises."""
         log.warning("code spawn REJECTED key=%s: %s (fail-closed, no worker cut)", key, reason)
         self._post_ticket_note(key, (
-            f"<p><b>Blocked:</b> no code worker was spawned (fail-closed).</p><p>{html.escape(reason)}.</p>"
+            f"<p><b>Blocked:</b> no code worker was spawned (fail-closed).</p>"
+            f"{self._read_line_html(line, branch)}<p>{html.escape(reason)}.</p>"
             "<p>Name a branch that exists on the remote (e.g. <code>base: release-2</code>), or drop the "
             "<code>base:</code> line to work from the default branch, then re-trigger.</p>"), run_id)
         self._alert_ops(f"code worker {key} rejected: {reason}", subject=f"reject:{key}")
+
+    def _refuse_declared_repo(self, key, run_id, kind, ticket_text, declared, reason, alert):
+        """A `repo:` line whose first token does not resolve -> no worker (fail closed). Post one ticket comment
+        naming the line it read and why it failed (instead of a journal-only reject), then send the same ops
+        alert as before. Never raises."""
+        log.warning("%s spawn REJECTED key=%s: %s (no worker cut)", kind, key, reason)
+        self._post_ticket_note(key, (
+            f"<p><b>Blocked:</b> no {html.escape(kind)} worker was spawned (fail-closed).</p>"
+            f"{self._read_line_html(routing.declared_line(ticket_text, 'repo:'), declared)}"
+            f"<p>{html.escape(str(reason))}.</p>"
+            "<p>Fix the bare <code>repo:</code> line so its first word is an allowed repo, then "
+            "re-trigger.</p>"), run_id)
+        self._alert_ops(alert, subject=f"reject:{key}")
 
     def _code_repo_park(self, key, run_id, headline, detail_html, alert, quiet=False):
         """No worker: tell the author on the ticket (WAITING ON YOU + the operator-wait label) and send one alert DM. `quiet`
@@ -4083,12 +4105,17 @@ class CCAdapter(Adapter):
             repo = cat.resolve_ref(ref)
             if repo is not None:
                 decision = repo_infer.Decision("pick", repo, "token", "explicit repo: line")
-            elif "/" in ref or cat.names_listed(ref):         # a path, ns/name, or a denied/archived
-                return park(                                  # repo is explicit intent -> park, never infer around it
-                    key, run_id, f"the declared repo <code>{html.escape(ref)}</code> isn't an allowed repo", "",
-                    f"declared repo {ref!r} not in the catalog/allowlist (or denied/archived)")
-            else:                                             # `repo: <prose>` is not a reference; infer instead
-                log.info("repo-infer key=%s: repo: value %r matches no catalog repo -> inferring", key, ref)
+        declared = ref or routing.declared_repo_token(ticket_text)
+        if decision is None and declared:
+            # A `repo:` line's first token is explicit intent: when it does not resolve (a path, ns/name or bare
+            # name outside the catalog, or a denied/archived repo) park with one comment quoting the line,
+            # never infer around it. Only an empty `repo:` line counts as nothing declared.
+            why = ("denied or archived" if ref and cat.names_listed(ref) else
+                   "not a well-formed repo reference" if not ref else "not in the repo catalog/allowlist")
+            return park(
+                key, run_id, f"the declared repo <code>{html.escape(declared)}</code> isn't an allowed repo "
+                f"({why})", self._read_line_html(routing.declared_line(ticket_text, "repo:"), declared),
+                f"declared repo {declared!r} {why}")
         if decision is None and default and not ref and not repo_infer.has_repo_signal(text, cat):
             # General row, no repo named: the row default, with no model guess (Laya/4B never run). Only a
             # named-but-unlisted GitLab repo (step 2b) still parks, naming the missing membership.
@@ -4601,6 +4628,11 @@ class CCAdapter(Adapter):
                     reason = (f"ticket repo: {declared!r} differs from the row repo {route.repo!r}"
                               if declared and declared != route.repo else
                               f"row repo {route.repo!r} not in the allowlist" if not allowed(route.repo) else None)
+                    if reason and declared and declared != route.repo:
+                        self._refuse_declared_repo(
+                            key, run_id, route.row_key, ticket_text, declared, reason,
+                            f"{route.row_key} worker {key} rejected: {reason} (fail-closed)")
+                        return
                     if reason:
                         log.warning("config row %s spawn REJECTED key=%s: %s (fail-closed, no worker cut)",
                                     route.row_key, key, reason)
@@ -4634,9 +4666,9 @@ class CCAdapter(Adapter):
                     try:
                         target_repo = routing.resolve_target_repo(
                             declared, pub["code_repo_path"], repo_allowed)
-                    except ValueError as e:
-                        log.warning("general spawn REJECTED key=%s: %s (fail-closed, no worker cut)", key, e)
-                        self._alert_ops(f"general worker {key} rejected: {e}", subject=f"reject:{key}")
+                    except ValueError as e:              # only a DECLARED repo raises here
+                        self._refuse_declared_repo(key, run_id, "general", ticket_text, declared, e,
+                                                   f"general worker {key} rejected: {e}")
                         return
                     if not repo_allowed(target_repo):
                         log.warning("general spawn REJECTED key=%s: repo %r not in GENERAL_REPO_ALLOWLIST "
@@ -4659,11 +4691,14 @@ class CCAdapter(Adapter):
                                 ticket_text, pub["code_repo_path"], routing.code_repo_allowed)
                         except ValueError as e:
                             log.warning("infra spawn REJECTED key=%s: %s (fail-closed, no worker cut)", key, e)
-                            # Park with a comment so the author sees why, instead of only an ops alert.
+                            # Park with a comment so the author sees why, instead of only an ops alert, quoting
+                            # the declaration line and the token read from it (none when the row default failed).
+                            read_line = self._read_line_html(routing.declared_line(ticket_text, "repo:"),
+                                                             routing.declared_repo_token(ticket_text))
                             self._post_ticket_note(key, (
                                 "<p><b>⏳ WAITING ON YOU:</b> the infra row could not resolve this ticket's "
                                 "target repo, so no worker was spawned (fail-closed).</p>"
-                                f"<p><code>{html.escape(str(e))}</code></p>"
+                                f"{read_line}<p><code>{html.escape(str(e))}</code></p>"
                                 "<p>Fix the bare <code>repo:</code> line (an absolute path, or a GitLab slug "
                                 "mapped in <code>INFRA_REPO_MAP</code>), then re-trigger.</p>"), run_id,
                                 parked=True)
@@ -4728,9 +4763,9 @@ class CCAdapter(Adapter):
                         try:
                             target_repo = routing.resolve_target_repo(
                                 declared, pub["code_repo_path"], routing.code_repo_allowed)
-                        except ValueError as e:
-                            log.warning("code spawn REJECTED key=%s: %s (fail-closed, no worker cut)", key, e)
-                            self._alert_ops(f"code worker {key} rejected: {e}", subject=f"reject:{key}")
+                        except ValueError as e:          # only a DECLARED repo raises here
+                            self._refuse_declared_repo(key, run_id, "code", ticket_text, declared, e,
+                                                       f"code worker {key} rejected: {e}")
                             return
                         if not routing.code_repo_allowed(target_repo):
                             log.warning("code spawn REJECTED key=%s: repo %r not in CODE_REPO_ALLOWLIST "
@@ -4789,10 +4824,11 @@ class CCAdapter(Adapter):
                 base_branch = (mr_iteration.get("target_ref") if mr_iteration is not None
                                else routing.parse_base_branch(ticket_text))
                 default_branch = publish["mr_target_ref"]
+                base_line = None if mr_iteration is not None else routing.declared_line(ticket_text, "base:")
                 if base_branch:
                     refusal = routing.base_branch_refusal(base_branch)
                     if refusal:
-                        self._refuse_base_branch(key, run_id, refusal)
+                        self._refuse_base_branch(key, run_id, refusal, base_line, base_branch)
                         return
                     publish["mr_target_ref"] = base_branch
                 # A `continue-mr: <branch>` fix round cuts FROM that existing MR branch and pushes back
@@ -4839,7 +4875,7 @@ class CCAdapter(Adapter):
                                                  f"{continue_branch!r} ({why})")
                     elif base_branch:
                         self._refuse_base_branch(key, run_id, f"could not fetch base branch {base_branch!r} "
-                                                 f"from origin ({why})")
+                                                 f"from origin ({why})", base_line, base_branch)
                     else:
                         raise
                     return

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- The infra stack-proposer prompt (`infra/stack-proposer`) now has the same read-only live diagnosis over
+  `mcp-ro.sh` as `infra/general` (every read bridge that row lists, now plus gitlab, and n8n, playwright or
+  LibreNMS when the wrapper has a bridge for them), so stack workers read logs instead of stopping.
+  Hindsight stays recall-only there. Both infra prompts can now deploy an already-merged compose change when the
+  runtime brief's write grant covers `docker-rw.sh`: `docker-rw.sh sync` first, then `apply`, `restart` or
+  `unit-restart`, one call per command, reporting each return code and the old and new checkout SHA. Without a
+  grant the old rule holds and nothing deploys; merging, pushing and deploy gates stay off limits either way.
+  Both infra prompts changed, so `approved-prompts.json` carries their new hashes.
 - A ticket's bare `repo:` or `base:` line now reads only its first word and ignores trailing prose, so
   `repo: /srv/app (the live stack)` targets `/srv/app` instead of being rejected. When that word still does
   not resolve (a repo outside the allowlist or catalog, an invalid or missing branch), the broker posts one

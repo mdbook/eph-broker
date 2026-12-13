@@ -50,6 +50,7 @@ an older live reviewer to close rather than forwarding into it.
 | `TURN-CAP`, `HARD-KILL` | a worker hit its turn cap, or was killed for running too long |
 | `COMMENT-RESPAWN` | a human comment restarted a ticket |
 | `OPS-RERUN` | a `/rerun` request, accepted or refused |
+| `OPS-MESSAGE` / `OPS-MESSAGE REJECT` | a `/message` request that was queued (caller, subject key and text length, never the text), or one with a bad or missing token |
 | `RECONCILE-REQ` | a `/reconcile` request settling an interrupted launch, accepted or refused |
 | `WEB-ACTION` / `WEB-ACTION REJECT` | a dashboard action: who, what, on which run, and the result (or why it was refused) |
 | `WORKER CANCEL` | a run was cancelled from the dashboard |
@@ -229,6 +230,29 @@ only as a real delivery: a send the notify rate limiter suppressed stays pending
 retried on a later pass (backoff 1, 5, 15, then every 60 minutes, logged as `TRY-STOP ... not delivered`)
 without repeating the one that worked, and a stop still undelivered at a restart is delivered after it. Only Vikunja tickets are counted for now, since `/rerun` and the
 dashboard reset reach only those; GitLab and GitHub issue keys are never stopped.
+
+## Messaging a running worker (`/message`)
+
+`POST /message` hands a message to a worker that is already running, for a script or an agent lead that has no
+dashboard login. It takes the same `X-Broker-Rerun-Token` as `/rerun`.
+
+```sh
+curl -s -X POST 127.0.0.1:8787/message \
+  -H "X-Broker-Rerun-Token: $BROKER_RERUN_TOKEN" \
+  -d '{"subject_key": "vikunja:task:42", "text": "Please cover the empty-list case too"}'
+```
+
+| Status | Meaning |
+|---|---|
+| 200 | `{"ok": true, "subject_key": "vikunja:task:42", "queued": true}`: queued for the worker |
+| 400 | the body is not a JSON object, `subject_key` or `text` is missing or empty, or `text` is over 4000 characters |
+| 401 | the token is missing or wrong, or `BROKER_RERUN_TOKEN` is unset |
+| 409 | no live worker on that subject; the message is not kept (use `/rerun` with a `note` instead) |
+
+Delivery is the same as the dashboard's **Message** action, UNTRUSTED framing included: after the worker's next
+tool call where the harness supports it, otherwise at its next turn (see
+[Dashboard actions](configuration.md#dashboard-actions)). The worker and the conversation view see it as sent by
+`api:<RERUN_CALLER>`. It works whether or not `BROKER_ACTIONS_ENABLED` is set.
 
 ## Settling an interrupted launch (`/reconcile`)
 

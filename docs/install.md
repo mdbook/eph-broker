@@ -111,6 +111,7 @@ and the dashboard.
 | `POST /webhooks/github` | A GitHub `issues` webhook (opened only), JSON content type; see [github-issues.md](github-issues.md) | `X-Hub-Signature-256` HMAC-SHA256 of the raw body keyed by `GITHUB_WEBHOOK_SECRET`; refused while unset |
 | `POST /forge/gitlab` | Deprecated alias for `/webhooks/gitlab`, kept for one release ([operations.md](operations.md#upgrade-notes)) | Same as `/webhooks/gitlab` |
 | `POST /rerun` | You, to re-run a ticket by hand | `X-Broker-Rerun-Token` must equal `BROKER_RERUN_TOKEN`; refused while unset |
+| `POST /message` | You, to send a message to a running worker ([operations.md](operations.md#messaging-a-running-worker-message)) | Same as `/rerun` |
 
 To sign a test body by hand: `openssl dgst -sha256 -hmac "$SECRET" -r < body.json | cut -d' ' -f1`, then send
 the result as `X-Broker-HMAC`.

@@ -1802,13 +1802,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._reconcile()
         if path == "/move-to-front":
             return self._move_to_front()
+        if path == "/message":
+            return self._message()
         if path == "/catalog/refresh":
             return self._catalog_refresh()
         if path.startswith("/actions/"):
             return actions.serve(self, BROKER, path[len("/actions/"):])
         if path != "/event":
-            return self._reply(404, {"error": "POST /event, /webhooks/gitlab, /webhooks/github, /rerun, /reconcile, /drain or "
-                                              "/catalog/refresh only"})
+            return self._reply(404, {"error": "POST /event, /webhooks/gitlab, /webhooks/github, /rerun, /message, /reconcile, "
+                                              "/drain or /catalog/refresh only"})
         raw = self._body()
         if raw is None:
             return
@@ -1843,6 +1845,30 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(body, dict):
             return self._reply(400, {"ok": False, "error": "body must be a JSON object"})
         code, out = BROKER.move_to_front(body.get("subject_key"), caller=RERUN_CALLER)
+        return self._reply(code, out)
+
+    def _message(self):
+        """Operator-only POST /message {"subject_key", "text"}: hand a LIVE worker a message (same token as
+        /rerun, auth first, fail-closed). Checks, delivery and UNTRUSTED framing are the dashboard action's
+        (actions.send_message). The sender is api:<RERUN_CALLER>, like the dashboard's web:<user>, so it can
+        never match a tracker username in an author check. The audit line has the text's length, never the text."""
+        if not verify_rerun_token(self.headers.get("X-Broker-Rerun-Token")):
+            log.warning("OPS-MESSAGE REJECT: bad or missing X-Broker-Rerun-Token peer=%s ts=%d",
+                        _safe(self.client_address[0], 45), int(time.time()))
+            return self._reply(401, {"ok": False, "error": "bad or missing X-Broker-Rerun-Token"})
+        raw = self._body()
+        if raw is None:
+            return
+        try:
+            body = json.loads(raw or b"{}")
+        except (ValueError, TypeError):
+            body = None
+        if not isinstance(body, dict):
+            return self._reply(400, {"ok": False, "error": "body must be a JSON object"})
+        code, out = actions.send_message(BROKER, body, f"api:{RERUN_CALLER}")
+        if code == 200:
+            log.info("OPS-MESSAGE key=%s caller=%s chars=%d ts=%d", _safe(body["subject_key"], 512),
+                     _safe(RERUN_CALLER), len(body["text"]), int(time.time()))
         return self._reply(code, out)
 
     def _rerun(self):

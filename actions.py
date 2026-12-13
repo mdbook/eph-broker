@@ -22,7 +22,8 @@ Verbs (JSON bodies):
   cancel     {"subject_key"}                     stop a live worker now (its turn is killed, the subject is
                                                  marked completed, buffered events are dropped)
   message    {"subject_key", "text"}             hand a live worker a message at its next turn boundary,
-                                                 framed exactly like a forwarded ticket comment (UNTRUSTED)
+                                                 framed exactly like a forwarded ticket comment (UNTRUSTED);
+                                                 send_message, the same path as POST /message
   rerun      {"task_id", "note"?, "model"?}      Broker.ops_rerun, the same path as POST /rerun; `model` runs that
                                                  one run on a model or registry backend (refused on a pinned row);
                                                  "reset_tries"?/"try_limit"? rerun a ticket the try limit stopped
@@ -132,14 +133,39 @@ def _sink(line, target, user, verb, result):
         threading.Thread(target=notify.dm, args=(handle, line), daemon=True).start()
 
 
+def _bad_key(key):
+    """The 400 reply for a missing or non-string subject_key, else None."""
+    if isinstance(key, str) and key:
+        return None
+    return 400, {"ok": False, "error": "subject_key must be a non-empty string"}
+
+
+def send_message(broker, body, doer):
+    """Validate one message and queue it for a live worker. Shared by the dashboard's `message` verb and the
+    token-authorised POST /message (app.py); the caller has already authorised the request. `doer` is who the
+    worker sees it from. Returns (http_code, json_body)."""
+    key, text = body.get("subject_key"), body.get("text")
+    bad = _bad_key(key)
+    if bad:
+        return bad
+    if not isinstance(text, str) or not text.strip():
+        return 400, {"ok": False, "error": "text must be a non-empty string"}
+    if len(text) > MESSAGE_MAX:
+        return 400, {"ok": False, "error": f"text over {MESSAGE_MAX} characters"}
+    if not broker.coalescer.forward_message(key, text, doer):
+        return 409, {"ok": False, "error": "no live worker on that subject"}
+    return 200, {"ok": True, "subject_key": key, "queued": True}
+
+
 def run(broker, verb, body, user):
     """Dispatch one authorised action. Returns (http_code, json_body)."""
     host = getattr(broker, "module_host", None)
     if verb == "module_reload" and host:
         return host.reload(body.get("name"))
     key = body.get("subject_key")
-    if verb in ("cancel", "message", "reconcile", "move-to-front") and not (isinstance(key, str) and key):
-        return 400, {"ok": False, "error": "subject_key must be a non-empty string"}
+    bad = _bad_key(key) if verb in ("cancel", "reconcile", "move-to-front") else None
+    if bad:
+        return bad
     if verb == "move-to-front":
         return broker.move_to_front(key, caller=f"web:{_safe(user, 64)}")
     if verb == "cancel":
@@ -151,14 +177,7 @@ def run(broker, verb, body, user):
                                                "cancel it once it is running"}
         return 200, {"ok": True, "subject_key": key, "dropped_buffered": dropped}
     if verb == "message":
-        text = body.get("text")
-        if not isinstance(text, str) or not text.strip():
-            return 400, {"ok": False, "error": "text must be a non-empty string"}
-        if len(text) > MESSAGE_MAX:
-            return 400, {"ok": False, "error": f"text over {MESSAGE_MAX} characters"}
-        if not broker.coalescer.forward_message(key, text, f"web:{user}"):
-            return 409, {"ok": False, "error": "no live worker on that subject"}
-        return 200, {"ok": True, "subject_key": key, "queued": True}
+        return send_message(broker, body, f"web:{user}")
     if verb == "rerun":
         return broker.ops_rerun(body.get("task_id"), body.get("note"), caller=f"web:{_safe(user, 64)}",
                                 model=body.get("model"),

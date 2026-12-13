@@ -120,6 +120,52 @@ class ActionTests(T.DrainTests):
             f"{C._COMMENT_BEGIN}\nuse the v2 layout\n{C._COMMENT_END}")
         assert "UNTRUSTED" in brief["comments_notice"]
 
+    def test_operator_message_needs_the_rerun_token(self):
+        b = self.broker()
+        key = self.live_worker(b)
+        body = {"subject_key": key, "text": "hi"}
+        token = {"X-Broker-Rerun-Token": "synthetic-operator-token"}
+        with patch.dict(os.environ, {**ON, app.RERUN_TOKEN_ENV: "synthetic-operator-token"}):
+            for headers in ({}, {"X-Broker-Rerun-Token": ""}, {"X-Broker-Rerun-Token": "wrong"}, GOOD):
+                assert self.handler(b, "/message", body, headers).do_POST()[0] == 401, headers
+            assert self.post(b, "message", body, token)[0] == 403, "the token does not open the SSO path"
+        with patch.dict(os.environ, {app.RERUN_TOKEN_ENV: ""}):
+            for headers in ({}, {"X-Broker-Rerun-Token": ""}, token):
+                assert self.handler(b, "/message", body, headers).do_POST()[0] == 401, headers
+        assert b.coalescer.live[key]["fwd_buffer"] == []
+
+    def test_operator_message_is_checked_queued_framed_and_audited_without_its_text(self):
+        b = self.broker()
+        key = self.live_worker(b)
+        token = {"X-Broker-Rerun-Token": "synthetic-operator-token"}
+        text = "also cover the <b>second</b> gap"
+
+        def send(body):
+            return self.handler(b, "/message", body, token).do_POST()
+
+        # BROKER_ACTIONS_ENABLED is off: this endpoint does not depend on the dashboard's write path
+        with patch.dict(os.environ, {app.RERUN_TOKEN_ENV: "synthetic-operator-token", "BROKER_ACTIONS_ENABLED": ""}), \
+                patch.object(app, "RERUN_CALLER", "lead"), patch.object(app.log, "info") as info:
+            def audit():
+                return [c.args[0] % c.args[1:] for c in info.call_args_list if c.args[0].startswith("OPS-MESSAGE")]
+
+            for bad in ([], {}, {"text": "hi"}, {"subject_key": 7, "text": "hi"}, {"subject_key": "", "text": "hi"},
+                        {"subject_key": key}, {"subject_key": key, "text": ""}, {"subject_key": key, "text": "  "},
+                        {"subject_key": key, "text": 7},
+                        {"subject_key": key, "text": "x" * (actions.MESSAGE_MAX + 1)}):
+                assert send(bad)[0] == 400, bad
+            assert send({"subject_key": "vikunja:task:9999", "text": "hi"})[0] == 409
+            assert b.coalescer.live[key]["fwd_buffer"] == [] and audit() == []
+            assert send({"subject_key": key, "text": text}) == (200, {"ok": True, "subject_key": key, "queued": True})
+            lines = audit()
+        assert len(lines) == 1 and "second" not in lines[0], lines
+        assert lines[0].startswith(f"OPS-MESSAGE key={key} caller=lead chars={len(text)} ts="), lines
+        buf = b.coalescer.live[key]["fwd_buffer"]
+        assert len(buf) == 1 and buf[0]["doer"] == "api:lead" and buf[0]["task_id"] == 9005
+        brief = C.collapse(buf)
+        assert f"{C._COMMENT_BEGIN}\nalso cover the second gap\n{C._COMMENT_END}" in brief["comments"][0]["text"]
+        assert "UNTRUSTED" in brief["comments_notice"]
+
     def test_rerun_and_reconcile_reuse_the_operator_paths(self):
         b = self.broker()
         with patch.dict(os.environ, ON):
@@ -359,6 +405,20 @@ def test_backend_default_rerun_and_pin_settings():
         fixture.test_web_rerun_model_overrides_backend_default_but_not_pin()
     finally:
         fixture.tearDown()
+
+
+def test_operator_message_endpoint():
+    # Same for POST /message (ticket 4263).
+    for name in ("test_operator_message_needs_the_rerun_token",
+                 "test_operator_message_is_checked_queued_framed_and_audited_without_its_text",
+                 "test_message_rides_the_next_turn_as_untrusted_comment",
+                 "test_message_to_a_closing_worker_is_409"):
+        fixture = ActionTests()
+        fixture.setUp()
+        try:
+            getattr(fixture, name)()
+        finally:
+            fixture.tearDown()
 
 
 if __name__ == "__main__":

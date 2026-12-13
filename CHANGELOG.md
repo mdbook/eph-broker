@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- New endpoint `POST /message` with `{"subject_key", "text"}` sends a message to a worker that is already running,
+  using the same `X-Broker-Rerun-Token` as `/rerun`. Checks, delivery and untrusted framing are the dashboard
+  **Message** action's. Each queued message logs one `OPS-MESSAGE` line with the text's length, never the text. See
+  [docs/operations.md](docs/operations.md#messaging-a-running-worker-message).
 - New setting `EXTRA_SECRET_FILE_GLOBS`: a JSON list of root-anchored globs (`["//**/example-signing.key"]`)
   added to the built-in list of secret files workers may not read, on Claude Code, hermes and Codex. It only adds
   and is empty by default. A bad value refuses startup, and a change needs a restart. See

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- New setting `EXTRA_SECRET_FILE_GLOBS`: a JSON list of root-anchored globs (`["//**/example-signing.key"]`)
+  added to the built-in list of secret files workers may not read, on Claude Code, hermes and Codex. It only adds
+  and is empty by default. A bad value refuses startup, and a change needs a restart. See
+  [docs/settings.md](docs/settings.md#process-and-files).
 - An MR review that waited in the queue, for example through a drain, is no longer skipped when someone pushed to
   the MR meanwhile. At launch the broker asks GitLab for the MR's state and head, then cuts, reviews and records
   the verdict on that commit. A closed or merged MR is skipped with a log line only. If GitLab can't be asked,

@@ -1317,6 +1317,92 @@ def test_settings_environment_inventory():
     ok("settings reference covers literal environment reads, typed wrappers and dynamic module/identity templates")
 
 
+def _secret_globs_probe(value, code):
+    env = {k: os.environ[k] for k in ("BROKER_SITE_ENV", "BROKER_CONFIG", "BROKER_PROVENANCE_PATH", "ROUTES_PATH")}
+    if value is not None:
+        env["EXTRA_SECRET_FILE_GLOBS"] = value
+    return _probe(env, "import json\nimport adapters.cc as cc\n" + code)
+
+
+def test_extra_secret_file_globs_only_add():
+    # Literal and in order: unset (and an empty list) must keep exactly this.
+    builtin = ["//**/.*-env", "//**/.*-*-env", "//**/*-env", "//**/*.env", "//**/.pii-store", "//**/.pii-store/**",
+               "//**/.vault-password*", "//**/.credentials.json", "//**/.config/eph-broker/**", "//**/.ssh/**",
+               "//**/.git-credentials", "//**/.netrc", "//**/.docker/config.json", "//**/.config/gh/**",
+               "//**/.npmrc"]
+    for value, extra in ((None, []), ("[]", []), ('["//**/example.key"]', ["//**/example.key"]),
+                         ('["//**/*.env", "//srv/k/**", "//srv/k/**"]', ["//srv/k/**"])):
+        p = _secret_globs_probe(value, "print(json.dumps(cc._SECRET_FILE_GLOBS))")
+        assert p.returncode == 0, p.stderr
+        assert json.loads(p.stdout) == builtin + extra, (value, p.stdout)
+    ok("EXTRA_SECRET_FILE_GLOBS: unset keeps the built-in list exactly; a value only appends, without duplicates")
+
+
+def test_extra_secret_file_globs_reach_every_worker_and_gate():
+    code = """
+import tempfile
+from adapters import hermes
+from adapters.hermes_gate import gate
+G = "//srv/example-keys/**"
+def denied(argv):
+    return argv[argv.index("--disallowedTools") + 1].split()
+for cap in ("read", "code", "general", "write", "mr-review", "inbox", "inbox-chat", "no-such-capability"):
+    assert "Read(%s)" % G in denied(cc.capability_tool_grant(cap)), cap
+assert "Read(%s)" % G in denied(cc.capability_tool_grant("code", adjudicated=True))
+assert {"Edit(%s)" % G, "Write(%s)" % G} <= set(denied(cc.capability_tool_grant("inbox")))
+with tempfile.TemporaryDirectory() as d:
+    for cap in ("read", "code", "general", "write"):      # codex_gate enforces this same policy
+        pol = hermes.gate_policy(cap, d)
+        assert G in pol["secret_globs"] and "Read(%s)" % G in pol["deny"], cap
+        assert gate._secret(gate.Policy(pol), "/srv/example-keys/a/signing.key"), cap
+        assert not gate._secret(gate.Policy(pol), "/srv/other/signing.key"), cap
+print("reached")
+"""
+    p = _secret_globs_probe('["//srv/example-keys/**"]', code)
+    assert p.returncode == 0 and p.stdout.strip() == "reached", (p.stdout, p.stderr)
+    ok("EXTRA_SECRET_FILE_GLOBS: in every capability's denies and in the hermes/codex gate policy, which matches it")
+
+
+def test_extra_secret_file_globs_bad_values_refuse():
+    from runtime_settings import extra_secret_file_globs
+    for value in ("", "not json", '"//**/example.key"', '{"//**/example.key": 1}', "null"):
+        try:
+            extra_secret_file_globs(value)
+        except site_env.BrokerConfigError as e:
+            assert "EXTRA_SECRET_FILE_GLOBS must be a JSON list" in str(e), (value, e)
+        else:
+            raise AssertionError("accepted %r" % value)
+    for bad in (7, None, ["//a"], "", "**/example.key", "/srv/example.key", "~/example.key", "//a,b", "//a b",
+                "//a(b", "//a)b", "//a\tb", "//a\nb", "//a\x00b", "//a\x7fb", "//a b", "//a[0-9]", "//{a,b}",
+                "//{a}", "//a\\b", "//", "///a", "//a/", "//a/../b"):
+        try:
+            extra_secret_file_globs(json.dumps(["//**/fine.key", bad]))
+        except site_env.BrokerConfigError as e:
+            assert "EXTRA_SECRET_FILE_GLOBS entry 2 must" in str(e), (bad, e)
+        else:
+            raise AssertionError("accepted %r" % (bad,))
+    # and it is fatal where the broker starts, not only in the parser
+    p = _probe({"BROKER_SITE_ENV": os.environ["BROKER_SITE_ENV"], "BROKER_CONFIG": os.environ["BROKER_CONFIG"],
+                "BROKER_PROVENANCE_PATH": os.environ["BROKER_PROVENANCE_PATH"],
+                "ROUTES_PATH": os.environ["ROUTES_PATH"], "EXTRA_SECRET_FILE_GLOBS": '["example.key"]'},
+               "import app\nprint('started')")
+    assert p.returncode != 0 and "started" not in p.stdout, p.stdout
+    assert "BrokerConfigError: EXTRA_SECRET_FILE_GLOBS entry 1 must start with //" in p.stderr, p.stderr
+    ok("EXTRA_SECRET_FILE_GLOBS: every bad value refuses startup with an error naming the setting and the entry")
+
+
+def test_extra_secret_file_globs_reload_needs_restart():
+    from adapters import cc
+    name = "EXTRA_SECRET_FILE_GLOBS"
+    with _live_broker() as (b, path):
+        before, env = cc._SECRET_FILE_GLOBS, os.environ.get(name)
+        with patch.object(logging.getLogger("eph-broker.settings"), "warning") as warning:
+            _reload(b, path, {name: '["//**/example.key"]'})
+        assert any(name in c[0] and "restart required" in c[0][0] for c in warning.call_args_list), warning.mock_calls
+        assert cc._SECRET_FILE_GLOBS == before and os.environ.get(name) == env
+    ok("EXTRA_SECRET_FILE_GLOBS: a SIGHUP edit logs that a restart is required and changes nothing")
+
+
 def test_settings_row_defaults():
     """Each formerly ambiguous row has its own code-matching default."""
     reference = Path(ROOT, "docs/settings.md").read_text(encoding="utf-8")

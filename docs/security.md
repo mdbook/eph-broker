@@ -147,6 +147,11 @@ those children too. Knobs are trusted operator configuration, never ticket input
 The private site systemd overlay ships `WORKER_SANDBOX=off` until a canary passes; this change does not enable
 the live fleet. Validate a real turn (auth, resume, scratch, hooks and hard-kill) before removing that override.
 
+The built-in list of secret files goes by common names (env files, SSH keys and similar). If your site keeps a
+key under another name, add it with `EXTRA_SECRET_FILE_GLOBS` ([settings.md](settings.md#process-and-files)).
+On Claude Code that covers the file tools, not every shell command, so hide the file with `WORKER_SANDBOX_HIDE`
+as well.
+
 The deny lists (`_READ_DENIED`, `_WRITE_DENIED`, `_CODE_DENIED`, `_GENERAL_DENIED`) cover reading secret files,
 writing under `.git`, `git push` and other ref or remote changes, and destructive shell commands. The code
 worker's only shell access is its test runner, chosen from a fixed table by key, never a command from the

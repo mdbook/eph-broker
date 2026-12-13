@@ -55,6 +55,7 @@ import repo_catalog  # Repo catalog (GitLab listing + clones) behind REPO_INFER_
 import repo_infer    # Repo inference ladder (name match, then Laya, then 4B, then ask)
 import write_grant   # Deterministic infra live-write grants (mcp-rw.sh) + their journal audit lines
 import repo_companions
+import runtime_settings
 import site_env
 from prompts import PromptNotApproved   # mr-review quick-tier prompt soft-fallback (see the load() try/except)
 from transcript_redaction import _redact_secretish
@@ -942,6 +943,10 @@ _SECRET_FILE_GLOBS = ("//**/.*-env", "//**/.*-*-env", "//**/*-env", "//**/*.env"
                       "//**/.vault-password*", "//**/.credentials.json", "//**/.config/eph-broker/**",
                       "//**/.ssh/**", "//**/.git-credentials", "//**/.netrc",
                       "//**/.docker/config.json", "//**/.config/gh/**", "//**/.npmrc")
+# A site's own key files (ticket 4216). Append-only, and added here, before any list below is derived, so every
+# user of the floor gets them (hermes and codex included). A bad value raises: the broker refuses to start.
+_SECRET_FILE_GLOBS = tuple(dict.fromkeys(_SECRET_FILE_GLOBS + tuple(
+    runtime_settings.extra_secret_file_globs(os.getenv("EXTRA_SECRET_FILE_GLOBS", "[]")))))
 _SECRET_READ_DENIED = [f"Read({g})" for g in _SECRET_FILE_GLOBS]
 
 # The code lane's "bash-n" test runner (_CODE_TEST_RUNNERS below) grants

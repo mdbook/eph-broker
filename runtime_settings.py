@@ -251,6 +251,36 @@ def _nonsecret_paths(value):
     return text(value)
 
 
+def extra_secret_file_globs(value):
+    """EXTRA_SECRET_FILE_GLOBS -> list of globs adapters/cc.py appends to its built-in _SECRET_FILE_GLOBS.
+
+    Deliberately not in ENVIRONMENT: the deny lists are built once at import, so a reload logs "restart required"
+    instead of pretending to apply. A bad value raises at import, so the broker refuses to start. Errors name the
+    entry's position, never its text. Only `*`, `**` and `?` are wildcards in every harness: a bracket, brace or
+    backslash pattern could deny on one and silently miss on another, so those are refused too.
+    """
+    name = "EXTRA_SECRET_FILE_GLOBS"
+    try:
+        globs = json.loads(text(value))
+    except ValueError:
+        globs = None
+    if not isinstance(globs, list):
+        raise site_env.BrokerConfigError(f'{name} must be a JSON list of globs, like ["//**/example.key"]')
+    for i, glob in enumerate(globs, 1):
+        if not isinstance(glob, str):
+            why = "must be a string"
+        elif not glob.startswith("//"):
+            why = "must start with // (root-anchored)"
+        elif any(c in " ,()[]{}\\" or not c.isprintable() for c in glob):
+            why = "must not hold a comma, space, parenthesis, bracket, brace, backslash or control character"
+        elif any(part in ("", ".", "..") for part in glob[2:].split("/")):
+            why = "must not have an empty, . or .. path component"
+        else:
+            continue
+        raise site_env.BrokerConfigError(f"{name} entry {i} {why}")
+    return globs
+
+
 def _push_hosts(value):
     if any(not site_env._BARE_HOST.fullmatch(host.lower()) for host in csv(value)):
         raise ValueError("expected bare push hosts")

@@ -38,6 +38,8 @@ settings:
   # Colon-separated absolute paths; hides always win over read-only or writable binds.
   WORKER_SANDBOX_EXTRA_RO: ""
   WORKER_SANDBOX_HIDE: ""
+  # Extra secret files workers may not read, on top of the built-in list. JSON list; // is the filesystem root.
+  # EXTRA_SECRET_FILE_GLOBS: '["//**/example-signing.key","//srv/example-keys/**"]'
   # Reviewed non-secret filename exceptions for eph-gate (Hermes/Codex), empty by default.
   # Exact catalog repo keys, repo-relative globs. Dotfiles and escaping symlinks stay denied.
   # EPH_GATE_NONSECRET_PATHS: '{"example/module-box":["modules/*/module.env"]}'

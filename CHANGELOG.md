@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- An MR review that waited in the queue, for example through a drain, is no longer skipped when someone pushed to
+  the MR meanwhile. At launch the broker asks GitLab for the MR's state and head, then cuts, reviews and records
+  the verdict on that commit. A closed or merged MR is skipped with a log line only. If GitLab can't be asked,
+  the queued head is used as before. A re-review after a BLOCK also takes the current head when the MR has
+  moved, and its brief names the commit the earlier findings were written against.
 - A turn-cap WIP save no longer drops new files the worker never `git add`ed. Besides tracked edits it now
   commits every new file git does not ignore, except root charters and `.eph/`. Files matched by
   `WORKER_SALVAGE_EXCLUDE_GLOBS`, nested repositories and files over `WIP_UNTRACKED_MAX_BYTES` (default 1 MiB)

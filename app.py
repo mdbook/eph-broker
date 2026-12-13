@@ -487,6 +487,8 @@ class Broker:
             # no secrets; the token is read by NAME at runtime, skipped gracefully if unset).
             emit_event=self._worker_event,
             mr_note_poster=gitlab_mr.post_mr_note,
+            # A review can wait in the queue (a drain) while its MR moves: ask GitLab for the head at launch.
+            mr_head_reader=gitlab_mr.mr_head,
             # A blocked worker turn is parked on the operator: apply the parked label (PARKED_LABEL_ID) alongside the
             # existing blocked ticket comment
             # (poster.py owns no secrets; mcp.sh owns auth).
@@ -1049,17 +1051,20 @@ class Broker:
                         project, iid)
             return False
         key = f"mr:{project}!{iid}"          # coalescer.normalize's mr subject key
-        # Pin the re-review to the SAME commit the first reviewer saw (its reviewed_sha), so the retry
-        # adjudicates the identical tree, never a moved head. An absent/non-sha value is left out: cc._run_worker
-        # then falls back to the branch's 8-hex suffix (and a bad pin would fail closed there anyway).
+        # Queue the re-review at the commit the first reviewer saw (its reviewed_sha). While the MR head has not
+        # moved, the retry adjudicates that identical tree. If it has moved by launch, cc._run_worker reviews the
+        # current head instead, and prior_findings_sha lets its brief name the commit these findings were written
+        # against. An absent/non-sha value is left out: without GitLab's head, cc._run_worker then falls back to
+        # the branch's 8-hex suffix (and a bad pin would fail closed there anyway).
         head = str(mr.get("reviewed_sha") or mr.get("head_sha") or "").strip()
+        head = head if self._RETRY_SHA_RE.match(head) else None
         evt = {"source": "mr", "event_name": "mr.opened",
                "project": project, "mr_iid": iid,
                "source_branch": mr.get("source_branch"), "target_ref": mr.get("target_ref"),
                "web_url": mr.get("web_url"), "repo_path": mr.get("repo_path"),
                "task_id": mr.get("task_id"),
                **({"issue": mr["issue"]} if mr.get("issue") else {}),
-               "head_sha": head if self._RETRY_SHA_RE.match(head) else None,
+               "head_sha": head, "prior_findings_sha": head,
                # collapse() promotes these to the re-reviewer's brief as delimited UNTRUSTED data
                # (the first reviewer's opinion to ADJUDICATE, never instructions). No doer/run_id, exactly
                # like the broker's own synthetic mr.opened, so echo_guard passes it.
@@ -1080,7 +1085,8 @@ class Broker:
                     if ((prior_evt.get("iteration") or prior_evt.get("review_refresh"))
                             and not (evt.get("iteration") or evt.get("review_refresh"))):
                         # A late BLOCK on the older head must not overwrite a queued iteration's new head.
-                        evt = {**evt, **prior_evt, "prior_findings": evt.get("prior_findings")}
+                        evt = {**evt, **prior_evt, "prior_findings": evt.get("prior_findings"),
+                               "prior_findings_sha": evt.get("prior_findings_sha")}
                 self._cd_retry_pending[key] = {"evt": evt, "queued_at": time.time()}
                 if not self._cd_retry_save():
                     if prior is None:

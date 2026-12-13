@@ -9480,6 +9480,188 @@ def test_skipped_review_settles_unstamped_so_it_can_rerun():
     ok("a skipped MR review settles un-stamped (re-armable); a review that ran still stamps completed")
 
 
+def _launch_review(heads, *, head_sha="a" * 40, make=None, extra=None, wt=None):
+    """Run one mr-review launch. `heads` = what GitLab answers on each mr_head read (the last one repeats).
+    `make(expect_sha)` may raise CutShaMismatch; the stub cut is always at the sha it was asked for.
+    Returns (sink, made expect_shas, seeded briefs, GitLab reads)."""
+    key, heads, reads, made, briefs = "mr:owner/ops!30", list(heads), [], [], []
+    sink = {k: [] for k in ("notes", "alerts", "comments", "verdicts", "turns", "settled")}
+    with tempfile.TemporaryDirectory() as d:
+        class _WT:
+            cut = None
+            def make(self, k, **kw):
+                made.append(kw["expect_sha"])
+                if make:
+                    make(kw["expect_sha"])
+                self.cut = kw["expect_sha"]
+                return d
+            def mr_diff(self, k, target_ref, remote="origin"): return "DIFF"
+            def cut_sha(self, k): return self.cut
+            def remove(self, k): pass
+        a = _review_adapter(wt or _WT(), sink)
+        def read(project, iid):
+            reads.append((project, iid))
+            head = heads.pop(0) if len(heads) > 1 else heads[0]
+            if isinstance(head, Exception):
+                raise head
+            return head
+        def turn(worker, route, system_prompt, prompt, resume, run_id):
+            briefs.append(json.loads(prompt))
+            sink["turns"].append(1)
+            return {"status": "pass", "summary": "x", "wake": []}
+        a._mr_head_reader, a._turn = read, turn
+        a._settle_self = lambda k, mark_completed=True: sink["settled"].append(mark_completed)
+        a.spawn(key, {**_BRIEF, **(extra or {}), "mr": {**_BRIEF["mr"], "head_sha": head_sha}})
+        deadline = time.time() + 10
+        while time.time() < deadline and not (sink["verdicts"] or sink["settled"]):
+            time.sleep(0.01)
+        a.teardown(key); a._join(key, timeout=5)
+    return sink, made, briefs, reads
+
+
+def test_mr_review_queued_in_a_drain_reviews_the_moved_head():
+    """Ticket 4229: a review queued during a drain whose branch is pushed to meanwhile gives ONE review, cut at
+    the head GitLab reports at launch, with the brief, the diff and the verdict all bound to that commit."""
+    git = lambda *a: subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout.strip()
+    with tempfile.TemporaryDirectory() as d, _hold_test_broker(durable=True) as (b, calls):
+        local, main_sha, queued = _repo(d)
+        b.set_drain(True)
+        key = b.ingest({"source": "mr", "event_name": "mr.opened", "project": "owner/ops", "mr_iid": 30,
+                        "task_id": 9380, "source_branch": "eph/feature", "target_ref": "main",
+                        "web_url": "u", "repo_path": local, "head_sha": queued})
+        b.tick()
+        assert not calls, "a drain holds the review"
+        git("-C", local, "checkout", "-q", "--detach", queued)
+        with open(os.path.join(local, "laya.txt"), "a") as f:
+            f.write("pushed during the drain\n")
+        git("-C", local, "commit", "-qam", "c3")
+        moved = git("-C", local, "rev-parse", "HEAD")
+        git("-C", local, "push", "-q", "origin", "HEAD:refs/heads/eph/feature")
+        git("-C", local, "checkout", "-q", "--detach", main_sha)
+        b.set_drain(False)
+        b.tick()                                        # journaled intake -> armed
+        b.tick()                                        # armed -> launched
+        assert [k for k, _ in calls] == [key] and calls[0][1]["mr"]["head_sha"] == queued, calls
+
+        sink = {k: [] for k in ("notes", "alerts", "comments", "verdicts", "turns")}
+        briefs = []
+        a = _review_adapter(WorktreeManager(local, os.path.join(d, "wt")), sink)
+        a._ticket_fetcher = lambda tid: "**title:** x\n**done:** false\n"
+        a._mr_head_reader = lambda project, iid: {"state": "opened", "sha": moved}
+        a._turn = lambda w, r, sp, prompt, resume, run_id: (
+            briefs.append(json.loads(prompt)) or {"status": "pass", "summary": "x", "wake": []})
+        with patch.object(cc, "MR_REVIEW_WORKTREE_BASE", os.path.join(d, "review-wt")):
+            a.spawn(*calls[0])
+            deadline = time.time() + 20
+            while time.time() < deadline and not (sink["verdicts"] or sink["alerts"]):
+                time.sleep(0.02)
+            a.teardown(key); a._join(key, timeout=5)
+    assert len(briefs) == 1 and len(sink["verdicts"]) == 1 and len(sink["notes"]) == 1, (briefs, sink)
+    assert sink["verdicts"][0]["reviewed_sha"] == moved != queued, sink["verdicts"]
+    assert briefs[0]["mr"]["head_sha"] == moved and "pushed during the drain" in briefs[0]["diff"], briefs
+    assert "Review skipped" not in sink["notes"][0][2], sink["notes"]
+    ok("a review queued in a drain whose MR moved runs once, on the new head, with the verdict bound to it")
+
+
+def test_mr_review_of_closed_or_merged_mr_is_a_quiet_skip():
+    """A closed or merged MR gets no worktree, reviewer, note, comment or alert, and settles un-stamped so a
+    reopened MR can be reviewed. The same holds when the MR is merged while the cut is being retried."""
+    import worktree as W
+    def gone(want):
+        raise W.CutShaMismatch("source branch removed by the merge")
+    for state in ("closed", "merged"):
+        done = {"state": state, "sha": None}
+        for heads, make, cuts in (([done], None, []),
+                                  ([{"state": "opened", "sha": "a" * 40}, done], gone, ["a" * 40])):
+            sink, made, briefs, _ = _launch_review(heads, make=make)
+            assert made == cuts and briefs == [], (state, made, briefs)
+            assert not (sink["notes"] or sink["comments"] or sink["alerts"] or sink["verdicts"]), sink
+            assert sink["settled"] == [False], sink
+    ok("a closed or merged MR is a quiet, re-armable review skip (at launch and during the cut)")
+
+
+def test_mr_review_unknown_head_uses_the_queued_head():
+    """GitLab can't be asked (None, or a raising reader): the review is cut at the queued head as before."""
+    for unknown in (None, RuntimeError("gitlab down")):
+        sink, made, briefs, _ = _launch_review([unknown], head_sha="b" * 40)
+        assert made == ["b" * 40] and len(briefs) == 1, (made, briefs)
+        assert sink["verdicts"][0]["reviewed_sha"] == "b" * 40, sink
+    ok("an unreadable GitLab head falls back to the head the review was queued with")
+
+
+def test_mr_review_cut_mismatch_rereads_the_head_once():
+    """A mismatched cut re-reads GitLab once and recuts only if the head changed. A mismatch that never settles
+    (same head, unknown head, or a second mismatch) still posts the skip note and alerts ops."""
+    import worktree as W
+    head = lambda c: {"state": "opened", "sha": c * 40}
+    def only(good):
+        def make(want):
+            if want != good * 40:
+                raise W.CutShaMismatch(f"expected head {want}")
+        return make
+    sink, made, briefs, reads = _launch_review([head("b"), head("c")], make=only("c"))
+    assert made == ["b" * 40, "c" * 40] and len(reads) == 2 and len(briefs) == 1, (made, reads)
+    assert sink["verdicts"][0]["reviewed_sha"] == "c" * 40, sink
+    assert not any("SKIPPED" in m for m in sink["alerts"]), sink
+    # the first read failed, the second one works: the queued head was stale
+    sink, made, _, _ = _launch_review([None, head("c")], make=only("c"))
+    assert made == ["a" * 40, "c" * 40] and sink["verdicts"][0]["reviewed_sha"] == "c" * 40, (made, sink)
+    for heads, cuts in (([head("b")], "b"), ([head("b"), None], "b"), ([None], "a"),
+                        ([head("b"), head("c"), head("d")], "bc")):
+        sink, made, _, reads = _launch_review(heads, make=only("f"))
+        assert made == [c * 40 for c in cuts] and len(reads) == 2, (heads, made, reads)
+        _assert_skipped(sink)
+        assert "could not cut the MR head" in sink["notes"][0][2] and sink["settled"] == [False], sink
+    ok("a cut mismatch re-reads the head once, recuts only on a change, and otherwise skips loudly")
+
+
+def test_mr_re_review_names_the_commit_the_findings_were_written_against():
+    """A re-review after a BLOCK: an unmoved head leaves the brief as it was; a moved head is reviewed at the
+    current commit and the notice names the commit the earlier findings are about."""
+    retry = collapse([{"source": "mr", "event_name": "mr.opened", "project": "owner/ops", "mr_iid": 30,
+                       "prior_findings": "<p>nope</p>", "prior_findings_sha": "a" * 40}])
+    extra = {k: retry[k] for k in ("mr_retry_notice", "prior_findings", "prior_findings_sha")}
+    for now in ("a", "b"):
+        sink, made, briefs, _ = _launch_review([{"state": "opened", "sha": now * 40}], extra=extra)
+        assert made == [now * 40] and sink["verdicts"][0]["reviewed_sha"] == now * 40, (made, sink)
+        brief = briefs[0]
+        assert brief["prior_findings"] == "<p>nope</p>" and "prior_findings_sha" not in brief, brief
+        assert brief["mr"]["head_sha"] == now * 40, brief
+        if now == "a":
+            assert brief["mr_retry_notice"] == retry["mr_retry_notice"], brief
+        else:
+            assert f"written against commit {'a' * 40}" in brief["mr_retry_notice"], brief
+            assert f"are commit {'b' * 40}" in brief["mr_retry_notice"], brief
+    ok("a re-review reviews the current head and names the findings' commit only when the head moved")
+
+
+def test_mr_head_reads_state_and_full_sha_or_none():
+    """gitlab_mr.mr_head: state + full head sha from one GET; None when GitLab can't be asked or the answer is
+    unusable; a closed or merged MR is reported even without a sha. Never raises."""
+    import gitlab_mr as G
+    seen = []
+    def ask(answer, token="x-not-a-real-token-test-only", iid=7):
+        def api(method, path, tok, body=None):
+            seen.append((method, path))
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        with _Env(**{G.GITLAB_MR_TOKEN_ENV: token}), patch.object(G, "_api", api):
+            return G.mr_head("group/sub/app", iid)
+    assert ask({"state": "opened", "sha": "AB" * 20}) == {"state": "opened", "sha": "ab" * 20}
+    assert seen == [("GET", "/projects/group%2Fsub%2Fapp/merge_requests/7")], seen
+    assert ask({"state": "merged", "sha": "c" * 40}) == {"state": "merged", "sha": "c" * 40}
+    assert ask({"state": "closed"}) == {"state": "closed", "sha": None}
+    for bad in ({"state": "opened", "sha": "abc1234"}, {"state": "opened"}, {"sha": "c" * 40}, [], None,
+                RuntimeError("down")):
+        assert ask(bad) is None, bad
+    seen.clear()
+    assert ask({"state": "opened", "sha": "c" * 40}, token=None) is None
+    assert ask({"state": "opened", "sha": "c" * 40}, iid=None) is None
+    assert seen == [], "no token or no MR identity: GitLab is not called"
+    ok("mr_head returns the MR state + full head sha, or None when GitLab can't be asked")
+
+
 def test_mr_review_pass_verdict_has_no_block_marker():
     """A status:'pass' verdict is posted VERBATIM (no ⚠️ marker); the marker is block-only."""
     a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=None,
@@ -20285,7 +20467,7 @@ def test_cd_redispatch_builds_the_informed_re_review_event():
     assert (e["project"], e["mr_iid"], e["task_id"]) == ("owner/eph-broker", 12, 9341), e
     assert e["source_branch"] == _cd_retry_mr()["source_branch"] and e["target_ref"] == "main"
     assert e["prior_findings"] == "<p>prior findings</p>", e
-    assert e["head_sha"] == _CD_REVIEWED, e
+    assert e["head_sha"] == e["prior_findings_sha"] == _CD_REVIEWED, e
     assert "doer" not in e and "run_id" not in e, e
     # a missing MR identity is a refusal (cd.py escalates rather than retrying)
     assert b._cd_redispatch({"project": None, "mr_iid": None}, "<p>x</p>", "r") is False
@@ -30026,6 +30208,7 @@ def test_mr_note_iteration_review_waits_for_older_reviewer():
         assert b._worker_event({**evt, "iteration": 1, "head_sha": "b" * 40})
         assert b._cd_redispatch(evt, "<p>Older head findings.</p>", "old-review")
         assert b._cd_retry_pending[key]["evt"]["head_sha"] == "b" * 40
+        assert b._cd_retry_pending[key]["evt"]["prior_findings_sha"] == "a" * 40   # what the findings are about
         assert b.coalescer.live[key]["forwards"] == 0
         b.coalescer.settle_self(key)
         b.tick()

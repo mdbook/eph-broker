@@ -2619,7 +2619,7 @@ class CCAdapter(Adapter):
                  zulip_account=None, chat_reply=None, hermes=None, agent_dm=None,
                  api_overload_delays_s=None, api_overload_sleep=None,
                  zulip_row_admits=None, on_mr_opened=None, zulip_history=None, zulip_thread_lookback=None,
-                 codex=None, cd_tier_cfg=None):
+                 codex=None, cd_tier_cfg=None, mr_head_reader=None):
         self.router = router                  # routing.Router: key -> Route(cwd/model/prompt_class/zbus_env/read_only)
         self.worktree_mgr = worktree_mgr      # worktree.WorktreeManager
         self.prompt_loader = prompt_loader    # prompts.PromptLoader (sha256 hash-gate)
@@ -2722,6 +2722,9 @@ class CCAdapter(Adapter):
         self._mr_note_poster = mr_note_poster or (
             lambda project, iid, body, run_id, harness=None: log.info(
                 "MR-NOTE (no-op): %s!%s len=%d", project, iid, len(body or "")))
+        # MR-reviewer: mr_head_reader(project, iid) -> {"state", "sha"} | None, GitLab's view of the MR at
+        # launch (gitlab_mr.mr_head). Default None = unknown, so the review uses the head it was queued with.
+        self._mr_head_reader = mr_head_reader or (lambda project, iid: None)
         # The "waiting on operator" label sink. Injected callable
         # label_poster(task_id) -> bool; default is log-only (mirrors comment_poster/mr_note_poster).
         # VALUE-FREE here: the real sink (poster.apply_label) shells out to mcp.sh, which owns auth.
@@ -3508,6 +3511,17 @@ class CCAdapter(Adapter):
                                 subject=f"mr-verdict:{task_id if task_id is not None else mr.get('mr_iid')}")
             except Exception as e:                         # never let an alert failure wedge the worker
                 log.warning("mr-verdict ops DM failed task_id=%s run_id=%s: %s", task_id, run_id, e)
+
+    def _current_mr_head(self, mr):
+        """GitLab's current {"state", "sha"} for the MR under review (mr_head_reader), or None when it can't be
+        read, so the launch falls back to the queued head. Never raises."""
+        if not mr.get("project") or mr.get("mr_iid") is None:
+            return None
+        try:
+            return self._mr_head_reader(mr["project"], mr["mr_iid"])
+        except Exception as e:                             # never let a failed read wedge the launch
+            log.warning("mr head read failed project=%s iid=%s: %s", mr.get("project"), mr.get("mr_iid"), e)
+            return None
 
     MR_REVIEW_SKIPPED_NOTE = (
         "ℹ️ **Review skipped: diff unavailable.** The broker could not compute this MR's diff ({reason}), so "
@@ -4965,18 +4979,37 @@ class CCAdapter(Adapter):
                 if not expect_sha:
                     _m = re.match(r"^eph/.*-([0-9a-f]{8})$", source_branch or "")
                     expect_sha = _m.group(1) if _m else None
-                try:
-                    repo_lock = self._repo_lock(repo_path)
-                    with self._repo_operation(key, repo_lock):
-                        worktree = self.worktree_mgr.make(
-                            key, base_repo=repo_path, worktrees_root=MR_REVIEW_WORKTREE_BASE,
-                            publish_ref=source_branch, suppress_hooks=True,   # checkout the MR SOURCE branch (read-only)
-                            expect_sha=expect_sha)
-                except CutShaMismatch as e:              # make() already removed the wrong-tree worktree
-                    review_skipped = True                # No review ran -> re-armable
-                    self._skip_mr_review_no_diff(mr_review, key, run_id, harness=_harness,
-                                                 reason=f"could not cut the MR head: {e}")
-                    return
+                # That head is as old as the queue entry: a review held by a drain outlives pushes to its MR, and
+                # a push the broker didn't make queues no new review (ticket 4229). So GitLab's current head
+                # wins when it can be read. One more read and cut if the branch moved again during the cut.
+                mr_head = self._current_mr_head(mr_review)
+                for last_cut in (False, True):
+                    if mr_head and mr_head["state"] in ("closed", "merged"):
+                        review_skipped = True            # No review ran -> re-armable if the MR is reopened
+                        log.info("mr-review key=%s run_id=%s: MR is %s -> review skipped", key, run_id,
+                                 mr_head["state"])
+                        return
+                    if mr_head:
+                        if not mr_head["sha"].startswith((expect_sha or "").lower()):
+                            log.info("mr-review key=%s run_id=%s: MR head moved %s -> %s, reviewing the current head",
+                                     key, run_id, expect_sha, mr_head["sha"])
+                        expect_sha = mr_head["sha"]
+                    try:
+                        repo_lock = self._repo_lock(repo_path)
+                        with self._repo_operation(key, repo_lock):
+                            worktree = self.worktree_mgr.make(
+                                key, base_repo=repo_path, worktrees_root=MR_REVIEW_WORKTREE_BASE,
+                                publish_ref=source_branch, suppress_hooks=True,   # checkout the MR SOURCE branch (read-only)
+                                expect_sha=expect_sha)
+                        break
+                    except CutShaMismatch as e:          # make() already removed the wrong-tree worktree
+                        mr_head = None if last_cut else self._current_mr_head(mr_review)
+                        if mr_head is None or (mr_head["state"] not in ("closed", "merged")
+                                               and mr_head["sha"].startswith((expect_sha or "").lower())):
+                            review_skipped = True        # No review ran -> re-armable
+                            self._skip_mr_review_no_diff(mr_review, key, run_id, harness=_harness,
+                                                         reason=f"could not cut the MR head: {e}")
+                            return
                 worker_cwd = worktree
                 # enrich the brief with the broker-side three-dot MR diff (mirror the ticket_text
                 # injection): the reviewer reads it from its brief since the READ grant has no `git diff`.
@@ -4988,9 +5021,20 @@ class CCAdapter(Adapter):
                     review_skipped = True                # No review ran -> re-armable
                     self._skip_mr_review_no_diff(mr_review, key, run_id, harness=_harness)
                     return
+                # The brief names the commit actually cut, the same one reviewed_sha pins below.
+                mr_review = {**mr_review, "head_sha": self.worktree_mgr.cut_sha(key) or expect_sha}
                 # prereq_owner: who the reviewer names on a PASS-WITH-PREREQ (site config, per repo).
-                brief = {**brief, "diff": diff,
+                brief = {**brief, "diff": diff, "mr": mr_review,
                          "prereq_owner": routing.mr_prereq_owner(mr_review.get("project"))}
+                # A re-review after a BLOCK whose MR moved since: say which commit the findings are about.
+                prior_sha = str(brief.pop("prior_findings_sha", None) or "").lower()
+                head_now = str(mr_review["head_sha"] or "").lower()
+                if (re.fullmatch(r"[0-9a-f]{7,40}", prior_sha) and head_now and brief.get("mr_retry_notice")
+                        and not head_now.startswith(prior_sha)):
+                    brief["mr_retry_notice"] += (
+                        f" Those findings were written against commit {prior_sha}. The MR has moved since: this "
+                        f"brief's diff and your checkout are commit {head_now}, so check each finding against "
+                        "the current code and judge the current commit.")
                 # Pin CD to exactly the commit reviewed (this worktree's cut SHA). (An empty diff
                 # never reaches here; the review is skipped above.)
                 # Tiered review: pick quick/standard/full from the diff just fetched, and

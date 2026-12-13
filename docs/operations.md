@@ -262,6 +262,20 @@ cut, the push is rejected and `OPS_HANDLE` is alerted. Only branches under `CONT
 the namespace the broker publishes to) are eligible, and never the MR target branch. Any other branch, or one that
 cannot be fetched, is refused before a worker is spawned, with a comment on the ticket.
 
+## Which commit an MR review covers
+
+A review can wait in the queue, for example through a drain, while someone pushes to its MR. When it launches, the
+broker asks GitLab for the MR's state and current head (with `GITLAB_MR_TOKEN`) and reviews that commit. The
+worktree must be cut at exactly that sha, and the verdict is recorded for it.
+
+- If the cut doesn't match, the broker reads the head once more and tries one more cut if it changed. If it still
+  doesn't match, it posts "Review skipped: diff unavailable" on the MR and alerts ops.
+- If GitLab can't be asked, the review uses the head it was queued with.
+- A closed or merged MR is skipped with a log line only (`MR is merged -> review skipped`). It isn't marked
+  completed, so it can be reviewed again if the MR is reopened.
+- The automatic re-review after a BLOCK follows the same rule. If the head moved, its brief names the commit the
+  earlier findings were written against.
+
 ## Working from a non-default branch (`base:`)
 
 By default a code or general worktree is cut from the repo's default branch. To start from another branch, for

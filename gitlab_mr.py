@@ -203,6 +203,33 @@ def open_mr(repo_path, branch, mr_target_ref, *, key=None, title=None, descripti
         return None
 
 
+def mr_head(project, mr_iid):
+    """The MR's current state and head commit, read from GitLab: {"state", "sha"}, or None when GitLab can't be
+    asked (no token, an API error) or its answer is unusable (no state, or a live MR without a full head sha).
+    A closed or merged MR is reported even without a sha, since its state alone settles it. NEVER raises: the
+    caller (the review launch) falls back to the head the review was queued with."""
+    token = os.getenv(GITLAB_MR_TOKEN_ENV)
+    if not token or not project or mr_iid is None:
+        log.warning("mr_head: %s unset or no MR identity (%r!%r) -> head unknown", GITLAB_MR_TOKEN_ENV,
+                    project, mr_iid)
+        return None
+    pid = urllib.parse.quote(str(project), safe="")
+    try:
+        info = _api("GET", f"/projects/{pid}/merge_requests/{mr_iid}", token)
+    except Exception as e:  # a GitLab outage must not wedge a review launch
+        log.warning("mr_head: GitLab lookup failed for %s!%s: %s", project, mr_iid, e)
+        return None
+    info = info if isinstance(info, dict) else {}
+    state, sha = str(info.get("state") or ""), str(info.get("sha") or "").lower()
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        sha = None
+    if not state or (sha is None and state not in ("closed", "merged")):
+        log.warning("mr_head: unusable answer for %s!%s (state=%r, head sha %s)", project, mr_iid, state,
+                    "ok" if sha else "missing")
+        return None
+    return {"state": state, "sha": sha}
+
+
 def post_mr_note(project, mr_iid, body, run_id=None, harness=None):
     """MR reviewer verdict sink: post `body` as a note on project!mr_iid.
 

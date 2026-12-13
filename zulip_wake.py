@@ -26,7 +26,8 @@ GUARDS, strictly in this order, each fail-closed (handle()):
      an unknown sender id counts as a bot. Deliberately NOT provenance.classify: its bus-domain rule would call
      the operator (a human on the bus domain) an agent. Exception, WAKE mode only: a sender id in
      ZULIP_WAKE_BOT_SENDERS passes, unless it is the user id of any wake-mapped bot (resolved via `zbus users`
-     email local-part; unresolvable means refused). Auto-reply mode still drops every bot.
+     email local-part; unresolvable means refused). "*" there passes any sender `zbus users` lists as a bot,
+     minus the wake-mapped bots and the broker's own identities. Auto-reply mode still drops every bot.
   3. msg_id dedup (TTL) + max age (ZULIP_MAX_AGE_S): belt and suspenders against any listener replay regression.
   4. wake: sender id in ZULIP_WAKE_SENDERS or admitted by the bot exception (else dropped, no reply) / auto-reply: rate limit 1 per
      (bot, sender) per ZULIP_AUTOREPLY_WINDOW_S, persisted atomically (restart-safe), recorded BEFORE send.
@@ -43,7 +44,7 @@ start() returns without starting a thread or a child. A config reload calls star
 either feature later starts the single reconciliation loop.
 
 Env knobs (read at call time): ZULIP_WAKE_ENABLED=0 · ZULIP_AUTOREPLY_ENABLED=0 · ZULIP_WAKE_SENDERS= (empty: nobody wakes) ·
-ZULIP_WAKE_BOT_SENDERS= (empty; numeric BOT ids allowed to wake, e.g. a monitoring bot) · ZULIP_MAX_AGE_S=300 · ZULIP_AUTOREPLY_WINDOW_S=86400 · ZULIP_AUTOREPLY_EXCLUDE= ·
+ZULIP_WAKE_BOT_SENDERS= (empty; numeric BOT ids allowed to wake, e.g. a monitoring bot, or * = any bot) · ZULIP_MAX_AGE_S=300 · ZULIP_AUTOREPLY_WINDOW_S=86400 · ZULIP_AUTOREPLY_EXCLUDE= ·
 ZULIP_REGISTRY_TTL_S=300 · ZULIP_REGISTRY_PATH · BROKER_HOST (unset: no host filter) · ZULIP_WAKE_POLL=2 / ZULIP_AUTOREPLY_POLL=10 (the child's
 ZULIP_CHANNEL_POLL) · ZULIP_RECONCILE_S=60 · ZULIP_BOT_CACHE_TTL_S=3600 · ZULIP_MCP_SCRIPT · ZULIP_UV_BIN ·
 ZULIP_AUTOREPLY_TEXT ({bot} placeholder) · ZULIP_HISTORY_TIMEOUT_S=3 (prior-DM fetch).
@@ -116,8 +117,9 @@ def wake_senders():
 
 
 def wake_bot_senders():
-    """BOT user ids allowed to wake a wake-mapped bot (e.g. a monitoring bot). Default empty = no bot ever wakes."""
-    return {x for x in _csv("ZULIP_WAKE_BOT_SENDERS", "") if x.isdigit()}
+    """BOT user ids allowed to wake a wake-mapped bot (e.g. a monitoring bot), or "*" for any bot on the bus.
+    Default empty = no bot ever wakes."""
+    return {x for x in _csv("ZULIP_WAKE_BOT_SENDERS", "") if x == "*" or x.isdigit()}
 
 
 def autoreply_exclude():
@@ -132,6 +134,14 @@ def bot_handle(bot_env):
     if name.startswith("."):
         name = name[1:]
     return name[:-4] if name.endswith("-env") else ""
+
+
+def broker_handles():
+    """Handles the broker itself sends as: the notify identity and, if set, the control-plane bus bot. A wake-mapped
+    bot's replies are covered by the wake map. "" = an identity whose path names no handle."""
+    envs = [notify.ZBUS_ENV or os.getenv("ZBUS_ENV", "")]
+    bus_env = os.getenv("FLEETCTL_BUS_BOT_ENV", "").strip()
+    return {bot_handle(e) for e in envs + ([bus_env] if bus_env else [])}
 
 
 def _history_n(bot, raw):
@@ -288,6 +298,15 @@ class BotDirectory:
         if users is None or sid not in users:
             return True
         return users[sid]
+
+    def known_bot(self, sender_id, zbus_env):
+        """True only for an id the directory lists as a bot. is_bot() counts an unknown id as a bot so that it is
+        dropped; a check that ADMITS bots needs the opposite default."""
+        sid = str(sender_id or "")
+        if not self.is_bot(sid, "", zbus_env):        # refreshes the cache when needed
+            return False
+        with self._lock:
+            return (self._users or {}).get(sid) is True
 
 
 class AutoReplyLimiter:
@@ -478,15 +497,26 @@ class ZulipWake:
         return bool(bot_env) and (sid in wake_senders() or self.bot_sender_admits(sid, bot_env))
 
     def bot_sender_admits(self, sender_id, zbus_env):
-        """A BOT sender may wake only if its id is in ZULIP_WAKE_BOT_SENDERS AND it is not the user id of
-        any wake-mapped bot (no bot wakes itself or another wake-mapped bot). Fail closed: a wake-mapped bot
-        whose id can't be resolved -> refuse. Empty knob -> False with no lookup at all."""
-        sid = str(sender_id or "")
-        if not sid.isdigit() or sid not in wake_bot_senders():
+        """A BOT sender may wake only if its id is in ZULIP_WAKE_BOT_SENDERS (or that holds "*") AND it is not the
+        user id of any wake-mapped bot (no bot wakes itself or another wake-mapped bot). With "*" the sender must
+        also be a KNOWN bot (an unlisted human or unknown id is not let in) and not one of the broker's own
+        identities. Fail closed: a bot to exclude whose id can't be resolved -> refuse. Empty knob -> False with
+        no lookup at all."""
+        sid, allowed = str(sender_id or ""), wake_bot_senders()
+        if not sid.isdigit() or not ("*" in allowed or sid in allowed):
             return False
-        for b in self.wake_map():
+        excluded = set(self.wake_map())
+        if "*" in allowed:
+            if not self.bots.known_bot(sid, zbus_env):
+                return False
+            excluded |= broker_handles()
+        for b in excluded:
             own = self.bots.user_id(b, zbus_env)
-            if own is None or own == sid:
+            if own is None:
+                log.warning("zulip-wake: bot sender %s refused, no user id for %r (wake map, NOTIFY_ZBUS_ENV or "
+                            "FLEETCTL_BUS_BOT_ENV)", sid, b)
+                return False
+            if own == sid:
                 return False
         return True
 
@@ -625,7 +655,7 @@ class ZulipWake:
         if meta.get("kind") != "dm" or meta.get("recipients"):
             return self._drop("not_1to1", bot, sid, mid)
         # 2. bot sender dropped BEFORE anything else looks at it (loop guard; lookup failure = bot), except, in
-        # wake mode only, an id in ZULIP_WAKE_BOT_SENDERS that is not itself a wake-mapped bot
+        # wake mode only, a bot ZULIP_WAKE_BOT_SENDERS admits that is not itself a wake-mapped bot
         li = self.listeners.get(bot)
         bot_env = li.bot_env if li else self.registry.retired().get(bot)
         bot_ok = bool(li and li.mode == "wake" and self.bot_sender_admits(sid, bot_env))

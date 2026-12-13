@@ -22221,6 +22221,74 @@ def test_wake_bot_senders_allowlist():
        "(auto-reply still drops it); a wake-mapped bot's own id never admitted; unresolvable -> fail closed")
 
 
+def test_wake_bot_senders_wildcard():
+    import notify
+    restore = _env(ZULIP_WAKE_ENABLED=1, ZULIP_AUTOREPLY_ENABLED=1, ZULIP_WAKE_BOT_SENDERS="*")
+    old_env, old_bus = notify.ZBUS_ENV, os.environ.pop("FLEETCTL_BUS_BOT_ENV", None)
+    notify.ZBUS_ENV = "/etc/site/bots/.coder-bot-env"      # the broker's own identity, id 60 below
+    users = _WAKE_USERS_OPS + ("60 | Coder | coder-bot@chat.example.test | bot=True | active=True\n"
+                               "61 | Control | control-bot@chat.example.test | bot=True | active=True\n")
+
+    def mapped(users):
+        zw, calls, _ = _zw(tempfile.mkdtemp(), users=users, wake_map={
+            "mail-bot": {"row": "inbox-chat", "account": "owner"},
+            "helper-bot": {"row": "inbox-chat", "account": "owner"}})
+        _listen(zw, "mail-bot", "wake", "/etc/site/bots/.mail-bot-env")
+        return zw, calls
+    try:
+        ops = dict(sid="95", sender="admin-bot@chat.example.test")
+        coder = dict(sid="60", sender="coder-bot@chat.example.test")
+        control = dict(sid="61", sender="control-bot@chat.example.test")
+        peer = "70 | Helper | helper-bot@chat.example.test | bot=True | active=True\n"
+        zw, calls = mapped(users + peer)
+        # any unlisted bot wakes, with or without a -bot@ address, and the sinks admit it too
+        assert zw.handle("mail-bot", _dm(1, **ops)) == "woken"
+        assert zw.handle("mail-bot", _dm(2, sid="50", sender="helper@chat.example.test")) == "woken"
+        assert zw.account_for("mail-bot", "95") == "owner" and zw.reply("mail-bot", "95", "hi") is True
+        # never a wake-mapped bot (itself or a peer), never the broker's own id, even when also listed
+        for knob in ("*", "*,30,60,70"):
+            os.environ["ZULIP_WAKE_BOT_SENDERS"] = knob
+            for n, (sid, name) in enumerate((("30", "mail-bot"), ("70", "helper-bot"), ("60", "coder-bot"))):
+                assert zw.handle("mail-bot", _dm(10 + n, sid=sid, sender=name + "@chat.example.test")) == "bot_sender"
+                assert zw.account_for("mail-bot", sid) is None and zw.reply("mail-bot", sid, "x") is False
+        os.environ["ZULIP_WAKE_BOT_SENDERS"] = "*"
+        # the control-plane bus bot is a broker identity only while configured
+        assert zw.handle("mail-bot", _dm(20, **control)) == "woken"
+        os.environ["FLEETCTL_BUS_BOT_ENV"] = "/etc/site/bots/.control-bot-env"
+        assert zw.handle("mail-bot", _dm(21, **control)) == "bot_sender"
+        os.environ.pop("FLEETCTL_BUS_BOT_ENV")
+        # "*" is bots only: an unlisted human or an id the directory doesn't know gets nothing, at the sinks too
+        assert zw.handle("mail-bot", _dm(30, sid="42", sender="guest@example.com")) == "not_allowlisted"
+        assert zw.handle("mail-bot", _dm(31, sid="9369", sender="new@x.com")) == "bot_sender"
+        assert zw.account_for("mail-bot", "42") is None and zw.account_for("mail-bot", "9369") is None
+        # the other guards still apply to an admitted bot: 1:1 only, dedup, age
+        assert zw.handle("mail-bot", _dm(40, recipients="a@x,b@y", **ops)) == "not_1to1"
+        assert zw.handle("mail-bot", _dm(1, **ops)) == "dup"
+        assert zw.handle("mail-bot", _dm(41, age="6m ago", **ops)) == "stale"
+        assert [e["sender_id"] for e in calls["ingest"]] == ["95", "50", "61"], calls["ingest"]
+        # auto-reply mode still drops every bot
+        zw2, calls2, _ = _zw(tempfile.mkdtemp(), users=users)
+        _listen(zw2, "helper-bot", "autoreply", "/etc/site/bots/.helper-bot-env")
+        assert zw2.handle("helper-bot", _dm(50, **ops)) == "bot_sender" and calls2["dm"] == []
+        # fail closed: a wake-mapped peer or the broker's own id can't be resolved, or the lookup fails
+        for bad in (users, _WAKE_USERS_OPS + peer, RuntimeError("bus down")):
+            zw3, calls3 = mapped(bad)
+            assert zw3.handle("mail-bot", _dm(60, **ops)) == "bot_sender" and calls3["ingest"] == []
+        # a listed id never needed the broker's identity, and still doesn't
+        os.environ["ZULIP_WAKE_BOT_SENDERS"] = "95,60"
+        notify.ZBUS_ENV = ""
+        assert zw.handle("mail-bot", _dm(70, **ops)) == "woken"
+        assert zw.handle("mail-bot", _dm(71, **coder)) == "woken"
+    finally:
+        notify.ZBUS_ENV = old_env
+        os.environ.pop("FLEETCTL_BUS_BOT_ENV", None)
+        if old_bus is not None:
+            os.environ["FLEETCTL_BUS_BOT_ENV"] = old_bus
+        restore()
+    ok("ZULIP_WAKE_BOT_SENDERS=* - any known bot wakes; never a wake-mapped bot, the broker's own ids, an unlisted "
+       "human or an unknown id; 1:1/dedup/age still apply; unresolvable -> fail closed; listed ids unchanged")
+
+
 def test_autoreply_rate_limit_persists_across_reload():
     d = tempfile.mkdtemp()
     restore = _env(ZULIP_AUTOREPLY_ENABLED=1)

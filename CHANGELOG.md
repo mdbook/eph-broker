@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Hermes workers can run inline scripts such as `python3 -c` again. On a gated turn the private config now sets
+  `approvals.mode: off`, so eph-gate alone judges each tool call. Before, hermes's own dangerous-command check
+  refused some calls that nobody was there to approve. Ungated turns are unchanged, and hermes's hard blocks stay.
 - The code worker prompt no longer suggests `git stash` for the base check. All worker checkouts of a repo share one
   stash list, so a worker could drop another worker's saved edits. The check now runs in a clone in the worker's own
   scratch folder, with the path written out because the gate refuses `$TMPDIR` there; if the harness or the gate

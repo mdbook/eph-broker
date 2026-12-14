@@ -16,8 +16,8 @@ LAUNCH MODEL: a per-worker, one-shot CLI process, NOT an api_server:
     removes it next to the worktree (weakref.finalize on the Worker is the backstop), and homes older than
     HOME_MAX_AGE_S are swept when the harness is built.
   * `chat -q`, not `-z`: the `-z` path ignores --ignore-rules, agent.system_prompt, agent.disabled_toolsets and
-    --max-turns, and auto-approves (YOLO). The chat path honours all four, and non-TTY single-query approvals
-    default to DENY.
+    --max-turns, and auto-approves (YOLO). The chat path honours all four and reads `approvals` from the private
+    config: off on a gated turn (eph-gate is the only judge), deny for single-query on an ungated one.
   * charter-strip: --ignore-rules skips AGENTS.md / CLAUDE.md / .cursorrules / SOUL.md / memory. The
     signed broker prompt rides `agent.system_prompt` in the private config, and is authoritative ONLY over its
     own section: even with --ignore-rules hermes PREPENDS its built-in identity + tool guidance and APPENDS a
@@ -317,13 +317,19 @@ def hermes_backend_options(backend):
 def hermes_config(system_prompt, provider, model, toolsets=(), gated=False, cwd=None, shell_init_files=(),
                   overrides=None):
     """The private config.yaml (as JSON, a YAML subset). Non-secret: names KEY_ENV, never a value. Only the
-    GRANTED toolsets leave the disabled list; eph-gate is the only plugin, and only on a gated turn."""
+    GRANTED toolsets leave the disabled list; eph-gate is the only plugin, and only on a gated turn.
+    A gated turn also turns hermes' own approvals off, so eph-gate alone decides; an ungated one denies."""
+    approvals = {"single_query_mode": "deny", "unattended_mode": "deny", "cron_mode": "deny"}
+    if gated:
+        # tools/approval.py check_all_command_guards returns approved on mode "off", after its hardline / sudo -S /
+        # approvals.deny floors and before the unattended deny that no one is there to answer.
+        approvals["mode"] = "off"
     cfg = {
         "model": {"provider": PROVIDER, "default": model},
         "providers": {PROVIDER: provider},
         "agent": {"system_prompt": system_prompt,
                   "disabled_toolsets": [t for t in _DISABLED_TOOLSETS if t not in set(toolsets)]},
-        "approvals": {"single_query_mode": "deny", "unattended_mode": "deny", "cron_mode": "deny"},
+        "approvals": approvals,
         "memory": {"memory_enabled": False, "user_profile_enabled": False},
         "mcp_servers": {},
         # load_timeout_seconds 0 = import + register() INLINE, no deadline (plugins_loader.py

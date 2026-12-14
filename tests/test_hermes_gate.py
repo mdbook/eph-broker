@@ -2439,6 +2439,120 @@ def test_lazy_installs_disabled_blocks_worktree_uv_toml():
 
 
 # =====================================================================================================
+# hermes' own approvals: off on a gated turn (eph-gate alone decides), deny on an ungated one
+# =====================================================================================================
+_APPROVAL_PROVIDER = {"api": "https://example.invalid/v1", "key_env": "K", "transport": "chat_completions",
+                      "default_model": "m"}
+
+
+def test_approvals_off_only_when_gated():
+    deny = {"single_query_mode": "deny", "unattended_mode": "deny", "cron_mode": "deny"}
+    gated = H.hermes_config("S", _APPROVAL_PROVIDER, "m", ("file", "terminal"), gated=True, cwd="/w")
+    assert gated["approvals"] == dict(deny, mode="off"), gated["approvals"]
+    # ungated: the whole written file, byte for byte
+    want = {
+        "model": {"provider": "eph", "default": "m"},
+        "providers": {"eph": _APPROVAL_PROVIDER},
+        "agent": {"system_prompt": "S", "disabled_toolsets": list(H._DISABLED_TOOLSETS)},
+        "approvals": deny,
+        "memory": {"memory_enabled": False, "user_profile_enabled": False},
+        "mcp_servers": {},
+        "plugins": {"enabled": [], "load_timeout_seconds": 0},
+        "lsp": {"enabled": False, "install_strategy": "manual"},
+        "tools": {"tool_search": {"enabled": "off"}},
+        "tool_output": {"max_bytes": 20000},
+        "tool_budget": {"mcp_result_size_chars": 20000},
+        "auth": {"adopt_external_logins": False},
+        "updates": {"check": False},
+        "security": {"tirith_enabled": False, "allow_lazy_installs": False},
+        "telemetry": {"shared_metrics": {"enabled": False, "send": False}},
+    }
+    got = H.yaml_safe_json(H.hermes_config("S", _APPROVAL_PROVIDER, "m", ()))
+    assert got.encode() == json.dumps(want, ensure_ascii=False, indent=1).encode(), got
+    ok("hermes approvals: mode off on a gated turn only; an ungated config is byte-for-byte unchanged")
+
+
+# one real tool call through hermes' own dispatch: pre_tool_call (eph-gate), then its approval guard, then the shell
+_DISPATCH_SCRIPT = (
+    "import json, sys\n"
+    "import model_tools\n"
+    "print('EPH_DISPATCH ' + json.dumps(model_tools.handle_function_call('terminal', {'command': sys.argv[1]})))\n"
+)
+
+
+@contextlib.contextmanager
+def _real_gated_home(py):
+    """(harness, home, worktree, env, argv) for hermes' real interpreter, with the env `chat -q` runs under."""
+    with tempfile.TemporaryDirectory() as d:
+        d = os.path.realpath(d)
+        wt = os.path.join(d, "wt")
+        subprocess.run(["git", "init", "-q", wt], check=True)
+        h = H.HermesHarness(hermes_bin=H.HERMES_BIN, home_root=os.path.join(d, "homes"))
+        worker = Worker("k", "r", wt)                      # held: the home is removed when the Worker is collected
+        home = h._home(worker)
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": d, "HERMES_HOME": home, "TERMINAL_CWD": wt}
+        yield h, home, wt, env, H.build_argv(H.HERMES_BIN, "m", ["file", "terminal"], 5, 60)
+
+
+def _write_config(home, wt, gated_approvals=True):
+    cfg = H.hermes_config("S", _APPROVAL_PROVIDER, "m", ("file", "terminal"), gated=True, cwd=wt)
+    if not gated_approvals:
+        del cfg["approvals"]["mode"]
+    open(os.path.join(home, "config.yaml"), "w").write(H.yaml_safe_json(cfg))
+
+
+def test_inline_script_reaches_eph_gate_and_its_answer_is_final():
+    """Real hermes dispatch in single-query mode: eph-gate allows -> `python3 -c` runs; eph-gate denies -> its block
+    is the answer. Negative control: without approvals.mode off, hermes refuses the call eph-gate allowed."""
+    py = _real_hermes_lazy_deps_python()
+    if not py:
+        ok("hermes approvals: real dispatch test SKIPPED (no real hermes here)")
+        return
+    command = "python3 -c 'print(6*7)'"
+    for judge, gated_approvals in (("none", True), ("deny", True), ("none", False)):
+        with _env(EXEC_GATE=judge), _real_gated_home(py) as (h, home, wt, env, argv):
+            _write_config(home, wt, gated_approvals)
+            h._install_gate(home, H.gate_policy("general", wt), env, wt, argv)
+            chat_q = dict(env, HERMES_INTERACTIVE="1", HERMES_SINGLE_QUERY_SESSION="1")
+            r = subprocess.run([py, "-P", "-c", _DISPATCH_SCRIPT, command], cwd=wt, env=chat_q,
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+            assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+            line = [ln for ln in r.stdout.splitlines() if ln.startswith("EPH_DISPATCH ")][-1]
+            res = json.loads(json.loads(line[len("EPH_DISPATCH "):]))
+            if judge == "deny":
+                assert "eph-gate" in res.get("error", "") and "42" not in res.get("output", ""), res
+            elif gated_approvals:
+                assert res.get("exit_code") == 0 and res.get("output", "").strip() == "42", res
+            else:
+                assert "script execution via -e/-c flag" in json.dumps(res), res
+    ok("hermes approvals: inline python3 -c reaches eph-gate; its allow runs it, its deny blocks it; with "
+       "hermes approvals on, hermes refuses it (negative control)")
+
+
+def test_real_hermes_refuses_a_gate_that_fails_to_load():
+    """The check that keeps a missing gate from meaning an open shell: the pre-flight probe, on real hermes, with a
+    plugin whose import or register() raises. No approval layer is left to fall back on, so it must refuse."""
+    py = _real_hermes_lazy_deps_python()
+    if not py:
+        ok("hermes approvals: broken-gate test SKIPPED (no real hermes here)")
+        return
+    for body in ("raise ImportError('broken gate')\n", "def register(ctx):\n    raise RuntimeError('broken gate')\n"):
+        with _env(EXEC_GATE="none"), _real_gated_home(py) as (h, home, wt, env, argv):
+            _write_config(home, wt)
+            src = os.path.join(os.path.dirname(wt), "broken")
+            os.makedirs(src)
+            shutil.copy(os.path.join(H._GATE_SRC, "plugin.yaml"), src)
+            open(os.path.join(src, "__init__.py"), "w").write(body)
+            with patch.object(H, "_GATE_SRC", src):
+                try:
+                    h._install_gate(home, H.gate_policy("general", wt), env, wt, argv)
+                    raise AssertionError(f"a broken gate must refuse the turn: {body!r}")
+                except H.HermesRefused as e:
+                    assert "not verifiably loaded" in str(e), e
+    ok("hermes approvals: an eph-gate that fails to import or register refuses the turn (real hermes probe)")
+
+
+# =====================================================================================================
 # general = eph-gate floors FIRST, then the policy judge (fake wrapper; no real hook / bus / 4B)
 # =====================================================================================================
 _FAKE_WRAPPER = r'''#!/usr/bin/env python3

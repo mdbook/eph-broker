@@ -539,6 +539,8 @@ class Broker:
                                 if time.time() - ts < RERUN_SEEN_TTL_S}
         self._rerun_lock = threading.Lock()
         self.adapter.state_store = self.state
+        from routing_overrides import OVERRIDES
+        OVERRIDES.set_commit_canary_check(self.adapter.has_commit_canary)
         if self.state:
             self.adapter._repo_rerun = self.state.get("repo_rerun", {})
             self.adapter._comment_respawn_queue = self.state.get("comment_respawn", {})
@@ -638,9 +640,12 @@ class Broker:
         """Operator-only one-shot admission. No event fields or ticket labels grant this exception."""
         if isinstance(body, dict) and "repo" in body:
             return 400, {"ok": False, "error": "canary uses configured ANSIBLE_REPO only; do not supply repo"}
-        if (not isinstance(body, dict) or set(body) != {"canary", "request_id"}
+        commit = isinstance(body, dict) and body.get("commit") is True
+        fields = {"canary", "request_id", "commit", "harness"} if commit else {"canary", "request_id"}
+        if (not isinstance(body, dict) or set(body) != fields
+                or (commit and body.get("harness") not in ("cc", "codex"))
                 or body.get("canary") is not True):
-            return 400, {"ok": False, "error": "expected only canary=true and request_id UUID"}
+            return 400, {"ok": False, "error": "expected canary=true, request_id UUID, optionally commit=true and harness=cc/codex"}
         repo = routing._ANSIBLE_ROW.repo
         request_id = body["request_id"]
         try:
@@ -655,19 +660,23 @@ class Broker:
             self._state_ready()
             results = self.state.get("canary_results", {})
             if request_id in results:
-                if results[request_id]["repo"] != repo:
-                    return 409, {"ok": False, "error": "request_id already belongs to a different repo"}
+                old = results[request_id]
+                if (old["repo"] != repo or old.get("commit", False) != commit
+                        or (commit and old.get("harness") != body["harness"])):
+                    return 409, {"ok": False, "error": "request_id already belongs to a different probe"}
                 return 200, {"ok": True, "canary": results[request_id]}
             if (not self.state.get("draining", False) or self._canary_active or self.coalescer.live
                     or self.adapter.unstarted_keys() or self.coalescer.recovery or self.state.status()["dispatching"]):
                 return 409, {"ok": False, "error": "canary requires drain on and no live, starting or recovery work"}
             try:
-                route = self.adapter.canary_route(repo)
+                route = self.adapter.canary_route(repo, body["harness"]) if commit else self.adapter.canary_route(repo)
             except ValueError as e:
                 return 400, {"ok": False, "error": str(e)}
             result = {"request_id": request_id, "repo": repo, "completed": False,
                       "session_id": None, "turn_count": 0, "requested_at": time.time(),
                       "started_at": None, "finished_at": None, "error": None}
+            if commit:
+                result.update(commit=True, harness=body["harness"], commit_sha=None, version=None)
             results[request_id] = result
             self.state.put("canary_results", results)  # commit BEFORE a thread can launch anything
             self._canary_active = True
@@ -681,6 +690,7 @@ class Broker:
 
             thread = threading.Thread(target=self.adapter.run_canary,
                                       args=(request_id, repo, route, report),
+                                      kwargs={"commit": True} if commit else {},
                                       name="release-canary", daemon=True)
             try:
                 thread.start()

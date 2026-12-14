@@ -408,6 +408,130 @@ def test_release_canary_codex_native_evidence():
     ok('Codex canary rejects missing, failed, background, duplicate and foreign-session evidence')
 
 
+def test_commit_canary_checks_real_git_objects_and_never_publishes():
+    """Fake only the turn, not the commit proof. A model's done/SHA is insufficient."""
+    from unittest.mock import Mock
+    for harness in ('cc', 'codex'):
+        for mode in ('commit', 'claim-only', 'two-commits', 'extra-file', 'wrong-content', 'version-change', 'cleanup-error'):
+            with tempfile.TemporaryDirectory(dir=ROOT) as d, _Env(CODE_TEST_DEPS_CONFIG=''):
+                wt = _git_repo(os.path.join(d, 'wt'))
+                git = ['git', '-C', wt, '-c', 'user.name=Canary', '-c', 'user.email=canary@example.com']
+                subprocess.run(git + ['add', 'README.md'], check=True)
+                subprocess.run(git + ['commit', '-qm', 'initial'], check=True)
+                wm = Mock()
+                wm.make.return_value = wt
+                wm.head_sha.side_effect = lambda key: subprocess.run(
+                    git + ['rev-parse', 'HEAD'], check=True, capture_output=True, text=True).stdout.strip()
+                if mode == 'cleanup-error':
+                    wm.remove.side_effect = OSError('synthetic cleanup failure')
+                loader = Mock()
+                loader.load.return_value = 'signed change proposer'
+                a = CCAdapter(router=None, worktree_mgr=wm, prompt_loader=loader, envelope_parser=EnvelopeParser())
+                route = _route(adapter=harness, backend='' if harness == 'cc' else 'chatgpt')
+                route.publish = {'worktree_base': d, 'mr_target_ref': 'main'}
+                request_id = '90000000-9000-4000-8000-000000000000'
+                version = harness + ' test'
+
+                def turn(worker, selected, system, text, resume):
+                    assert selected is route and system == 'signed change proposer' and resume is False
+                    assert worker.require_portcullis and selected.capability == 'code'
+                    assert 'git commit' in json.loads(text)['task']
+                    worker.session_id, worker.turns = 'synthetic-session', 1
+                    if mode != 'claim-only':
+                        with open(os.path.join(wt, 'eph-commit-canary.txt'), 'w') as f:
+                            f.write(request_id + (' \n' if mode == 'wrong-content' else '\n'))
+                        subprocess.run(git + ['add', 'eph-commit-canary.txt'], check=True)
+                        if mode == 'extra-file':
+                            with open(os.path.join(wt, 'extra.txt'), 'w') as f:
+                                f.write('unrequested\n')
+                            subprocess.run(git + ['add', 'extra.txt'], check=True)
+                        subprocess.run(git + ['commit', '-qm', 'canary'], check=True)
+                        if mode == 'two-commits':
+                            subprocess.run(git + ['commit', '--allow-empty', '-qm', 'extra'], check=True)
+                    return {'status': 'done', 'summary': 'claimed commit deadbeef', 'wake': []}
+
+                versions = [version, 'changed'] if mode == 'version-change' else None
+                with patch.object(a, '_one_turn', side_effect=turn) as invocation, \
+                        patch.object(a, 'canary_version', side_effect=versions, return_value=version), \
+                        patch.object(CC, 'resolve_default_branch', return_value='main'), \
+                        patch.object(CC.repo_companions, 'cut', return_value=[]):
+                    receipts = []
+                    a.run_canary(request_id, d, route, receipts.append, commit=True)
+                result, = receipts
+                assert result['completed'] is (mode == 'commit'), (harness, mode, result)
+                assert bool(result['commit_sha']) is (mode in ('commit', 'version-change', 'cleanup-error')), result
+                assert result['harness'] == harness and result['version'] == version
+                assert invocation.call_count == 1 and result['turn_count'] == 1
+                loader.load.assert_called_once_with('change-proposer', 'code')
+                wm.remove.assert_called_once()
+                assert not wm.publish.called and not wm.publish_mr.called and not a._workers
+    ok('commit canary verifies one real commit, rejects claims/extra changes/version drift, cleans up, never publishes')
+
+
+def test_commit_canary_proof_is_version_specific():
+    from unittest.mock import Mock
+    a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=EnvelopeParser())
+    version = 'codex test'
+    good = dict(completed=True, commit=True, commit_sha='a' * 40, harness='codex', version=version)
+    a.state_store = Mock()
+    with patch.object(a, 'canary_version', return_value=version):
+        for changes, expected in (({}, True), ({'completed': False}, False), ({'commit': False}, False),
+                                  ({'commit_sha': None}, False), ({'harness': 'cc'}, False),
+                                  ({'version': 'codex old'}, False)):
+            a.state_store.get.return_value = {'id': dict(good, **changes)}
+            assert a.has_commit_canary('codex') is expected
+    with patch.object(a, 'canary_version', return_value=None):
+        assert not a.has_commit_canary('codex')
+    ok('commit canary receipts require success, commit SHA and exact installed harness version')
+
+
+def test_commit_canary_installed_version_is_diagnostic_only():
+    a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=EnvelopeParser(),
+                  claude_bin='/fixture/claude')
+    answer = subprocess.CompletedProcess([], 0, stdout='2.1.test\n', stderr='')
+    with patch.object(CC.subprocess, 'run', return_value=answer) as run:
+        assert a.canary_version('cc') == '2.1.test'
+        assert run.call_args.args[0] == ['/fixture/claude', '--version']
+        assert 'GITLAB_MR_TOKEN' not in run.call_args.kwargs['env']
+        answer.returncode = 1
+        assert a.canary_version('cc') is None
+    with patch.object(CC.subprocess, 'run', side_effect=OSError('not installed')):
+        assert a.canary_version('codex') is None
+    ok('commit canary records the configured installed CLI version, unknown versions cannot supply proof')
+
+
+def test_commit_canary_named_route_keeps_normal_row_settings():
+    a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=EnvelopeParser())
+    route = _route(adapter='cc', backend='')
+    route.publish = {'worktree_base': '/fixture/worktrees', 'mr_target_ref': 'main'}
+    a.router = R.Router(rows=[('vikunja:task:', None, None, route)])
+    with patch.object(R._ANSIBLE_ROW, 'repo', '/fixture/repo'), \
+            patch.object(R, 'code_repo_allowed', return_value=True), \
+            patch.object(R, 'resolve_model', return_value='claude-test'), \
+            patch.object(R, 'apply_repo_model_pin', side_effect=lambda row, repo: row), \
+            patch.object(R, 'code_portcullis', return_value=('real-hook', '/fixture/gate')):
+        for harness in ('cc', 'codex'):
+            selected = a.canary_route('/fixture/repo', harness)
+            assert selected.adapter == harness
+            assert (selected.backend, selected.capability, selected.env, selected.test_runner, selected.publish) == (
+                route.backend, route.capability, route.env, route.test_runner, route.publish)
+        try:
+            a.canary_route('/fixture/repo', 'hermes')
+            raise AssertionError('unsupported live-gate harness accepted')
+        except ValueError:
+            pass
+    ok('named commit canary changes only the harness, preserving backend, grants, runner, env and publish settings')
+
+
+def test_message_user_input_remains_default_denied():
+    with tempfile.TemporaryDirectory() as d:
+        policy = GATE.Policy(H.gate_policy('code', d, 'pytest'))
+        name = 'message_user__request_user_input'
+        assert name in G.EXPECTED_NESTED_TOOLS
+        assert not G.evaluate({'tool_name': name, 'tool_input': {'questions': []}}, policy)[2].allowed
+    ok('new message_user request_user_input nested tool is inventoried but still denied')
+
+
 def test_code_portcullis_codex_floor_and_fail_closed():
     from types import SimpleNamespace
     with tempfile.TemporaryDirectory(dir=ROOT) as d:

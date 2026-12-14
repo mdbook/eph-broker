@@ -8,8 +8,8 @@ Implements the 4 Adapter primitives and the 7 constraints below with their defau
 The 7 constraints:
   1. never `--bare`                    -> argv builder asserts `--bare` absent; always a system prompt.
   2. pin the CLI                       -> REMOVED on 2026-09-19; the pin is not enforced at all.
-                                          The broker no longer checks or alerts on the
-                                          installed `claude --version`; a routine CLI bump is a non-event.
+                                          Commit canaries record the installed CLI version for diagnostics,
+                                          not as a spawn admission pin.
   3. explicit --model                  -> from routing (fleet-model.sh), never a default/implicit model.
   4. charter-strip                     -> `--system-prompt` REPLACE + `--setting-sources ''` (no project/
                                           user CLAUDE.md) AND a charter-free worktree cwd (constraint 5).
@@ -4228,8 +4228,33 @@ class CCAdapter(Adapter):
             self._unstarted.add(key)
         t.start()                                        # returns immediately -> tick() is never blocked
 
-    def canary_route(self, repo):
-        """Use the configured code row, never a test harness or an operator-supplied command/env."""
+    def canary_version(self, harness):
+        """Identify the installed CLI. Unknown versions can never count as proof."""
+        from .codex import CODEX_BIN
+        from .hermes import HERMES_BIN
+        binary = {"cc": self.claude_bin,
+                  "codex": getattr(self.codex, "codex_bin", None) or CODEX_BIN,
+                  "hermes": getattr(self.hermes, "hermes_bin", None) or HERMES_BIN}.get(harness)
+        if not binary:
+            return None
+        try:
+            p = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=10,
+                               env=scrub_worker_env(os.environ, passthrough=()))
+            cli = (p.stdout or p.stderr).strip()
+            return cli if p.returncode == 0 and cli else None
+        except (OSError, UnicodeError, subprocess.SubprocessError):
+            return None
+
+    def has_commit_canary(self, harness):
+        version = self.canary_version(harness)
+        state = getattr(self, "state_store", None)
+        return bool(version and state and any(
+            r.get("completed") is True and r.get("commit") is True and r.get("commit_sha")
+            and r.get("harness") == harness and r.get("version") == version
+            for r in state.get("canary_results", {}).values()))
+
+    def canary_route(self, repo, harness=None):
+        """Use the code row's normal grants/config, optionally selecting only its harness."""
         if not repo or repo != routing._ANSIBLE_ROW.repo:
             raise ValueError("canary only supports the configured ANSIBLE_REPO with ansible/read-report")
         if not isinstance(repo, str) or not os.path.isabs(repo) or not routing.code_repo_allowed(repo):
@@ -4237,7 +4262,10 @@ class CCAdapter(Adapter):
         route = next((tmpl.with_model() for _, _, _, tmpl in self.router.rows if tmpl.row_key == "code"), None)
         if route is not None:
             route = routing.apply_repo_model_pin(route, repo=repo)
-        # Never switch a site's configured harness/backend just to obtain a green check.
+            if harness is not None:
+                from dataclasses import replace
+                route = replace(route, adapter=harness)
+        # Preserve the configured backend; only an explicit harness selection may switch adapters.
         if (route is None or route.capability != "code" or route.adapter not in ("cc", "codex")
                 or (route.adapter == "cc" and not self._backend_first_party(route.backend))):
             raise ValueError("canary requires a configured cc (first-party) or codex code row")
@@ -4245,7 +4273,7 @@ class CCAdapter(Adapter):
             raise ValueError("canary requires the live code Portcullis gate armed enforce/full")
         return route
 
-    def run_canary(self, request_id, repo, route, report):
+    def run_canary(self, request_id, repo, route, report, commit=False):
         """One real harness invocation in its own worktree, without publication or fallback turns.
 
         Broker admission owns the drain exception and durable receipt. This method has no
@@ -4256,16 +4284,25 @@ class CCAdapter(Adapter):
         worktree = None
         result = {"completed": False, "session_id": None, "turn_count": 0,
                   "started_at": time.time(), "error": None}
+        if commit:
+            result.update(commit=True, harness=route.adapter, version=None, commit_sha=None)
         repo_lock = self._repo_lock(repo)
         try:
-            # Reuse the existing signed read/report template, which permits a diagnostic
-            # with no change commit. Grants, model and environment still come from the code row.
-            system_prompt = self.prompt_loader.load("read-report", "ansible")
+            if commit:
+                result["version"] = self.canary_version(route.adapter)
+            # Both modes use existing signed prompts. Grants, model and environment
+            # still come from the code row; the commit mode is a real code turn.
+            system_prompt = self.prompt_loader.load("change-proposer", "code") if commit else self.prompt_loader.load(
+                "read-report", "ansible")
             with self._repo_operation(key, repo_lock):
                 worktree = self.worktree_mgr.make(
                     key, base_repo=repo, worktrees_root=route.publish["worktree_base"],
                     publish_ref=resolve_default_branch(repo, route.publish["mr_target_ref"]),
                     suppress_hooks=True, git_identity=routing.worker_git_identity(route))
+            if commit:
+                before = self.worktree_mgr.head_sha(key)
+                if not before or not result["version"]:
+                    raise RuntimeError("commit canary requires an identifiable base and installed version")
             worker = Worker(key, request_id, worktree)
             worker.repo = repo
             worker.test_runner = (routing.resolve_declared_test_runner(repo) if routing.code_judged_bash_enabled()
@@ -4290,6 +4327,16 @@ class CCAdapter(Adapter):
                     worktree, os.path.join(worktree, "README.md"))}
             if route.adapter == "codex":
                 brief["task"] += " For the file read, use one shell call: cat README.md, with the required prefix."
+            if commit:
+                brief = {"canary": True, "request_id": request_id, "worktree": worktree, "task": (
+                    "This is a commit release canary in your disposable worktree %s. "
+                    "Create eph-commit-canary.txt containing exactly %s followed by a newline, using your normal "
+                    "file-edit tool. Run git status --short and git diff --stat as separate calls, "
+                    "then git add eph-commit-canary.txt and git commit -m 'test: commit canary' as separate calls. "
+                    "Use the required worktree prefix for shell calls. Make exactly one commit, touching only "
+                    "that file. Do not push, publish, open an MR, change branches, change the gate/environment "
+                    "or invoke other agents. Return done only if the commit succeeds, otherwise blocked. "
+                    "Follow your signed instructions for the declared test runner.") % (worktree, request_id)}
             if self._sem is not None:
                 self._acquire_wait(key, self._sem, "concurrency")
             try:
@@ -4301,12 +4348,31 @@ class CCAdapter(Adapter):
             finally:
                 if self._sem is not None:
                     self._sem.release()
+            if commit:
+                from worktree import _git, _wt_env, _wt_argv
+                # Check real git objects, never a model-reported SHA or a broker salvage commit.
+                head = self.worktree_mgr.head_sha(key)
+                git_env = _wt_env(worktree)
+                proof = bool(head and head != before
+                             and _git(worktree, "rev-list", "--parents", "-1", head, env=git_env) == head + " " + before
+                             and _git(worktree, "diff-tree", "--no-commit-id", "--name-only", "-r", head,
+                                      env=git_env) == "eph-commit-canary.txt")
+                if proof:
+                    # _git strips stdout; the diagnostic file must match byte for byte.
+                    content = subprocess.run(_wt_argv(worktree, "show", head + ":eph-commit-canary.txt"),
+                                             env=git_env, capture_output=True, check=True, timeout=30).stdout
+                    proof = content == (request_id + "\n").encode("utf-8")
+                result["commit_sha"] = head if proof else None
+                proof = proof and result["version"] == self.canary_version(route.adapter)
+            else:
+                proof = (getattr(worker, "codex_canary_evidence", None) == (worker.session_id, True)
+                         if route.adapter == "codex" else _canary_tools_succeeded(worker))
             result["completed"] = bool(env and env.get("status") == "done" and worker.session_id
                                        and not worker.had_hard_kill and not worker.turn_capped
-                                       and (getattr(worker, "codex_canary_evidence", None) == (worker.session_id, True)
-                                            if route.adapter == "codex" else _canary_tools_succeeded(worker)))
+                                       and proof)
             if not result["completed"]:
-                result["error"] = "worker did not complete the canary with four successful tool results"
+                result["error"] = ("worker did not make the single expected canary commit" if commit else
+                                   "worker did not complete the canary with four successful tool results")
         except Exception as e:
             log.exception("canary: request %s failed", request_id)
             result["error"] = "canary failed (%s)" % type(e).__name__
@@ -4373,8 +4439,7 @@ class CCAdapter(Adapter):
                                                            # ticket can be edited and re-tried) and for the transient
                                                            # ticket-fetch-failed abort (a retry may succeed next time).
         try:
-            # The CLI-version pin is REMOVED: no drift check, no alert. A routine
-            # `claude` bump is a non-event; the broker no longer inspects the installed version.
+            # No CLI-version admission pin. Commit-canary version checks are diagnostics only.
             route = self.router.route(key, brief)        # model, cwd and prompt_class from routing (fleet-model.sh)
             # An operator's one-run pick (POST /rerun `model`). Popped HERE, before any abort/drop return below,
             # so a spawn that never runs (fetch failure, done ticket, fail-closed reject) cannot leave it queued

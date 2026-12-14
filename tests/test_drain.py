@@ -573,6 +573,39 @@ class CanaryTests(unittest.TestCase):
         self.pump(b)
         assert self.calls == []
 
+    def test_commit_canary_named_harness_and_receipt_identity(self):
+        b = self.broker()
+        b.set_drain(True)
+        for harness in ('cc', 'codex'):
+            request = self.request(commit=True, harness=harness)
+            threads = []
+
+            def run(request_id, repo, route, report, commit=False):
+                threads.append(threading.current_thread())
+                assert commit is True
+                report({'completed': True, 'commit_sha': 'a' * 40, 'finished_at': time.time()})
+
+            with patch.object(b.adapter, 'canary_route', return_value='named-route') as select, \
+                    patch.object(b.adapter, 'run_canary', side_effect=run) as launch:
+                assert b.start_canary(request)[0] == 202
+                for thread in threads:
+                    thread.join(5)
+                # Joining via recorded threads can race their startup. Wait on the stored receipt too.
+                for _ in range(100):
+                    if b.canary_result(request['request_id'])[1]['canary']['finished_at'] is not None:
+                        break
+                    time.sleep(.01)
+                result = b.canary_result(request['request_id'])[1]['canary']
+                assert result['completed'] and result['harness'] == harness and result['commit'] is True
+                assert result['commit_sha'] == 'a' * 40
+                select.assert_called_once_with(app.routing._ANSIBLE_ROW.repo, harness)
+                assert launch.call_count == 1
+                assert b.start_canary(request)[0] == 200
+                assert b.start_canary({**request, 'harness': 'cc' if harness == 'codex' else 'codex'})[0] == 409
+                assert b.start_canary({k: v for k, v in request.items() if k not in ('commit', 'harness')})[0] == 409
+        for extra in ({'commit': True}, {'harness': 'codex'}, {'commit': False, 'harness': 'cc'},
+                      {'commit': 1, 'harness': 'cc'}, {'commit': True, 'harness': 'hermes'}):
+            assert b.start_canary(self.request(**extra))[0] == 400
     def test_codex_canary_admitted_while_normal_spawn_stays_drained(self):
         import routing
         from routing import Route, Router

@@ -94,6 +94,29 @@ class RoutingOverrides:
         self._bad_stamp = None
         self._force = False
         self._data = {}
+        self.commit_canary_check = None
+        self._pending_canary_warnings = {}
+
+    def set_commit_canary_check(self, check):
+        # Initial routing can load before the broker has opened its journal. Defer
+        # that warning until persisted proof can actually be checked.
+        with self._lock:
+            self.commit_canary_check = check
+            for name, harness in self._pending_canary_warnings.items():
+                self._warn_commit_canary(name, harness)
+            self._pending_canary_warnings.clear()
+
+    def _warn_commit_canary(self, name, harness):
+        if self.commit_canary_check is None:
+            self._pending_canary_warnings[name] = harness
+            return
+        try:
+            proven = self.commit_canary_check(harness)
+        except Exception:
+            proven = False  # diagnostics never block an otherwise valid override
+        if not proven:
+            log.warning("routing override: row=%s harness=%s has no passing commit canary for the installed version",
+                        name, harness)
 
     @staticmethod
     def _validate(data):
@@ -176,6 +199,15 @@ class RoutingOverrides:
                                      if candidate.get("rows", {}).get(k) != self._data.get("rows", {}).get(k))
                 if changed:
                     log.info("routing overrides reloaded: keys=%s rows=%s", ",".join(changed), ",".join(row_changes))
+                defaults = templates() if row_changes else {}
+                for name in row_changes:
+                    if name not in defaults:
+                        continue
+                    default = defaults[name].adapter
+                    old = self._data.get("rows", {}).get(name, {}).get("adapter", default)
+                    new = candidate.get("rows", {}).get(name, {}).get("adapter", default)
+                    if old != new:
+                        self._warn_commit_canary(name, new)
                 self._data = candidate
                 self._bad_stamp = None
             return self._data

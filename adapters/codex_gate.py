@@ -279,7 +279,7 @@ CD_PREFIX_RULE = (
 # left to the unmapped-tool default-deny) before any codex row, not discovered live by a worker.
 EXPECTED_NESTED_TOOLS = frozenset({"apply_patch", "clock__curr_time", "exec_command",
                                    "list_mcp_resource_templates", "list_mcp_resources", "read_mcp_resource",
-                                   "write_stdin"})
+                                   "write_stdin", "message_user__request_user_input"})
 
 
 def worker_system_prompt(system_prompt, capability, cwd):

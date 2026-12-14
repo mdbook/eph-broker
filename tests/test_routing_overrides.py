@@ -42,6 +42,41 @@ def save(path, data):
     next_path.replace(path)
 
 
+def test_adapter_override_warns_once_without_current_commit_proof():
+    with _Overrides() as (path, loader), patch.object(routing_overrides.log, 'warning') as warning:
+        loader.set_commit_canary_check(lambda harness: harness == 'cc')
+        save(path, {'rows': {'code': {'adapter': 'codex'}}})
+        loader.reload()
+        warning.assert_called_once()
+        assert warning.call_args.args[1:] == ('code', 'codex')
+        assert 'no passing commit canary' in warning.call_args.args[0]
+        assert loader.reload()['rows']['code']['adapter'] == 'codex'  # warn only, not an admission block
+        loader.reload(force=True)
+        assert warning.call_count == 1
+        save(path, {'rows': {'code': {'adapter': 'cc'}}})
+        loader.reload()
+        assert warning.call_count == 1  # matching passing receipt suppresses the warning
+        loader.set_commit_canary_check(lambda harness: False)
+        save(path, {'rows': {'code': {'adapter': 'codex'}}})
+        loader.reload()
+        assert warning.call_count == 2
+        save(path, {})  # removing an override also changes the effective harness
+        loader.reload()
+        assert warning.call_count == 3
+    ok('adapter changes warn once without current commit proof, including removal; never block or warn on reload noise')
+
+
+def test_initial_adapter_warning_waits_for_persisted_proof_checker():
+    with _Overrides() as (path, loader), patch.object(routing_overrides.log, 'warning') as warning:
+        save(path, {'rows': {'code': {'adapter': 'codex'}}})
+        loader.reload()
+        assert not warning.called
+        loader.set_commit_canary_check(lambda harness: True)
+        assert not warning.called
+        assert loader._pending_canary_warnings == {}
+    ok('initial adapter warning waits until persisted commit receipts are available')
+
+
 class _Overrides:
     """Fresh RoutingOverrides backed by a tmp file, patched module-wide for one test block (the same
     substitutions the old pytest `overrides` fixture made): restores routing_overrides.OVERRIDES,

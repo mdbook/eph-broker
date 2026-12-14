@@ -214,6 +214,84 @@ fixtures to verify wiring and refusal boundaries; deployment acceptance still
 requires this real authenticated probe with drain on and inspection of live gate
 evidence. This source change does not execute a production canary.
 
+#### Commit proof on a named harness
+
+For a real code turn rather than the read-only probe, use the same authenticated
+endpoint with a fresh request ID and two additional fields:
+
+```json
+{
+  "canary": true,
+  "request_id": "90000000-9000-4000-8000-000000000001",
+  "commit": true,
+  "harness": "codex"
+}
+```
+
+`harness` accepts `cc` or `codex`. This selects only the harness on the configured
+code row. Its normal backend, model, opt-ins, test runner, sandbox and live gate
+requirements still apply. An incompatible backend or missing harness refuses the
+turn; there is no fallback. Hermes does not currently support this live
+Portcullis code-canary path. No caller-supplied repo, command, prompt or environment
+is accepted. The existing drain, idle and authentication guards remain unchanged.
+Reusing a request ID with a different mode or harness returns 409.
+
+The broker uses the existing signed `code/change-proposer` prompt and asks the
+worker to create `eph-commit-canary.txt` containing the request ID, then make one
+commit in its throwaway worktree. The broker checks the actual git objects: HEAD
+must have exactly the original cut as its sole parent, and the commit must change
+only the expected file with the expected contents. A claimed SHA or done envelope
+alone is not proof. The broker never commits on the worker's behalf. No push,
+publication or merge request occurs. Cleanup failures fail the receipt too.
+
+The result adds `commit: true`, `harness`, `commit_sha` and `version` (the installed
+CLI's `--version` output). Success requires the same installed version before and
+after the turn. Save the receipt along with the session-scoped
+live gate verdict. This checks edit and commit, not the credentialed branch/MR
+publication path; that still needs an ordinary end-to-end ticket before enabling
+a row in production.
+
+On an effective adapter change in routing overrides, the broker logs one warning
+per changed row when the selected harness has no completed commit receipt for the
+installed CLI version. Removal of an adapter override counts as a
+change too. Read-only canaries and older-version receipts do not count. The warning
+does not block the override. A CLI upgrade needs fresh commit proof.
+
+#### Real-hook parity check
+
+`tests/test_harness_parity.py` compares nine decisions across Claude Code, Codex
+and Hermes: status, diff, add, commit, the pytest runner, an edit, and three
+refusals (push, hard reset and a secret-shaped file read). It builds environments
+with the adapters' real worker-env and history-hardening functions. Claude Code
+runs its generated Bash hook commands and sends a native `Edit` event directly to
+the installed hook as a diagnostic. Its generated Portcullis matcher is Bash-only,
+so that edit diagnostic is not proof of CLI edit dispatch. Codex shell events use
+the required cwd prefix and its real `codex_gate.main` entry point, with the worker
+environment installed for each call. Its native `apply_patch` event goes through
+that same entry point and its own edit gate, not through a borrowed `Edit` event.
+Hermes sends `terminal` and native `patch` calls through its real plugin callback.
+
+Hermes code workers do not call the installed Portcullis hook. The test does not
+inject Codex's `code_portcullis` policy field into Hermes or claim real-hook
+coverage there. Codex `apply_patch` also does not call Portcullis. These limits are
+printed in the test output. For every call that should reach the real hook, the
+test counts completed subprocess invocations while still executing the installed
+command: all eight CC Bash calls, the direct CC Edit diagnostic and the five
+allowed Codex shell calls. Ignoring Codex's policy field or skipping its hook fails
+the reach assertion even if the local gate allows the operation. No worker shell
+command or edit is executed by this decision-only test, and no gate rule is modified.
+
+Supply `EPH_PARITY_HOOK` as the installed real hook command and
+`EPH_PARITY_GATE_DIR` as an already armed, dedicated offline gate fixture, then run
+`python -m pytest tests/test_harness_parity.py -s`. The fixture must allow the six
+ordinary operations and refuse the three unsafe calls without model/network
+access. Do not point this test at production gate state or replace the hook with
+an always-allow/recording stand-in. Without the fixture, native Codex and Hermes
+edit-gate checks still run, including a deliberately broken Codex `apply_patch`
+path that must be reported by the same parity assertion. Only the real-hook check
+skips, never producing commit proof. CI runs this suite through `tools/check.sh`;
+a host without the fixture still needs the real check before enabling a harness.
+
 Parked setup threads stop waiting without launching an agent. A temporary parking
 tombstone prevents same-subject worktree reuse until setup cleanup finishes, even
 if drain is disabled without restarting. These threads do not hold drain idle

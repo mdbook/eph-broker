@@ -22,6 +22,7 @@ python3 tools/check-packaged-imports.py fleetctl fleetctl.registry fleetctl.runt
 # codex OFFLINE real-binary probe: skips (and passes) with no codex binary on PATH / CODEX_BIN, so it runs safely
 # here with nothing installed; ops / a CI host with the binary present gets it exercised for real.
 python3 tests/test_codex_probe.py
+python3 tests/test_harness_parity.py
 python3 tests/test_gate_providers.py
 python3 tests/test_routes.py
 python3 tests/test_routing_overrides.py

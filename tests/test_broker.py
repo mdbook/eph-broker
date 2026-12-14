@@ -25824,6 +25824,37 @@ def test_infra_codex_write_grant_fallback_runs_cc_and_labels_win():
     ok("granted Codex infra rows run on configured CC fallback; native and Codex labels beat it; reroute logs key")
 
 
+def test_infra_codex_write_grant_follows_row_when_codex_writes_enabled():
+    import routing as RT
+    from adapters import codex as X
+    for template in (RT._INFRA_ROW, RT._INFRA_GENERAL_ROW):
+        for setting in ("0", None, "1"):
+            turns = []
+            def turn(adapter, worker, route, *args, **kwargs):
+                assert route.adapter == "codex" and worker.write_grant_path, (route, worker.write_grant_path)
+                turns.append(route)
+                worker.done = True
+                return {"status": "done", "summary": "granted codex turn", "wake": []}
+            with _Env(EPH_WRITE_GRANT_CODEX_ENABLED=setting, EPH_WRITE_GRANT_CODEX_FALLBACK=None), \
+                    patch.object(X, "CodexHarness") as harness:
+                harness.return_value.one_turn.side_effect = turn
+                seen, comments, left = _flag_run(_ticket("owner"), row=RT.replace(template, adapter="codex"))
+            assert seen == [] and left == [], (seen, left)          # never cc; grant revoked at teardown
+            if setting == "1":
+                assert len(turns) == 1 and "mcp-rw audit" in comments[0][1], comments
+            else:
+                assert not turns and "Granted write refused" in comments[0][1], comments
+        # with the setting on, a configured Claude Code fallback no longer moves the ticket off its row
+        with _Env(EPH_WRITE_GRANT_CODEX_ENABLED="1",
+                  EPH_WRITE_GRANT_CODEX_FALLBACK='{"adapter":"cc","backend":"claude","model_pin":"sonnet"}'), \
+                patch.object(X, "CodexHarness") as harness:
+            harness.return_value.one_turn.side_effect = turn
+            turns.clear()
+            seen, comments, left = _flag_run(_ticket("owner"), row=RT.replace(template, adapter="codex"))
+        assert seen == [] and len(turns) == 1, (seen, turns)
+    ok("granted codex infra rows stay on codex only with EPH_WRITE_GRANT_CODEX_ENABLED; off = unchanged")
+
+
 def test_infra_codex_invalid_write_grant_fallback_keeps_refusal():
     import routing as RT
     from adapters import codex as X

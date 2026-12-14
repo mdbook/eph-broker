@@ -45,6 +45,7 @@ settings:
   # EPH_GATE_NONSECRET_PATHS: '{"example/module-box":["modules/*/module.env"]}'
   # Optional live-write Codex reroute. Unset/empty keeps refusal; grants still default off.
   # Only harness/backend/model change; ticket labels and pins retain precedence (docs/security.md).
+  # EPH_WRITE_GRANT_CODEX_ENABLED: '1'   # granted writes on codex rows, relayed by the broker (docs/security.md)
   # EPH_WRITE_GRANT_CODEX_FALLBACK: '{"adapter":"cc","backend":"claude","model_pin":"sonnet"}'
   # Per-row commit metadata (push credentials are unchanged). Default: eph-<row>@noreply.invalid.
   CODE_GIT_NAME: "eph-code"

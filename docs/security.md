@@ -55,6 +55,76 @@ Codex's per-exec sandbox cannot access the syslog socket required by the `mcp-rw
 By default, workers with a live-write grant (`worker.write_grant_path` set) are refused on Codex before
 harness dispatch, with a blocked ticket comment naming ticket 3345.
 
+### Granted writes on Codex
+
+`EPH_WRITE_GRANT_CODEX_ENABLED=1` (default off) lets a granted ticket run on the Codex row it is configured for.
+The write wrapper then runs outside Codex's sandbox:
+
+1. The broker puts a stand-in for each granted wrapper first on the worker's `PATH`, read-only to the worker.
+2. The stand-in drops a request file in a spool that belongs to this turn and waits.
+3. A broker thread checks the grant file, the nonce, the expiry and the wrapper name, then runs the real,
+   unchanged wrapper inside the same bubblewrap boundary a Claude Code worker's wrapper runs in, with the
+   broker's own SSH launcher and an empty working directory. Only this broker-side launch opts in to a
+   `/dev/log` symlink to `/run/systemd/journal/dev-log`, after the private `/dev` mount. Worker launches do not
+   get that symlink, and their journal directory stays masked. The wrappers and their audit checks are unchanged.
+
+The wrapper writes the same intent and result lines under the same journal tags as for Claude Code, and still
+refuses the write when it cannot, so the ticket's audit block lists a Codex worker's calls too. A request is used
+once, and a write still running when a turn ends gets 30 seconds (none after a hard kill) before it is killed.
+
+While the setting is on, every Codex turn, granted or not, is launched with these hidden: the grant directory,
+the relay state of all other runs, `/run/systemd/journal`, `/run/systemd/private`, `/run/dbus` and the user bus.
+The journal sockets matter: with network access on, Codex's sandbox can otherwise connect to them and write
+lines under any tag. A granted worker gets the nonce but not the grant file. `WORKER_SANDBOX=off` cannot hide
+anything, so granted Codex turns are refused with it.
+
+Limits:
+
+- As on Claude Code, code the worker runs through its test runner can call a granted wrapper without a per-call
+  gate decision. The call is still checked against the grant and audited.
+- A wrapper gets no relative file paths from the worktree: it runs in an empty directory.
+- A write that outlasts Codex's command wait can finish after the model has stopped reading it. The worker is
+  told never to repeat a write whose output is missing.
+
+Ops measured **codex-cli 0.164.0** on 2026-12-14, using the pinned binary the broker launches
+(`CODEX_VERIFIED_VERSION`, checked exactly before launch). To repeat the socket and relay probes without a
+login or a live service, run:
+
+```sh
+CODEX_BIN=/path/to/pinned/codex WORKER_SANDBOX=bwrap python3 tests/test_codex_probe.py
+```
+
+All 10 checks passed. With network off, `/run/systemd/journal/socket` and `/run/systemd/journal/dev-log`
+refused connections (`PermissionError`). With network on, both connected, so the masks matter. With network
+on behind the broker's masks, neither existed (`FileNotFoundError`). There was no `/dev/log` in any of the
+three cases. A granted write went through the relay, and the real `logger` delivered its intent and result
+lines.
+
+The real-boundary regression uses `/usr/bin/logger` and a test-owned syslog receiver mounted at the journal
+path inside bubblewrap, never the host journal. It checks delivery of intent and result, a refused write when
+the receiver is gone, and no `/dev/log` or journal socket in the worker launch. It skips with a message when
+bubblewrap is absent. This regression passed here, without needing a Codex binary.
+
+#### Post-release check and rollback
+
+Ops runs this once after release, before enabling the feature broadly:
+
+1. Keep `WORKER_SANDBOX=bwrap`, enable `EPH_WRITE_GRANTS_ENABLED=1` and
+   `EPH_WRITE_GRANT_CODEX_ENABLED=1`, and use an infra test ticket created and assigned by trusted identities.
+   Route it explicitly to Codex 0.164.0. Confirm the run has a grant, not `write:none`.
+2. Ask for exactly one harmless granted write: update only the description of a disposable, disabled test
+   workflow with a unique canary marker through `mcp-rw.sh` and the `n8n-workflow-edit` bundle. Identify the
+   test workflow and the exact field/value in the ticket first. Do not activate it, deploy anything, or use a
+   production workflow. Use the installed wrapper's documented update call, not an ungranted tracker write.
+3. Read the description back with the read-only wrapper. In the test ticket's closing **mcp-rw audit** summary
+   (or the configured `EPH_WRITE_AUDIT_TAGS` heading), expect the wrapper's intent line before the update and
+   its result line with successful return code after it. Both must identify this ticket or its grant nonce
+   and this single call. Check the journal under the same configured tags if either is missing. Missing intent,
+   missing result, or a nonzero return code is a failed canary, not a reason to retry the write blindly.
+4. Roll back by setting `EPH_WRITE_GRANT_CODEX_ENABLED=0` and reloading settings (or restarting for an environment
+   change). New granted Codex launches again refuse or use the configured Claude fallback. This does not cancel
+   a write already running: let the canary finish or stop the run and check its result before any retry.
+
 To route granted tickets from a Codex row to Claude Code automatically, set
 `EPH_WRITE_GRANT_CODEX_FALLBACK` to a JSON row spec, for example
 `{"adapter":"cc","backend":"claude","model_pin":"sonnet"}`. It uses the routing-overrides row field
@@ -66,6 +136,7 @@ each reroute with the ticket key. Ticket model/harness labels and operator choic
 fallback, subject to existing trust checks and row/repo pins. An explicit Codex selection still gets the
 refusal note; pins are never bypassed. The setting can be reloaded through `broker.yaml` `settings`.
 
+The fallback applies only while `EPH_WRITE_GRANT_CODEX_ENABLED` is off.
 Unset or empty keeps today's refusal. An invalid environment value logs an error and keeps that refusal
 too; a rejected settings reload keeps the last-good settings.
 Audit failures remain fail-closed. Ungranted tickets keep their selected harness, and

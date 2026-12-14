@@ -30,6 +30,7 @@ are visible to the test whether that final call is itself allowed or denied.
 (f) against the REAL gate, a namespaced `collaboration.spawn_agent` call is denied as unmapped-tool.
 """
 import json, os, shlex, shutil, socket, subprocess, sys, tempfile, threading, time
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
@@ -40,8 +41,13 @@ os.environ.setdefault("BROKER_SITE_ENV", os.path.join(HERE, "fixtures", "site.te
 os.environ.setdefault("BROKER_CONFIG", os.path.join(HERE, "fixtures", "broker.test.json"))
 os.environ.setdefault("BROKER_PROVENANCE_PATH", os.path.join(HERE, "fixtures", "provenance.test.json"))
 import site_env  # noqa: F401
+from unittest.mock import patch
 
+import routing as R
+import sandbox as S
+from adapters import cc as CC
 from adapters import codex as X
+from adapters import codex_write as W
 from adapters import codex_gate as G
 from adapters import hermes as H
 from adapters.hermes_gate import DENIALS_FILE, POLICY_FILE
@@ -55,7 +61,7 @@ MODEL = "gpt-6.1-sol"          # code_mode_only on 0.164.0 (every 6.x/5.6 model 
 # wire up its own arg0 codex-linux-sandbox helper for a home it considers transient. adapters.codex.CODEX_HOME_ROOT
 # (production) already defaults to ~/.cache/eph-codex-homes, never a temp dir, so only this probe harness needed
 # the fix.
-PROBE_HOME_ROOT = os.path.expanduser("~/.cache/eph-codex-probe-homes")
+PROBE_HOME_ROOT = os.path.join(ROOT, ".eph", "codex-probe-homes")
 # the real binary's own "No such file or directory" when its codex-linux-sandbox helper does not run for a
 # session (whatever the cause) - detected so a probe scenario can skip with a clear reason instead of asserting
 # a misleading pass/fail against output that was never going to reflect the thing being tested.
@@ -87,7 +93,11 @@ def ok(name):
 
 
 def _bin():
-    return shutil.which(os.environ.get("CODEX_BIN") or "codex")
+    binary = shutil.which(os.environ.get("CODEX_BIN") or "codex")
+    if binary:
+        version, err = X.codex_version(binary)
+        assert not err and version == X.CODEX_VERIFIED_VERSION, (binary, version, err, X.CODEX_VERIFIED_VERSION)
+    return binary
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -178,10 +188,10 @@ class _Mock:
         self.thread.join(5)
 
 
-def _mock_config(model, sandbox, instructions_path, port, features=None, writable_roots=()):
+def _mock_config(model, sandbox, instructions_path, port, features=None, writable_roots=(), network=False):
     """adapters.codex.codex_config(), with `model_provider = "mock"` pointed at our local server and any
     `features` override applied (same string-surgery the probe's harness.py used)."""
-    cfg = X.codex_config(model, None, sandbox, instructions_path, writable_roots=writable_roots)
+    cfg = X.codex_config(model, None, sandbox, instructions_path, writable_roots=writable_roots, network=network)
     for k, v in (features or {}).items():
         marker = "\n%s = " % k
         if marker in cfg:
@@ -196,7 +206,7 @@ def _mock_config(model, sandbox, instructions_path, port, features=None, writabl
 
 
 def _run(run_dir, bin_, model, sandbox, hook_command, steps, timeout=120, features=None, home=None,
-         linked_worktree=False):
+         linked_worktree=False, network=False, wrap=None, writable=()):
     """One offline turn against the REAL codex binary + the mock server, under `hook_command` (its own log/decide
     logic) -> (rc, stdout, stderr, wt, home). Pass `home` when the caller already prepared that directory (e.g. to
     drop POLICY_FILE into it before codex starts) so this doesn't try to re-create it and collide; otherwise a
@@ -230,7 +240,8 @@ def _run(run_dir, bin_, model, sandbox, hook_command, steps, timeout=120, featur
             f.write("You are an offline probe agent. Call tools exactly as told.\n")
         with open(os.path.join(home, X.CONFIG_FILE), "w") as f:
             f.write(_mock_config(model, sandbox, instructions, mock.port, features,
-                                 X.git_writable_roots(wt) if sandbox == "workspace-write" else ()))
+                                 [*X.git_writable_roots(wt), *writable] if sandbox == "workspace-write" else (),
+                                 network))
         hooks_path = os.path.join(home, X.HOOKS_FILE)
         with open(hooks_path, "w") as f:
             json.dump(X.hooks_config(hook_command), f)
@@ -249,7 +260,10 @@ def _run(run_dir, bin_, model, sandbox, hook_command, steps, timeout=120, featur
         h = [x for x in hooks if X._same(x.get("sourcePath"), hooks_path)][0]
         assert not err and h.get("trustStatus") == "trusted" and h.get("enabled") is True, (err, h)
 
-        r = subprocess.run(X.build_argv(bin_, model, sandbox), input="run the probe", cwd=wt, env=env,
+        argv = X.build_argv(bin_, model, sandbox)
+        if wrap:            # the broker's own bubblewrap boundary around the whole CLI, as in production
+            argv, env = wrap(argv, wt, home, env)
+        r = subprocess.run(argv, input="run the probe", cwd=wt, env=env,
                           capture_output=True, text=True, timeout=timeout)
         return r.returncode, r.stdout, r.stderr, wt, home
     finally:
@@ -543,6 +557,215 @@ def test_codex_probe_workspace_write_can_git_commit_in_linked_worktree():
         errtxt = open(ep).read() if os.path.exists(ep) else ""
         assert subj.strip() == "probe-commit", ("git commit did not land in the sandbox", subj, errtxt, out[-1500:])
         ok("codex offline probe: workspace-write turn in a linked worktree can git add + git commit")
+
+
+# Connects only, sends nothing: no line is ever written to the host journal by this measurement.
+SOCKET_MEASURE = r'''
+import json, os, socket
+out = {"dev_log_exists": os.path.exists("/dev/log")}
+for path in ("/dev/log", "/run/systemd/journal/dev-log", "/run/systemd/journal/socket"):
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        s.connect(path)
+        s.close()
+        out[path] = "connected"
+    except OSError as e:
+        out[path] = type(e).__name__
+with open("measure.json", "w") as f:
+    json.dump(out, f)
+'''
+
+
+def _outputs(out):
+    """The command and error records of a turn, for a failure message."""
+    return [l[:600] for l in out.splitlines() if '"error' in l or "command_execution" in l or "bwrap" in l][-8:]
+
+
+@contextmanager
+def _journal_receiver(d):
+    """A real syslog socket, mounted at the journal path inside the real boundary only. Never the host journal."""
+    directory = os.path.join(d, "journal")
+    os.mkdir(directory)
+    receiver = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    receiver.bind(os.path.join(directory, "dev-log"))
+    receiver.settimeout(5)
+    real_wrap = S.wrap
+
+    def boundary(*args, **kwargs):
+        argv = real_wrap(*args, **kwargs)
+        i = argv.index("--proc") + 2  # before production masks, so a worker still cannot see the socket
+        return argv[:i] + ["--ro-bind", directory, "/run/systemd/journal"] + argv[i:]
+    try:
+        yield receiver, boundary
+    finally:
+        receiver.close()
+
+
+def _audit_wrapper(path):
+    with open(path, "w") as f:
+        f.write('#!/bin/sh\ntest -r "$EPH_WRITE_GRANT_FILE" || exit 9\n'
+                '/usr/bin/logger --socket-errors=on -t mcp-rw '
+                '"intent ticket=9320 nonce=$EPH_WRITE_GRANT_NONCE $*" || exit 3\n'
+                'echo WROTE > "$1"\n'
+                'echo "WROTE $*"\n'
+                '/usr/bin/logger --socket-errors=on -t mcp-rw '
+                '"result ticket=9320 nonce=$EPH_WRITE_GRANT_NONCE rc=0 $*"\n')
+    os.chmod(path, 0o700)
+
+
+def test_codex_relay_real_logger_and_boundary():
+    """No real agent needed: real logger must deliver both lines through the relay boundary or refuse the write."""
+    if not shutil.which("bwrap"):
+        return ok("codex relay real logger SKIPPED (no bwrap installed)")
+    if not os.path.isfile("/usr/bin/logger"):
+        return ok("codex relay real logger SKIPPED (no /usr/bin/logger installed)")
+    with tempfile.TemporaryDirectory(dir=ROOT) as d, patch.dict(os.environ, {"WORKER_SANDBOX": "bwrap"}):
+        tools = os.path.join(d, "tools")
+        os.mkdir(tools)
+        _audit_wrapper(os.path.join(tools, "mcp-rw.sh"))
+        with patch.dict(os.environ, {"EPH_WRITE_GRANT_DIR": os.path.join(d, "grants"),
+                                     "PATH": tools + os.pathsep + os.environ["PATH"],
+                                     "WORKER_MCP_RESOLVER_FILES": "/etc/hosts"}), \
+                patch.object(CC, "_MCP_DIR", ""), patch.object(CC, "_WRITE_WRAPPERS", ("mcp-rw.sh",)), \
+                _journal_receiver(d) as (receiver, boundary):
+            worker = CC.Worker("vikunja:task:9320", "logger-run", d)
+            grant = {"ticket": 9320, "bundles": ["grafana-edit"], "nonce": "probe-nonce", "expires": time.time() + 600}
+            worker.write_grant, worker.write_grant_path = grant, W.write_grant.write_grant_file(grant)
+            relay = W.WriteRelay(os.path.join(d, "writes"), worker, R.replace(R._INFRA_ROW, adapter="codex"))
+            marker = os.path.join(relay.cwd, "wrote")
+            try:
+                with patch.object(S, "wrap", boundary):
+                    rc, out, err = relay._run("mcp-rw.sh", [marker])
+                    assert rc == 0 and os.path.exists(marker), (rc, out, err)
+                    lines = [receiver.recv(8192).decode() for _ in range(2)]
+                    assert "mcp-rw: intent ticket=9320 nonce=probe-nonce" in lines[0], lines
+                    assert "mcp-rw: result ticket=9320 nonce=probe-nonce rc=0" in lines[1], lines
+                    adapter = CC.CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=None)
+                    adapter._audit_reader = lambda since: "\n".join(lines)
+                    worker.audit_since = time.time()
+                    summary = adapter._write_audit_html(worker, 9320)
+                    assert "intent ticket=9320" in summary and "result ticket=9320" in summary, summary
+                    os.unlink(marker)
+                    receiver.close()       # socket path remains, but no receiver: logger must fail closed
+                    rc, out, err = relay._run("mcp-rw.sh", [marker])
+                    assert rc == 3 and not os.path.exists(marker), (rc, out, err)
+                # The worker launch gets neither the symlink nor the journal socket directory.
+                argv = boundary(["/bin/sh", "-c", 'test ! -e /dev/log && test ! -L /dev/log && '
+                                 'test ! -S /run/systemd/journal/dev-log'], d, None,
+                                masked=W.masked_paths(os.path.join(d, "writes")))
+                r = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+                assert r.returncode == 0, (r.stdout, r.stderr)
+            finally:
+                relay.close()
+    ok("codex relay: real logger intent/result reach audit summary; no receiver means no write; worker has no /dev/log")
+
+
+def _measure_sockets(bin_, network, masked=None):
+    with tempfile.TemporaryDirectory() as d:
+        script = os.path.join(d, "measure.py")
+        with open(script, "w") as f:
+            f.write(SOCKET_MEASURE)
+        js = ('let r; try { r = await tools.exec_command({cmd: %s}); } catch (e) { r = String(e); }\n'
+              'await tools.exec_command({cmd: "echo R:" + JSON.stringify(r)});\n'
+              % json.dumps("%s -I %s" % (sys.executable, script)))
+        command, log = _log_hook(d, LOG_ALLOW)
+
+        def boundary(argv, wt, home, env):
+            return S.wrap(argv, wt, None, writable_paths=(home, d), masked=masked), dict(env, TMPDIR=d)
+        rc, out, err, wt, home = _run(d, bin_, MODEL, "workspace-write", command,
+                                      [{"exec_js": js}, {"message": "done"}], network=network,
+                                      wrap=boundary if masked else None)
+        path = os.path.join(wt, "measure.json")
+        assert os.path.exists(path), ("the measurement never ran in the sandbox",
+                                      _reported(_hook_events(log), "echo R:"), _outputs(out), err[-2000:])
+        with open(path) as f:
+            return json.load(f)
+
+
+def test_codex_probe_syslog_reach_and_broker_mask():
+    """Ticket 4320: what the installed codex's exec sandbox can reach of the journal, printed for the record (run
+    with -s), and that the masks a codex launch carries while codex writes are enabled leave it nothing."""
+    bin_ = _bin()
+    if not bin_:
+        return ok("codex offline probe SKIPPED (no codex binary on PATH; set CODEX_BIN)")
+    version = X.codex_version(bin_)[0]
+    for network in (False, True):
+        seen = _measure_sockets(bin_, network)
+        print("  MEASURED codex %s network_access=%s: %s" % (version, network, json.dumps(seen, sort_keys=True)))
+        assert seen["dev_log_exists"] is False and seen["/dev/log"] != "connected", seen
+    if not shutil.which("bwrap"):
+        return ok("codex offline probe: journal masks SKIPPED (no bwrap installed)")
+    if S.check() is None:
+        return ok("codex offline probe: journal masks SKIPPED (WORKER_SANDBOX=off)")
+    masked = W.masked_paths(os.path.join(PROBE_HOME_ROOT, "no-such-write-root"))
+    seen = _measure_sockets(bin_, True, masked)
+    print("  MEASURED codex %s behind the broker masks, network_access=True: %s"
+          % (version, json.dumps(seen, sort_keys=True)))
+    assert not [k for k, v in seen.items() if v == "connected"], ("the journal is reachable past the masks", seen)
+    ok("codex offline probe: no /dev/log in the exec sandbox, and behind the broker masks no journal socket connects")
+
+
+def test_codex_probe_granted_write_runs_outside_the_sandbox():
+    """Ticket 4320 end to end on the real binary: the stand-in inside codex's sandbox reaches the broker relay, the
+    (fake) wrapper runs outside it with the run's own grant, and the sandbox sees neither the grant nor another
+    run's spool."""
+    bin_ = _bin()
+    if not bin_:
+        return ok("codex offline probe SKIPPED (no codex binary on PATH; set CODEX_BIN)")
+    if not shutil.which("bwrap"):
+        return ok("codex offline probe: relayed write SKIPPED (no bwrap installed)")
+    if S.check() is None:
+        return ok("codex offline probe: relayed write SKIPPED (WORKER_SANDBOX=off refuses it)")
+    with tempfile.TemporaryDirectory(dir=ROOT) as d:
+        d = os.path.realpath(d)
+        tools, shim, root, grants = (os.path.join(d, n) for n in ("tools", "shim", "writes", "grants"))
+        for path in (tools, shim, root, os.path.join(root, "other-run")):
+            os.makedirs(path, exist_ok=True)
+        with open(os.path.join(root, "other-run", "spool-file"), "w") as f:
+            f.write("other\n")
+        wrapper = os.path.join(tools, "mcp-rw.sh")
+        _audit_wrapper(wrapper)
+        grant = {"ticket": 9320, "bundles": ["grafana-edit"], "nonce": "probe-nonce", "expires": time.time() + 600}
+        # resolver files: a distro that symlinks /etc/nsswitch.conf needs this site setting for ANY MCP-granted worker
+        with patch.dict(os.environ, {"EPH_WRITE_GRANT_DIR": grants, "PATH": tools + os.pathsep + os.environ["PATH"],
+                                     "WORKER_MCP_RESOLVER_FILES": "/etc/hosts"}), \
+                patch.object(CC, "_MCP_DIR", ""), patch.object(CC, "_WRITE_WRAPPERS", ("mcp-rw.sh",)), \
+                _journal_receiver(d) as (receiver, journal_boundary), patch.object(S, "wrap", journal_boundary):
+            worker = CC.Worker("vikunja:task:9320", "probe-run", os.path.join(d, "wt"))
+            worker.write_grant, worker.write_grant_path = grant, W.write_grant.write_grant_file(grant)
+            relay = W.WriteRelay(root, worker, R.replace(R._INFRA_ROW, adapter="codex"))
+            relay.install(shim)
+            relay.start()
+            marker = os.path.join(relay.cwd, "wrote")
+            try:
+                cmd = ("mcp-rw.sh %s > out.txt 2>&1; echo rc=$? >> out.txt; "
+                       "cat %s >> out.txt 2>/dev/null; ls %s >> out.txt 2>&1; true"
+                       % (shlex.quote(marker), shlex.quote(worker.write_grant_path), shlex.quote(root)))
+                js = "await tools.exec_command({cmd: %s, yield_time_ms: 30000});\n" % json.dumps(cmd)
+                command, log = _log_hook(d, LOG_ALLOW)
+
+                def boundary(argv, wt, home, env):
+                    env = dict(env, TMPDIR=d, PATH=shim + os.pathsep + env["PATH"],
+                               EPH_WRITE_GRANT_NONCE=grant["nonce"])
+                    return S.wrap(argv, wt, None, writable_paths=(home, d), masked=W.masked_paths(root),
+                                  exposed=(relay.spool,)), env
+                rc, out, err, wt, home = _run(d, bin_, MODEL, "workspace-write", command,
+                                              [{"exec_js": js}, {"message": "done"}], network=True, wrap=boundary,
+                                              writable=(relay.spool,))
+                assert os.path.exists(marker), ("write did not run", _outputs(out), err[-2000:])
+                lines = [receiver.recv(8192).decode() for _ in range(2)]
+                assert "mcp-rw: intent ticket=9320 nonce=probe-nonce" in lines[0], lines
+                assert "mcp-rw: result ticket=9320 nonce=probe-nonce rc=0" in lines[1], lines
+            finally:
+                relay.close()
+        path = os.path.join(wt, "out.txt")
+        assert os.path.exists(path), ("the write command never ran", _outputs(out), err[-2000:])
+        with open(path) as f:
+            seen = f.read()
+        assert seen.startswith("WROTE %s\nrc=0\n" % marker), seen
+        assert "probe-nonce" not in seen and "other-run" not in seen, ("grant or other run readable", seen)
+        print("  MEASURED codex %s: relayed write and real logger intent/result delivered" % X.codex_version(bin_)[0])
+        ok("codex offline probe: a granted write audits through the relay; grant and other runs' state are hidden")
 
 
 def test_codex_probe_portcullis_git_environment():

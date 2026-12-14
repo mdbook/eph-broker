@@ -123,7 +123,7 @@ def hidden_paths():
 
 
 def wrap(argv, worktree, base_repo_gitdir, *, writable_paths=(), readonly_paths=(),
-         ssh_config=None, ssh_control_dir=None):
+         ssh_config=None, ssh_control_dir=None, masked=(), exposed=(), syslog=False):
     """Return a launch argv (off: an unchanged copy), without mutating the host.
 
     writable_paths/readonly_paths are broker-created per-worker runtime state,
@@ -132,7 +132,9 @@ def wrap(argv, worktree, base_repo_gitdir, *, writable_paths=(), readonly_paths=
     masked by /dev/null (tmpfs mounts require directories); directories by tmpfs.
     ssh_config marks an MCP bridge grant. ssh_control_dir is broker-created,
     per-run state, omitted when multiplexing is unavailable. Only individual
-    SSH/resolver files are restored read-only.
+    SSH/resolver files are restored read-only. `masked` paths are hidden from this
+    launch only; `exposed` are broker-created dirs bound back writable inside them.
+    `syslog` restores /dev/log for broker-side write wrappers only, never workers.
     """
     binary = check()
     if binary is None:
@@ -151,6 +153,15 @@ def wrap(argv, worktree, base_repo_gitdir, *, writable_paths=(), readonly_paths=
             out += ["--ro-bind", source, target]
     # Mount these AFTER any configured bind so EXTRA_RO cannot restore host /proc.
     out += ["--dev", "/dev", "--proc", "/proc"]
+    if syslog:
+        out += ["--symlink", "/run/systemd/journal/dev-log", "/dev/log"]
+    for path in (_path(p) for p in masked):
+        if os.path.isdir(path):
+            out += ["--tmpfs", path]
+        elif os.path.exists(path):
+            out += ["--ro-bind", "/dev/null", path]
+    for path in (_path(p) for p in exposed):     # before the secret hides below, which still win
+        out += ["--bind", path, path]
     # Resolve the files too: a file symlink can escape its hidden parent directory.
     # The parents mask the original locations; realpath masks targets exposed by the readable root.
     covered = []

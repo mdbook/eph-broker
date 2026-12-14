@@ -150,6 +150,12 @@ def enabled():
     return os.getenv("EPH_WRITE_GRANTS_ENABLED", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
+def codex_enabled():
+    """Whether a granted worker may run on Codex, its writes relayed by the broker (adapters/codex_write.py).
+    DEFAULT OFF. Read at call time."""
+    return os.getenv("EPH_WRITE_GRANT_CODEX_ENABLED", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
 def grant_dir():
     return os.getenv("EPH_WRITE_GRANT_DIR", os.path.expanduser("~/.local/state/eph-broker/write-grants"))
 

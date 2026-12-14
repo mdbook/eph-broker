@@ -116,9 +116,11 @@ import difflib, glob, json, logging, os, re, shlex, shutil, stat, subprocess, sy
 import steer
 import stream
 import worktree
+import write_grant
 
 from . import cc as _cc
 from . import codex_gate
+from . import codex_write
 from .cc import _NO_OVERRIDE, scrub_worker_env, SPAWN_MODELS_JSON
 from .hermes import gate_policy, read_denials, _kill_group
 from .hermes_gate import POLICY_FILE, DENIALS_FILE, gate as _gate
@@ -954,8 +956,9 @@ class CodexHarness:
         """Remove leftover homes (broker crash / kill skipped the finally) older than HOME_MAX_AGE_S. Assumes one
         broker per CODEX_HOME_ROOT. rmtree never follows the auth.json symlink."""
         cutoff = time.time() - HOME_MAX_AGE_S
-        for name in os.listdir(self.home_root):
-            path = os.path.join(self.home_root, name)
+        writes = self.home_root + "-writes"              # leftover write-relay state (codex_write.py)
+        for root, name in [(r, n) for r in (self.home_root, writes) if os.path.isdir(r) for n in os.listdir(r)]:
+            path = os.path.join(root, name)
             try:
                 st = os.lstat(path)
                 if st.st_mtime >= cutoff:
@@ -1121,11 +1124,15 @@ class CodexHarness:
         if portcullis:
             policy["code_portcullis"] = portcullis
         instructions = os.path.join(home, INSTRUCTIONS_FILE)
+        # Granted writes (ticket 4320). cc._one_turn refuses a granted worker while the setting is off.
+        relayed = bool(write_grant.codex_enabled() and capability == "code"
+                       and getattr(worker, "write_grant_path", None))
         # workdir-bypass fix: every capability's signed prompt gets the exact `cd <worktree> || exit 1; ` prefix
         # codex_gate.py requires on every Bash / exec_command call (hermes.worker_system_prompt's PATCH_EDIT_RULE
         # pattern) - mr-review included (M1, eph-broker !185 review): it still reads through the shell, so it
         # needs the prefix too, even though write_file/patch/terminal are hard-denied for it.
-        self._write_new(instructions, codex_gate.worker_system_prompt(system_prompt, capability, cwd))
+        self._write_new(instructions, codex_gate.worker_system_prompt(system_prompt, capability, cwd)
+                        + (codex_write.PROMPT_NOTE if relayed else ""))
         env = _cc.worker_env(os.environ, route, worker=worker)
         env.update(_cc.repo_companions.environment(worker))
         env.update(_gate.git_history_env())
@@ -1137,14 +1144,33 @@ class CodexHarness:
         src = os.path.join(cwd, "src")
         if test_runner == "venv" and os.path.isdir(src):    # cc parity (src-layout venv repos); the hook runs -I
             env["PYTHONPATH"] = src + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        relay, masked, write_env = None, (), {}
+        if write_grant.codex_enabled():
+            # Masks apply to EVERY codex turn while the setting is on: an ungranted worker must not read a grant.
+            write_root = self.home_root + "-writes"
+            for d in (write_root, write_grant.grant_dir()):
+                os.makedirs(d, mode=0o700, exist_ok=True)     # a mask needs an existing path at launch
+            masked = codex_write.masked_paths(write_root)
+        if relayed:
+            try:
+                relay = codex_write.WriteRelay(
+                    write_root, worker, route,
+                    writable_by_worker=(cwd, home, worker.test_tmpdir, worker.ssh_control_dir, worker.sandbox_gitdir))
+            except ValueError as e:
+                raise CodexRefused(f"codex adapter: {e}")
+            relay.install(worker.ssh_tmpdir)                  # first on the worker's PATH, read-only to it
+            env.pop("EPH_WRITE_GRANT_FILE", None)             # the broker holds the grant; the worker never reads it
+            write_env = {"EPH_WRITE_GRANT_NONCE": env["EPH_WRITE_GRANT_NONCE"]}
         self._write_new(os.path.join(home, CONFIG_FILE),
                         codex_config(model, effort, sandbox, instructions,
                                      network=(_cc._env_flag("CODEX_SANDBOX_NETWORK") or
                                               _cc._worker_mcp_granted(route, explicit_only=True)),
                                      writable_roots=(git_writable_roots(cwd) +
-                                                     ([worker.ssh_control_dir] if worker.ssh_control_dir else []))
+                                                     ([worker.ssh_control_dir] if worker.ssh_control_dir else []) +
+                                                     ([relay.spool] if relay else []))
                                      if sandbox == "workspace-write" else (),
-                                     shell_path=env["PATH"], companion_env=_cc.repo_companions.environment(worker),
+                                     shell_path=env["PATH"],
+                                     companion_env={**_cc.repo_companions.environment(worker), **write_env},
                                      git_identity=_cc.routing.worker_git_identity(route),
                                      shell_init_dir=worker.ssh_tmpdir, npm_cache=env.get("npm_config_cache"),
                                      git_config={k: v for k, v in env.items() if k.startswith("GIT_CONFIG_")}))
@@ -1158,12 +1184,16 @@ class CodexHarness:
         argv = _cc.sandbox.wrap(argv, getattr(worker, "sandbox_cwd", worker.worktree), worker.sandbox_gitdir,
                                 writable_paths=(home, worker.test_tmpdir, *steer.sandbox_paths(worker.key)),
                                 readonly_paths=(worker.ssh_tmpdir,),
-                                ssh_config=worker.ssh_config, ssh_control_dir=worker.ssh_control_dir)
+                                ssh_config=worker.ssh_config, ssh_control_dir=worker.ssh_control_dir,
+                                masked=masked, exposed=(relay.spool,) if relay else ())
         worker.in_turn = True
         worker.turn_started = time.time()
         worker.hard_killed = False
         live = _LiveEvents(worker, resume_session, cwd)
+        killed = True                                   # an exception below must not leave a write running
         try:
+            if relay:
+                relay.start()
             proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, text=True, start_new_session=True)
             worker.proc = proc
@@ -1179,6 +1209,8 @@ class CodexHarness:
                     adapter._alert_ops(f"worker {worker.key} hard-killed: wall-clock {wall_clock_s}s (codex)",
                                        subject=f"worker:{worker.key}")
         finally:
+            if relay:                                   # before in_turn drops: the write is part of the turn
+                relay.close(0 if killed or getattr(worker, "done", False) else codex_write.CLOSE_GRACE_S)
             worker.in_turn = False
             worker.turn_started = None
         worker.turns = live.turns + 1

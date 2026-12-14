@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- New setting `EPH_WRITE_GRANT_CODEX_ENABLED` (off by default): a ticket with a live-write grant can run on a
+  Codex row. The broker runs the write wrapper outside Codex's sandbox, after checking the grant, so it audits
+  and fails closed as it does for Claude Code. While on, Codex workers cannot see grant files, other runs' relay
+  state or the journal sockets. Needs `WORKER_SANDBOX=bwrap`. See
+  [docs/security.md](docs/security.md#granted-writes-on-codex).
 - Codex code workers can run git again with the code Portcullis hook on. The hook inherited the broker's own git
   history settings, which Portcullis does not recognise, so it asked about every git command. The broker now leaves
   exactly those settings out of the hook's environment. Tool shells keep them, and any other git setting is still

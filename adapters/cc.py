@@ -4567,7 +4567,8 @@ class CCAdapter(Adapter):
                                     key, run_id, e)
                         self._alert_ops(f"eph worker {key} not spawned: {e}{self._dash_url(_ref)}", subject=f"abort:{key}")
                         return
-                if infra_grant is not None and route.adapter == "codex" and selection_source == "row default":
+                if (infra_grant is not None and route.adapter == "codex" and selection_source == "row default"
+                        and not write_grant.codex_enabled()):
                     from routing_overrides import write_grant_codex_fallback
                     try:
                         fallback = write_grant_codex_fallback(route)
@@ -5855,9 +5856,11 @@ class CCAdapter(Adapter):
         if getattr(worker, "done", False):
             return None
         # Codex's per-exec sandbox has no usable syslog socket, so mcp-rw cannot record its required
-        # intent audit (ticket 3345). Refuse before even constructing the harness, including warm turns
-        # and label-selected routes. The normal envelope path posts this broker-generated ticket note.
-        if getattr(route, "adapter", "cc") == "codex" and getattr(worker, "write_grant_path", None):
+        # intent audit (ticket 3345). Unless the broker relays the write outside that sandbox
+        # (EPH_WRITE_GRANT_CODEX_ENABLED, ticket 4320), refuse before even constructing the harness, including
+        # warm turns and label-selected routes. The normal envelope path posts this broker-generated ticket note.
+        if (getattr(route, "adapter", "cc") == "codex" and getattr(worker, "write_grant_path", None)
+                and not write_grant.codex_enabled()):
             worker.done = True
             log.warning("write grant: key=%s refused on codex; audit socket unavailable (ticket 3345)", worker.key)
             return {"status": "blocked", "summary": (

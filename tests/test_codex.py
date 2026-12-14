@@ -361,7 +361,7 @@ def test_release_canary_codex_launch_gate_and_receipt():
             events = _records(calls)
             assert len(events) == 4  # floor probes do not reach Portcullis
             assert all(ev['tool_name'] == 'Bash' and ev['cwd'] == d for ev in events)
-            assert events[-1]['tool_input']['command'] == G._cd_prefix(d) + 'cat README.md'
+            assert events[-1]['tool_input']['command'] == 'cat README.md'
             # Disarming between admission and launch must never fall back to the legacy grant.
             with open(os.path.join(gate, 'full'), 'w') as f:
                 f.write('off')
@@ -413,7 +413,7 @@ def test_code_portcullis_codex_floor_and_fail_closed():
                 assert _allowed(policy, _exec(d, 'exec_command', 'git status --short')) == (
                     answer.get('hookSpecificOutput', {}).get('permissionDecision') == 'allow')
                 sent = json.loads(hook.call_args.kwargs['input'])
-                assert sent['tool_input']['command'] == G._cd_prefix(d) + 'git status --short'
+                assert sent['tool_input']['command'] == 'git status --short'
                 assert hook.call_args.kwargs['env']['PORTCULLIS_GATE_DIR'] == '/srv/gate'
         for result in (SimpleNamespace(returncode=2, stdout='{}'), SimpleNamespace(returncode=0, stdout='bad')):
             with patch.object(G.subprocess, 'run', return_value=result):
@@ -425,6 +425,47 @@ def test_code_portcullis_codex_floor_and_fail_closed():
             assert not _allowed(policy, _bash(d, 'cat .env'))
             assert not hook.called
     ok('Codex code Portcullis is additive to floors and requires an explicit live allow')
+
+
+def test_code_portcullis_codex_strips_cd_prefix():
+    from types import SimpleNamespace
+    with tempfile.TemporaryDirectory(dir=ROOT) as d:
+        policy = _policy('code', d)
+        policy.code_portcullis = ('configured-hook', '/srv/gate')
+        prefix = G._cd_prefix(policy.cwd)
+
+        def answer(decision):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(
+                {'hookSpecificOutput': {'permissionDecision': decision}}))
+
+        with patch.object(G.subprocess, 'run', return_value=answer('allow')) as hook:
+            sent = lambda: json.loads(hook.call_args.kwargs['input'])
+            args = {'command': prefix + 'git status --short', 'description': 'status', 'timeout_ms': 5}
+            before = dict(args)
+            assert G._code_portcullis(policy, args, TID).allowed
+            assert sent()['tool_input'] == dict(before, command='git status --short')
+            assert sent()['cwd'] == policy.cwd and args == before
+            # only once, and only this worktree's exact prefix
+            for command, expected in ((prefix + prefix + 'ls', prefix + 'ls'),
+                                      (G._cd_prefix('/other') + 'ls', G._cd_prefix('/other') + 'ls'),
+                                      (' ' + prefix + 'ls', ' ' + prefix + 'ls')):
+                assert G._code_portcullis(policy, {'command': command}, TID).allowed
+                assert sent()['tool_input']['command'] == expected, command
+            hook.reset_mock()
+            bare = prefix[:-len(' || exit 1; ')]
+            for command in (G._cd_prefix('/other') + 'git status', bare + '; git status',
+                            bare + ' && git status', prefix + 'cd pkg; git status', prefix + prefix + 'git status',
+                            prefix, prefix + '  '):
+                event = {'tool_name': 'Bash', 'tool_input': {'command': command}}
+                assert not _allowed(policy, event), command
+            for command in (prefix, prefix + '  '):
+                assert not G._code_portcullis(policy, {'command': command}, TID).allowed
+            assert not hook.called
+        for decision in ('deny', 'ask'):
+            with patch.object(G.subprocess, 'run', return_value=answer(decision)) as hook:
+                assert not _allowed(policy, _bash(policy.cwd, 'git status --short'))
+                assert json.loads(hook.call_args.kwargs['input'])['tool_input']['command'] == 'git status --short'
+    ok('Codex code Portcullis sees the command without the exact cd prefix; its deny/ask stays final')
 
 
 # =====================================================================================

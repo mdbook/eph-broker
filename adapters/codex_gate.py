@@ -63,6 +63,7 @@ WORKDIR BYPASS FIX (HIGH, pre-existing on main whatever code_mode_host is): an o
     already assume. The worker is told the required literal prefix in its signed prompt
     (`worker_system_prompt`, below), appended by `adapters/codex.py` the same way `hermes.worker_system_prompt`
     appends `gate.PATCH_EDIT_RULE`.
+    Portcullis gets the command without the prefix (`cwd` says the same): it can't resolve git's checkout after it.
     H1 (FAIL on main 0624ceaf): the prefix used to end `&& ` (a list AND-operator, not a
     statement terminator). bash parses `cd WT && A & B` as `(cd WT && A) &` followed by `B`: the backgrounded
     `(cd WT && A)` runs in a FORKED subshell, so its `cd` never touches the parent shell's directory at all, and
@@ -576,6 +577,12 @@ def evaluate(event, policy):
 def _code_portcullis(policy, args, session_id):
     """Use the same configured CC hook, never treat silence or a failed hook as approval."""
     command, gate_dir = policy.code_portcullis
+    prefix = _cd_prefix(policy.cwd)
+    if args["command"].startswith(prefix):
+        rest = args["command"][len(prefix):]
+        if not rest.strip():
+            return _gate._deny("nothing after the required cd prefix")
+        args = dict(args, command=rest)                       # a copy: what Codex runs is unchanged
     env = dict(os.environ, PORTCULLIS_GATE_DIR=gate_dir)
     event = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": args,
              "cwd": policy.cwd, "session_id": session_id}

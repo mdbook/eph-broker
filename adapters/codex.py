@@ -1146,7 +1146,7 @@ class CodexHarness:
             env["PYTHONPATH"] = src + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
         relay, masked, write_env = None, (), {}
         if write_grant.codex_enabled():
-            # Masks apply to EVERY codex turn while the setting is on: an ungranted worker must not read a grant.
+            # Offer masks on every turn while enabled. Only relayed turns force the boundary when mode is off.
             write_root = self.home_root + "-writes"
             for d in (write_root, write_grant.grant_dir()):
                 os.makedirs(d, mode=0o700, exist_ok=True)     # a mask needs an existing path at launch
@@ -1185,7 +1185,7 @@ class CodexHarness:
                                 writable_paths=(home, worker.test_tmpdir, *steer.sandbox_paths(worker.key)),
                                 readonly_paths=(worker.ssh_tmpdir,),
                                 ssh_config=worker.ssh_config, ssh_control_dir=worker.ssh_control_dir,
-                                masked=masked, exposed=(relay.spool,) if relay else ())
+                                masked=masked, exposed=(relay.spool,) if relay else (), required=bool(relay))
         worker.in_turn = True
         worker.turn_started = time.time()
         worker.hard_killed = False

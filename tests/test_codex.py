@@ -1540,7 +1540,7 @@ def test_codex_ungranted_policy_and_env_unchanged():
 
 class _Writes:
     """Codex writes enabled, a fake `mcp-rw.sh` that audits through a fake `logger` before writing (as the real
-    one does), and an identity bubblewrap (the real boundary is proven in test_codex_probe.py)."""
+    one does). Record the real boundary argv but execute unwrapped; the kernel check is in test_codex_probe.py."""
     def __init__(self, d):
         self.d = os.path.realpath(d)
         self.tools, self.root = os.path.join(self.d, "tools"), os.path.join(self.d, "relay")
@@ -1560,15 +1560,20 @@ class _Writes:
                 f.write("#!/bin/sh\n" + body)
             os.chmod(path, 0o700)
         self.wrapped = []
+        self.boundaries = []
+        real_wrap, real_which = CC.sandbox.wrap, shutil.which
 
         def wrap(argv, worktree, gitdir, **kw):
             self.wrapped.append((list(argv), worktree, kw))
+            self.boundaries.append(real_wrap(argv, worktree, gitdir, **kw))
             return list(argv)
         self.patches = [patch.dict(os.environ, {"EPH_WRITE_GRANT_CODEX_ENABLED": "1",
+                                                "WORKER_SANDBOX": "off",
                                                 "EPH_WRITE_GRANT_DIR": os.path.join(self.d, "grants"),
                                                 "PATH": self.tools + os.pathsep + os.environ["PATH"]}),
                         patch.object(CC, "_MCP_DIR", ""), patch.object(CC, "_WRITE_WRAPPERS", ("mcp-rw.sh",)),
-                        patch.object(CC.sandbox, "check", lambda: "/usr/bin/bwrap"),
+                        patch.object(shutil, "which", lambda name, **kw:
+                                     "/usr/bin/bwrap" if name == "bwrap" else real_which(name, **kw)),
                         patch.object(CC.sandbox, "wrap", wrap)]
 
     def __enter__(self):
@@ -1618,7 +1623,8 @@ def test_codex_write_relay_runs_wrapper_audits_and_summary_lists_call():
         assert ws.read(ws.writes) == 'deploy with space {"a": 1}\n'
         argv, cwd, kw = ws.wrapped[0]                  # the broker's own boundary, never the worktree as cwd
         assert argv[0] == os.path.join(ws.tools, "mcp-rw.sh") and cwd == relay.cwd and cwd != w.worktree, (argv, cwd)
-        assert kw["syslog"] is True
+        assert kw["syslog"] is True and kw["required"] is True
+        assert ws.boundaries[0][0] == "/usr/bin/bwrap", ws.boundaries
         a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=EnvelopeParser())
         a._audit_reader = lambda since: ws.read(ws.journal)
         w.audit_since = time.time()
@@ -1681,15 +1687,27 @@ def test_codex_write_relay_refusals():
             raise AssertionError("no broker-side grant must refuse the relay")
         except ValueError:
             pass
-        with patch.object(CC.sandbox, "check", lambda: None):
+        with patch.object(shutil, "which", lambda *a, **kw: None):
             ws.grant(w)
             w.done = False
             try:
                 ws.relay(w)
-                raise AssertionError("WORKER_SANDBOX=off must refuse")
-            except ValueError as e:
-                assert "WORKER_SANDBOX" in str(e), e
-    ok("codex write relay: no grant, wrong nonce, expired, outside wrapper, finished worker, sandbox off refused")
+                raise AssertionError("missing bwrap must refuse even with WORKER_SANDBOX=off")
+            except CC.sandbox.SandboxError as e:
+                assert "bubblewrap" in str(e), e
+        relay = X.codex_write.WriteRelay(ws.root, w, _route())
+        try:
+            with patch.object(shutil, "which", lambda *a, **kw: None), \
+                    patch.object(subprocess, "Popen") as launch:
+                try:
+                    relay._run("mcp-rw.sh", ["deploy"])
+                    raise AssertionError("lost bwrap must refuse the wrapper launch")
+                except CC.sandbox.SandboxError:
+                    pass
+                launch.assert_not_called()
+        finally:
+            relay.close()
+    ok("codex write relay: no grant, wrong nonce, expired, outside wrapper, finished worker, missing bwrap refused")
 
 
 def test_codex_write_relay_request_is_single_use_and_plain_file_only():
@@ -1764,7 +1782,7 @@ def test_codex_granted_turn_relays_the_write_when_enabled():
     with tempfile.TemporaryDirectory() as d, _Codex(d), _Writes(d) as ws:
         wt, out = _git_repo(os.path.join(d, "wt")), os.path.join(d, "write.json")
         a = _adapter(d)
-        w = Worker("vikunja:task:9320", "grant-turn", wt)
+        w = Worker("vikunja:task:9320", "grant-turn", wt, required_sandbox=True)
         ws.grant(w)
         result = a._turn_with_envelope(w, _route(FAKE_WRITE=out), "SYS", "P", False, w.run_id)
         assert result["status"] == "done", result
@@ -1778,29 +1796,39 @@ def test_codex_granted_turn_relays_the_write_when_enabled():
         assert os.environ["EPH_WRITE_GRANT_DIR"] in launch["masked"] and roots in launch["masked"], launch
         assert "/run/systemd/journal" in launch["masked"], launch
         assert len(launch["exposed"]) == 1 and launch["exposed"][0].startswith(roots + os.sep), launch
+        boundary = ws.boundaries[0]
+        assert boundary[0] == "/usr/bin/bwrap" and launch["required"] is True, boundary
+        triples = list(zip(boundary, boundary[1:], boundary[2:]))
+        assert ("--bind", w.sandbox_gitdir, w.sandbox_gitdir) in triples, boundary
+        assert ("--tmpfs", roots) in list(zip(boundary, boundary[1:])), boundary
+        assert ("--tmpfs", os.environ["EPH_WRITE_GRANT_DIR"]) in list(zip(boundary, boundary[1:])), boundary
+        assert "--symlink" not in boundary, "only the wrapper gets /dev/log"
         assert not os.path.exists(launch["exposed"][0]) and not os.path.exists(seen["which"]), "torn down"
         # an ungranted turn while the setting is on: no relay, no spool, but the grants stay hidden from it
         ws.wrapped.clear()
+        ws.boundaries.clear()
         w2 = Worker("vikunja:task:9321", "plain-turn", wt)
         assert a._one_turn(w2, _route(), "SYS", "P", resume=False)["status"] == "done"
         launch = [kw for argv, _, kw in ws.wrapped if "exec" in argv][0]
         assert launch["exposed"] == () and os.environ["EPH_WRITE_GRANT_DIR"] in launch["masked"], launch
-        # the sandbox switched off: refused before any launch
-        with patch.object(CC.sandbox, "check", lambda: None):
+        assert launch["required"] is False and w2.sandbox_gitdir is None
+        assert ws.boundaries[0] == ws.wrapped[0][0], "ungranted off argv is unchanged"
+        # Missing bwrap refuses before launch even though the global mode is off.
+        with patch.object(shutil, "which", lambda *a, **kw: None):
             w3 = Worker("vikunja:task:9320", "no-sandbox", wt)
             ws.grant(w3)
             try:
                 a._one_turn(w3, _route(), "SYS", "P", resume=False)
                 raise AssertionError("must refuse")
-            except X.CodexRefused as e:
-                assert "WORKER_SANDBOX" in str(e), e
-    ok("codex: a granted turn writes through the relay (enabled); masks on every turn; sandbox off refuses")
+            except CC.sandbox.SandboxError as e:
+                assert "bubblewrap" in str(e), e
+    ok("codex: granted off turns require bwrap, masks and writable git; ungranted off argv unchanged; no bwrap refuses")
 
 
 def test_sandbox_masks_grants_and_other_runs_but_exposes_own_spool():
     if not shutil.which("bwrap"):
         return ok("codex write masks SKIPPED (no bwrap)")
-    with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {"WORKER_SANDBOX": "bwrap"}):
+    with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {"WORKER_SANDBOX": "off"}):
         d = os.path.realpath(d)
         grants, own, other = (os.path.join(d, *p) for p in (("grants",), ("relay", "own"), ("relay", "other")))
         for path in (grants, own, other):
@@ -1809,7 +1837,7 @@ def test_sandbox_masks_grants_and_other_runs_but_exposes_own_spool():
                 f.write("x")
         argv = CC.sandbox.wrap(["/bin/sh", "-c", 'cat "$1/file"; cat "$2/file"; echo y > "$3/new" && echo WROTE',
                                 "sh", grants, other, own], None, None, writable_paths=(d,),
-                               masked=(grants, os.path.join(d, "relay")), exposed=(own,))
+                               masked=(grants, os.path.join(d, "relay")), exposed=(own,), required=True)
         r = subprocess.run(argv, capture_output=True, text=True, timeout=30)
         assert r.stdout == "WROTE\n" and os.path.exists(os.path.join(own, "new")), (r.stdout, r.stderr)
     ok("sandbox: masked grant and relay dirs are unreadable; only the run's own spool is bound back")

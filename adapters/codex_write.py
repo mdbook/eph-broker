@@ -7,8 +7,8 @@ refuses. The wrapper therefore runs OUTSIDE that sandbox, started by the broker:
     worker shell:  mcp-rw.sh ...     -> a broker-written stand-in, first on PATH, read-only to the worker. It drops
                                         a request file in this turn's spool and waits for the answer.
     broker thread: WriteRelay        -> checks the grant file, nonce, expiry and wrapper name, then runs the REAL,
-                                        unchanged wrapper inside the same bubblewrap boundary a Claude Code
-                                        worker's wrapper runs in.
+                                        unchanged wrapper inside a required bubblewrap boundary, even when
+                                        WORKER_SANDBOX is off for other workers.
 
 The wrapper writes its own intent and result lines, as it does for Claude Code, and still refuses the write when
 it cannot. This file writes no audit lines and has no way around that check. The spool is only a request queue:
@@ -87,10 +87,8 @@ class WriteRelay:
     """One turn's request queue and the thread that serves it. start() ... close()."""
 
     def __init__(self, write_root, worker, route, writable_by_worker=()):
-        """Raises ValueError (no turn) when the boundary or the grant cannot be set up."""
-        if sandbox.check() is None:
-            raise ValueError("granted codex writes need WORKER_SANDBOX=bwrap: without it the worker can read "
-                             "other runs' grants")
+        """Raises SandboxError or ValueError (no turn) when the boundary or grant cannot be set up."""
+        sandbox.check(required=True)
         grant = worker.write_grant or {}
         self.worker = worker
         self.grant_path = os.path.abspath(worker.write_grant_path)
@@ -173,7 +171,7 @@ class WriteRelay:
     def _run(self, name, args):
         argv = sandbox.wrap([self.wrappers[name], *args], self.cwd, None, readonly_paths=(self.holder.ssh_tmpdir,),
                             ssh_config=self.holder.ssh_config, ssh_control_dir=self.holder.ssh_control_dir,
-                            syslog=True)
+                            syslog=True, required=True)
         with self._lock:
             if self._killed:
                 return REFUSED_RC, "", "write relay: the turn is over; no write was made\n"

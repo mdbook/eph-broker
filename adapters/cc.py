@@ -2464,7 +2464,7 @@ class _InboxUsage:
 
 class Worker:
     """State for one live ephemeral worker."""
-    def __init__(self, key, run_id, worktree, readonly_cwd=False):
+    def __init__(self, key, run_id, worktree, readonly_cwd=False, required_sandbox=False):
         self.key = key
         self.run_id = run_id
         self.worktree = worktree
@@ -2473,9 +2473,10 @@ class Worker:
         # that it must never change, so its cwd and any .git there stay under the read-only root bind.
         self.sandbox_cwd = None if readonly_cwd else worktree
         self.readonly_cwd = readonly_cwd   # also keeps broker scratch (ssh launcher) out of that dir's parent
-        # Snapshot the trusted cut once; off must preserve the old launch behavior.
+        # Snapshot the trusted cut once, including granted Codex runs that require a boundary even in off mode.
         self.sandbox_gitdir = (sandbox.gitdir(worktree)
-                               if not readonly_cwd and os.getenv("WORKER_SANDBOX", "bwrap").strip().lower() != "off"
+                               if not readonly_cwd and (required_sandbox or
+                                   os.getenv("WORKER_SANDBOX", "bwrap").strip().lower() != "off")
                                else None)
         self.session_id = None      # claude session id, once known (for --resume)
         self.stream_session = None  # Pinned/resumed session -> transcript file for steer replies and the viewer
@@ -5158,7 +5159,9 @@ class CCAdapter(Adapter):
                 else:
                     worktree = self.worktree_mgr.make(key)   # charter-free worktree cwd (ansible default)
                 worker_cwd = worktree
-            worker = Worker(key, run_id, worker_cwd, readonly_cwd=bool(getattr(route, "workdir", "")))
+            worker = Worker(key, run_id, worker_cwd, readonly_cwd=bool(getattr(route, "workdir", "")),
+                            required_sandbox=bool(infra_grant is not None and write_grant.codex_enabled()
+                                                  and route.adapter == "codex"))
             worker.git_worktree = worktree   # None for persistent workdir rows; wiki workers run in content/
             worker.model_reason = selection_source
             steer.clear_inbox(key)                       # a previous run's undelivered message never leaks in

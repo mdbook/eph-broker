@@ -4,8 +4,11 @@
 
 - New setting `EPH_WRITE_GRANT_CODEX_ENABLED` (off by default): a ticket with a live-write grant can run on a
   Codex row. The broker runs the write wrapper outside Codex's sandbox, after checking the grant, so it audits
-  and fails closed as it does for Claude Code. While on, Codex workers cannot see grant files, other runs' relay
-  state or the journal sockets. Needs `WORKER_SANDBOX=bwrap`. See
+  and fails closed as it does for Claude Code. The sandbox follows the grant: granted Codex runs and their
+  wrappers require bubblewrap even with `WORKER_SANDBOX=off`, including the masks and a writable git directory
+  snapshotted before the worker runs. Missing bubblewrap refuses the launch. Other launches are unchanged.
+  With `WORKER_SANDBOX=off`, ungranted workers run as the same user without this boundary, so the masks do not
+  cover them. This is already true for granted Claude Code workers today. See
   [docs/security.md](docs/security.md#granted-writes-on-codex).
 - Codex code workers can run git again with the code Portcullis hook on. The hook inherited the broker's own git
   history settings, which Portcullis does not recognise, so it asked about every git command. The broker now leaves

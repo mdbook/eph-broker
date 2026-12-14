@@ -392,6 +392,19 @@ class SandboxTests(unittest.TestCase):
                 with self.assertRaises(sandbox.SandboxError):
                     sandbox.wrap(["worker"], "/worktree", None)
 
+    def test_required_boundary_ignores_off_and_rechecks_binary(self):
+        os.environ["WORKER_SANDBOX"] = "off"
+        self.fake_bwrap()
+        self.assertEqual(sandbox.check(required=True), "/usr/bin/bwrap")
+        result = sandbox.wrap(["worker"], self.wt, self.git, required=True)
+        with patch.dict(os.environ, {"WORKER_SANDBOX": "bwrap"}):
+            self.assertEqual(result, sandbox.wrap(["worker"], self.wt, self.git))
+        with patch.object(sandbox.shutil, "which", lambda _: None):
+            with self.assertRaises(sandbox.SandboxError):
+                sandbox.check(required=True)
+            with self.assertRaises(sandbox.SandboxError):
+                sandbox.wrap(["worker"], self.wt, self.git, required=True)
+
     def test_startup_refuses_before_constructing_broker(self):
         import app
         os.environ["WORKER_SANDBOX"] = "bwrap"
@@ -415,10 +428,13 @@ class SandboxTests(unittest.TestCase):
         (linked / "commondir").write_text("../..\n")
         (self.wt / ".git").write_text(f"gitdir: {linked}\n")
         from adapters.cc import Worker
-        worker = Worker("key", "run", str(self.wt))
-        self.assertEqual(worker.sandbox_gitdir, str(self.git))
-        (self.wt / ".git").write_text("gitdir: /\n")
-        self.assertEqual(worker.sandbox_gitdir, str(self.git))
+        for mode, required in (("bwrap", False), ("off", True)):
+            with patch.dict(os.environ, {"WORKER_SANDBOX": mode}):
+                (self.wt / ".git").write_text(f"gitdir: {linked}\n")
+                worker = Worker("key", "run", str(self.wt), required_sandbox=required)
+                self.assertEqual(worker.sandbox_gitdir, str(self.git))
+                (self.wt / ".git").write_text("gitdir: /\n")
+                self.assertEqual(worker.sandbox_gitdir, str(self.git))
         self.assertEqual(sandbox.gitdir(self.git.parent), str(self.git))
         self.assertIsNone(sandbox.gitdir(None))
 

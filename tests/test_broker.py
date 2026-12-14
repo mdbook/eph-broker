@@ -25701,12 +25701,15 @@ def test_cc_threads_worker_write_grant_to_env():
         w.write_grant = {"nonce": "not-the-file-nonce"}
         for path in (None, "", grant_path):
             w.write_grant_path = path
-            with patch.object(cc.subprocess, "Popen", side_effect=StopTurn) as launch:
+            with patch.dict(os.environ, {"WORKER_SANDBOX": "off", "EPH_WRITE_GRANT_CODEX_ENABLED": "1"}), \
+                    patch.object(cc.sandbox, "wrap", wraps=cc.sandbox.wrap) as wrap, \
+                    patch.object(cc.subprocess, "Popen", side_effect=StopTurn) as launch:
                 try:
                     a._one_turn(w, route, "SYS", "P", resume=False)
                     raise AssertionError("must reach worker launch")
                 except StopTurn:
                     pass
+                assert launch.call_args.args[0] == wrap.call_args.args[0], "Claude off argv is unchanged"
                 env = launch.call_args.kwargs["env"]
                 if path:
                     assert env["EPH_WRITE_GRANT_FILE"] == grant_path
@@ -25832,10 +25835,12 @@ def test_infra_codex_write_grant_follows_row_when_codex_writes_enabled():
             turns = []
             def turn(adapter, worker, route, *args, **kwargs):
                 assert route.adapter == "codex" and worker.write_grant_path, (route, worker.write_grant_path)
+                assert worker.sandbox_gitdir == cc.sandbox.gitdir(worker.git_worktree), "snapshot before first turn"
                 turns.append(route)
                 worker.done = True
                 return {"status": "done", "summary": "granted codex turn", "wake": []}
-            with _Env(EPH_WRITE_GRANT_CODEX_ENABLED=setting, EPH_WRITE_GRANT_CODEX_FALLBACK=None), \
+            with _Env(EPH_WRITE_GRANT_CODEX_ENABLED=setting, EPH_WRITE_GRANT_CODEX_FALLBACK=None,
+                      WORKER_SANDBOX="off"), \
                     patch.object(X, "CodexHarness") as harness:
                 harness.return_value.one_turn.side_effect = turn
                 seen, comments, left = _flag_run(_ticket("owner"), row=RT.replace(template, adapter="codex"))

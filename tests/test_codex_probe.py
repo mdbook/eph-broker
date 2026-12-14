@@ -619,7 +619,7 @@ def test_codex_relay_real_logger_and_boundary():
         return ok("codex relay real logger SKIPPED (no bwrap installed)")
     if not os.path.isfile("/usr/bin/logger"):
         return ok("codex relay real logger SKIPPED (no /usr/bin/logger installed)")
-    with tempfile.TemporaryDirectory(dir=ROOT) as d, patch.dict(os.environ, {"WORKER_SANDBOX": "bwrap"}):
+    with tempfile.TemporaryDirectory(dir=ROOT) as d, patch.dict(os.environ, {"WORKER_SANDBOX": "off"}):
         tools = os.path.join(d, "tools")
         os.mkdir(tools)
         _audit_wrapper(os.path.join(tools, "mcp-rw.sh"))
@@ -652,7 +652,7 @@ def test_codex_relay_real_logger_and_boundary():
                 # The worker launch gets neither the symlink nor the journal socket directory.
                 argv = boundary(["/bin/sh", "-c", 'test ! -e /dev/log && test ! -L /dev/log && '
                                  'test ! -S /run/systemd/journal/dev-log'], d, None,
-                                masked=W.masked_paths(os.path.join(d, "writes")))
+                                masked=W.masked_paths(os.path.join(d, "writes")), required=True)
                 r = subprocess.run(argv, capture_output=True, text=True, timeout=30)
                 assert r.returncode == 0, (r.stdout, r.stderr)
             finally:
@@ -671,7 +671,7 @@ def _measure_sockets(bin_, network, masked=None):
         command, log = _log_hook(d, LOG_ALLOW)
 
         def boundary(argv, wt, home, env):
-            return S.wrap(argv, wt, None, writable_paths=(home, d), masked=masked), dict(env, TMPDIR=d)
+            return S.wrap(argv, wt, None, writable_paths=(home, d), masked=masked, required=True), dict(env, TMPDIR=d)
         rc, out, err, wt, home = _run(d, bin_, MODEL, "workspace-write", command,
                                       [{"exec_js": js}, {"message": "done"}], network=network,
                                       wrap=boundary if masked else None)
@@ -695,8 +695,6 @@ def test_codex_probe_syslog_reach_and_broker_mask():
         assert seen["dev_log_exists"] is False and seen["/dev/log"] != "connected", seen
     if not shutil.which("bwrap"):
         return ok("codex offline probe: journal masks SKIPPED (no bwrap installed)")
-    if S.check() is None:
-        return ok("codex offline probe: journal masks SKIPPED (WORKER_SANDBOX=off)")
     masked = W.masked_paths(os.path.join(PROBE_HOME_ROOT, "no-such-write-root"))
     seen = _measure_sockets(bin_, True, masked)
     print("  MEASURED codex %s behind the broker masks, network_access=True: %s"
@@ -714,8 +712,6 @@ def test_codex_probe_granted_write_runs_outside_the_sandbox():
         return ok("codex offline probe SKIPPED (no codex binary on PATH; set CODEX_BIN)")
     if not shutil.which("bwrap"):
         return ok("codex offline probe: relayed write SKIPPED (no bwrap installed)")
-    if S.check() is None:
-        return ok("codex offline probe: relayed write SKIPPED (WORKER_SANDBOX=off refuses it)")
     with tempfile.TemporaryDirectory(dir=ROOT) as d:
         d = os.path.realpath(d)
         tools, shim, root, grants = (os.path.join(d, n) for n in ("tools", "shim", "writes", "grants"))
@@ -748,7 +744,7 @@ def test_codex_probe_granted_write_runs_outside_the_sandbox():
                     env = dict(env, TMPDIR=d, PATH=shim + os.pathsep + env["PATH"],
                                EPH_WRITE_GRANT_NONCE=grant["nonce"])
                     return S.wrap(argv, wt, None, writable_paths=(home, d), masked=W.masked_paths(root),
-                                  exposed=(relay.spool,)), env
+                                  exposed=(relay.spool,), required=True), env
                 rc, out, err, wt, home = _run(d, bin_, MODEL, "workspace-write", command,
                                               [{"exec_js": js}, {"message": "done"}], network=True, wrap=boundary,
                                               writable=(relay.spool,))

@@ -529,7 +529,8 @@ def test_workdir_row_spawns_in_its_dir_without_a_worktree():
     cwds = []
 
     class _Worker:
-        def __init__(self, key, run_id, cwd, readonly_cwd=False):
+        def __init__(self, key, run_id, cwd, readonly_cwd=False, required_sandbox=False):
+            assert not required_sandbox, "ungranted read rows keep their configured boundary"
             cwds.append((cwd, readonly_cwd)); raise _Stop()
 
     real = cc_mod.Worker

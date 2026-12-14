@@ -63,7 +63,7 @@ The write wrapper then runs outside Codex's sandbox:
 1. The broker puts a stand-in for each granted wrapper first on the worker's `PATH`, read-only to the worker.
 2. The stand-in drops a request file in a spool that belongs to this turn and waits.
 3. A broker thread checks the grant file, the nonce, the expiry and the wrapper name, then runs the real,
-   unchanged wrapper inside the same bubblewrap boundary a Claude Code worker's wrapper runs in, with the
+   unchanged wrapper inside a required bubblewrap boundary, with the
    broker's own SSH launcher and an empty working directory. Only this broker-side launch opts in to a
    `/dev/log` symlink to `/run/systemd/journal/dev-log`, after the private `/dev` mount. Worker launches do not
    get that symlink, and their journal directory stays masked. The wrappers and their audit checks are unchanged.
@@ -72,11 +72,18 @@ The wrapper writes the same intent and result lines under the same journal tags 
 refuses the write when it cannot, so the ticket's audit block lists a Codex worker's calls too. A request is used
 once, and a write still running when a turn ends gets 30 seconds (none after a hard kill) before it is killed.
 
-While the setting is on, every Codex turn, granted or not, is launched with these hidden: the grant directory,
+The sandbox follows the grant: a granted Codex turn and its broker-side wrapper always require bubblewrap,
+even with `WORKER_SANDBOX=off`. A missing `bwrap` refuses the launch, never launches it unwrapped. The writable
+git directory comes from the trusted snapshot taken before the worker runs, not a pointer re-read on resume.
+Other runs still follow `WORKER_SANDBOX`, with unchanged launch arguments.
+
+While the setting is on and the boundary is active, Codex turns have these hidden: the grant directory,
 the relay state of all other runs, `/run/systemd/journal`, `/run/systemd/private`, `/run/dbus` and the user bus.
 The journal sockets matter: with network access on, Codex's sandbox can otherwise connect to them and write
-lines under any tag. A granted worker gets the nonce but not the grant file. `WORKER_SANDBOX=off` cannot hide
-anything, so granted Codex turns are refused with it.
+lines under any tag. A granted worker gets the nonce but not the grant file. While `WORKER_SANDBOX=off`,
+ungranted workers still run as the same OS user without this boundary, so these masks do not cover them.
+That lack of a boundary is already true for granted Claude Code workers in off mode today. This change
+does not isolate those other runs or protect grants from them.
 
 Limits:
 
@@ -91,7 +98,7 @@ Ops measured **codex-cli 0.164.0** on 2026-12-14, using the pinned binary the br
 login or a live service, run:
 
 ```sh
-CODEX_BIN=/path/to/pinned/codex WORKER_SANDBOX=bwrap python3 tests/test_codex_probe.py
+CODEX_BIN=/path/to/pinned/codex WORKER_SANDBOX=off python3 tests/test_codex_probe.py
 ```
 
 All 10 checks passed. With network off, `/run/systemd/journal/socket` and `/run/systemd/journal/dev-log`
@@ -109,7 +116,8 @@ bubblewrap is absent. This regression passed here, without needing a Codex binar
 
 Ops runs this once after release, before enabling the feature broadly:
 
-1. Keep `WORKER_SANDBOX=bwrap`, enable `EPH_WRITE_GRANTS_ENABLED=1` and
+1. Install bubblewrap and confirm the host permits its user/PID namespaces. Leave `WORKER_SANDBOX` as configured
+   (including `off`): the granted Codex run requires its own boundary. Enable `EPH_WRITE_GRANTS_ENABLED=1` and
    `EPH_WRITE_GRANT_CODEX_ENABLED=1`, and use an infra test ticket created and assigned by trusted identities.
    Route it explicitly to Codex 0.164.0. Confirm the run has a grant, not `write:none`.
 2. Ask for exactly one harmless granted write: update only the description of a disposable, disabled test
@@ -175,7 +183,8 @@ Every worker gets these, whichever harness runs it ([adapters.md](adapters.md)).
 ### OS boundary (on by default)
 
 `sandbox.py` wraps Claude Code, hermes and Codex launches in bubblewrap. `WORKER_SANDBOX` is `bwrap` by default;
-`off` is the only opt-out. An unknown value or missing `bwrap` fails startup closed, and every launch checks
+`off` is the only opt-out, except granted Codex runs and their write relays always require the boundary.
+An unknown value or missing `bwrap` in an enabled or required boundary fails closed, and every launch checks
 again. Install the `bubblewrap` package (an RPM requirement). Namespace/mount failures fail the worker; there
 is no unsandboxed retry. Hosts must permit bubblewrap user/PID namespaces.
 
@@ -216,8 +225,10 @@ alternate credential stores and any other sensitive paths: this is a denylist of
 
 Keep secret directories separate from code, runtime homes and required MCP configs: hiding a parent hides
 those children too. Knobs are trusted operator configuration, never ticket input; restart after changes.
-The private site systemd overlay ships `WORKER_SANDBOX=off` until a canary passes; this change does not enable
-the live fleet. Validate a real turn (auth, resume, scratch, hooks and hard-kill) before removing that override.
+With `WORKER_SANDBOX=off`, only granted Codex runs and their write relays require this boundary. Ungranted
+workers and granted Claude Code workers remain unwrapped, running as the same user, and are not covered by
+the masks. This change does not enable the boundary for the whole fleet. Validate a real turn (auth, resume,
+scratch, hooks and hard-kill) before enabling it for other runs.
 
 The built-in list of secret files goes by common names (env files, SSH keys and similar). If your site keeps a
 key under another name, add it with `EXTRA_SECRET_FILE_GLOBS` ([settings.md](settings.md#process-and-files)).

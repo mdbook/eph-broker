@@ -11,15 +11,17 @@ class SandboxError(OSError):
     """Invalid sandbox configuration: refuse startup/launch, never fall back to off."""
 
 
-def check():
-    """Validate the real environment at startup and again at every launch."""
+def check(*, required=False):
+    """Validate at startup and every launch. A required boundary cannot opt out."""
     mode = os.getenv("WORKER_SANDBOX", "bwrap").strip().lower()
-    if mode == "off":
+    if mode == "off" and not required:
         return None
-    if mode != "bwrap":
+    if mode not in ("bwrap", "off"):
         raise SandboxError("WORKER_SANDBOX must be bwrap or off")
     binary = shutil.which("bwrap")
     if not binary:
+        if required:
+            raise SandboxError("required sandbox needs bubblewrap; refusing an unwrapped launch")
         raise SandboxError("WORKER_SANDBOX=bwrap requires bubblewrap; refusing to start "
                            "(WORKER_SANDBOX=off explicitly disables isolation)")
     return os.path.abspath(binary)      # Popen changes cwd; never re-resolve a relative PATH hit in the worktree
@@ -123,7 +125,7 @@ def hidden_paths():
 
 
 def wrap(argv, worktree, base_repo_gitdir, *, writable_paths=(), readonly_paths=(),
-         ssh_config=None, ssh_control_dir=None, masked=(), exposed=(), syslog=False):
+         ssh_config=None, ssh_control_dir=None, masked=(), exposed=(), syslog=False, required=False):
     """Return a launch argv (off: an unchanged copy), without mutating the host.
 
     writable_paths/readonly_paths are broker-created per-worker runtime state,
@@ -135,8 +137,9 @@ def wrap(argv, worktree, base_repo_gitdir, *, writable_paths=(), readonly_paths=
     SSH/resolver files are restored read-only. `masked` paths are hidden from this
     launch only; `exposed` are broker-created dirs bound back writable inside them.
     `syslog` restores /dev/log for broker-side write wrappers only, never workers.
+    `required` enforces the boundary even when WORKER_SANDBOX is off.
     """
-    binary = check()
+    binary = check(required=required)
     if binary is None:
         return list(argv)
     out = [binary, "--die-with-parent", "--new-session", "--unshare-user", "--unshare-pid",

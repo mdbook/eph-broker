@@ -468,6 +468,83 @@ def test_code_portcullis_codex_strips_cd_prefix():
     ok('Codex code Portcullis sees the command without the exact cd prefix; its deny/ask stays final')
 
 
+# A stand-in Portcullis with its real rule for an inherited git environment: it cannot resolve the checkout unless
+# the environment carries no redirect and no config slot beyond safe.directory. It records what it was handed.
+STRICT_PORTCULLIS = r'''
+import json, os, sys
+ev = json.load(sys.stdin)
+git = {k: v for k, v in os.environ.items() if k.startswith("GIT_")}
+slots = [git.get("GIT_CONFIG_KEY_%d" % i) for i in range(int(git.get("GIT_CONFIG_COUNT", "0")))]
+bad = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+       "GIT_CONFIG_PARAMETERS"} & set(git)
+allow = not bad and all(k == "safe.directory" for k in slots)
+with open(os.path.join(os.environ["PORTCULLIS_GATE_DIR"], "calls.jsonl"), "a") as f:
+    f.write(json.dumps({"command": ev["tool_input"]["command"], "cwd": ev["cwd"], "git": git, "allow": allow}) + "\n")
+print(json.dumps({"hookSpecificOutput": {"permissionDecision": "allow" if allow else "ask"}}))
+'''
+
+PLAIN_GIT = ('git status --short', 'git diff -- README.md', 'git add README.md', 'git commit -m x -- README.md')
+
+
+def _worker_git_env(wt):
+    """The git environment of a Codex worker, built by the same calls one_turn makes."""
+    worker = Worker("vikunja:task:9269", "gitenv", wt)
+    env = CC.worker_env(dict(os.environ), _route(), worker=worker)
+    env.update(GATE.git_history_env())
+    CC._worker_git_trust(env, worker)
+    return {k: v for k, v in env.items() if k.startswith("GIT_")}
+
+
+def _run_codex_hook(d, wt, git_env, command):
+    """The hook entry point as Codex runs it (`python -I codex_gate.py <policy>`) -> (exit code, Portcullis record)."""
+    gate, hook, policy = os.path.join(d, 'gate'), os.path.join(d, 'portcullis.py'), os.path.join(d, 'policy.json')
+    os.makedirs(gate, exist_ok=True)
+    calls = os.path.join(gate, 'calls.jsonl')
+    open(calls, 'w').close()
+    with open(hook, 'w') as f:
+        f.write(STRICT_PORTCULLIS)
+    with open(policy, 'w') as f:
+        json.dump(dict(H.gate_policy('code', wt, 'pytest'),
+                       code_portcullis=[shlex.join([sys.executable, hook]), gate]), f)
+    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    event = {'tool_name': 'Bash', 'tool_input': {'command': G._cd_prefix(wt) + command}, 'cwd': wt}
+    r = subprocess.run([sys.executable, '-I', G.__file__, policy], input=json.dumps(event), env=dict(env, **git_env),
+                       cwd=wt, capture_output=True, text=True, timeout=60)
+    return r.returncode, _records(calls)
+
+
+def test_code_portcullis_codex_hook_environment():
+    with tempfile.TemporaryDirectory(dir=ROOT) as d:
+        wt = _git_repo(os.path.join(d, 'wt'))
+        git_env = _worker_git_env(wt)
+        assert git_env['GIT_CONFIG_PARAMETERS'] == '' and git_env['GIT_CONFIG_KEY_0'] == 'log.showSignature'
+        for command in PLAIN_GIT:
+            rc, (call,) = _run_codex_hook(d, wt, git_env, command)
+            assert rc == 0 and call['allow'], (command, call)
+            assert call['command'] == command and call['cwd'] == wt
+            assert {k: v for k, v in call['git'].items() if k.startswith('GIT_CONFIG')} == {
+                'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'safe.directory', 'GIT_CONFIG_VALUE_0': wt}
+
+        # Every redirecting or unrecognised setting reaches Portcullis untouched and is refused.
+        count = int(git_env['GIT_CONFIG_COUNT'])
+        extra = {'GIT_CONFIG_COUNT': str(count + 1), 'GIT_CONFIG_KEY_%d' % count: 'core.worktree',
+                 'GIT_CONFIG_VALUE_%d' % count: '/elsewhere'}
+        for change in ({'GIT_DIR': '/elsewhere/.git'}, {'GIT_WORK_TREE': '/elsewhere'},
+                       {'GIT_CONFIG_GLOBAL': '/elsewhere/config'},
+                       {'GIT_CONFIG_PARAMETERS': "'core.worktree'='/elsewhere'"}, extra,
+                       {'GIT_CONFIG_VALUE_1': '/elsewhere/gpg'}, {'GIT_CONFIG_KEY_0': 'core.worktree'},
+                       {'GIT_CONFIG_KEY_9': 'core.worktree'}):
+            rc, (call,) = _run_codex_hook(d, wt, dict(git_env, **change), 'git status --short')
+            assert rc == 2 and not call['allow'], (change, call)
+            for name, value in change.items():
+                if name != 'GIT_CONFIG_COUNT' and not name.startswith(('GIT_CONFIG_KEY_', 'GIT_CONFIG_VALUE_')):
+                    assert call['git'][name] == value, (change, call)
+        # The only settings ever removed: none of them can point git at another repository.
+        assert [k for k, _ in GATE._GIT_HISTORY_CONFIG] == [
+            'log.showSignature', 'gpg.program', 'gpg.openpgp.program', 'gpg.x509.program', 'gpg.ssh.program']
+    ok('Codex code Portcullis gets a plain git environment from a real worker env; redirects are still refused')
+
+
 # =====================================================================================
 def test_selector_and_row_knobs():
     assert ADAPTERS == ("cc", "hermes", "codex")

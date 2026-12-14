@@ -31,6 +31,7 @@ are visible to the test whether that final call is itself allowed or denied.
 """
 import json, os, shlex, shutil, socket, subprocess, sys, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -44,6 +45,7 @@ from adapters import codex as X
 from adapters import codex_gate as G
 from adapters import hermes as H
 from adapters.hermes_gate import DENIALS_FILE, POLICY_FILE
+from adapters.hermes_gate import gate as GATE
 
 PASS = []
 MODEL = "gpt-6.1-sol"          # code_mode_only on 0.164.0 (every 6.x/5.6 model in the catalog is)
@@ -541,6 +543,45 @@ def test_codex_probe_workspace_write_can_git_commit_in_linked_worktree():
         errtxt = open(ep).read() if os.path.exists(ep) else ""
         assert subj.strip() == "probe-commit", ("git commit did not land in the sandbox", subj, errtxt, out[-1500:])
         ok("codex offline probe: workspace-write turn in a linked worktree can git add + git commit")
+
+
+def test_codex_probe_portcullis_git_environment():
+    """REAL binary -> codex_gate.py -> a recording Portcullis stand-in: what git environment a hook really inherits
+    from a worker's codex process, and what Portcullis is handed for status / diff / add / commit."""
+    bin_ = _bin()
+    if not bin_:
+        return ok("codex offline probe SKIPPED (no codex binary on PATH; set CODEX_BIN)")
+    recorder = ('import json, os, sys\n'
+                'ev = json.load(sys.stdin)\n'
+                'git = {k: v for k, v in os.environ.items() if k.startswith("GIT_CONFIG")}\n'
+                'with open(os.path.join(os.environ["PORTCULLIS_GATE_DIR"], "calls.jsonl"), "a") as f:\n'
+                '    f.write(json.dumps({"command": ev["tool_input"]["command"], "git": git}) + "\\n")\n'
+                'print(json.dumps({"hookSpecificOutput": {"permissionDecision": "allow"}}))\n')
+    commands = ["git status --short", "git diff --stat", "git add README.md", "git commit -m probe -- README.md"]
+    with tempfile.TemporaryDirectory() as d:
+        wt = os.path.join(os.path.realpath(d), "wt")
+        hook = os.path.join(d, "portcullis.py")
+        with open(hook, "w") as f:
+            f.write(recorder)
+        policy = os.path.join(d, "policy.json")
+        with open(policy, "w") as f:
+            json.dump(dict(H.gate_policy("code", wt, "pytest"),
+                           code_portcullis=[shlex.join([sys.executable, hook]), d]), f)
+        js = "".join("await tools.exec_command({cmd: %s});\n" % json.dumps(G._cd_prefix(wt) + c) for c in commands)
+        worker_env = dict(GATE.git_history_env(), GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                          GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+        n = int(worker_env["GIT_CONFIG_COUNT"])
+        worker_env.update({"GIT_CONFIG_COUNT": str(n + 1), "GIT_CONFIG_KEY_%d" % n: "safe.directory",
+                           "GIT_CONFIG_VALUE_%d" % n: wt})
+        with patch.dict(os.environ, worker_env):
+            rc, out, err, _, _ = _run(d, bin_, MODEL, "workspace-write", X.hook_command(policy),
+                                      [{"exec_js": js}, {"message": "done"}], linked_worktree=True)
+        calls = _hook_events(os.path.join(d, "calls.jsonl"))
+        assert [c["command"] for c in calls] == commands, (calls, rc, out[-1500:], err[-1500:])
+        for call in calls:
+            assert call["git"] == {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory",
+                                   "GIT_CONFIG_VALUE_0": wt}, call
+    ok("codex offline probe: Portcullis gets only safe.directory as git config for status/diff/add/commit")
 
 
 if __name__ == "__main__":

@@ -64,6 +64,7 @@ WORKDIR BYPASS FIX (HIGH, pre-existing on main whatever code_mode_host is): an o
     (`worker_system_prompt`, below), appended by `adapters/codex.py` the same way `hermes.worker_system_prompt`
     appends `gate.PATCH_EDIT_RULE`.
     Portcullis gets the command without the prefix (`cwd` says the same): it can't resolve git's checkout after it.
+    Its environment also drops the broker's own git history slots (_portcullis_env), for the same reason.
     H1 (FAIL on main 0624ceaf): the prefix used to end `&& ` (a list AND-operator, not a
     statement terminator). bash parses `cd WT && A & B` as `(cd WT && A) &` followed by `B`: the backgrounded
     `(cd WT && A)` runs in a FORKED subshell, so its `cd` never touches the parent shell's directory at all, and
@@ -574,6 +575,36 @@ def evaluate(event, policy):
         return "?", {}, _gate._deny("internal codex gate error (%s) - fail-closed" % type(e).__name__)
 
 
+def _portcullis_env(environ):
+    """`environ` without the broker's own git history hardening (gate.git_history_env, which adapters/codex.py puts
+    on the codex process, so on this hook too). Portcullis does not know those slots, so it treats the whole inherited
+    git config as unknown and asks about every git command. None of them can point git at another repository.
+
+    Only the exact pinned pairs in their pinned positions, beside an EMPTY GIT_CONFIG_PARAMETERS, are removed; later
+    slots (safe.directory) move down. Anything else - another value, a gap, a non-empty PARAMETERS, GIT_DIR,
+    GIT_CONFIG_GLOBAL - is handed over as it is, for Portcullis to judge."""
+    env = dict(environ)
+    pinned = _gate._GIT_HISTORY_CONFIG
+    count = env.get("GIT_CONFIG_COUNT", "")
+    if env.get("GIT_CONFIG_PARAMETERS") != "" or not re.fullmatch(r"[0-9]{1,4}", count):
+        return env
+    names = [("GIT_CONFIG_KEY_%d" % i, "GIT_CONFIG_VALUE_%d" % i) for i in range(int(count))]
+    present = {k for k in env if k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))}
+    if present != {n for pair in names for n in pair}:
+        return env
+    slots = [(env[k], env[v]) for k, v in names]
+    if slots[:len(pinned)] != pinned:
+        return env
+    for name in present | {"GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"}:
+        del env[name]
+    rest = slots[len(pinned):]
+    for i, (key, value) in enumerate(rest):
+        env["GIT_CONFIG_KEY_%d" % i], env["GIT_CONFIG_VALUE_%d" % i] = key, value
+    if rest:
+        env["GIT_CONFIG_COUNT"] = str(len(rest))
+    return env
+
+
 def _code_portcullis(policy, args, session_id):
     """Use the same configured CC hook, never treat silence or a failed hook as approval."""
     command, gate_dir = policy.code_portcullis
@@ -583,7 +614,7 @@ def _code_portcullis(policy, args, session_id):
         if not rest.strip():
             return _gate._deny("nothing after the required cd prefix")
         args = dict(args, command=rest)                       # a copy: what Codex runs is unchanged
-    env = dict(os.environ, PORTCULLIS_GATE_DIR=gate_dir)
+    env = dict(_portcullis_env(os.environ), PORTCULLIS_GATE_DIR=gate_dir)
     event = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": args,
              "cwd": policy.cwd, "session_id": session_id}
     try:

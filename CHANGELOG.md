@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Codex code workers can run git again with the code Portcullis hook on. The hook inherited the broker's own git
+  history settings, which Portcullis does not recognise, so it asked about every git command. The broker now leaves
+  exactly those settings out of the hook's environment. Tool shells keep them, and any other git setting is still
+  passed on to Portcullis.
 - Hermes workers can run inline scripts such as `python3 -c` again. On a gated turn the private config now sets
   `approvals.mode: off`, so eph-gate alone judges each tool call. Before, hermes's own dangerous-command check
   refused some calls that nobody was there to approve. Ungated turns are unchanged, and hermes's hard blocks stay.

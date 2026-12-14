@@ -28672,8 +28672,15 @@ def test_code_contract_edited_tree_first_and_environment_preservation():
         assert "If everything passes" in cap and "no base run is needed" in cap
         assert "If anything fails" in cap and "ONLY the failing suites/tests on the untouched base" in cap
         assert "same options and environment" in cap and "Do not rerun the full suite on the base" in cap
-        assert "preserving and restoring all edits (including new tests)" in cap
-        assert "only where your harness permits" in cap
+        # Worktrees share one stash list, so the base check runs in a clone, never through a stash (ticket 4267).
+        # The gate refuses a variable in the clone or cd path, so only the echo may carry $TMPDIR.
+        assert 'run `echo "$TMPDIR"`' in cap and "leave your edited tree alone" in cap
+        assert "git clone -q . <scratch folder>/base" in cap and "cd <scratch folder>/base && <runner command>" in cap
+        assert "the gate refuses a variable there" in cap and "$TMPDIR/base" not in cap
+        assert "Never use `git stash`" in cap and "share one stash list" in cap
+        assert "or `git stash` only where" not in cap and "refuses the clone or the run" in cap
+        assert "except the base copy in your own scratch folder" in constraint
+        assert "step 3's `echo \"$TMPDIR\"` and two base-check commands" in constraint
         assert "new/changed tests pass AND no NEW failures" in cap
         assert "pre-existing only if reproduced on the untouched base" in cap
         assert "unclassified" in cap and "not as pre-existing" in cap

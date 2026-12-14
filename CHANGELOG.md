@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The code worker prompt no longer suggests `git stash` for the base check. All worker checkouts of a repo share one
+  stash list, so a worker could drop another worker's saved edits. The check now runs in a clone in the worker's own
+  scratch folder, with the path written out because the gate refuses `$TMPDIR` there; if the harness or the gate
+  refuses the clone, the failure is reported as unclassified. The `portcullis/triage` prompt now finds decision rows
+  by `ts` or `subject_sha`, because the log holds no PC ids. Both prompts changed, so `approved-prompts.json` carries
+  their new hashes.
 - A config route that matches on a label alone now starts when a trusted agent (an account in `handoff_doers`)
   creates or updates a ticket carrying that label. Before, the echo guard dropped those events and only a person or
   `/rerun` could start it. Assignee handoffs are unchanged, and a ticket that completed a run is still not

@@ -819,7 +819,8 @@ class WorktreeManager:
         """True iff a stopped code worker left a CLEAN commit ahead of the cut.
 
         Ignore never-staged untracked scratch and stripped charters, but reject staged additions and
-        all tracked edits. Publication pushes only HEAD, never those untracked files. Read-only, never
+        all tracked content edits. Regular-file executable-bit-only diffs are logged and ignored;
+        publication pushes only HEAD, never those mode changes or untracked files. Read-only, never
         raises: any git failure -> False (the caller falls back to WIP recovery).
         """
         try:
@@ -828,11 +829,32 @@ class WorktreeManager:
             head = _git(path, "rev-parse", "HEAD", env=env)
             if not cut_sha or not int(_git(path, "rev-list", "--count", f"{cut_sha}..{head}", env=env)):
                 return False
+            paths = (".", ":(top,exclude)CLAUDE.md", ":(top,exclude)AGENTS.md",
+                     f":(top,exclude,glob)*{_CHARTER_SUFFIX}")
             st = subprocess.run(_wt_argv(path, "status", "--porcelain", "--untracked-files=no",
-                                         "--", ".", ":(top,exclude)CLAUDE.md",
-                                         ":(top,exclude)AGENTS.md", f":(top,exclude,glob)*{_CHARTER_SUFFIX}"),
+                                         "--ignore-submodules=none", "--", *paths),
                                 capture_output=True, text=True, env=env)
-            return st.returncode == 0 and st.stdout.strip() == ""
+            if st.returncode != 0:
+                return False
+            if not st.stdout.strip():
+                return True
+            mode_diffs = []
+            # Summary alone hides content changes on a chmod'd file. Accept only complete mode-only
+            # patches, checking index and worktree separately so cancelling content edits cannot pass.
+            for staged in ((), ("--cached",)):
+                diff = subprocess.run(_wt_argv(path, "diff", *staged, *_NO_EXT_DIFF, *_SUBMODULE_VISIBLE,
+                                              "--no-renames", "--binary", "--", *paths),
+                                      check=True, capture_output=True, env=env).stdout
+                if diff:
+                    if not re.fullmatch(rb"(?:diff --git [^\n]+\nold mode (?:100644|100755)\n"
+                                        rb"new mode (?:100644|100755)\n)+", diff):
+                        return False
+                    mode_diffs.append(diff)
+            if not mode_diffs:
+                return False                            # dirty status without an understood diff
+            log.info("capped_commit_ready key=%s: dropped uncommitted mode diff (publishing HEAD only): %s",
+                     key, b"".join(mode_diffs).decode("utf-8", errors="replace").strip())
+            return True
         except Exception as e:
             log.warning("capped_commit_ready key=%s: %s -> False", key, e)
             return False

@@ -52,6 +52,13 @@ directories that can still exceed the AF_UNIX limit; socket tests must keep thei
 
 ## Interrupted worker commits
 
+With `TURN_CAP_PUBLISH_CLEAN_COMMIT=1`, a stopped code worker's commit ahead of the cut can take the
+normal MR and review path when no uncommitted tracked content remains. Never-staged scratch and
+stripped charters are ignored. Regular-file executable-bit-only changes, staged or unstaged, are also
+ignored and logged as dropped mode diffs. Only committed HEAD is published, so the commit's file modes
+are preserved. Content changes, additions, deletions and file-type changes still use recovery rather
+than this clean-commit path, even when accompanied by a mode change.
+
 `WORKER_SAVE_COMMITS_ON_FAILURE=1` (default) preserves a write worker's local commits before its
 worktree is removed after a wall-clock kill, crash, missing result envelope or failed publication.
 This includes code, general, infra and wiki write routes on every harness. A hard-kill remains an

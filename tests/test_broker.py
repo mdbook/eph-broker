@@ -16792,6 +16792,45 @@ def test_capped_commit_ready_requires_clean_commit_ahead():
     ok("capped_commit_ready is True only for a clean commit ahead of the cut")
 
 
+def test_capped_commit_ready_ignores_only_executable_bit_changes():
+    import worktree as W
+    key = "vikunja:task:9482"
+    with tempfile.TemporaryDirectory() as d:
+        bare, wm, path = _g18_origin_and_worktree(d, key)
+        git = lambda *args: subprocess.run(["git", "-C", path, *args], check=True,
+                                           capture_output=True, text=True).stdout.strip()
+        f = pathlib.Path(path, "f.txt")
+        f.write_text("committed work\n")
+        f.chmod(0o755)
+        git("-c", "commit.gpgSign=false", "commit", "--no-verify", "-qam", "worker commit")
+        f.chmod(0o644)
+        with patch.object(W.log, "info") as logged:
+            assert wm.capped_commit_ready(key), "unstaged lost exec bit -> ready"
+        assert "dropped uncommitted mode diff" in logged.call_args.args[0]
+        assert "old mode 100755" in logged.call_args.args[2]
+        git("add", "f.txt")
+        assert wm.capped_commit_ready(key), "staged exec bit change -> ready"
+        f.chmod(0o755)
+        assert wm.capped_commit_ready(key), "opposing staged/unstaged mode changes -> ready"
+        f.write_text("unfinished work\n")
+        assert not wm.capped_commit_ready(key), "mode plus content change must not pass"
+        git("add", "f.txt")
+        f.write_text("committed work\n")
+        assert not wm.capped_commit_ready(key), "opposing staged/unstaged content changes must not pass"
+        git("add", "f.txt")
+        empty = pathlib.Path(path, "empty.txt")
+        empty.touch()
+        git("add", "empty.txt")
+        assert not wm.capped_commit_ready(key), "empty staged addition is not a mode-only change"
+        git("reset", "--", "empty.txt")
+        f.unlink()
+        assert not wm.capped_commit_ready(key), "deletion must not pass"
+        f.symlink_to("empty.txt")
+        assert not wm.capped_commit_ready(key), "regular file to symlink must not pass"
+        wm.remove(key)
+    ok("clean-commit recovery ignores only staged/unstaged executable-bit diffs, and logs them")
+
+
 def _run_capped_worker(ready):
     """Drive _run_worker on a code route whose fake claude ALWAYS exits on --max-turns (no envelope ever,
     incl. the warm re-prompt). `ready` is what the stub worktree's capped_commit_ready returns."""
@@ -16882,7 +16921,7 @@ def test_turn_cap_publish_flag_off_keeps_wip_only():
 
 
 def _check_stopped_commit_publication(stop="wall-clock", commit=True, scratch=False, dirty=False,
-                                      enabled=True, salvage=False, publication_error=False):
+                                      enabled=True, salvage=False, publication_error=False, mode_only=False):
     """Exercise the shared teardown path with real git, without waiting for a CLI timeout."""
     import routing as RT
     import worktree as W
@@ -16906,11 +16945,15 @@ def _check_stopped_commit_publication(stop="wall-clock", commit=True, scratch=Fa
                       alert_ops=alert)
         def turn(worker, *args, **kwargs):
             pathlib.Path(path, "f.txt").write_text("committed work\n")
+            if mode_only:
+                pathlib.Path(path, "f.txt").chmod(0o755)
             if commit:
                 git("add", "f.txt")
                 git("-c", "user.name=test", "-c", "user.email=test@example.com", "-c",
                     "commit.gpgSign=false", "commit", "--no-verify", "-qm", "worker commit")
             heads.append(git("rev-parse", "HEAD"))
+            if mode_only:
+                pathlib.Path(path, "f.txt").chmod(0o644)
             if dirty:
                 pathlib.Path(path, "f.txt").write_text("unfinished work\n")
             if scratch:
@@ -16935,6 +16978,12 @@ def _check_stopped_commit_publication(stop="wall-clock", commit=True, scratch=Fa
         opened = {"web_url": "https://gitlab.example.com/group/app/-/merge_requests/9481",
                   "iid": 9481, "project": "group/app"}
         publish, recover, snapshot, remove = wm.publish_mr, wm.save_commits, wm.salvage, wm.remove
+        patches, save_patch = [], wm.save_patch
+        def capture_patch(k):
+            result = save_patch(k)
+            if result:
+                patches.append(pathlib.Path(result).read_bytes())
+            return result
         def publish_mr(k, **kwargs):
             calls.append("publish_mr")
             if publication_error:
@@ -16958,6 +17007,7 @@ def _check_stopped_commit_publication(stop="wall-clock", commit=True, scratch=Fa
                 patch.object(wm, "publish_mr", side_effect=publish_mr), \
                 patch.object(wm, "save_commits", side_effect=save_commits), \
                 patch.object(wm, "salvage", side_effect=save_salvage), \
+                patch.object(wm, "save_patch", side_effect=capture_patch), \
                 patch.object(wm, "remove", side_effect=reap), \
                 patch.object(a, "_post_envelope", side_effect=post_envelope), \
                 patch.object(a, "_emit_event", side_effect=lambda evt: reviews.append(evt) or True), \
@@ -16969,6 +17019,10 @@ def _check_stopped_commit_publication(stop="wall-clock", commit=True, scratch=Fa
             a._run_worker(key, {"task_id": 9481}, "stopped-run")
         should_publish = commit and not dirty and enabled and not publication_error
         assert mr.called == should_publish, (calls, mr.call_args_list)
+        if should_publish:
+            assert not patches, "mode-only changes must not divert publication to save_patch"
+        if dirty:
+            assert any(b"+unfinished work" in p for p in patches), "real content edits must be saved"
         refs = subprocess.run(["git", "--git-dir", bare, "for-each-ref", "--format=%(refname)",
                                "refs/heads/eph/"], check=True, capture_output=True, text=True).stdout.splitlines()
         assert len(refs) == 1, (calls, refs)
@@ -16983,6 +17037,9 @@ def _check_stopped_commit_publication(stop="wall-clock", commit=True, scratch=Fa
         contents = subprocess.run(["git", "--git-dir", bare, "show", f"{refs[0]}:f.txt"],
                                   check=True, capture_output=True, text=True).stdout
         assert contents == "committed work\n", contents
+        if mode_only:
+            assert subprocess.run(["git", "--git-dir", bare, "ls-tree", refs[0], "f.txt"],
+                                  check=True, capture_output=True, text=True).stdout.startswith("100755 ")
         if commit:
             head = subprocess.run(["git", "--git-dir", bare, "rev-parse", refs[0]],
                                   check=True, capture_output=True, text=True).stdout.strip()
@@ -17011,6 +17068,13 @@ def test_wall_clock_no_commit_still_salvages_wip_without_mr():
 def test_wall_clock_dirty_commit_only_saves_commits_without_mr():
     _check_stopped_commit_publication(dirty=True)
     ok("wall-clock dirty tracked work cannot enter normal publication; only existing commits are recovered")
+
+
+def test_stopped_commit_with_mode_only_diff_opens_mr():
+    for stop in ("wall-clock", "parse-miss"):
+        _check_stopped_commit_publication(stop=stop, mode_only=True)
+    _check_stopped_commit_publication(mode_only=True, dirty=True)
+    ok("a mode-only dirty worktree opens an MR at committed HEAD; mode plus content still saves a patch")
 
 
 def test_wall_clock_clean_commit_flag_off_keeps_wip_only():

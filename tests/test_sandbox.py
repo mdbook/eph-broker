@@ -41,7 +41,8 @@ class SandboxTests(unittest.TestCase):
                     "WORKER_MCP_SSH_CONFIG", "WORKER_MCP_SSH_FILES", "WORKER_MCP_RESOLVER_FILES",
                     "WORKER_MCP_SSH_CONTROL_BASE"):
             os.environ.pop(key, None)
-        directory = tempfile.TemporaryDirectory(prefix="sandbox-test-")
+        # Keep the host-root canary outside bwrap's private /tmp, regardless of TMPDIR.
+        directory = tempfile.TemporaryDirectory(prefix="sandbox-test-", dir=ROOT)
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.home, self.config, self.wt, self.git = (self.root / "home", self.root / "config",
@@ -661,6 +662,7 @@ else:
                                         capture_output=True, text=True)
             finally:
                 broker.kill()
+        self.assertFalse((self.wt.parent / "outside-worktree").exists(), "host path outside worktree writable")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.wt / "written").read_text(), "ok")
         self.assertEqual((self.git / "written").read_text(), "ok")

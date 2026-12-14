@@ -2907,6 +2907,15 @@ def assignee_dispatch_domains(evt):
     return out
 
 
+def label_dispatch_domains(evt):
+    """The row keys of the label-only config routes (routes.json) whose label the event carries: the label half of
+    assignee_dispatch_domains, for echo_guard's agent handoff. Built-in label rows and config rows that also
+    need an assignee are left out. Derived from PROFILES with each row's own matcher, so there is no label list
+    to keep in sync."""
+    return {e[2].row_key for e in PROFILES
+            if e[2].from_config and len(e) > 3 and e[3] is _exact_label_signal_predicates and e[3](e[1])[1](evt)}
+
+
 def _routing_fields(evt):
     """The assignee/label signal available on this event/brief (may be empty for collapsed briefs)."""
     assignees = evt.get("assignees") or []

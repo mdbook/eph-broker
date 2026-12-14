@@ -169,6 +169,20 @@ built-in wiki row would take those tickets. A config row can't claim the fallbac
 assignee, the launcher assignee and the `eph:general` label). If you have a narrow row and a broad one on the same label, list the narrow one (assignee and label)
 first.
 
+## Starting a row from an agent
+
+A person's edit starts any row the ticket matches. The broker drops most events from agent accounts, so a worker
+can't restart itself, but a trusted agent can start a row that matches on a label alone: when an account listed
+in `handoff_doers` (`config/provenance.json`) creates or updates a ticket carrying the row's label, the worker
+starts. The label can be there from the start or added later, by the same agent or another one, and the ticket
+needs no assignee. It applies to every loaded label-only row, so there is nothing else to configure.
+
+The event is still dropped when the ticket is done, carries a label from `handoff_parked_labels`, already has a
+worker running, or routes to a different row (a built-in label that wins first, for example). Once a worker has
+completed a run on the ticket, later agent updates don't start it again, even with the label still on; a person's
+edit or a `/rerun` does. A row with an `assignee` in its `match` is not started this way.
+[agent-refire.md](agent-refire.md) has the exact conditions.
+
 ## Loading and signing
 
 The file is read once at startup. Restart the broker after you change it; `SIGHUP` doesn't reload it.

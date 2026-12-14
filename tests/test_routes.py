@@ -4,7 +4,8 @@
 stdlib assert only, same runner shape as test_hermes.py. Every case builds its own temp prompts dir, signed
 digest file and routes.json, so nothing here reads the deployment's config/ or prompts/.
 """
-import hashlib, json, os, subprocess, sys, tempfile
+import contextlib, hashlib, json, os, subprocess, sys, tempfile
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -15,9 +16,11 @@ os.environ["BROKER_PROVENANCE_PATH"] = os.path.join(HERE, "fixtures", "provenanc
 os.environ["ROUTES_PATH"] = "/nonexistent/eph-test/routes.json"   # the import below must see no routes.json
 import site_env  # noqa: F401
 
+import coalescer
 import routing
 from routing import Router, RoutesConfigError, load_config_routes
 from adapters.cc import CCAdapter
+from echo_guard import EchoGuard, RunRegistry
 from envelope import EnvelopeParser
 
 PASS = []
@@ -799,6 +802,84 @@ def test_config_row_runs_a_site_capability():
             routing.model_label_trusted_creators = saved
     ok("a config row may name a site capability: it runs as the base (allowlist, plumbing) and carries the name "
        "to build_argv; hermes refuses it")
+
+
+def _handoff_evt(**kw):
+    return {"source": "vikunja", "event_name": "task.updated", "task_id": 9366, "doer": "ops",
+            "labels": ["eph:docs"], "assignees": [], **kw}
+
+
+@contextlib.contextmanager
+def _handoff_guard(routes):
+    """An EchoGuard over the built-in table plus `routes`, as the broker wires it. Yields (guard, registry, router)."""
+    s = Site(routes)
+    try:
+        with patch.object(routing, "PROFILES", table(s.load())):
+            reg, router = RunRegistry(), Router(stamps={})
+            yield EchoGuard(reg, classify=router.classify), reg, router
+    finally:
+        s.close()
+
+
+def test_label_handoff_from_trusted_agent():
+    key = "vikunja:task:9366"
+    with _handoff_guard([row()]) as (g, reg, router):
+        for evt in (_handoff_evt(), _handoff_evt(event_name="task.created"), _handoff_evt(labels="EPH:Docs"),
+                    _handoff_evt(labels=["bug", "eph:docs"], assignees=["alice"]),
+                    _handoff_evt(assignees=["eph"])):      # the label's row wins over the @eph fallback
+            assert g.filter(evt) is evt, evt
+            assert router.classify(key, evt) == "docs", evt
+        assert g.dropped == 0
+        drops = [_handoff_evt(doer=d) for d in ("coder", "pool-7", "agent-a-bot","x@chat.example.com")]
+        drops += [_handoff_evt(labels=x) for x in ([], ["unknown"], ["eph:docs-x"], ["eph:docs", "blocked"])]
+        drops += [_handoff_evt(done=True), _handoff_evt(run_id="stale"), _handoff_evt(task_id=None),
+                  _handoff_evt(event_name="task.comment.created"), _handoff_evt(source="gitlab"),
+                  _handoff_evt(labels=["eph:docs", "ansible"]),   # routes to a built-in row, not the label's
+                  _handoff_evt(labels=["ansible"]), _handoff_evt(labels=["eph:general"])]   # built-in label rows
+        for evt in drops:
+            assert g.filter(evt) is None, evt
+        reg.open("RID", key)
+        assert g.filter(_handoff_evt()) is None             # a worker is already running on the ticket
+        reg.close("RID")
+        assert g.filter(_handoff_evt()) is not None
+        router.stamps[key] = "general"                      # already admitted to another row
+        assert g.filter(_handoff_evt()) is None
+    with _handoff_guard([]) as (g, _reg, _router):
+        assert g.filter(_handoff_evt()) is None             # the label counts only while its route is loaded
+    ok("a trusted agent's label starts its config route; untrusted, unknown, parked, done, running or rerouted drop")
+
+
+def test_label_handoff_leaves_assignee_handoffs_alone():
+    routes = [row(id="triage", match={"assignee": "triage-bot"}), row(),
+              row(id="pair", match={"assignee": "pair-bot", "label": "eph:pair"})]
+    with _handoff_guard(routes) as (g, _reg, _router):
+        assert g.filter(_handoff_evt(labels=[], assignees=["dev"])) is not None
+        assert g.filter(_handoff_evt(labels=[], assignees=["eph"])) is not None
+        assert g.filter(_handoff_evt(assignees=["dev"])) is not None       # the code row wins, as before
+        assert g.filter(_handoff_evt(labels=[], assignees=["alice"])) is None
+        # a config row that needs an assignee is not a label handoff, even next to a label that is one
+        assert g.filter(_handoff_evt(labels=[], assignees=["triage-bot"])) is None
+        assert g.filter(_handoff_evt(assignees=["triage-bot"])) is None
+        assert g.filter(_handoff_evt(labels=["eph:pair"], assignees=["pair-bot"])) is None
+    ok("assignee handoffs are unchanged, and config rows that need an assignee are not label handoffs")
+
+
+def test_label_handoff_runs_once():
+    """The loop stop: the guard admits a later agent update of the still-labelled ticket, and the coalescer's
+    completed-dedup drops it, as it does for assignee handoffs. A person's event still re-arms."""
+    key = "vikunja:task:9366"
+    with _handoff_guard([row()]) as (g, _reg, _router), patch.object(coalescer, "_append_raw"):
+        c = coalescer.Coalescer(completed_path="")
+        c.on_event(g.filter(_handoff_evt()))
+        assert key in c.pending
+        c.pending.clear()
+        c._mark_completed(key)                              # the worker finished
+        for _ in range(3):
+            c.on_event(g.filter(_handoff_evt()))
+        assert key not in c.pending and c.deduped == 3
+        c.on_event(g.filter(_handoff_evt(doer="alice")))
+        assert key in c.pending
+    ok("after a completed run, agent updates of a labelled ticket are dedup-dropped; a person re-arms it")
 
 
 def test_bad_capabilities_section_stops_import():

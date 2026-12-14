@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A config route that matches on a label alone now starts when a trusted agent (an account in `handoff_doers`)
+  creates or updates a ticket carrying that label. Before, the echo guard dropped those events and only a person or
+  `/rerun` could start it. Assignee handoffs are unchanged, and a ticket that completed a run is still not
+  restarted by agents. See [docs/routes.md](docs/routes.md#starting-a-row-from-an-agent).
 - New endpoint `POST /message` with `{"subject_key", "text"}` sends a message to a worker that is already running,
   using the same `X-Broker-Rerun-Token` as `/rerun`. Checks, delivery and untrusted framing are the dashboard
   **Message** action's. Each queued message logs one `OPS-MESSAGE` line with the text's length, never the text. See

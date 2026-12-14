@@ -12,7 +12,8 @@ connector) usually does nothing, while replaying an old webhook sometimes works 
 
 - An agent **can** fire a ticket that the broker has **never run**. The svc-agent event has to pass the
   handoff predicate below. The dependable way to do that is to (re)assign the row's assignee (`eph-code`,
-  `eph`, or the launcher and infra assignees when you set them).
+  `eph`, or the launcher and infra assignees when you set them), or, for a [config route](routes.md) that matches
+  on a label alone, to put that label on the ticket.
 - An agent **cannot** re-fire a ticket that has **already completed a run**. There is no supported way
   to do it. The coalescer's completed-dedup drops every svc-agent event for that subject, whatever the
   echo-guard decided. Only a human (a `user`-provenance doer) can re-arm it.
@@ -26,19 +27,19 @@ handoff**. It is admitted only when **all** of these hold:
 | # | Condition | Where |
 |---|-----------|-------|
 | 1 | No `run_id` on the event that belongs to an active run (a stamped side-effect is always an echo) | `echo_guard.is_echo` |
-| 2 | `doer` is in `_HANDOFF_DOERS` (case-insensitive): `svc-agent` or an exact Vikunja username from your configured agent roster (for example `agent-a`, `agent-b`). `-bot` / bus-address forms and `pool-NN` never qualify | `provenance.is_agent_handoff` |
+| 2 | `doer` is in `_HANDOFF_DOERS` (case-insensitive): `svc-agent` or an exact Vikunja username from your configured agent roster (for example `agent-a`, `agent-b`). `-bot` / bus-address forms and `pool-NN` never qualify | `provenance.is_handoff_event` |
 | 3 | `source == "vikunja"` and `event_name` is `task.created` or `task.updated`. **Comments (`task.comment.created`) never qualify** | same |
 | 4 | `task_id` is present, the event has **no `run_id` at all** (a stale one counts too), and `done` is not `true` | same |
 | 5 | None of the event's `labels` (titles) is in `handoff_parked_labels` (config/provenance.json; e.g. `awaiting-input`, `deferred`, `blocked`) | same |
-| 6 | The event's **own `assignees` list contains a dispatch-row assignee**: `DEV_ASSIGNEE` (default `eph-code`), `FLEET_ASSIGNEE` (`eph`), `FLEET_ASSIGNEE_ALT` or `INFRA_ASSIGNEE` (both off by default) | same |
+| 6 | The event itself names a row, in one of two ways. **Assignee:** its `assignees` list contains a dispatch-row assignee: `DEV_ASSIGNEE` (default `eph-code`), `FLEET_ASSIGNEE` (`eph`), `FLEET_ASSIGNEE_ALT` or `INFRA_ASSIGNEE` (both off by default). **Label:** its `labels` list contains the exact label (any case) of a loaded [config route](routes.md) that matches on a label alone | `provenance.is_agent_handoff`, `routing.label_dispatch_domains` |
 | 7 | No worker is in flight on `vikunja:task:<id>` (`RunRegistry.has_subject`) | `echo_guard.is_echo` |
-| 8 | `Router.classify` routes the event to the row its assignee dispatches to (`code` for `DEV_ASSIGNEE`, `general` for `FLEET_ASSIGNEE`, `tfa` (the external launcher row) for `FLEET_ASSIGNEE_ALT`, `infra` for `INFRA_ASSIGNEE`, or `infra/general` for `INFRA_ASSIGNEE` plus the `infra:general` label; `routing.assignee_dispatch_domains`). A narrow label row (ansible, wiki, ...) that wins first-match, or an existing route stamp for another row, makes it drop | `echo_guard.is_echo` |
+| 8 | `Router.classify` routes the event to the row condition 6 named: the config route whose label matched, or the row its assignee dispatches to (`code` for `DEV_ASSIGNEE`, `general` for `FLEET_ASSIGNEE`, `tfa` (the external launcher row) for `FLEET_ASSIGNEE_ALT`, `infra` for `INFRA_ASSIGNEE`, or `infra/general` for `INFRA_ASSIGNEE` plus the `infra:general` label; `routing.assignee_dispatch_domains`). A narrow label row (ansible, wiki, ...) that wins first-match, or an existing route stamp for another row, makes it drop | `echo_guard.is_echo` |
 
 If any of these fails, the event is logged as `echo-guard DROP` and counted in `echo_dropped`.
 
 Condition 6 reads the **event payload**, not the live ticket. If a `task.updated` webhook from the tap
 does not carry the ticket's assignees, the event drops even when the `DEV_ASSIGNEE` user is assigned in
-Vikunja. The tap is
+Vikunja. The same goes for a config route's label. The tap is
 outside this repo. To check what a given edit actually sent, look at the raw event in the broker's
 events log.
 
@@ -49,6 +50,10 @@ An admitted event then goes through `Broker.ingest`, then `Router.classify`, the
 run: success, failure, or a turn that raised after the worktree cut) is re-armed **only if
 `provenance.is_user(doer)`**, meaning a human. For `svc-agent`, the result is `DEDUP-DROP`. A pending
 spawn for a completed subject is dropped again in `tick()` (`DEDUP-DROP (pending)`).
+
+This is also what stops a loop on a label: the label stays on the ticket after the run, so later agent updates
+still pass the echo-guard, and completed-dedup drops them. A run that crashed or timed out without completing
+is limited by `WORKER_TRY_LIMIT` instead ([settings.md](settings.md)).
 
 `completed` is persisted (`COMPLETED_PATH`, or `completed.json` next to `EVENTS_LOG`), so restarting the
 broker does not clear it. The one exception is a spawn that was rejected before it ran (for
@@ -70,11 +75,12 @@ its payload meets conditions 1 to 8 **and** the subject has not completed a run 
    assignee**: create the ticket with it as assignee, or unassign it and assign it again. The resulting
    event carries it in `assignees`. This is also the path the mention handoff relies on
    (`poster.assign_user` writes as svc-agent and the handoff path admits the resulting `task.updated`).
+   For a config route that matches on a label alone, create the ticket with that label or add it; no assignee is needed.
 5. Confirm it worked: the broker logs `echo-guard ADMIT agent handoff ... task=<id>` and then
    `ROUTE key=vikunja:task:<id> decision=SPAWN(armed)`.
 
 A cosmetic edit such as a priority or description touch counts only if its webhook payload includes the
-row assignee (condition 6). Do not rely on it.
+row assignee or the config route's label (condition 6). Do not rely on it.
 
 **Ticket that already completed a run: there is no supported agent path.** Every svc-agent event for it
 is `DEDUP-DROP`ped. The broker has no re-run or DEDUP-clear endpoint: `POST /event` and `/webhooks/gitlab`

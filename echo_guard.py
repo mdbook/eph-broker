@@ -3,7 +3,8 @@
 
 A worker's own side-effect (a ticket comment/label/push) fires a webhook, which produces a same-subject
 event, which would re-arm the receive window forever. The guard enforces:
-  * an event whose `doer` is an AGENT BOT is dropped and counted, NEVER re-arms;
+  * an event whose `doer` is an AGENT BOT is dropped and counted, NEVER re-arms. The one exception is a
+    trusted agent's handoff on an idle ticket, named by a dispatch assignee or a config route's label (is_echo);
   * worker-authored side-effects are stamped with the spawn's `run_id`; an event carrying an
     active run_id is the worker's own echo, so it is discarded;
   * a HUMAN edit re-arms normally; worker side-effects never do.
@@ -68,15 +69,20 @@ class EchoGuard:
         if run_id and self.run_registry.is_active(run_id):
             return True                              # our own stamped side-effect
         if is_fleet_bot(evt.get("doer")):
-            # An agent @dev/@eph/@fleet handoff spawns, but never while a worker runs on that subject
-            # (anything then could be our own side-effect), and only if it actually routes to the row its
-            # assignee dispatches to (first-match could hand it to ansible/wiki/...). Any other agent-bot
-            # doer never re-arms.
+            # An agent handoff (an @dev/@eph/@fleet assignee, or the label of a label-only config route) spawns,
+            # but never while a worker runs on that subject (anything then could be our own side-effect), and
+            # only if it actually routes to the row its assignee or label names (first-match could hand it to
+            # ansible/wiki/...). Any other agent-bot doer never re-arms. Once a run has completed, the
+            # coalescer's completed-dedup drops later agent events for both kinds of handoff.
             key = evt.get("ref") or f"vikunja:task:{evt.get('task_id')}"
-            if tickets.tracker_of(key) == "vikunja" and provenance.is_agent_handoff(evt) \
+            assigned = provenance.is_agent_handoff(evt)
+            label_rows = routing.label_dispatch_domains(evt) if provenance.is_handoff_event(evt) else set()
+            # assignee rows count only for a dispatch assignee: a label handoff must not open the others
+            if tickets.tracker_of(key) == "vikunja" and (assigned or label_rows) \
                     and not self.run_registry.has_subject(key) \
                     and self.classify is not None \
-                    and self.classify(key, evt) in routing.assignee_dispatch_domains(evt):
+                    and self.classify(key, evt) in (
+                        label_rows | (routing.assignee_dispatch_domains(evt) if assigned else set())):
                 log.info("echo-guard ADMIT agent handoff doer=%s task=%s event=%s",
                          evt.get("doer"), evt.get("task_id"), evt.get("event_name"))
                 return False

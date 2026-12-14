@@ -36,12 +36,12 @@ _OVERRIDE_PATH = os.getenv("BROKER_PROVENANCE_PATH") or os.path.join(
 # config/provenance.example.json):
 #   agent_basenames  REQUIRED. names whose bare/-agent/-bot forms are "agent" doers (the shared service account +
 #                    the standing agents; provenance is load-bearing for comment-forward admission)
-#   handoff_doers    REQUIRED. exact Vikunja usernames admitted by is_agent_handoff (and trusted by write_grant)
+#   handoff_doers    REQUIRED. exact Vikunja usernames admitted by is_handoff_event (and trusted by write_grant)
 #   agent_pattern    REQUIRED. regex for any other agent/bus-address doer; ADDED to the built-in `-bot\b`, never
 #                    replaces it (config can only widen "agent", the fail-closed direction)
 #   untrusted_authors      REQUIRED. exact usernames write_grant never trusts even when listed in handoff_doers
 #                          (a shared service account that pool TFAs also write as)
-#   handoff_parked_labels  REQUIRED. label titles that stop is_agent_handoff from spawning (parked tickets)
+#   handoff_parked_labels  REQUIRED. label titles that stop any agent handoff from spawning (parked tickets)
 #                          Required, not defaulted: a forgotten key would silently widen trust / spawning.
 #   agent / system   optional extra exact identities.  _comment: ignored.  Any other key RAISES (typo guard).
 # Explicit empty lists are a deliberate choice and allowed. A missing file RAISES unless BROKER_PROVENANCE_NEUTRAL=1
@@ -175,10 +175,13 @@ def is_system(doer):
 
 # Agent -> @dev handoff. Every agent Vikunja write goes through the shared `svc-agent`
 # account (the payload carries no per-agent identity), so an agent-assigned @dev ticket was dropped as an echo.
-# Admit ONLY: doer in _HANDOFF_DOERS, a vikunja task.created/task.updated, a dispatch assignee among assignees,
-# no run_id stamp, and not done. Everything else from an agent doer still drops. The caller (echo_guard) adds the
-# last gate: no worker in flight on that subject. Loop safety: code workers cannot write Vikunja (raw mcp.sh
-# denied; mcp-ro vikunja is get/list only) and the broker's own posts are comments (which are dropped).
+# Admit ONLY: doer in _HANDOFF_DOERS, a vikunja task.created/task.updated, no run_id stamp, not done, no parked
+# label (is_handoff_event), and a dispatch assignee among assignees (is_agent_handoff) or the label of a label-only
+# config route (routing.label_dispatch_domains). Everything else from an agent doer still drops. The caller
+# (echo_guard) adds the last gates: no worker in flight on that subject, and the event routes to the row it names.
+# A finished ticket is the coalescer's job: its completed-dedup drops every later agent event.
+# Loop safety: code workers cannot write Vikunja (raw mcp.sh denied; mcp-ro vikunja is get/list only) and the
+# broker's own posts are comments (which are dropped).
 # Standing fleet agents now write Vikunja as their OWN users, so the handoff doer set is
 # the shared service account + the named standing agents, by EXACT Vikunja username (roster "handoff_doers"). A
 # fixed set on purpose: no -bot / @<bus-domain> pattern forms, and never a pool-NN (worker/TFA echo) doer.
@@ -201,9 +204,10 @@ _HANDOFF_PARKED_LABELS = _ROSTER["handoff_parked_labels"]
 _UNTRUSTED_AUTHORS = _ROSTER["untrusted_authors"]
 
 
-def is_agent_handoff(evt):
-    """True iff evt is a handoff-doer create/update of a Vikunja ticket assigned to a dispatch-row assignee
-    (dev/eph/fleet/infra-eph). Fail-closed."""
+def is_handoff_event(evt):
+    """True iff evt is a handoff-doer create/update of an open, unparked Vikunja ticket with no run_id: what every
+    agent handoff needs, whether an assignee (is_agent_handoff) or a config route's label
+    (routing.label_dispatch_domains) then names the row. Not enough to admit on its own. Fail-closed."""
     if not isinstance(evt, dict):
         return False
     if str(evt.get("doer") or "").strip().lower() not in _HANDOFF_DOERS:
@@ -215,7 +219,13 @@ def is_agent_handoff(evt):
     labels = evt.get("labels") or []
     if isinstance(labels, str):
         labels = [labels]
-    if _HANDOFF_PARKED_LABELS & {str(l).strip().lower() for l in labels}:
+    return not _HANDOFF_PARKED_LABELS & {str(l).strip().lower() for l in labels}
+
+
+def is_agent_handoff(evt):
+    """True iff evt is a handoff event (is_handoff_event) on a ticket assigned to a dispatch-row assignee
+    (dev/eph/fleet/infra-eph). Fail-closed."""
+    if not is_handoff_event(evt):
         return False
     assignees = evt.get("assignees") or []
     if isinstance(assignees, str):

@@ -21,9 +21,10 @@ Each event maps to a subject, the thing being worked on, such as `vikunja:task:4
 for a GitLab issue. A subject never has more than one worker.
 
 Two filters run before anything else. The echo guard (`echo_guard.py`) drops events caused by the broker's own
-comments and events whose author is a known agent or bot account, as listed in `config/provenance.json`. Then
-the router checks the event against the routing table, and an event that matches no row is rejected and
-counted in `/health` as `allowlist_rejected`. A human comment on a ticket with a running worker is forwarded
+comments and events whose author is a known agent or bot account, as listed in `config/provenance.json`. The
+exception is a handoff: a trusted agent assigning a worker's assignee or setting a config route's label
+([agent-refire.md](agent-refire.md)). Then the router checks the event against the routing table, and an event
+that matches no row is rejected and counted in `/health` as `allowlist_rejected`. A human comment on a ticket with a running worker is forwarded
 into that worker, which is told to treat it as data rather than instructions. Other comments don't start
 anything, apart from one case covered under batching below.
 

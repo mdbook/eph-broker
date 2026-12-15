@@ -77,9 +77,11 @@ def _mcp_files(config):
             continue                    # optional default identities/config may not exist
         if not os.path.isfile(path):
             raise SandboxError("MCP SSH binds must be individual regular files")
-        yield path, original
-        if path != original:             # restore symlink targets masked by private /tmp too
-            yield path, path
+        # Outside the private /tmp, bind onto the resolved destination, never a
+        # host symlink (bwrap refuses those). Inside /tmp the configured name is
+        # fresh: restore the resolved file there, not the host's symlink chain.
+        target = original if original.startswith("/tmp/") else path
+        yield path, target
 
 
 def gitdir(worktree):
@@ -151,9 +153,13 @@ def wrap(argv, worktree, base_repo_gitdir, *, writable_paths=(), readonly_paths=
         out += ["--bind", path, path]
     for path in [*(_path(p) for p in readonly_paths), *_paths("WORKER_SANDBOX_EXTRA_RO")]:
         out += ["--ro-bind", path, path]
+    mcp_binds = []
     if ssh_config:
         for source, target in _mcp_files(ssh_config):
+            if target.startswith("/tmp/"):
+                out += ["--dir", os.path.dirname(target)]
             out += ["--ro-bind", source, target]
+            mcp_binds.append((source, target))
     # Mount these AFTER any configured bind so EXTRA_RO cannot restore host /proc.
     out += ["--dev", "/dev", "--proc", "/proc"]
     if syslog:
@@ -168,7 +174,8 @@ def wrap(argv, worktree, base_repo_gitdir, *, writable_paths=(), readonly_paths=
     # Resolve the files too: a file symlink can escape its hidden parent directory.
     # The parents mask the original locations; realpath masks targets exposed by the readable root.
     covered = []
-    for path in hidden_paths():
+    hidden = hidden_paths()
+    for path in hidden:
         if any(path.startswith(parent + "/") for parent in covered):
             continue
         if not os.path.exists(path):    # absent secrets need no mount; no host placeholders are created
@@ -178,4 +185,9 @@ def wrap(argv, worktree, base_repo_gitdir, *, writable_paths=(), readonly_paths=
             covered.append(path)
         else:
             out += ["--ro-bind", "/dev/null", path]
+    # A restored /tmp name is now a separate bind, not a symlink to the source.
+    # Mask it too when the resolved source is hidden, including by a parent hide.
+    for source, target in mcp_binds:
+        if source != target and any(source == path or source.startswith(path + "/") for path in hidden):
+            out += ["--ro-bind", "/dev/null", target]
     return [*out, "--", *argv]

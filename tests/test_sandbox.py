@@ -174,6 +174,37 @@ class SandboxTests(unittest.TestCase):
                 cc.worker_env(os.environ, route, worker=worker)
                 self.assertEqual(worker.ssh_control_dir, control)
 
+    def test_mcp_symlinks_bind_resolved_destinations_outside_tmp(self):
+        self.fake_bwrap()
+        files = self.mcp_files()
+        aliases = self.root / "etc"
+        aliases.mkdir()
+        links = []
+        for path in files:
+            link = aliases / path.name
+            link.symlink_to(path)
+            links.append(link)
+        os.environ["WORKER_MCP_SSH_FILES"] = os.pathsep.join(map(str, links[1:3]))
+        os.environ["WORKER_MCP_RESOLVER_FILES"] = str(links[3])
+        argv = sandbox.wrap(["worker"], self.wt, self.git, ssh_config=str(links[0]))
+        binds = [(a, b) for flag, a, b in zip(argv, argv[1:], argv[2:]) if flag == "--ro-bind"]
+        for path, link in zip(files, links):
+            self.assertIn((str(path), str(path)), binds)
+            self.assertNotIn((str(path), str(link)), binds)
+
+    def test_mcp_tmp_alias_to_resolved_secret_is_refused(self):
+        self.fake_bwrap()
+        config, *_ = self.mcp_files()
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            link = Path(directory) / "identity"
+            for target in (self.home / ".bridge-env", Path(site_env.SITE_ENV), Path(site_env.BROKER_CONFIG)):
+                with self.subTest(target=target):
+                    link.symlink_to(target)
+                    os.environ["WORKER_MCP_SSH_FILES"] = str(link)
+                    with self.assertRaises(sandbox.SandboxError):
+                        sandbox.wrap(["worker"], self.wt, self.git, ssh_config=str(config))
+                    link.unlink()
+
     def test_control_socket_binds_with_long_tmpdir(self):
         from adapters import cc
         from routing import Route
@@ -672,6 +703,83 @@ else:
 
     def test_bwrap_kernel_boundary_directory(self):
         self.kernel_boundary("directory")
+
+    def test_bwrap_mcp_symlinks_and_private_tmp(self):
+        self.require_bwrap()
+        config, key, known, resolver = self.mcp_files()
+        with tempfile.TemporaryDirectory(prefix="sandbox-mcp-", dir="/tmp") as directory:
+            tmp = Path(directory)
+            # All sources live outside /tmp. Only these configured names may
+            # survive the overlay, not the links or directories they traverse.
+            direct = tmp / "nested" / "config"
+            direct.parent.mkdir()
+            direct.symlink_to(config)
+            chain = tmp / "identity"
+            hop = tmp / "hop"
+            outside = self.root / "outside-hop"
+            chain.symlink_to(outside)
+            outside.symlink_to(hop)
+            hop.symlink_to(key)
+            (tmp / "staging").mkdir()
+            dotdot = tmp / "known_hosts"
+            dotdot.symlink_to("staging/../known-hop")
+            (tmp / "known-hop").symlink_to(known)
+            (tmp / "transit").mkdir()
+            escape = tmp / "resolver"
+            escape.symlink_to(str(tmp / "transit") + "/../../../" + str(resolver).lstrip("/"))
+            etc = self.root / "etc"
+            etc.mkdir()
+            nsswitch = etc / "nsswitch.conf"
+            nsswitch.symlink_to(resolver)
+            unrelated = tmp / "unrelated"
+            unrelated.write_text("host tmp must stay private")
+            os.environ["WORKER_MCP_SSH_FILES"] = os.pathsep.join(map(str, (chain, dotdot)))
+            os.environ["WORKER_MCP_RESOLVER_FILES"] = os.pathsep.join(map(str, (escape, nsswitch)))
+            pairs = [(str(source), str(alias)) for source, alias in
+                     ((config, direct), (key, chain), (known, dotdot), (resolver, escape), (resolver, nsswitch))]
+            code = """
+import json, pathlib, sys
+pairs = json.loads(sys.argv[1])
+for source, alias in pairs:
+    assert pathlib.Path(alias).read_bytes() == pathlib.Path(source).read_bytes(), alias
+    try:
+        pathlib.Path(alias).write_text('must not write')
+    except OSError:
+        pass
+    else:
+        raise AssertionError('MCP file writable: ' + alias)
+for name in sys.argv[2:]:
+    assert not pathlib.Path(name).exists(), 'unconfigured tmp path visible: ' + name
+"""
+            argv = sandbox.wrap([sys.executable, "-c", code, json.dumps(pairs), str(unrelated),
+                                 str(hop), str(tmp / "staging"), str(tmp / "transit")],
+                                self.wt, self.git, ssh_config=str(direct))
+            self.assertNotIn("--symlink", argv)
+            binds = [(a, b) for flag, a, b in zip(argv, argv[1:], argv[2:]) if flag == "--ro-bind"]
+            for source, alias in pairs[:-1]:
+                self.assertIn((source, alias), binds)
+            self.assertNotIn((str(resolver), str(nsswitch)), binds)
+            result = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # A file hide and a parent-directory hide must also cover copies
+            # restored at configured names, not only the canonical host file.
+            hide_code = """
+import pathlib, sys
+for name in sys.argv[1:]:
+    try:
+        data = pathlib.Path(name).read_bytes()
+    except OSError:
+        data = b''
+    assert not data, 'hidden MCP file visible: ' + name
+"""
+            for hidden in (config, config.parent):
+                with self.subTest(hidden=hidden):
+                    os.environ["WORKER_SANDBOX_HIDE"] = str(hidden)
+                    argv = sandbox.wrap([sys.executable, "-c", hide_code, str(config), str(direct)],
+                                        self.wt, self.git, ssh_config=str(direct))
+                    self.assertGreater(argv.index("/dev/null"), argv.index(str(direct)))
+                    result = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_bwrap_symlinked_site_files(self):
         self.require_bwrap()

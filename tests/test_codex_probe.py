@@ -624,8 +624,7 @@ def test_codex_relay_real_logger_and_boundary():
         os.mkdir(tools)
         _audit_wrapper(os.path.join(tools, "mcp-rw.sh"))
         with patch.dict(os.environ, {"EPH_WRITE_GRANT_DIR": os.path.join(d, "grants"),
-                                     "PATH": tools + os.pathsep + os.environ["PATH"],
-                                     "WORKER_MCP_RESOLVER_FILES": "/etc/hosts"}), \
+                                     "PATH": tools + os.pathsep + os.environ["PATH"]}), \
                 patch.object(CC, "_MCP_DIR", ""), patch.object(CC, "_WRITE_WRAPPERS", ("mcp-rw.sh",)), \
                 _journal_receiver(d) as (receiver, boundary):
             worker = CC.Worker("vikunja:task:9320", "logger-run", d)
@@ -722,9 +721,8 @@ def test_codex_probe_granted_write_runs_outside_the_sandbox():
         wrapper = os.path.join(tools, "mcp-rw.sh")
         _audit_wrapper(wrapper)
         grant = {"ticket": 9320, "bundles": ["grafana-edit"], "nonce": "probe-nonce", "expires": time.time() + 600}
-        # resolver files: a distro that symlinks /etc/nsswitch.conf needs this site setting for ANY MCP-granted worker
-        with patch.dict(os.environ, {"EPH_WRITE_GRANT_DIR": grants, "PATH": tools + os.pathsep + os.environ["PATH"],
-                                     "WORKER_MCP_RESOLVER_FILES": "/etc/hosts"}), \
+        # Exercise the production resolver defaults, including symlinked /etc files.
+        with patch.dict(os.environ, {"EPH_WRITE_GRANT_DIR": grants, "PATH": tools + os.pathsep + os.environ["PATH"]}), \
                 patch.object(CC, "_MCP_DIR", ""), patch.object(CC, "_WRITE_WRAPPERS", ("mcp-rw.sh",)), \
                 _journal_receiver(d) as (receiver, journal_boundary), patch.object(S, "wrap", journal_boundary):
             worker = CC.Worker("vikunja:task:9320", "probe-run", os.path.join(d, "wt"))

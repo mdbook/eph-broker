@@ -204,6 +204,10 @@ Only that directory is writable, not `~/.ssh` or the launcher directory. The lau
 identity/known-hosts files and resolver files are bound read-only. Set `WORKER_MCP_SSH_CONFIG`,
 `WORKER_MCP_SSH_FILES` and `WORKER_MCP_RESOLVER_FILES` for your installation; no bridge hostname or account
 is built in. List any custom identities, certificates and SSH Include files explicitly, not their directories.
+File sources are resolved on the host before launch. Outside `/tmp`, binds use the resolved destination so
+symlinked `/etc` files work with bubblewrap. Configured names under the private `/tmp` are restored as regular
+read-only file binds with fresh parent directories, without replaying symlink hops or exposing other host
+temporary files. Hiding a resolved source also hides any restored configured name.
 Env files and broker configuration cannot be added through these binds. Hides still win over every bind.
 Bubblewrap continues to share host networking; Codex's inner sandbox also enables networking and permits
 the private ControlPath directory for these grants. Workers without a bridge grant keep their existing mounts

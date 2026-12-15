@@ -119,6 +119,35 @@ Limits:
 - A write that outlasts Codex's command wait can finish after the model has stopped reading it. The worker is
   told never to repeat a write whose output is missing.
 
+#### Docker sync relay contract
+
+For installations offering `docker-rw.sh`, set `EPH_WRITE_DOCKER_SYNC_REPO` to the absolute live checkout
+the wrapper updates, for example `/srv/containers`. There is no built-in site path. Unset keeps the live
+filesystem read-only. This is operator configuration, not a route environment override or a worker argument.
+The checkout must have a real `.git` directory, not a worktree pointer or symlink, and must not overlap
+worker-writable paths. The relay snapshots the configured location at setup and refuses redirected paths.
+
+Only `docker-rw.sh sync` with exactly that one argument and a current `docker-sync` grant bundle gets the
+additional writable mounts: the checkout's `.git` and working tree. Fetch needs to write git metadata;
+fast-forward also needs working-tree directories, including the root, to create, delete and rename entries.
+The grant file is re-read before each mount decision. Other wrappers, other commands, extra arguments and
+grants without that bundle get no additional writable mounts. These mounts are never added to Codex itself.
+
+The working-tree mount does not unmask secrets. The relay masks existing checkout paths matching the shared
+secret-file deny floor, plus `.env` and `.env.*`, without reading their contents or descending into secret
+directories. Descendants-only denies also mask their directory roots. Directory symlinks are masked
+wholesale, including their resolved targets, because their external descendants cannot be classified by
+the checkout walk. This can prevent sync from replacing a directory symlink. Configured sandbox hides
+still apply last and always win; use `WORKER_SANDBOX_HIDE` for secret paths with other names.
+Sync fails closed if it needs to replace a
+masked file. Keep secrets untracked and outside versioned update paths. The wrapper's grant checks,
+intent/result audit, hook suppression, required bubblewrap boundary and host networking are unchanged.
+
+The fixture regression in `tests/test_codex.py` exercises real fetch and fast-forward, including root
+rename and directory creation, inside the relay boundary. It also checks read-only mounts for other
+wrappers and missing bundles, secret file masks and environment scrubbing. It needs bubblewrap and skips
+when it is not installed. The first production proof remains a successful sync on a subsequent deploy ticket.
+
 Ops measured **codex-cli 0.164.0** on 2026-12-14, using the pinned binary the broker launches
 (`CODEX_VERIFIED_VERSION`, checked exactly before launch). To repeat the socket and relay probes without a
 login or a live service, run:

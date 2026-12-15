@@ -1924,6 +1924,181 @@ def test_codex_write_relay_real_boundary_reads_grant_and_nonce():
     ok("codex relay: real boundary restores the read-only grant under /tmp; worker sees neither file nor env")
 
 
+def test_codex_docker_sync_contract_is_wrapper_bundle_and_command_specific():
+    with tempfile.TemporaryDirectory() as d, _Writes(d) as ws:
+        live = _git_repo(os.path.join(ws.d, "live"))
+        for name in (".env", ".service-env", "settings.env", "ordinary"):
+            with open(os.path.join(live, name), "w") as f:
+                f.write("fixture")
+        private = os.path.join(live, ".pii-store")
+        os.mkdir(private)
+        for name in (".ssh", ".config/gh", ".config/eph-broker"):
+            os.makedirs(os.path.join(live, name))
+        external = os.path.join(ws.d, "external-directory")
+        os.mkdir(external)
+        os.symlink(external, os.path.join(live, "directory-link"))
+        with patch.dict(os.environ, {"EPH_WRITE_DOCKER_SYNC_REPO": live}):
+            w = Worker("vikunja:task:9320", "docker-contract", d)
+            grant = ws.grant(w)
+            relay = X.codex_write.WriteRelay(ws.root, w, _route(), writable_by_worker=(None,))
+        try:
+            assert relay._write_contract("docker-rw.sh", ["sync"]) == ((), ())
+            grant["bundles"].append("docker-sync")
+            X.write_grant.write_grant_file(grant)
+            paths, masks = relay._write_contract("docker-rw.sh", ["sync"])
+            assert paths == (os.path.join(live, ".git"), live)
+            with patch.dict(os.environ, {"EPH_WRITE_DOCKER_SYNC_REPO": ""}):
+                unset = X.codex_write.WriteRelay(ws.root, w, _route())
+                try:
+                    assert unset._write_contract("docker-rw.sh", ["sync"]) == ((), ())
+                finally:
+                    unset.close()
+            with patch.dict(os.environ, {"EPH_WRITE_DOCKER_SYNC_REPO": live}):
+                for writable in (live, ws.d, os.path.join(live, ".git")):
+                    try:
+                        X.codex_write.WriteRelay(ws.root, w, _route(), writable_by_worker=(writable,))
+                        raise AssertionError("worker-writable checkout must refuse setup")
+                    except CC.sandbox.SandboxError:
+                        pass
+            assert set(masks) == {os.path.join(live, n) for n in
+                                  (".env", ".service-env", "settings.env", ".pii-store", ".ssh",
+                                   ".config/gh", ".config/eph-broker", "directory-link")}
+            for name, args in (("mcp-rw.sh", ["sync"]), ("docker-rw.sh", []),
+                               ("docker-rw.sh", ["apply", "stack", "service"]),
+                               ("docker-rw.sh", ["sync", live])):
+                assert relay._write_contract(name, args) == ((), ()), (name, args)
+            for change in ({"bundles": []}, {"bundles": "docker-sync"}, {"nonce": "other"},
+                           {"ticket": 9321}, {"expires": 0}):
+                X.write_grant.write_grant_file(dict(grant, **change))
+                # write_grant_file names by ticket; replace this relay's file for the wrong-ticket case.
+                with open(w.write_grant_path, "w") as f:
+                    json.dump(dict(grant, **change), f)
+                assert relay._write_contract("docker-rw.sh", ["sync"]) == ((), ()), change
+            X.write_grant.write_grant_file(grant)
+            os.rename(os.path.join(live, ".git"), os.path.join(live, "metadata"))
+            os.symlink("metadata", os.path.join(live, ".git"))
+            try:
+                relay._write_contract("docker-rw.sh", ["sync"])
+                raise AssertionError("a changed git directory must not redirect a writable bind")
+            except CC.sandbox.SandboxError:
+                pass
+        finally:
+            relay.close()
+    ok("docker sync contract: exact wrapper, command and current bundle only; secret names masked; pointers refused")
+
+
+def test_codex_docker_sync_contract_real_boundary():
+    if not shutil.which("bwrap"):
+        return ok("docker sync relay regression SKIPPED (no bwrap installed)")
+    with tempfile.TemporaryDirectory(dir=ROOT) as d:
+        d = os.path.realpath(d)
+        upstream = _git_repo(os.path.join(d, "upstream"))
+        live, tools = os.path.join(d, "live"), os.path.join(d, "tools")
+        os.mkdir(tools)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.test",
+                   GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.test")
+
+        def git(repo, *args):
+            return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-C", repo, *args],
+                                  env=env, capture_output=True, text=True, check=True, timeout=30).stdout.strip()
+
+        git(upstream, "add", ".")
+        git(upstream, "commit", "-qm", "initial")
+        git(d, "clone", "-q", upstream, live)
+        os.mkdir(os.path.join(upstream, "new-dir"))
+        with open(os.path.join(upstream, "new-dir", "file"), "w") as f:
+            f.write("added")
+        git(upstream, "mv", "README.md", "renamed.md")
+        git(upstream, "add", ".")
+        git(upstream, "commit", "-qm", "fast forward")
+        expected = git(upstream, "rev-parse", "HEAD")
+        secrets = [os.path.join(live, n) for n in (".env", ".service-env", "hidden")]
+        for path in secrets:
+            with open(path, "w") as f:
+                f.write("fixture-private")
+        os.symlink(".service-env", os.path.join(live, ".alias-env"))
+        directory_credentials = []
+        # Targets are outside the checkout but inside this fixture. Probe both the link and the
+        # resolved name, since the read-only root would otherwise expose the external credentials.
+        for name, leaf in ((".ssh", "id_ed25519"), (".config", "gh/hosts.yml"),
+                           (".docker", "config.json"), ("directory-link", "nested/credential")):
+            target = os.path.join(d, "external-" + name)
+            credential = os.path.join(target, leaf)
+            os.makedirs(os.path.dirname(credential))
+            with open(credential, "w") as f:
+                f.write("fixture-private")
+            os.symlink(target, os.path.join(live, name))
+            directory_credentials.extend((credential, os.path.join(live, name, leaf)))
+        wrapper_code = ('#!%s -I\n' % sys.executable +
+                        'import errno, json, os, subprocess, sys, time\n'
+                        'repo = %r\n' % live +
+                        'with open(os.environ["EPH_WRITE_GRANT_FILE"]) as f: grant = json.load(f)\n'
+                        'assert grant["nonce"] == os.environ["EPH_WRITE_GRANT_NONCE"]\n'
+                        'assert grant["expires"] > time.time()\n'
+                        'assert "BROKER_HMAC_SECRET" not in os.environ\n'
+                        'def masked(path):\n'
+                        '    try: assert open(path).read() == ""\n'
+                        '    except (PermissionError, FileNotFoundError): pass\n'
+                        'masked(%r)\n' % secrets[-1] +
+                        'if sys.argv[1:] == ["sync"] and "docker-sync" in grant["bundles"] '
+                        'and os.path.basename(sys.argv[0]) == "docker-rw.sh":\n'
+                        '    for path in %r:\n' % (secrets + [os.path.join(live, ".alias-env")]) +
+                        '        masked(path)\n'
+                        '        try: open(path, "a").write("changed")\n'
+                        '        except OSError: pass\n'
+                        '        else: raise AssertionError("secret writable")\n'
+                        # Directory masks are empty tmpfs mounts, not read-only files. They must hide
+                        # the original contents, including through their resolved external names.
+                        '    for path in %r: masked(path)\n' % directory_credentials +
+                        '    for args in (["fetch", "origin"], ["merge", "--ff-only", "FETCH_HEAD"]):\n'
+                        '        subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-C", repo] + args, '
+                        'check=True, timeout=15)\n'
+                        'else:\n'
+                        '    for path in (repo + "/new", repo + "/.git/probe", repo + "/README.md"):\n'
+                        '        try: open(path, "a").close()\n'
+                        '        except OSError as e: assert e.errno == errno.EROFS, e\n'
+                        '        else: raise AssertionError("unexpected writable checkout")\n'
+                        '    print("READONLY")\n')
+        for name in ("docker-rw.sh", "mcp-rw.sh"):
+            path = os.path.join(tools, name)
+            with open(path, "w") as f:
+                f.write(wrapper_code)
+            os.chmod(path, 0o700)
+        with patch.dict(os.environ, {"WORKER_SANDBOX": "off", "EPH_WRITE_DOCKER_SYNC_REPO": live,
+                                     "EPH_WRITE_GRANT_DIR": os.path.join(d, "grants"),
+                                     "WORKER_SANDBOX_HIDE": secrets[-1], "BROKER_HMAC_SECRET": "fixture-only",
+                                     "PATH": tools + os.pathsep + os.environ["PATH"]}), \
+                patch.object(CC, "_MCP_DIR", ""), \
+                patch.object(CC, "_WRITE_WRAPPERS", ("mcp-rw.sh", "docker-rw.sh")):
+            w = Worker("vikunja:task:9320", "docker-boundary", d)
+            grant = {"ticket": 9320, "bundles": ["docker-sync"], "nonce": "contract-nonce",
+                     "expires": time.time() + 600}
+            w.write_grant, w.write_grant_path = grant, X.write_grant.write_grant_file(grant)
+            relay = X.codex_write.WriteRelay(os.path.join(d, "relay"), w, _route())
+            try:
+                for name, args in (("mcp-rw.sh", ["sync"]), ("docker-rw.sh", ["apply"])):
+                    rc, out, err = relay._run(name, args)
+                    assert rc == 0 and out == "READONLY\n", (rc, out, err)
+                grant["bundles"] = []
+                X.write_grant.write_grant_file(grant)
+                rc, out, err = relay._run("docker-rw.sh", ["sync"])
+                assert rc == 0 and out == "READONLY\n", (rc, out, err)
+                grant["bundles"] = ["docker-sync"]
+                X.write_grant.write_grant_file(grant)
+                rc, out, err = relay._run("docker-rw.sh", ["sync"])
+                assert rc == 0, (out, err)
+                assert git(live, "rev-parse", "HEAD") == expected
+                assert os.path.isfile(os.path.join(live, "new-dir", "file"))
+                assert not os.path.exists(os.path.join(live, "README.md"))
+                assert os.path.isfile(os.path.join(live, "renamed.md"))
+                assert all(open(path).read() == "fixture-private" for path in secrets)
+                assert all(open(path).read() == "fixture-private" for path in directory_credentials)
+            finally:
+                relay.close()
+    ok("docker sync: real relay fetch/ff; other calls read-only; external directory symlink credentials masked")
+
+
 def test_codex_write_relay_logs_requests_and_outcomes_without_payloads():
     with tempfile.TemporaryDirectory() as d, _Writes(d) as ws:
         w = Worker("vikunja:task:9320", "relay-logs", d)

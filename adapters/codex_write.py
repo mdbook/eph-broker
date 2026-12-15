@@ -17,7 +17,7 @@ whatever a worker puts there, it gets at most a call to a granted wrapper under 
 The codex launch also masks the grant directory, every other run's spool and the local journal / service-manager
 sockets (masked_paths), so the worker can neither read a grant nor write a line under an audit tag.
 """
-import hmac, json, logging, os, shutil, stat, subprocess, sys, tempfile, threading, time, weakref
+import fnmatch, hmac, json, logging, os, shutil, stat, subprocess, sys, tempfile, threading, time, weakref
 
 import sandbox
 import write_grant
@@ -95,6 +95,18 @@ class WriteRelay:
         self.nonce, self.ticket = grant.get("nonce"), grant.get("ticket")
         if not self.nonce:
             raise ValueError("granted codex writes need the broker's own copy of the grant")
+        # Operator-owned, never a route env, request argument or worker-edited .git pointer.
+        self.docker_sync_repo = os.getenv("EPH_WRITE_DOCKER_SYNC_REPO", "")
+        if self.docker_sync_repo:
+            self.docker_sync_repo = sandbox._path(self.docker_sync_repo)
+            dotgit = os.path.join(self.docker_sync_repo, ".git")
+            if os.path.islink(dotgit) or not os.path.isdir(dotgit):
+                raise sandbox.SandboxError("docker sync needs a standalone checkout with a real .git directory")
+            for path in (p for p in writable_by_worker if p):
+                root = os.path.realpath(path)
+                if (self.docker_sync_repo == root or self.docker_sync_repo.startswith(root + os.sep)
+                        or root.startswith(self.docker_sync_repo + os.sep)):
+                    raise sandbox.SandboxError("docker sync checkout must be separate from worker-writable paths")
         os.makedirs(write_root, mode=0o700, exist_ok=True)
         self.base = tempfile.mkdtemp(prefix=f"{worker.run_id}-", dir=write_root)
         weakref.finalize(self, shutil.rmtree, self.base, True)
@@ -181,7 +193,9 @@ class WriteRelay:
     def _run(self, name, args):
         # worker_env installs the grant pair, but the wrapper's private /tmp hides a grant stored there.
         # Restore only this file read-only, not the grant directory. Worker launch masks stay unchanged.
+        writable, masked = self._write_contract(name, args)
         argv = sandbox.wrap([self.wrappers[name], *args], self.cwd, None,
+                            writable_paths=writable, masked=masked,
                             readonly_paths=self._readonly_paths(),
                             ssh_config=self.holder.ssh_config, ssh_control_dir=self.holder.ssh_control_dir,
                             syslog=True, required=True)
@@ -198,6 +212,53 @@ class WriteRelay:
             out, err = proc.communicate(timeout=5)
         return (proc.returncode if proc.returncode >= 0 else 128 - proc.returncode,
                 out[:OUTPUT_MAX].decode("utf-8", "replace"), err[:OUTPUT_MAX].decode("utf-8", "replace"))
+
+    def _write_contract(self, name, args):
+        """Only docker-rw's exact sync call may update the configured live checkout.
+
+        Fetch writes .git; fast-forward also creates/removes/renames working-tree entries, including at
+        the checkout root. Secret mounts remain last, including the shared secret-file deny floor.
+        Re-read authority on each call so removing a bundle cannot leave a cached writable mount.
+        """
+        if name != "docker-rw.sh" or args != ["sync"] or not self.docker_sync_repo:
+            return (), ()
+        try:
+            with open(self.grant_path, encoding="utf-8") as f:
+                grant = json.load(f)
+            bundles = grant.get("bundles")
+            if (grant.get("nonce") != self.nonce or grant.get("ticket") != self.ticket
+                    or not float(grant["expires"]) > time.time() or not isinstance(bundles, list)
+                    or "docker-sync" not in bundles):
+                return (), ()
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return (), ()
+        repo = self.docker_sync_repo
+        dotgit = os.path.join(repo, ".git")
+        if os.path.realpath(repo) != repo or os.path.islink(dotgit) or not os.path.isdir(dotgit):
+            raise sandbox.SandboxError("docker sync checkout changed since relay setup")
+        masks = []
+        patterns = (*_cc._SECRET_FILE_GLOBS, "//**/.env", "//**/.env.*")
+        directory_patterns = tuple(p[:-3] for p in patterns if p.endswith("/**"))
+
+        def unreadable(error):
+            raise sandbox.SandboxError("cannot inspect docker sync checkout for secret masks") from error
+
+        for directory, dirs, files in os.walk(repo, onerror=unreadable):
+            for entry in dirs[:] + files:
+                path = os.path.join(directory, entry)
+                is_directory = entry in dirs
+                # A descendants-only deny must also hide its directory root. os.walk does not follow
+                # directory symlinks, so mask those wholesale rather than leave unclassified external
+                # descendants readable. sandbox.wrap resolves each mask, hiding the target too.
+                if (any(fnmatch.fnmatch("/" + path, pattern) for pattern in patterns)
+                        or (is_directory and (os.path.islink(path) or any(
+                            fnmatch.fnmatch("/" + path, pattern) for pattern in directory_patterns)))):
+                    masks.append(path)
+                    if is_directory:
+                        dirs.remove(entry)       # never inspect a secret directory's contents
+            if directory == repo and ".git" in dirs:
+                dirs.remove(".git")             # git metadata is not working-tree content
+        return (dotgit, repo), tuple(masks)
 
     def _read_request(self, path):
         """Consume one request: a small regular file, never a link or a pipe, read once and removed."""

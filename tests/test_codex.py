@@ -1761,6 +1761,7 @@ def test_codex_write_relay_runs_wrapper_audits_and_summary_lists_call():
         argv, cwd, kw = ws.wrapped[0]                  # the broker's own boundary, never the worktree as cwd
         assert argv[0] == os.path.join(ws.tools, "mcp-rw.sh") and cwd == relay.cwd and cwd != w.worktree, (argv, cwd)
         assert kw["syslog"] is True and kw["required"] is True
+        assert w.write_grant_path in kw["readonly_paths"], kw
         assert ws.boundaries[0][0] == "/usr/bin/bwrap", ws.boundaries
         a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=EnvelopeParser())
         a._audit_reader = lambda since: ws.read(ws.journal)
@@ -1769,6 +1770,88 @@ def test_codex_write_relay_runs_wrapper_audits_and_summary_lists_call():
         assert "mcp-rw audit" in summary and "deploy with space" in summary, summary
         assert not os.path.exists(relay.base) and not os.path.exists(stand_in), "turn state removed at close"
     ok("codex write relay: the wrapper runs broker-side with the grant; its audit line reaches the ticket summary")
+
+
+def test_codex_write_relay_real_boundary_reads_grant_and_nonce():
+    if not shutil.which("bwrap"):
+        return ok("codex relay grant contract SKIPPED (no bwrap installed)")
+    # Keep the executable outside /tmp, but deliberately store the grant under the boundary's private /tmp.
+    with tempfile.TemporaryDirectory(dir=ROOT) as d, tempfile.TemporaryDirectory(dir="/tmp") as grants:
+        tools, shim = os.path.join(d, "tools"), os.path.join(d, "shim")
+        os.mkdir(tools)
+        os.mkdir(shim)
+        wrapper = os.path.join(tools, "mcp-rw.sh")
+        with open(wrapper, "w") as f:
+            f.write('#!%s -I\n' % sys.executable +
+                    'import json, os, time\n'
+                    'with open(os.environ["EPH_WRITE_GRANT_FILE"]) as f: grant = json.load(f)\n'
+                    'assert grant["nonce"] == os.environ["EPH_WRITE_GRANT_NONCE"]\n'
+                    'assert grant["expires"] > time.time()\n'
+                    'try:\n'
+                    '    open(os.environ["EPH_WRITE_GRANT_FILE"], "a").close()\n'
+                    'except OSError:\n'
+                    '    pass\n'
+                    'else:\n'
+                    '    raise AssertionError("grant must be read-only")\n'
+                    'print(json.dumps({"ticket": grant["ticket"], "nonce": grant["nonce"]}))\n')
+        os.chmod(wrapper, 0o700)
+        with patch.dict(os.environ, {"WORKER_SANDBOX": "off", "EPH_WRITE_GRANT_DIR": grants,
+                                     "PATH": tools + os.pathsep + os.environ["PATH"]}), \
+                patch.object(CC, "_MCP_DIR", ""), patch.object(CC, "_WRITE_WRAPPERS", ("mcp-rw.sh",)):
+            w = Worker("vikunja:task:9320", "grant-contract", d)
+            grant = {"ticket": 9320, "bundles": ["grafana-edit"], "nonce": "contract-nonce",
+                     "expires": time.time() + 600}
+            w.write_grant, w.write_grant_path = grant, X.write_grant.write_grant_file(grant)
+            relay = X.codex_write.WriteRelay(os.path.join(d, "relay"), w, _route())
+            relay.install(shim)
+            relay.start()
+            try:
+                # The stand-in runs in the worker boundary: no grant env or file, only its nonce and spool.
+                env = dict(os.environ, EPH_WRITE_GRANT_NONCE=grant["nonce"])
+                env.pop("EPH_WRITE_GRANT_FILE", None)
+                script = ('test ! -e "$1" && test -z "${EPH_WRITE_GRANT_FILE:-}" && exec "$2"')
+                argv = CC.sandbox.wrap(["/bin/sh", "-c", script, "sh", w.write_grant_path,
+                                        os.path.join(shim, "mcp-rw.sh")], d, None,
+                                       masked=X.codex_write.masked_paths(os.path.join(d, "relay")),
+                                       exposed=(relay.spool,), required=True)
+                r = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=30)
+                assert r.returncode == 0, (r.stdout, r.stderr)
+                assert json.loads(r.stdout) == {"ticket": 9320, "nonce": "contract-nonce"}, r.stdout
+            finally:
+                relay.close()
+    ok("codex relay: real boundary restores the read-only grant under /tmp; worker sees neither file nor env")
+
+
+def test_codex_write_relay_logs_requests_and_outcomes_without_payloads():
+    with tempfile.TemporaryDirectory() as d, _Writes(d) as ws:
+        w = Worker("vikunja:task:9320", "relay-logs", d)
+        ws.grant(w)
+        with patch.object(X.codex_write.log, "info") as info, patch.object(X.codex_write.log, "warning") as warning:
+            relay, stand_in = ws.relay(w)
+            try:
+                assert _call(stand_in, "private-argument").returncode == 0
+                open(ws.broken, "w").close()
+                assert _call(stand_in, "private-argument").returncode == 3
+                assert _call(stand_in, nonce="private-wrong-nonce").returncode == 126
+                # An exception gets a type-only outcome too, never exception text or a request filename.
+                relay._stop.set()
+                relay._thread.join(5)
+                with open(os.path.join(relay.spool, "private-entry.req"), "w") as f:
+                    json.dump({"wrapper": "mcp-rw.sh", "args": ["private-argument"], "nonce": "nonce-a"}, f)
+                relay._stop.clear()
+                with patch.object(relay, "_run", side_effect=OSError("private-error")):
+                    relay.serve_once()
+            finally:
+                relay.close()
+        lines = [c.args[0] % c.args[1:] for c in info.call_args_list + warning.call_args_list]
+        assert sum("phase=request" in line for line in lines) == 4, lines
+        assert any("wrapper=mcp-rw.sh phase=result rc=0" in line for line in lines), lines
+        assert any("phase=result rc=3" in line for line in lines), lines
+        assert any("phase=deny reason=wrong grant nonce" in line for line in lines), lines
+        assert any("phase=error exception=OSError" in line for line in lines), lines
+        assert all("key=vikunja:task:9320 run_id=relay-logs ticket=9320" in line for line in lines), lines
+        assert not any(s in "\n".join(lines) for s in ("private-", "nonce-a", w.write_grant_path, "bundles")), lines
+    ok("codex relay: requests, success, nonzero exit, refusal and exceptions logged without payload or grant bytes")
 
 
 def test_codex_write_relay_failed_audit_means_no_write():
@@ -1885,8 +1968,9 @@ def test_codex_write_relay_bad_entry_is_handled_once():
                 relay.serve_once()
                 relay.serve_once()
                 assert read.call_count == 2, read.call_args_list
-                warning.assert_called_once_with("write relay: key=%s request failed (%s)", w.key,
-                                                "IsADirectoryError")
+                warning.assert_called_once_with(
+                    "write relay: key=%s run_id=%s ticket=%s phase=error exception=%s",
+                    w.key, w.run_id, 9320, "IsADirectoryError")
             assert ws.read(ws.writes) == "once\n", "the bad entry must not stop later requests"
         finally:
             relay.close()

@@ -68,6 +68,12 @@ The write wrapper then runs outside Codex's sandbox:
    `/dev/log` symlink to `/run/systemd/journal/dev-log`, after the private `/dev` mount. Worker launches do not
    get that symlink, and their journal directory stays masked. The wrappers and their audit checks are unchanged.
 
+The broker-side boundary binds this turn's grant file read-only, so grants stored under `/tmp` survive its
+private tmpfs. It does not expose the grant directory to the worker or change its masks. The relay logs request
+and outcome metadata (worker key, run id, ticket, allowed wrapper and return code, refusal reason or exception
+type) through the broker logger, never arguments, output, grant contents or nonce. These diagnostic lines do
+not replace the wrapper's intent and result audit.
+
 The wrapper writes the same intent and result lines under the same journal tags as for Claude Code, and still
 refuses the write when it cannot, so the ticket's audit block lists a Codex worker's calls too. A request is used
 once, and a write still running when a turn ends gets 30 seconds (none after a hard kill) before it is killed.

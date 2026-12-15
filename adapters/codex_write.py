@@ -169,7 +169,10 @@ class WriteRelay:
         return None
 
     def _run(self, name, args):
-        argv = sandbox.wrap([self.wrappers[name], *args], self.cwd, None, readonly_paths=(self.holder.ssh_tmpdir,),
+        # worker_env installs the grant pair, but the wrapper's private /tmp hides a grant stored there.
+        # Restore only this file read-only, not the grant directory. Worker launch masks stay unchanged.
+        argv = sandbox.wrap([self.wrappers[name], *args], self.cwd, None,
+                            readonly_paths=(self.holder.ssh_tmpdir, self.grant_path),
                             ssh_config=self.holder.ssh_config, ssh_control_dir=self.holder.ssh_control_dir,
                             syslog=True, required=True)
         with self._lock:
@@ -207,14 +210,19 @@ class WriteRelay:
         for entry in sorted(os.listdir(self.spool)):
             if not entry.endswith(".req") or entry in self._failed_requests or self._stop.is_set():
                 continue
+            log.info("write relay: key=%s run_id=%s ticket=%s phase=request",
+                     self.worker.key, self.worker.run_id, self.ticket)
             try:
                 req = self._read_request(os.path.join(self.spool, entry))
                 why = self.refusal(req)
                 if why:
-                    log.warning("write relay: key=%s refused: %s", self.worker.key, why)
+                    log.warning("write relay: key=%s run_id=%s ticket=%s phase=deny reason=%s",
+                                self.worker.key, self.worker.run_id, self.ticket, why)
                     rc, out, err = REFUSED_RC, "", f"write refused: {why}; no write was made\n"
                 else:
                     rc, out, err = self._run(req["wrapper"], req["args"])
+                    log.info("write relay: key=%s run_id=%s ticket=%s wrapper=%s phase=result rc=%s",
+                             self.worker.key, self.worker.run_id, self.ticket, req["wrapper"], rc)
                 base = os.path.join(self.spool, entry[:-len(".req")])
                 fd = os.open(base + ".res.tmp", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -222,7 +230,8 @@ class WriteRelay:
                 os.replace(base + ".res.tmp", base + ".res")
             except Exception as e:                  # noqa: BLE001; one bad request never stops the queue
                 self._failed_requests.add(entry)    # an unremovable entry must not fail on every poll
-                log.warning("write relay: key=%s request failed (%s)", self.worker.key, type(e).__name__)
+                log.warning("write relay: key=%s run_id=%s ticket=%s phase=error exception=%s",
+                            self.worker.key, self.worker.run_id, self.ticket, type(e).__name__)
 
     def _serve(self):
         while not self._stop.wait(POLL_S):

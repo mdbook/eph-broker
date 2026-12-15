@@ -126,6 +126,18 @@ def hidden_paths():
     return sorted(set(_path(p) for p in hidden), key=lambda p: (p.count("/"), p))
 
 
+def check_readonly_paths(paths):
+    """Refuse required read-only binds that the final secret masks would hide.
+
+    Includes operator EXTRA_RO binds. Never restore a bind after a secret mask.
+    """
+    hidden = hidden_paths()
+    for path in [*(_path(p) for p in paths), *_paths("WORKER_SANDBOX_EXTRA_RO")]:
+        if any(path == parent or path.startswith(parent + os.sep) for parent in hidden):
+            raise SandboxError("read-only path resolves under a hidden path; "
+                               "check EPH_WRITE_GRANT_DIR and sandbox read-only paths")
+
+
 def wrap(argv, worktree, base_repo_gitdir, *, writable_paths=(), readonly_paths=(),
          ssh_config=None, ssh_control_dir=None, masked=(), exposed=(), syslog=False, required=False):
     """Return a launch argv (off: an unchanged copy), without mutating the host.

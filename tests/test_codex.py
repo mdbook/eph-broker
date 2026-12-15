@@ -1772,6 +1772,65 @@ def test_codex_write_relay_runs_wrapper_audits_and_summary_lists_call():
     ok("codex write relay: the wrapper runs broker-side with the grant; its audit line reaches the ticket summary")
 
 
+def test_codex_write_relay_symlinked_hidden_grant_refuses_setup():
+    with tempfile.TemporaryDirectory() as d, _Writes(d) as ws:
+        home = os.path.join(d, "home")
+        hidden = os.path.join(home, ".config", "eph-broker")
+        state = os.path.join(home, ".local", "state", "eph-broker")
+        os.makedirs(hidden)
+        os.makedirs(os.path.dirname(state))
+        os.symlink("../../.config/eph-broker", state)
+        with patch.dict(os.environ, {"HOME": home, "EPH_WRITE_GRANT_DIR": os.path.join(state, "write-grants")}):
+            w = Worker("vikunja:task:9320", "hidden-grant", d)
+            ws.grant(w)
+            assert os.path.isfile(w.write_grant_path), "host-side grant reads succeed despite the mask"
+            assert os.path.realpath(w.write_grant_path).startswith(hidden + os.sep)
+            with patch.object(X.codex_write.log, "error") as error, \
+                    patch.object(subprocess, "Popen") as launch, \
+                    patch.object(X.codex_write.threading, "Thread") as thread:
+                try:
+                    X.codex_write.WriteRelay(ws.root, w, _route())
+                    raise AssertionError("a grant reached through a hidden symlink target must refuse setup")
+                except CC.sandbox.SandboxError as e:
+                    assert "hidden path" in str(e) and "EPH_WRITE_GRANT_DIR" in str(e), e
+                error.assert_called_once()
+                assert "EPH_WRITE_GRANT_DIR" in str(error.call_args)
+                launch.assert_not_called()
+                thread.assert_not_called()
+    ok("codex relay: symlinked state directory under the default config mask logs and refuses at setup")
+
+
+def test_codex_write_relay_checks_all_readonly_paths_and_rechecks_launch():
+    with tempfile.TemporaryDirectory() as d, _Writes(d) as ws:
+        w = Worker("vikunja:task:9320", "hidden-readonly", d)
+        ws.grant(w)
+        # A shared prefix is not containment. A non-hidden grant must still be usable.
+        with patch.dict(os.environ, {"WORKER_SANDBOX_HIDE": os.path.dirname(w.write_grant_path) + "-other"}):
+            relay = X.codex_write.WriteRelay(ws.root, w, _route())
+        try:
+            # Both required read-only paths, including an exact file mask, are checked before Popen.
+            for hidden in (w.write_grant_path, relay.holder.ssh_tmpdir):
+                with patch.dict(os.environ, {"WORKER_SANDBOX_HIDE": hidden}), \
+                        patch.object(subprocess, "Popen") as launch:
+                    try:
+                        relay._run("mcp-rw.sh", [])
+                        raise AssertionError("a newly hidden read-only path must refuse the wrapper launch")
+                    except CC.sandbox.SandboxError:
+                        pass
+                    launch.assert_not_called()
+            # Operator read-only binds must not be silently masked either, even when the grant is safe.
+            with patch.dict(os.environ, {"WORKER_SANDBOX_HIDE": ws.tools,
+                                         "WORKER_SANDBOX_EXTRA_RO": os.path.join(ws.tools, "mcp-rw.sh")}):
+                try:
+                    X.codex_write.WriteRelay(ws.root, w, _route())
+                    raise AssertionError("a hidden EXTRA_RO bind must refuse setup")
+                except CC.sandbox.SandboxError:
+                    pass
+        finally:
+            relay.close()
+    ok("codex relay: grant, SSH launcher and EXTRA_RO collisions refuse; sibling prefix allowed; launch rechecked")
+
+
 def test_codex_write_relay_real_boundary_reads_grant_and_nonce():
     if not shutil.which("bwrap"):
         return ok("codex relay grant contract SKIPPED (no bwrap installed)")

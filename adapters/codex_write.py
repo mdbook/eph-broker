@@ -105,6 +105,7 @@ class WriteRelay:
         self.cwd = cwd
         self.holder = _Holder(worker.key, self.grant_path, cwd)
         self.env = _cc.worker_env(os.environ, route, worker=self.holder)
+        self._readonly_paths()                          # fail at setup, not after the worker requests a write
         self.env["TMPDIR"] = "/tmp"                    # private tmpfs in the wrapper's own boundary
         path = os.pathsep.join(p for p in self.env["PATH"].split(os.pathsep) if p != self.holder.ssh_tmpdir)
         unsafe = [os.path.realpath(p) for p in (*writable_by_worker, self.spool) if p]
@@ -168,11 +169,20 @@ class WriteRelay:
             return "wrapper is not installed on the broker host"
         return None
 
+    def _readonly_paths(self):
+        paths = (self.holder.ssh_tmpdir, self.grant_path)
+        try:
+            sandbox.check_readonly_paths(paths)
+        except sandbox.SandboxError as e:
+            log.error("write relay: %s", e)
+            raise
+        return paths
+
     def _run(self, name, args):
         # worker_env installs the grant pair, but the wrapper's private /tmp hides a grant stored there.
         # Restore only this file read-only, not the grant directory. Worker launch masks stay unchanged.
         argv = sandbox.wrap([self.wrappers[name], *args], self.cwd, None,
-                            readonly_paths=(self.holder.ssh_tmpdir, self.grant_path),
+                            readonly_paths=self._readonly_paths(),
                             ssh_config=self.holder.ssh_config, ssh_control_dir=self.holder.ssh_control_dir,
                             syslog=True, required=True)
         with self._lock:

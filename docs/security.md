@@ -74,6 +74,13 @@ and outcome metadata (worker key, run id, ticket, allowed wrapper and return cod
 type) through the broker logger, never arguments, output, grant contents or nonce. These diagnostic lines do
 not replace the wrapper's intent and result audit.
 
+Set `EPH_WRITE_GRANT_DIR` to a broker-owned directory with mode `0700` whose real path is outside every
+hidden path. Check symlinked parents too: a state directory that resolves into `~/.config/eph-broker` is
+hidden even when its configured name is elsewhere. Relay setup logs an error and raises `SandboxError` if
+a runtime read-only path or `WORKER_SANDBOX_EXTRA_RO` entry resolves to or beneath a hidden path. It checks
+again before each wrapper launch. Secret masks remain last; moving binds after them could expose secrets.
+The default grant directory is unchanged; deployments with hidden symlink targets must override it.
+
 The wrapper writes the same intent and result lines under the same journal tags as for Claude Code, and still
 refuses the write when it cannot, so the ticket's audit block lists a Codex worker's calls too. A request is used
 once, and a write still running when a turn ends gets 30 seconds (none after a hard kill) before it is killed.

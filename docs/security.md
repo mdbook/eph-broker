@@ -85,6 +85,19 @@ ungranted workers still run as the same OS user without this boundary, so these 
 That lack of a boundary is already true for granted Claude Code workers in off mode today. This change
 does not isolate those other runs or protect grants from them.
 
+Code Portcullis hooks need writable decision state and host audit channels. Running the hook inside the worker's
+read-only root and masked journal prevents it from recording a decision. Codex therefore relays these decisions
+on every code turn to a per-turn broker thread over an abstract Unix socket, without adding writable mounts or
+restoring hidden paths. The worker-side hook keeps its mechanical floors. The relay repeats those floors using
+the broker's pinned policy, then runs only the configured Portcullis hook, with the pinned worktree and worker
+environment (including the existing git-environment normalization). It never executes the requested shell command.
+Only the session id and tool input come from the caller, not a hook, gate directory, cwd or environment. The socket
+accepts only the broker's OS uid, carries bounded JSON, returns only an allow boolean, and closes at turn end.
+Requests from other processes under the same uid remain possible, as with the other same-uid residuals, but grant
+no execution authority. Missing, malformed, timed-out or non-allow replies fail closed, with no local fallback.
+The worker still cannot read grants or reach the journal/service-manager sockets. The current-time clock tool
+(`clockcurr_time`, also `clock__curr_time`) is mapped read-only; sleep and other unmapped tools stay denied.
+
 Limits:
 
 - As on Claude Code, code the worker runs through its test runner can call a granted wrapper without a per-call
@@ -120,6 +133,10 @@ Ops runs this once after release, before enabling the feature broadly:
    (including `off`): the granted Codex run requires its own boundary. Enable `EPH_WRITE_GRANTS_ENABLED=1` and
    `EPH_WRITE_GRANT_CODEX_ENABLED=1`, and use an infra test ticket created and assigned by trusted identities.
    Route it explicitly to Codex 0.164.0. Confirm the run has a grant, not `write:none`.
+   Confirm its shell calls produce real Portcullis decision rows in the configured gate directory's
+   `decisions.jsonl`, matched to the worktree and session. A turn with no rows is a failed canary even if its
+   hooks/list and deny probes pass. The regression tests exercise the actual hook entry point across a required
+   bubblewrap boundary with a test-owned decision hook; ops must still check the installed hook on the live canary.
 2. Ask for exactly one harmless granted write: update only the description of a disposable, disabled test
    workflow with a unique canary marker through `mcp-rw.sh` and the `n8n-workflow-edit` bundle. Identify the
    test workflow and the exact field/value in the ticket first. Do not activate it, deploy anything, or use a

@@ -676,6 +676,143 @@ def test_code_portcullis_codex_hook_environment():
     ok('Codex code Portcullis gets a plain git environment from a real worker env; redirects are still refused')
 
 
+BROKER_PORTCULLIS = r'''
+import json, os, sys
+ev = json.load(sys.stdin)
+gate = os.environ["PORTCULLIS_GATE_DIR"]
+# This file is inside a directory masked from the worker, like a host-side hook dependency.
+mode = open(os.environ["RELAY_MODE"]).read().strip()
+with open(os.path.join(gate, "decisions.jsonl"), "a") as f:
+    f.write(json.dumps(dict(ev, marker=os.environ.get("RELAY_MARKER"))) + "\n")
+if mode == "nonzero":
+    sys.exit(2)
+if mode == "silence":
+    sys.exit(0)
+if mode == "malformed":
+    print("[]")
+else:
+    print(json.dumps({"hookSpecificOutput": {"permissionDecision": mode}}))
+'''
+
+
+def _broker_portcullis(d):
+    gate, hidden = (os.path.join(d, name) for name in ("gate", "grants"))
+    os.makedirs(gate)
+    os.makedirs(hidden)
+    mode, hook = os.path.join(hidden, "answer"), os.path.join(d, "portcullis.py")
+    with open(mode, "w") as f:
+        f.write("allow")
+    with open(hook, "w") as f:
+        f.write(BROKER_PORTCULLIS)
+    return (shlex.join([sys.executable, "-I", hook]), gate), mode
+
+
+def test_code_portcullis_relay_pins_context_and_fails_closed():
+    with tempfile.TemporaryDirectory(dir=ROOT) as d:
+        wt = _git_repo(os.path.join(d, "wt"))
+        hook, mode = _broker_portcullis(d)
+        raw = dict(H.gate_policy('code', wt, 'pytest'), code_portcullis=hook)
+        env = dict(os.environ, **_worker_git_env(wt), RELAY_MODE=mode, RELAY_MARKER="broker")
+        relay = G.PortcullisRelay(raw, env)
+        policy = GATE.Policy(dict(raw, code_portcullis_relay=relay.address))
+        relay.start()
+        try:
+            for answer in ("allow", "deny", "ask", "nonzero", "silence", "malformed"):
+                with open(mode, "w") as f:
+                    f.write(answer)
+                event = dict(_bash(wt, 'git status --short'), session_id=TID)
+                with patch.dict(os.environ, {"RELAY_MARKER": "worker", "PORTCULLIS_GATE_DIR": "/wrong"}):
+                    assert _allowed(policy, event) == (answer == "allow"), answer
+            calls = _records(os.path.join(hook[1], 'decisions.jsonl'))
+            assert len(calls) == 6 and all(c['marker'] == 'broker' for c in calls), calls
+            assert all(c['cwd'] == wt and c['session_id'] == TID and c['tool_name'] == 'Bash' for c in calls)
+            assert all(c['tool_input']['command'] == 'git status --short' for c in calls)
+            # Even a direct request cannot replace the policy, command, cwd or environment used by the relay.
+            import socket
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                conn.settimeout(5)
+                conn.connect('\0' + relay.address)
+                conn.sendall(json.dumps({'args': {'command': G._cd_prefix(wt) + 'git push origin HEAD'},
+                                         'cwd': '/etc', 'code_portcullis': ['other', '/wrong'],
+                                         'env': {'RELAY_MARKER': 'worker'}}).encode())
+                conn.shutdown(socket.SHUT_WR)
+                assert G._relay_read(conn) == {'allowed': False}
+            assert len(_records(os.path.join(hook[1], 'decisions.jsonl'))) == 6
+            with patch.object(G.subprocess, 'run', side_effect=subprocess.TimeoutExpired('hook', 1)):
+                assert not _allowed(policy, _bash(wt, 'git status --short'))
+        finally:
+            relay.close()
+        assert not relay._thread.is_alive()
+        assert not _allowed(policy, _bash(wt, 'git status --short')), 'dead relay must never fall back locally'
+    ok('Codex Portcullis relay pins hook/cwd/env, keeps floors, propagates deny/ask/errors and fails closed on loss')
+
+
+def test_code_portcullis_relay_inside_required_boundary():
+    if not shutil.which('bwrap'):
+        return ok('Codex Portcullis real-boundary regression SKIPPED (no bwrap)')
+    with tempfile.TemporaryDirectory(dir=ROOT) as d, patch.dict(os.environ, {'WORKER_SANDBOX': 'off'}):
+        wt = _git_repo(os.path.join(d, 'wt'))
+        home = os.path.join(d, 'home')
+        os.mkdir(home)
+        hook, mode = _broker_portcullis(d)
+        write_root = os.path.join(d, 'writes')
+        os.mkdir(write_root)
+        other = os.path.join(write_root, 'other')
+        with open(other, 'w') as f:
+            f.write('other run')
+        with patch.dict(os.environ, {'EPH_WRITE_GRANT_DIR': os.path.dirname(mode)}):
+            masks = X.codex_write.masked_paths(write_root)
+        raw = dict(H.gate_policy('code', wt, 'pytest'), code_portcullis=hook)
+        env = dict(os.environ, RELAY_MODE=mode, RELAY_MARKER='broker')
+        policy_path = os.path.join(home, 'policy.json')
+        event = dict(_bash(wt, 'cat README.md'), session_id=TID)
+
+        def run(argv, payload=None):
+            return subprocess.run(CC.sandbox.wrap(argv, wt, None, writable_paths=(home,), masked=masks,
+                                                   required=True), cwd=wt, env=env, input=payload,
+                                  capture_output=True, text=True, timeout=60)
+
+        # A masked socket file can still exist as /dev/null. It must not be a reachable socket; grant/spool
+        # contents and /dev/log, unlike those file mounts, must be absent altogether.
+        probe = run([sys.executable, '-I', '-c',
+                     'import os,stat,sys; assert all(not os.path.exists(p) for p in sys.argv[1:4]); '
+                     'assert all(not os.path.exists(p) or not stat.S_ISSOCK(os.stat(p).st_mode) '
+                     'for p in sys.argv[4:])',
+                     mode, other, '/dev/log', '/run/systemd/journal/socket', '/run/systemd/journal/dev-log',
+                     '/run/systemd/private', '/run/dbus/system_bus_socket',
+                     '/run/user/%d/bus' % os.getuid(), '/run/user/%d/systemd/private' % os.getuid()])
+        assert probe.returncode == 0, (probe.stdout, probe.stderr)
+        with open(policy_path, 'w') as f:
+            json.dump(raw, f)
+        direct = run([sys.executable, '-I', G.__file__, policy_path], json.dumps(event))
+        assert direct.returncode == 2 and not _records(os.path.join(hook[1], 'decisions.jsonl')), direct.stderr
+        relay = G.PortcullisRelay(raw, env)
+        relay.start()
+        try:
+            with open(policy_path, 'w') as f:
+                json.dump(dict(raw, code_portcullis_relay=relay.address), f)
+            allowed = run([sys.executable, '-I', G.__file__, policy_path], json.dumps(event))
+            assert allowed.returncode == 0, (allowed.stdout, allowed.stderr)
+            call, = _records(os.path.join(hook[1], 'decisions.jsonl'))
+            assert call['cwd'] == wt and call['tool_input']['command'] == 'cat README.md'
+            assert call['session_id'] == TID and call['marker'] == 'broker'
+        finally:
+            relay.close()
+    ok('Codex real boundary: direct hook fails, relayed hook records a decision, all granted-worker masks remain')
+
+
+def test_codex_clock_is_read_only_and_does_not_call_portcullis():
+    with tempfile.TemporaryDirectory() as d:
+        for capability in ('code', 'mr-review', 'general'):
+            policy = _policy(capability, d)
+            with patch.object(G, '_code_portcullis') as hook:
+                for tool in ('clockcurr_time', 'clock__curr_time'):
+                    assert _allowed(policy, {'tool_name': tool, 'tool_input': {}})
+                assert not _allowed(policy, {'tool_name': 'clocksleep', 'tool_input': {}})
+                assert not hook.called
+    ok('Codex clock current-time aliases are read-only; sleep and other unmapped tools remain denied')
+
+
 # =====================================================================================
 def test_selector_and_row_knobs():
     assert ADAPTERS == ("cc", "hermes", "codex")
@@ -1776,6 +1913,37 @@ def test_codex_write_relay_close_kills_a_running_write():
             if p.poll() is None:
                 p.kill()
     ok("codex write relay: closing a killed turn kills the running write")
+
+
+def test_codex_granted_turn_relays_portcullis_decisions():
+    with tempfile.TemporaryDirectory() as d, _Codex(d), _Writes(d) as ws:
+        wt = _git_repo(os.path.join(d, 'wt'))
+        hook, mode = _broker_portcullis(os.path.join(d, 'portcullis'))
+        a = _adapter(d)
+        w = Worker('vikunja:task:9348', 'granted-gate', wt, required_sandbox=True)
+        ws.grant(w)
+        relays = []
+        real_relay = G.PortcullisRelay
+
+        def make_relay(*args):
+            relay = real_relay(*args)
+            relays.append(relay)
+            return relay
+
+        with patch.object(R, 'code_portcullis', return_value=hook), \
+                patch.object(G, 'PortcullisRelay', side_effect=make_relay):
+            route = _route(FAKE_RELEASE_CANARY='1', RELAY_MODE=mode, RELAY_MARKER='broker')
+            result = a._turn_with_envelope(w, route, 'SYS', 'P', False, w.run_id)
+        assert result['status'] == 'done', result
+        calls = _records(os.path.join(hook[1], 'decisions.jsonl'))
+        assert [c['tool_input']['command'] for c in calls] == [
+            'git status --short', 'git log -1 --oneline', 'git diff --stat', 'cat README.md'], calls
+        assert all(c['cwd'] == wt and c['marker'] == 'broker' for c in calls)
+        launch = [kw for argv, _, kw in ws.wrapped if 'exec' in argv][0]
+        assert launch['required'] and '/run/systemd/journal' in launch['masked'], launch
+        assert os.environ['EPH_WRITE_GRANT_DIR'] in launch['masked'], launch
+        assert len(relays) == 1 and not relays[0]._thread.is_alive(), 'turn teardown must stop its gate relay'
+    ok('granted Codex turn: native shell calls record broker-side decisions without removing the boundary or masks')
 
 
 def test_codex_granted_turn_relays_the_write_when_enabled():

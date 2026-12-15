@@ -411,6 +411,7 @@ class Policy(object):
         self.judge = d.get("judge") if isinstance(d.get("judge"), dict) else None
         # Codex runs the configured code hook after its existing mechanical floors.
         self.code_portcullis = d.get("code_portcullis")
+        self.code_portcullis_relay = d.get("code_portcullis_relay")
         if self.judge is not None and self.read_only:
             raise ValueError("a read-only capability never carries a judge")
         # the selected gate's own policy files / names join the core floors (see POLICY_SOURCE_CORE)

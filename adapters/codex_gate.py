@@ -38,7 +38,7 @@ TOOL MAPPING (anything else -> DENY, kind unmapped-tool):
     apply_patch  every file the patch adds, updates, deletes or moves to -> gate.decide("write_file") (edits only
                  under acceptEdits, confined to the worker cwd, no .git, secret floor; general also asks the judge
                  with the patch text as content). The same tool name under code mode, so already covered.
-    update_plan  allowed (no side effects).
+    update_plan / clockcurr_time (also clock__curr_time) allowed (no side effects).
     write_stdin  denied outright (see LOW-1 above: this hook may never even be asked, so the bare-interpreter
                  deny above is the real floor; denying the tool here too costs nothing and documents the intent).
     the probe    gate.PROBE_TOOL answers "eph-gate probe ok <nonce>" (as a deny), the harness's liveness proof.
@@ -100,7 +100,7 @@ whether the sandbox Codex runs that JS in has any ambient reach to the filesyste
 outside `tools.*`. That can only be checked against the real binary (tests/test_codex_canary.py); if it ever shows
 such a reach, adapters/codex.py must go back to refusing code_mode_host, not trust this file to catch it.
 """
-import json, os, re, shlex, signal, subprocess, sys, types
+import json, os, re, shlex, signal, socket, struct, subprocess, sys, threading, types, uuid
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 if _ROOT not in sys.path:                     # run as `python -I <file>`: the broker dir, never the worktree cwd
@@ -128,7 +128,7 @@ DEADLINE_S = HOOK_TIMEOUT_S - 5
 EXEC_TOOL_NAMES = frozenset({"Bash", "exec_command"})
 EXEC_KEYS = frozenset({"command", "cmd", "workdir", "cwd", "timeout_ms", "timeout", "description", "justification"})
 ESCALATION_KEYS = ("with_escalated_permissions", "sandbox_permissions")
-ALLOWED_TOOLS = frozenset({"update_plan"})
+ALLOWED_TOOLS = frozenset({"update_plan", "clockcurr_time", "clock__curr_time"})
 # write_stdin feeds a running exec session; Codex never routes it through PreToolUse (LOW-1 below), so denying
 # it here is belt only - the real floor is adapters/codex.codex_config's
 # `unified_exec_tty = false` (the workdir-bypass fix), which makes every exec session's stdin closed; _is_interactive_bare below
@@ -605,8 +605,92 @@ def _portcullis_env(environ):
     return env
 
 
-def _code_portcullis(policy, args, session_id):
+_RELAY_MAX = 256 * 1024
+
+
+def _relay_read(conn):
+    data = bytearray()
+    while True:
+        chunk = conn.recv(min(65536, _RELAY_MAX + 1 - len(data)))
+        if not chunk:
+            return json.loads(data)
+        data.extend(chunk)
+        if len(data) > _RELAY_MAX:
+            raise ValueError("oversized Portcullis relay message")
+
+
+class PortcullisRelay:
+    """Run only the configured decision hook broker-side, never a requested shell command.
+
+    The worker boundary has a read-only root and hides the journal. Running the hook there prevents it from
+    recording decisions. An abstract Unix socket crosses that mount boundary without restoring any hidden path.
+    The caller supplies only tool input and a session id, never the hook, cwd, environment or gate directory.
+    """
+    def __init__(self, policy, env):
+        self.policy = _gate.Policy(dict(policy))
+        self.env = dict(env)
+        self.address = "eph-code-" + uuid.uuid4().hex
+        self._stop = threading.Event()
+        self._thread = None
+        self._socket = None
+
+    def start(self):
+        self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._socket.bind("\0" + self.address)
+        self._socket.listen(4)
+        self._socket.settimeout(0.1)
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self):
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._socket.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            with conn:
+                try:
+                    _, uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                    if uid != os.getuid():
+                        continue
+                    conn.settimeout(1)
+                    req = _relay_read(conn)
+                    args, session = req["args"], req.get("session_id")
+                    if not isinstance(args, dict) or not (session is None or isinstance(session, str)):
+                        raise ValueError("malformed Portcullis relay request")
+                    # Repeat the mechanical floor on the broker's pinned policy too. A raw socket request is
+                    # only a request for a decision, but must not let a caller choose another capability.
+                    _, args, verdict = _decide_exec("exec_command", self.policy, args)
+                    if verdict.allowed:
+                        verdict = _code_portcullis(self.policy, args, session, self.env)
+                    conn.sendall(json.dumps({"allowed": verdict.allowed}).encode())
+                except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                    pass                                    # no valid answer means deny at the client
+
+    def close(self):
+        self._stop.set()
+        if self._socket:
+            self._socket.close()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(DEADLINE_S)
+
+
+def _code_portcullis(policy, args, session_id, environ=None):
     """Use the same configured CC hook, never treat silence or a failed hook as approval."""
+    if policy.code_portcullis_relay:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                conn.settimeout(DEADLINE_S - 1)
+                conn.connect("\0" + policy.code_portcullis_relay)
+                conn.sendall(json.dumps({"args": args, "session_id": session_id}).encode())
+                conn.shutdown(socket.SHUT_WR)
+                if _relay_read(conn).get("allowed") is True:
+                    return _allow()
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        return _gate._deny("code Portcullis relay did not allow the call (fail-closed)", kind="judge")
     command, gate_dir = policy.code_portcullis
     prefix = _cd_prefix(policy.cwd)
     if args["command"].startswith(prefix):
@@ -614,7 +698,7 @@ def _code_portcullis(policy, args, session_id):
         if not rest.strip():
             return _gate._deny("nothing after the required cd prefix")
         args = dict(args, command=rest)                       # a copy: what Codex runs is unchanged
-    env = dict(_portcullis_env(os.environ), PORTCULLIS_GATE_DIR=gate_dir)
+    env = dict(_portcullis_env(os.environ if environ is None else environ), PORTCULLIS_GATE_DIR=gate_dir)
     event = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": args,
              "cwd": policy.cwd, "session_id": session_id}
     try:
@@ -623,7 +707,7 @@ def _code_portcullis(policy, args, session_id):
         output = json.loads(result.stdout) if result.returncode == 0 else {}
         if output.get("hookSpecificOutput", {}).get("permissionDecision") == "allow":
             return _allow()
-    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+    except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
         pass
     return _gate._deny("code Portcullis hook did not allow the call (fail-closed)", kind="judge")
 

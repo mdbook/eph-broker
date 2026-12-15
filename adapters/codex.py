@@ -64,6 +64,11 @@ PER-CALL GATE (eph-gate on Codex hooks): the private home's hooks.json has ONE P
   hooks = false anywhere would make step 3 fail. Residual (same uid, as for hermes): code from an earlier turn
   rewriting the broker install or the home between the check and the run.
 
+  Code Portcullis decisions are relayed to a per-turn broker thread over an abstract Unix socket. The configured
+  hook runs with the pinned worker cwd/environment outside the worker's read-only/masked mounts, so it can use
+  its host-side decision log and audit channels. The relay never executes the requested command and cannot be
+  given another hook, cwd or environment. Mechanical floors still apply on both sides; relay loss denies.
+
 CODE MODE (code_mode_host, explicitly ENABLED, not merely left off DISABLED_FEATURES): on 0.164.0 every model this
   ChatGPT login offers is code_mode_only - its tools are nested under one code-mode exec-JS tool, never exposed as
   direct tool calls, so with code_mode_host off (the pre-code-mode-gating-fix default) such a model can call NO
@@ -154,7 +159,8 @@ CODEX_VERIFIED = ("Codex CLI 0.154.0 (exec --json, app-server hooks/list, hooks.
                   "create_goal/get_goal/update_goal / clock.sleep from the nested tool tree, also verified under "
                   "--strict-config, (d) create_goal, clockcurr_time (no `__`, the namespace separator Codex "
                   "drops), list_mcp_resources, list_mcp_resource_templates, read_mcp_resource and a namespaced "
-                  "collaborationspawn_agent are all denied as unmapped-tool by the real gate. Still owed: a "
+                  "collaborationspawn_agent were all denied as unmapped-tool by the real gate. clockcurr_time "
+                  "is now mapped read-only, along with clock__curr_time (ticket 4348). Still owed: a "
                   "codex-binary-present offline test porting the probe (tests/test_codex.py/"
                   "test_codex_canary.py per the report's section 5), and the real-login canary + strict-config "
                   "test updated to assert the fix and the new feature keys - see tests/test_codex_canary.py's "
@@ -1161,6 +1167,11 @@ class CodexHarness:
             relay.install(worker.ssh_tmpdir)                  # first on the worker's PATH, read-only to it
             env.pop("EPH_WRITE_GRANT_FILE", None)             # the broker holds the grant; the worker never reads it
             write_env = {"EPH_WRITE_GRANT_NONCE": env["EPH_WRITE_GRANT_NONCE"]}
+        # The decision hook needs its host-side state and audit channels, not the worker's masked/read-only
+        # view. Relay decisions on every code turn, so enabling the boundary cannot silently break the hook.
+        portcullis_relay = codex_gate.PortcullisRelay(policy, env) if portcullis else None
+        if portcullis_relay:
+            policy["code_portcullis_relay"] = portcullis_relay.address
         self._write_new(os.path.join(home, CONFIG_FILE),
                         codex_config(model, effort, sandbox, instructions,
                                      network=(_cc._env_flag("CODEX_SANDBOX_NETWORK") or
@@ -1192,6 +1203,8 @@ class CodexHarness:
         live = _LiveEvents(worker, resume_session, cwd)
         killed = True                                   # an exception below must not leave a write running
         try:
+            if portcullis_relay:
+                portcullis_relay.start()
             if relay:
                 relay.start()
             proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -1209,6 +1222,8 @@ class CodexHarness:
                     adapter._alert_ops(f"worker {worker.key} hard-killed: wall-clock {wall_clock_s}s (codex)",
                                        subject=f"worker:{worker.key}")
         finally:
+            if portcullis_relay:
+                portcullis_relay.close()
             if relay:                                   # before in_turn drops: the write is part of the turn
                 relay.close(0 if killed or getattr(worker, "done", False) else codex_write.CLOSE_GRACE_S)
             worker.in_turn = False

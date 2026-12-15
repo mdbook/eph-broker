@@ -665,7 +665,10 @@ class PortcullisRelay:
                     _, args, verdict = _decide_exec("exec_command", self.policy, args)
                     if verdict.allowed:
                         verdict = _code_portcullis(self.policy, args, session, self.env)
-                    conn.sendall(json.dumps({"allowed": verdict.allowed}).encode())
+                    response = {"allowed": verdict.allowed}
+                    if not verdict.allowed:
+                        response["reason"] = verdict.reason
+                    conn.sendall(json.dumps(response).encode())
                 except (OSError, ValueError, TypeError, KeyError, AttributeError):
                     pass                                    # no valid answer means deny at the client
 
@@ -686,8 +689,12 @@ def _code_portcullis(policy, args, session_id, environ=None):
                 conn.connect("\0" + policy.code_portcullis_relay)
                 conn.sendall(json.dumps({"args": args, "session_id": session_id}).encode())
                 conn.shutdown(socket.SHUT_WR)
-                if _relay_read(conn).get("allowed") is True:
+                response = _relay_read(conn)
+                if response.get("allowed") is True:
                     return _allow()
+                reason = response.get("reason")
+                if response.get("allowed") is False and isinstance(reason, str) and reason.strip():
+                    return _gate.Verdict(False, reason, kind="judge")
         except (OSError, ValueError, TypeError, AttributeError):
             pass
         return _gate._deny("code Portcullis relay did not allow the call (fail-closed)", kind="judge")
@@ -705,8 +712,19 @@ def _code_portcullis(policy, args, session_id, environ=None):
         result = subprocess.run(command, shell=True, cwd=policy.cwd, env=env, input=json.dumps(event),
                                 capture_output=True, text=True, timeout=DEADLINE_S - 1)
         output = json.loads(result.stdout) if result.returncode == 0 else {}
-        if output.get("hookSpecificOutput", {}).get("permissionDecision") == "allow":
+        decision = output.get("hookSpecificOutput", {})
+        if decision.get("permissionDecision") == "allow":
             return _allow()
+        reason = decision.get("permissionDecisionReason")
+        if not isinstance(reason, str):
+            reason = ""
+        if decision.get("permissionDecision") == "ask":
+            return _gate.Verdict(False, "eph-gate: ASK - code Portcullis: %s | "
+                                 "retry the same call unchanged after approval" % (reason or "approval required"),
+                                 kind="judge")
+        if decision.get("permissionDecision") == "deny" and reason.strip():
+            # CC hooks can encode an ASK as a deny with approval details in the reason. Preserve those too.
+            return _gate._deny("code Portcullis hook did not allow the call (fail-closed): " + reason, kind="judge")
     except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
         pass
     return _gate._deny("code Portcullis hook did not allow the call (fail-closed)", kind="judge")

@@ -691,7 +691,10 @@ if mode == "silence":
 if mode == "malformed":
     print("[]")
 else:
-    print(json.dumps({"hookSpecificOutput": {"permissionDecision": mode}}))
+    answer = {"permissionDecision": "deny" if mode == "ask-deny" else mode}
+    if mode in ("ask", "ask-deny"):
+        answer["permissionDecisionReason"] = "Portcullis ASK [PC-9320]: retry the same call unchanged after approval"
+    print(json.dumps({"hookSpecificOutput": answer}))
 '''
 
 
@@ -736,7 +739,8 @@ def test_code_portcullis_relay_pins_context_and_fails_closed():
                                          'cwd': '/etc', 'code_portcullis': ['other', '/wrong'],
                                          'env': {'RELAY_MARKER': 'worker'}}).encode())
                 conn.shutdown(socket.SHUT_WR)
-                assert G._relay_read(conn) == {'allowed': False}
+                response = G._relay_read(conn)
+                assert response['allowed'] is False and 'DENIED' in response['reason']
             assert len(_records(os.path.join(hook[1], 'decisions.jsonl'))) == 6
             with patch.object(G.subprocess, 'run', side_effect=subprocess.TimeoutExpired('hook', 1)):
                 assert not _allowed(policy, _bash(wt, 'git status --short'))
@@ -1745,6 +1749,45 @@ class _Writes:
 def _call(stand_in, *args, nonce="nonce-a"):
     return subprocess.run([stand_in, *args], capture_output=True, text=True, timeout=30,
                           env=dict(os.environ, EPH_WRITE_GRANT_NONCE=nonce))
+
+
+def test_codex_portcullis_ask_reaches_write_caller_without_running_write():
+    with tempfile.TemporaryDirectory(dir=ROOT) as d, _Writes(d) as ws:
+        w = Worker("vikunja:task:9320", "ask-relay", d)
+        ws.grant(w)
+        write_relay, stand_in = ws.relay(w)
+        hook, mode = _broker_portcullis(os.path.join(d, 'portcullis'))
+        raw = dict(H.gate_policy('code', d, 'pytest', nonce="nonce-a", write_grant=True), code_portcullis=hook)
+        relay = G.PortcullisRelay(raw, dict(os.environ, RELAY_MODE=mode))
+        policy_path = os.path.join(d, 'policy.json')
+        with open(policy_path, 'w') as f:
+            json.dump(dict(raw, code_portcullis_relay=relay.address), f)
+        event = _exec(d, 'exec_command', 'mcp-rw.sh deploy now')
+        relay.start()
+        try:
+            # The caller dispatches a granted wrapper only when the real hook entry point exits zero.
+            for answer in ('ask', 'ask-deny', 'deny', 'nonzero', 'silence', 'malformed', 'allow'):
+                with open(mode, 'w') as f:
+                    f.write(answer)
+                result = subprocess.run([sys.executable, '-I', G.__file__, policy_path], input=json.dumps(event),
+                                        capture_output=True, text=True, timeout=30)
+                assert result.returncode == (0 if answer == 'allow' else 2), (answer, result.stderr)
+                if answer.startswith('ask'):
+                    assert 'ASK' in result.stderr and 'PC-9320' in result.stderr, result.stderr
+                    assert 'retry the same call unchanged after approval' in result.stderr, result.stderr
+                elif answer != 'allow':
+                    assert 'DENIED' in result.stderr and 'fail-closed' in result.stderr, result.stderr
+                if result.returncode == 0:
+                    assert _call(stand_in, 'deploy', 'now').returncode == 0
+                else:
+                    assert not ws.read(ws.writes), 'refused calls must not reach the write relay'
+            assert ws.read(ws.writes) == 'deploy now\n', 'only the approved, unchanged retry may write'
+            calls = _records(os.path.join(hook[1], 'decisions.jsonl'))
+            assert len(calls) == 7 and all(c['tool_input']['command'] == 'mcp-rw.sh deploy now' for c in calls)
+        finally:
+            relay.close()
+            write_relay.close()
+    ok('Codex Portcullis ASK preserves PC id and retry guidance, makes no write, and keeps deny/errors fail-closed')
 
 
 def test_codex_write_relay_runs_wrapper_audits_and_summary_lists_call():

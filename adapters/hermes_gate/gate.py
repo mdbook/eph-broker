@@ -38,7 +38,10 @@ into path candidates (the word, an attached `-Xvalue`, every `=` value incl. bar
 every comma-list item, the part after the last `:`), and each candidate must resolve (normpath AND realpath)
 inside read_root and off the secret floor. The exact /dev/null candidate is benign, except in git pathspecs
 after `--`, which must stay in-tree. No other device path is exempt. Denied outright: a word starting with `:`
-(git pathspec magic such as `:(icase)`), any candidate starting with `@` (pytest/argparse response files). git: global options before the
+(git pathspec magic such as `:(icase)`), any candidate starting with `@` (pytest/argparse response files).
+Only bare mcp-ro.sh/mcp-rw.sh's third operand, when a JSON object, is server data rather than path candidates;
+its whole decoded string values still pass the secret floor at every depth. Other operands are unchanged.
+git: global options before the
 subcommand, GIT_DENY_LONG prefixes, `--paths*`, short F/t/O/S, `git add -f/--force`; after `--` every word is a
 confined file/directory for inspection commands, with validated exclusions. Forms without
 `--` retain the imported grants, but content-producing whole-tree diffs deny tracked secret-floor files.
@@ -59,7 +62,7 @@ Residual it cannot see: what an ALLOWED program does with its arguments (e.g. py
 same exposure CC has), and functions/aliases the shell snapshot sources from the user's login profile
 (hermes sources it like CC's own shell snapshot; the config turns off the extra ~/.bashrc auto-source).
 """
-import os, re, subprocess, sys
+import json, os, re, subprocess, sys
 
 PROBE_TOOL = "__eph_gate_probe__"
 # These capabilities deny writers and limit terminal access to configured, parsed read-only history.
@@ -538,9 +541,11 @@ def _companion_command(policy, argv, cwd, skip=()):
     The granted test runner may consume sources. Like all worker tests, its *code* is a same-uid residual,
     not something a tool-call gate can sandbox. Read commands still undergo their usual secret/option checks.
     """
+    payload = _mcp_json_payload(argv)
     touches = _companion_path(policy, *_resolve(cwd, policy.cwd)) or any(
         _companion_path(policy, *_resolve(c, cwd))
-        for i, arg in enumerate(argv[1:], 1) if i not in skip for c in _path_candidates(arg))
+        for i, arg in enumerate(argv[1:], 1) if i not in skip and not (i == 3 and payload is not None)
+        for c in _path_candidates(arg))
     if not touches:
         return None
     while argv and ENV_ASSIGN.match(argv[0]):
@@ -644,6 +649,22 @@ def _walk_clean(policy, root, followlinks=False, globs=None):
 # ==========================================================================================================
 # terminal
 # ==========================================================================================================
+def _mcp_json_payload(argv):
+    """Only the broker wrappers' third operand is server data, never a local file operand.
+
+    Match the granted bare names, not arbitrary programs with the same basename. Invalid/non-object JSON
+    and every other operand keep the ordinary path floors.
+    """
+    if len(argv) > 3 and argv[0] in ("mcp-ro.sh", "mcp-rw.sh"):
+        try:
+            payload = json.loads(argv[3])
+        except (ValueError, RecursionError):
+            return None
+        if isinstance(payload, dict):
+            return payload
+    return None
+
+
 def _path_candidates(arg):
     """Substrings of one argv word that the program could treat as a path: the word itself, an attached short
     value (`-Xvalue`), every `=` value (`--opt=v`, a bare `key=v` such as pytest's `-o cache_dir=v`, nested
@@ -667,11 +688,25 @@ def _path_candidates(arg):
 
 
 def _check_args_paths(policy, argv, cwd, skip):
+    payload = _mcp_json_payload(argv)
     git = os.path.basename(argv[0]) == "git"
     log = git and len(argv) > 1 and argv[1] == "log"
     range_next = end_of_opts = False
     for idx, arg in enumerate(argv[1:], 1):
         if idx in skip:
+            continue
+        if idx == 3 and payload is not None:
+            # Inspect whole decoded string values, including nested arrays/objects, without interpreting
+            # URLs, endpoint paths or commas/colons in server data as local file operands.
+            todo = [payload]
+            while todo:
+                value = todo.pop()
+                if isinstance(value, dict):
+                    todo.extend(value.values())
+                elif isinstance(value, list):
+                    todo.extend(value)
+                elif isinstance(value, str) and _secret(policy, *_resolve(value, cwd)):
+                    return "MCP JSON value names a secret-floor file"
             continue
         if log and not end_of_opts:
             if range_next or arg.startswith("-L"):

@@ -279,6 +279,81 @@ def test_write_grant_ignored_for_non_code_capabilities():
     ok("write grant: non-code capabilities lift nothing and keep identical policies")
 
 
+def _check_mcp_json_command(policy, cmd, expected, reason=None):
+    from adapters import codex_gate as CG
+    verdicts = [G.decide("terminal", T(cmd), policy)]
+    prefix = "cd " + shlex.quote(policy.cwd) + " || exit 1; "
+    for tool, key in (("Bash", "command"), ("exec_command", "cmd")):
+        verdicts.append(CG.evaluate({"tool_name": tool, "tool_input": {key: prefix + cmd}}, policy)[2])
+    for v in verdicts:
+        assert v.allowed == expected, (cmd, v.reason)
+        if reason is not None:
+            assert reason in v.reason, (cmd, v.reason)
+
+
+def test_mcp_json_server_data_allowed():
+    f = fx()
+    policy = G.Policy(H.gate_policy("code", f.wt, write_grant=True))
+    payloads = (
+        ("identity-write-mcp", {"name": "apps_create", "arguments": {
+            "name": "books", "launch_url": "https://books.example.com/"}}),
+        ("n8n-write-mcp", {"name": "n8n_workflow_create", "arguments": {"nodes": [
+            {"url": "https://api.example.com/v1", "callback": "https://hooks.example.com/path/invoke"},
+            {"path": "/path/invoke", "values": [None, True, 3, {"url": "http://example.com/"}]}]}}),
+        # This used to be reinterpreted by the companion operand check after the ordinary path check.
+        ("example", {"source": "remote:" + f.wt + "/.companions/source"}),
+        ("example", {}),
+    )
+    for wrapper in ("mcp-rw.sh", "mcp-ro.sh"):
+        for bridge, payload in payloads:
+            cmd = wrapper + " " + bridge + " tools/call " + shlex.quote(json.dumps(payload))
+            _check_mcp_json_command(policy, cmd, True)
+            if wrapper == "mcp-rw.sh":
+                _check_mcp_json_command(f.code, cmd, False)
+    ok("MCP JSON: granted bare wrappers accept app/workflow URLs and endpoint/companion-like server data on both harnesses")
+
+
+def test_mcp_json_secret_values_denied():
+    f = fx()
+    policy = G.Policy(H.gate_policy("code", f.wt, write_grant=True))
+    for value in (".env", "sec/.db-env", ".pii-store/entry", "/tmp/private.env", "lnk_secret"):
+        for payload in ({"file": value}, {"arguments": {"nodes": [None, {"files": [value]}]}}):
+            for wrapper in ("mcp-rw.sh", "mcp-ro.sh"):
+                cmd = wrapper + " example tools/call " + shlex.quote(json.dumps(payload))
+                _check_mcp_json_command(policy, cmd, False, "secret-floor")
+    _check_mcp_json_command(policy, "mcp-rw.sh example tools/call " +
+                            shlex.quote('{"file":".en\\u0076"}'), False, "secret-floor")
+    # The JSON check uses the policy's secret floor too, not just hard-coded env-file names.
+    custom = G.Policy(dict(H.gate_policy("code", f.wt, write_grant=True), secret_globs=["//**/private.txt"]))
+    _check_mcp_json_command(custom, "mcp-ro.sh example tools/call " +
+                            shlex.quote('{"file":"private.txt"}'), False, "secret-floor")
+    ok("MCP JSON: whole decoded secret values, nested objects/arrays, symlink aliases and custom floors deny on both harnesses")
+
+
+def test_mcp_json_exception_stays_in_its_operand():
+    f = fx()
+    # Broad grants prove the path floor itself stays closed for every other program/spelling/operand.
+    policy = G.Policy(dict(cwd=f.wt, allow=["Bash"]))
+    payload = shlex.quote('{"url":"https://example.com/"}')
+    for wrapper in ("mcp-rw.sh", "mcp-ro.sh"):
+        for args in (
+                payload + " tools/call '{}'",              # bridge is not data
+                "example " + payload + " '{}'",           # method is not data
+                "example tools/call " + payload + " /outside/extra",
+                "example tools/call '{}' " + payload,     # fourth operand is not data
+                "example tools/call '{}' .companions/source",
+                "example tools/call @f.txt",
+                "example tools/call @/outside/payload.json",
+                "example tools/call " + shlex.quote('{"url":"https://example.com/"'),
+                "example tools/call " + shlex.quote('[{"url":"https://example.com/"}]'),
+                "example tools/call " + shlex.quote('"https://example.com/"')):
+            _check_mcp_json_command(policy, wrapper + " " + args, False)
+    for prog in ("other-command", "curl", "mcp.sh", "docker-rw.sh", "./mcp-rw.sh", "/opt/mcp-ro.sh"):
+        _check_mcp_json_command(policy, prog + " example tools/call " + payload, False)
+    _check_mcp_json_command(policy, "git add " + payload, False)
+    ok("MCP JSON: other commands, wrapper paths, bridge/method/extra operands, broken/non-object JSON and @files still deny")
+
+
 def test_npm_lockfile_and_script_free_install_grants():
     from adapters import codex as X
     from adapters import codex_gate as CG

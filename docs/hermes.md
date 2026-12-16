@@ -26,6 +26,16 @@ pin the checkout to a commit you've tested and upgrade it on purpose. `HERMES_BI
 `~/.local/share/eph-hermes/venv/bin/hermes`) points the broker at the binary, and `HERMES_HOME_ROOT` (default
 `~/.cache/eph-hermes-homes`) is where each worker gets a private config home.
 
+## Saved terminal output
+
+When Hermes saves long command output, `read_file` and `search_files` can read this run's own
+`cache/terminal-output/` folder. The broker pins that exact folder in the per-turn policy. This does not
+grant writes there, terminal operands or working directories there, access to the rest of the private
+home, or access to another run's output. Paths are resolved before comparison, so escaping symlinks and
+`..` paths stay denied. The existing secret-file floor and capability grants still apply.
+
+Changes to this gate boundary require independent Full-tier review before merging.
+
 ## Read-only Git history (hermes and Codex)
 
 Every row, including `mr-review`, can inspect history through a parsed read-only extension:

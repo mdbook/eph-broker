@@ -125,6 +125,120 @@ def T(cmd, **kw):
     return dict(command=cmd, **kw)
 
 
+@contextlib.contextmanager
+def _terminal_output_policy(capability="code"):
+    with tempfile.TemporaryDirectory() as d:
+        home = os.path.join(os.path.realpath(d), "run-a")
+        output = os.path.join(home, "cache", "terminal-output")
+        other = os.path.join(os.path.realpath(d), "run-b", "cache", "terminal-output")
+        for root in (output, other):
+            os.makedirs(root)
+            open(os.path.join(root, "out-1.log"), "w").write("saved command output\n")
+        policy = G.Policy(json.loads(json.dumps(H.gate_policy(
+            capability, fx().wt, test_runner="pytest", terminal_output_root=output))))
+        yield policy, output, home, other
+
+
+def _output_reads(policy, path, allowed):
+    for tool, args in (("read_file", {"path": path}),
+                       ("search_files", {"path": path, "pattern": "saved"}),
+                       ("search_files", {"path": path, "pattern": "*.log", "target": "files"})):
+        verdict = G.decide(tool, args, policy)
+        assert verdict.allowed == allowed, (tool, args, verdict)
+        if allowed:
+            assert verdict.modified_args == {"path": os.path.realpath(path)}, verdict
+
+
+def test_terminal_output_native_reads_allowed():
+    for capability in ("code", "write", "general", "mr-review"):
+        with _terminal_output_policy(capability) as (policy, output, home, other):
+            _output_reads(policy, os.path.join(output, "out-1.log"), True)
+            assert G.decide("search_files", {"path": output, "pattern": "saved"}, policy).allowed
+            assert G.decide("search_files", {"path": output, "pattern": "*.log", "target": "files"}, policy).allowed
+            # Without the broker-supplied folder, even the same named output is outside the grant.
+            _output_reads(G.Policy(H.gate_policy(capability, fx().wt)), output, False)
+    ok("terminal output: native reads and both search modes allow only the pinned run folder")
+
+
+def test_terminal_output_writes_denied():
+    with _terminal_output_policy() as (policy, output, home, other):
+        for name in ("out-1.log", "new.log"):
+            path = os.path.join(output, name)
+            for tool, args in (("write_file", {"path": path, "content": "changed"}),
+                               ("patch", {"path": path, "old_string": "saved", "new_string": "changed"})):
+                verdict = G.decide(tool, args, policy)
+                assert not verdict.allowed and "outside the worker cwd" in verdict.reason, verdict
+        for command in ("git add " + output, "python -m pytest " + output):
+            assert not G.decide("terminal", T(command), policy).allowed
+        assert not G.decide("terminal", T("git status", workdir=output), policy).allowed
+    ok("terminal output: existing/new writes, patches, terminal operands and workdirs stay denied")
+
+
+def test_terminal_output_rest_of_home_denied():
+    with _terminal_output_policy() as (policy, output, home, other):
+        for name in ("config.yaml", "logs/run.log", "state.db", "credentials.json", "cache/other/out-1.log"):
+            path = os.path.join(home, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            open(path, "w").write("synthetic private home fixture\n")
+            _output_reads(policy, path, False)
+        _output_reads(policy, home, False)
+        _output_reads(policy, os.path.dirname(output), False)
+        _output_reads(policy, output + "-other/out-1.log", False)
+    ok("terminal output: config, logs, state, credentials, cache siblings and parent folders stay denied")
+
+
+def test_terminal_output_other_run_denied():
+    with _terminal_output_policy() as (policy, output, home, other):
+        _output_reads(policy, other, False)
+        _output_reads(policy, os.path.join(other, "out-1.log"), False)
+    ok("terminal output: another run's identically named folder stays denied")
+
+
+def test_terminal_output_symlink_escape_denied():
+    with _terminal_output_policy() as (policy, output, home, other):
+        for name, target in (("other-run", other), ("home", home), ("worktree", policy.read_root)):
+            path = os.path.join(output, name)
+            os.symlink(target, path)
+            _output_reads(policy, path, False)
+        path = os.path.join(output, "out-link.log")
+        os.symlink(os.path.join(other, "out-1.log"), path)
+        _output_reads(policy, path, False)
+        # A symlinked root planted before policy load must not grant its destination either.
+        for root in (path, os.path.join(output, "home"), os.path.join(output, "other-run")):
+            try:
+                G.Policy(dict(H.gate_policy("code", fx().wt), terminal_output_root=root))
+                raise AssertionError("redirected terminal output root accepted")
+            except ValueError:
+                pass
+    ok("terminal output: escaping file/directory symlinks and redirected policy roots stay denied")
+
+
+def test_terminal_output_parent_escape_denied():
+    with _terminal_output_policy() as (policy, output, home, other):
+        for suffix in ("../other/out-1.log", "../../config.yaml", "../../../run-b/cache/terminal-output/out-1.log"):
+            _output_reads(policy, os.path.join(output, suffix), False)
+    ok("terminal output: parent traversal outside the pinned folder stays denied")
+
+
+def test_terminal_output_existing_floors_hold():
+    with _terminal_output_policy() as (policy, output, home, other):
+        secret = os.path.join(output, "private.env")
+        open(secret, "w").write("synthetic secret-name fixture\n")
+        _output_reads(policy, secret, False)
+        assert not G.decide("search_files", {"path": output, "pattern": "saved"}, policy).allowed
+        policy.read_deny_res.append(G.glob_to_regex("//**/out-1.log"))
+        _output_reads(policy, os.path.join(output, "out-1.log"), False)
+        policy.allow = []
+        _output_reads(policy, output, False)
+        for root in ("", "relative/cache/terminal-output", 1, "/tmp/invalid\x00"):
+            try:
+                G.Policy(dict(H.gate_policy("code", fx().wt), terminal_output_root=root))
+                raise AssertionError("invalid terminal output root accepted")
+            except ValueError:
+                pass
+    ok("terminal output: secret floors, explicit Read denies, tool grants and invalid-policy refusal hold")
+
+
 def test_write_grant_lifts_only_cc_wrapper_floor():
     args = ("code", fx().wt)
     base = H.gate_policy(*args, nonce="grant-test")
@@ -1707,6 +1821,7 @@ def test_adapter_gated_write_turn():
                                ("Bash(git diff --no-index*)", "Bash(git * --no-index*)")], pol["deny"]
         assert pol["secret_globs"] == list(CC._SECRET_FILE_GLOBS) and pol["edits"] is True, pol
         assert pol["cwd"] == pol["write_root"] == pol["read_root"] == os.path.realpath(wt), pol
+        assert pol["terminal_output_root"] == os.path.join(os.path.realpath(w.hermes_home), "cache", "terminal-output"), pol
         assert "__init__.py" in r["plugin_files"] and "gate.py" in r["plugin_files"], r["plugin_files"]
         assert r["curl_verdict"][0] == "block", "the plugin the run loaded must block a floored command"
         (p,) = _recs(prec)

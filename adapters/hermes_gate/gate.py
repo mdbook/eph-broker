@@ -12,7 +12,7 @@ set of HARD, fail-closed denies that hold whatever the imported lists say (git f
 to the worktree, secret-file floor, `.git/` writes, `bash +n`, pytest file-writing options, shell-linted writes).
 
 TOOL MAPPING (anything else -> DENY, incl. the tool_search bridge):
-    read_file              -> Read            path confined to read_root, secret floor
+    read_file              -> Read            path confined to read_root or this run's terminal output, secret floor
     search_files content   -> Read + Grep     path confined; the tree under it is walked: any secret-floor file
                                               -> deny; nested symlinks are not followed
     search_files files     -> Read + Glob     path confined (names only, no content)
@@ -378,6 +378,15 @@ class Policy(object):
         self.cwd = self._abs(d["cwd"])
         self.write_root = self._abs(d.get("write_root") or d["cwd"])
         self.read_root = self._abs(d.get("read_root") or d["cwd"])
+        self.terminal_output_root = d.get("terminal_output_root")
+        if self.terminal_output_root is not None:
+            root = self.terminal_output_root
+            if not isinstance(root, str) or not os.path.isabs(root) or "\x00" in root:
+                raise ValueError("terminal_output_root must be an absolute path")
+            # Pin the folder, not a symlink target elsewhere in the private home (or another run).
+            if os.path.normpath(root) != os.path.realpath(root):
+                raise ValueError("terminal_output_root must not redirect through a symlink")
+            self.terminal_output_root = os.path.normpath(root)
         self.edits = bool(d.get("edits"))
         self.allow = [parse_rule(r) for r in d.get("allow") or []]
         self.deny = [parse_rule(r) for r in d.get("deny") or []]
@@ -477,12 +486,16 @@ def _secret(policy, *paths):
     return False
 
 
-def _check_read_path(policy, raw, base=None):
+def _check_read_path(policy, raw, base=None, terminal_output=False):
     """Return (resolved_path, None) or (None, reason)."""
     if not isinstance(raw, str) or not raw or "\x00" in raw:
         return None, "missing/invalid path"
     norm, real = _resolve(raw, base or policy.cwd)
-    if not (_inside(norm, policy.read_root) and _inside(real, policy.read_root)):
+    roots = [policy.read_root]
+    # Native file reads/searches only. Do not widen terminal operands or working directories.
+    if terminal_output and policy.terminal_output_root is not None:
+        roots.append(policy.terminal_output_root)
+    if not any(_inside(norm, root) and _inside(real, root) for root in roots):
         return None, "path %r is outside the worktree (%s)" % (raw, policy.read_root)
     if _secret(policy, norm, real) or any(rx.match(norm) or rx.match(real) for rx in policy.read_deny_res):
         return None, "path %r matches the secret-file read floor" % raw
@@ -1267,7 +1280,7 @@ def _decide(tool_name, args, policy):
             return _deny("read_file: unexpected argument(s)")
         if not policy.tool_allowed("Read"):
             return _deny("read_file: Read is not granted")
-        real, why = _check_read_path(policy, args.get("path"))
+        real, why = _check_read_path(policy, args.get("path"), terminal_output=True)
         return _deny("read_file: " + why) if why else Verdict(True, "allowed", {"path": real})
     if tool_name == "search_files":
         if set(args) - _SEARCH_KEYS:
@@ -1276,7 +1289,7 @@ def _decide(tool_name, args, policy):
         need = "Grep" if target == "content" else "Glob" if target == "files" else None
         if need is None or not (policy.tool_allowed("Read") and policy.tool_allowed(need)):
             return _deny("search_files: %s is not granted" % (need or "target %r" % target))
-        real, why = _check_read_path(policy, args.get("path", "."))
+        real, why = _check_read_path(policy, args.get("path", "."), terminal_output=True)
         if why:
             return _deny("search_files: " + why)
         for k in (("file_glob",) if target == "content" else ("pattern", "file_glob")):   # content pattern = regex

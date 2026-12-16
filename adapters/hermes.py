@@ -411,7 +411,7 @@ def _nonsecret_paths(root):
 
 
 def gate_policy(capability, cwd, test_runner=None, test_repo=None, nonce=None, bus_enabled=None, companions=(),
-                write_grant=False):
+                write_grant=False, terminal_output_root=None):
     """The CC grant for the SAME capability, plus read extensions requiring eph-gate's parsed path checks."""
     if bus_enabled is None:
         bus_enabled = capability in _cc._LEGACY_BUS_CAPABILITIES
@@ -447,6 +447,9 @@ def gate_policy(capability, cwd, test_runner=None, test_repo=None, nonce=None, b
            "dm_recipients": _cc.agent_dm_recipients(capability) if bus_enabled else [],
            "dm_deny": dm_denied(), "zbus_path": os.getenv("NOTIFY_ZBUS", "zbus"),
            "triage_say": bus_enabled and capability == "inbox"}
+    if terminal_output_root is not None:
+        # Only the Hermes launch path supplies this run's exact folder, never a home-name pattern.
+        pol["terminal_output_root"] = terminal_output_root
     if capability in ("write", "code"):
         # CC's string patterns cannot confine no-index operands or validate sed programs. Only the
         # parsed eph-gate path (shared by hermes and codex) can safely grant these read-only forms.
@@ -914,6 +917,7 @@ class HermesHarness:
             nonce = self._install_gate(home, gate_policy(capability, cwd, test_runner, test_repo,
                                        bus_enabled=bool(getattr(route, "env", {}).get("ZBUS_ENV")),
                                        companions=getattr(worker, "companions", []),
+                                       terminal_output_root=os.path.join(os.path.realpath(home), "cache", "terminal-output"),
                                        write_grant=capability == "code" and bool(
                                            getattr(worker, "write_grant_path", None))), env, cwd, argv)
             # The probe checks startup + hook dispatch, never starts a terminal or sources shell_init_files.

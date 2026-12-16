@@ -123,7 +123,9 @@ Limits:
 
 For installations offering `docker-rw.sh`, set `EPH_WRITE_DOCKER_SYNC_REPO` to the absolute live checkout
 the wrapper updates, for example `/srv/containers`. There is no built-in site path. Unset keeps the live
-filesystem read-only. This is operator configuration, not a route environment override or a worker argument.
+filesystem read-only and the relay refuses `docker-rw.sh sync` with the missing setting's name, before
+running the wrapper. If the `docker-sync` bundle is enabled without this setting, broker startup logs one
+warning. This is operator configuration, not a route environment override or a worker argument.
 The checkout must have a real `.git` directory, not a worktree pointer or symlink, and must not overlap
 worker-writable paths. The relay snapshots the configured location at setup and refuses redirected paths.
 
@@ -133,7 +135,11 @@ fast-forward also needs working-tree directories, including the root, to create,
 The grant file is re-read before each mount decision. Other wrappers, other commands, extra arguments and
 grants without that bundle get no additional writable mounts. These mounts are never added to Codex itself.
 
-The working-tree mount does not unmask secrets. The relay masks existing checkout paths matching the shared
+The relay first asks git for ignored paths using
+`git ls-files --others --ignored --exclude-standard --directory -z` with ambient git configuration disabled
+and hooks and fsmonitor suppressed. It masks ignored files and whole ignored directories, without walking
+their contents, so unreadable service data and backups do not prevent sync. A failed git query refuses sync.
+The working-tree mount does not unmask secrets. The relay masks other existing checkout paths matching the shared
 secret-file deny floor, plus `.env` and `.env.*`, without reading their contents or descending into secret
 directories. Descendants-only denies also mask their directory roots. Directory symlinks are masked
 wholesale, including their resolved targets, because their external descendants cannot be classified by

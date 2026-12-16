@@ -177,6 +177,8 @@ class WriteRelay:
             return "wrong grant nonce"
         if not expires > (time.time() if now is None else now):
             return "the write grant has expired"
+        if name == "docker-rw.sh" and args == ["sync"] and not self.docker_sync_repo:
+            return write_grant.DOCKER_SYNC_UNCONFIGURED
         if name not in self.wrappers:
             return "wrapper is not installed on the broker host"
         return None
@@ -236,7 +238,27 @@ class WriteRelay:
         dotgit = os.path.join(repo, ".git")
         if os.path.realpath(repo) != repo or os.path.islink(dotgit) or not os.path.isdir(dotgit):
             raise sandbox.SandboxError("docker sync checkout changed since relay setup")
+        # Match the wrapper's clean git context: no ambient config or GIT_* redirection, and no
+        # hooks or fsmonitor commands. --directory reports ignored trees without opening them.
+        env = {"PATH": os.defpath, "HOME": self.cwd, "GIT_CONFIG_GLOBAL": os.devnull,
+               "GIT_CONFIG_NOSYSTEM": "1"}
+        try:
+            result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+                                     "-c", "safe.directory=" + repo, "-C", repo,
+                                     "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
+                                    env=env, capture_output=True, check=True, timeout=30)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise sandbox.SandboxError("cannot list ignored docker sync paths; no sync was run") from e
         masks = []
+        for raw in result.stdout.split(b"\0"):
+            if not raw:
+                continue
+            relative = os.fsdecode(raw).rstrip("/")
+            if (os.path.isabs(relative) or any(part in ("", ".", "..", ".git")
+                                                 for part in relative.split("/"))):
+                raise sandbox.SandboxError("invalid ignored docker sync path; no sync was run")
+            masks.append(os.path.join(repo, relative))
+        ignored = set(masks)
         patterns = (*_cc._SECRET_FILE_GLOBS, "//**/.env", "//**/.env.*")
         directory_patterns = tuple(p[:-3] for p in patterns if p.endswith("/**"))
 
@@ -247,6 +269,10 @@ class WriteRelay:
             for entry in dirs[:] + files:
                 path = os.path.join(directory, entry)
                 is_directory = entry in dirs
+                if path in ignored:
+                    if is_directory:
+                        dirs.remove(entry)       # ignored service data may be huge or unreadable
+                    continue
                 # A descendants-only deny must also hide its directory root. os.walk does not follow
                 # directory symlinks, so mask those wholesale rather than leave unclassified external
                 # descendants readable. sandbox.wrap resolves each mask, hiding the target too.

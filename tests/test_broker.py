@@ -2555,6 +2555,32 @@ def test_hash_gate():
     ok("prompt sha256 hash-gate: refuse un-approved / load approved / refuse-on-mutation (mechanism only)")
 
 
+def test_docker_sync_unconfigured_warns_once_at_startup():
+    import app
+
+    class StopStartup(Exception):
+        pass
+
+    with patch.object(app.sandbox, "check"), \
+            patch.object(app, "PromptLoader", side_effect=StopStartup), \
+            patch.object(app.write_grant.log, "warning") as warning:
+        for bundles, repo, expected in (("docker-sync", "", 1), ("docker-sync", "/srv/containers", 0),
+                                         ("grafana-edit", "", 0)):
+            with patch.dict(os.environ, {"EPH_WRITE_BUNDLES": bundles, "EPH_WRITE_DOCKER_SYNC_REPO": repo}):
+                warning.reset_mock()
+                try:
+                    app.main()
+                    raise AssertionError("must stop before starting broker threads")
+                except StopStartup:
+                    pass
+                assert warning.call_count == expected, warning.call_args_list
+                if expected:
+                    call = warning.call_args
+                    line = call.args[0] % call.args[1:]
+                    assert "EPH_WRITE_DOCKER_SYNC_REPO is unset" in line and "sync will be refused" in line, line
+    ok("docker sync: broker startup warns once only when the bundle is enabled without a checkout")
+
+
 def test_phase2b_multidomain_load_threads_route_domain():
     """A wiki-domain load must resolve prompts/wiki/docs.md and hash-gate against the
     'wiki/docs' approved key, NOT the loader's frozen self.domain='ansible'. Before the fix,

@@ -2003,6 +2003,13 @@ def test_codex_docker_sync_contract_real_boundary():
             return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-C", repo, *args],
                                   env=env, capture_output=True, text=True, check=True, timeout=30).stdout.strip()
 
+        with open(os.path.join(upstream, ".gitignore"), "w") as f:
+            f.write("volumes/\n**/.x-env\n")
+        with open(os.path.join(upstream, "obsolete"), "w") as f:
+            f.write("to be deleted")
+        os.mkdir(os.path.join(upstream, "stack"))
+        with open(os.path.join(upstream, "stack", "ordinary"), "w") as f:
+            f.write("tracked")
         git(upstream, "add", ".")
         git(upstream, "commit", "-qm", "initial")
         git(d, "clone", "-q", upstream, live)
@@ -2010,14 +2017,21 @@ def test_codex_docker_sync_contract_real_boundary():
         with open(os.path.join(upstream, "new-dir", "file"), "w") as f:
             f.write("added")
         git(upstream, "mv", "README.md", "renamed.md")
+        git(upstream, "rm", "obsolete")
         git(upstream, "add", ".")
         git(upstream, "commit", "-qm", "fast forward")
         expected = git(upstream, "rev-parse", "HEAD")
-        secrets = [os.path.join(live, n) for n in (".env", ".service-env", "hidden")]
+        secrets = [os.path.join(live, n) for n in (".env", ".service-env", "stack/.x-env", "hidden")]
         for path in secrets:
             with open(path, "w") as f:
                 f.write("fixture-private")
         os.symlink(".service-env", os.path.join(live, ".alias-env"))
+        ignored_file = os.path.join(live, "volumes", "data")
+        unreadable = os.path.join(live, "volumes", "unreadable")
+        os.makedirs(unreadable)
+        with open(ignored_file, "w") as f:
+            f.write("fixture-private")
+        os.chmod(unreadable, 0)
         directory_credentials = []
         # Targets are outside the checkout but inside this fixture. Probe both the link and the
         # resolved name, since the read-only root would otherwise expose the external credentials.
@@ -2050,7 +2064,7 @@ def test_codex_docker_sync_contract_real_boundary():
                         '        else: raise AssertionError("secret writable")\n'
                         # Directory masks are empty tmpfs mounts, not read-only files. They must hide
                         # the original contents, including through their resolved external names.
-                        '    for path in %r: masked(path)\n' % directory_credentials +
+                        '    for path in %r: masked(path)\n' % (directory_credentials + [ignored_file]) +
                         '    for args in (["fetch", "origin"], ["merge", "--ff-only", "FETCH_HEAD"]):\n'
                         '        subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-C", repo] + args, '
                         'check=True, timeout=15)\n'
@@ -2092,11 +2106,99 @@ def test_codex_docker_sync_contract_real_boundary():
                 assert os.path.isfile(os.path.join(live, "new-dir", "file"))
                 assert not os.path.exists(os.path.join(live, "README.md"))
                 assert os.path.isfile(os.path.join(live, "renamed.md"))
+                assert not os.path.exists(os.path.join(live, "obsolete"))
                 assert all(open(path).read() == "fixture-private" for path in secrets)
                 assert all(open(path).read() == "fixture-private" for path in directory_credentials)
             finally:
+                os.chmod(unreadable, 0o700)
                 relay.close()
     ok("docker sync: real relay fetch/ff; other calls read-only; external directory symlink credentials masked")
+
+
+def test_codex_docker_sync_ignored_paths_are_masked_without_walking():
+    with tempfile.TemporaryDirectory() as d, _Writes(d) as ws:
+        live = _git_repo(os.path.join(ws.d, "live"))
+        ignored_dirs = [os.path.join(live, n) for n in ("volumes", "localdocker-backups", "local-backups")]
+        with open(os.path.join(live, ".gitignore"), "w") as f:
+            f.write("volumes/\nlocaldocker-backups/\nlocal-backups/\n**/.x-env\n")
+        os.mkdir(os.path.join(live, "stack"))
+        # A real stack has tracked content, not just an otherwise untracked directory of ignored files.
+        ordinary = os.path.join(live, "stack", "ordinary")
+        with open(ordinary, "w") as f:
+            f.write("tracked")
+        subprocess.run(["git", "-C", live, "add", "stack/ordinary"], check=True)
+        secret = os.path.join(live, "stack", ".x-env")
+        with open(secret, "w") as f:
+            f.write("fixture-private")
+        for path in ignored_dirs:
+            os.makedirs(os.path.join(path, "unreadable"))
+            os.chmod(os.path.join(path, "unreadable"), 0)
+        with patch.dict(os.environ, {"EPH_WRITE_DOCKER_SYNC_REPO": live}):
+            w = Worker("vikunja:task:9320", "ignored-contract", d)
+            grant = ws.grant(w)
+            grant["bundles"].append("docker-sync")
+            X.write_grant.write_grant_file(grant)
+            relay = X.codex_write.WriteRelay(ws.root, w, _route())
+        scanned = []
+        real_scandir = os.scandir
+
+        def scandir(path):
+            scanned.append(path)
+            if any(path == root or path.startswith(root + os.sep) for root in ignored_dirs):
+                raise PermissionError("ignored data must not be inspected")
+            return real_scandir(path)
+
+        try:
+            # Ambient redirections and config must not change what checkout git classifies.
+            with patch.object(os, "scandir", scandir), patch.dict(os.environ, {
+                    "GIT_DIR": "/nonexistent", "GIT_CONFIG_COUNT": "1",
+                    "GIT_CONFIG_KEY_0": "core.excludesFile", "GIT_CONFIG_VALUE_0": "/nonexistent"}):
+                paths, masks = relay._write_contract("docker-rw.sh", ["sync"])
+            assert paths == (os.path.join(live, ".git"), live)
+            assert set(ignored_dirs + [secret]) <= set(masks), masks
+            assert live in scanned and os.path.join(live, "stack") in scanned, (scanned, masks)
+            assert os.path.join(live, ".git") not in scanned, scanned
+            for error in (subprocess.CalledProcessError(1, "git"), subprocess.TimeoutExpired("git", 30),
+                          FileNotFoundError("git")):
+                with patch.object(X.codex_write.subprocess, "run", side_effect=error), \
+                        patch.object(os, "walk") as walk:
+                    try:
+                        relay._write_contract("docker-rw.sh", ["sync"])
+                        raise AssertionError("failed git classification must refuse sync")
+                    except CC.sandbox.SandboxError:
+                        pass
+                    walk.assert_not_called()
+        finally:
+            for path in ignored_dirs:
+                os.chmod(os.path.join(path, "unreadable"), 0o700)
+            relay.close()
+    ok("docker sync: ignored data pruned and masked, ignored stack env hidden, clean git context, query fails closed")
+
+
+def test_codex_docker_sync_unconfigured_relay_answers_without_running():
+    with tempfile.TemporaryDirectory() as d, _Writes(d) as ws, \
+            patch.dict(os.environ, {"EPH_WRITE_DOCKER_SYNC_REPO": ""}), \
+            patch.object(CC, "_WRITE_WRAPPERS", ("mcp-rw.sh", "docker-rw.sh")):
+        w = Worker("vikunja:task:9320", "sync-unconfigured", d)
+        grant = ws.grant(w)
+        grant["bundles"].append("docker-sync")
+        X.write_grant.write_grant_file(grant)
+        relay = X.codex_write.WriteRelay(ws.root, w, _route())
+        try:
+            with open(os.path.join(relay.spool, "sync.req"), "w") as f:
+                json.dump({"wrapper": "docker-rw.sh", "args": ["sync"], "nonce": grant["nonce"]}, f)
+            with patch.object(relay, "_run") as run:
+                relay.serve_once()
+                run.assert_not_called()
+            with open(os.path.join(relay.spool, "sync.res")) as f:
+                answer = json.load(f)
+            assert answer["rc"] == 126 and answer["stdout"] == "", answer
+            assert X.write_grant.DOCKER_SYNC_UNCONFIGURED in answer["stderr"], answer
+            assert "no write was made" in answer["stderr"], answer
+            assert relay.refusal({"wrapper": "mcp-rw.sh", "args": ["sync"], "nonce": grant["nonce"]}) is None
+        finally:
+            relay.close()
+    ok("docker sync: unset checkout produces a clear relay answer without invoking the wrapper")
 
 
 def test_codex_write_relay_logs_requests_and_outcomes_without_payloads():

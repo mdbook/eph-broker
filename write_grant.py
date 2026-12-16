@@ -34,6 +34,7 @@ DEFAULT_BUNDLES = ("grafana-edit", "n8n-workflow-edit")
 OPT_OUT_LABEL = "write:none"
 AUDIT_TAG = "mcp-rw"                     # default journal SYSLOG_IDENTIFIER
 AUDIT_MAX_LINES = 50                     # cap on audit lines carried into the closing comment
+DOCKER_SYNC_UNCONFIGURED = "docker-sync is unavailable: EPH_WRITE_DOCKER_SYNC_REPO is unset"
 _UNTRUSTED_AUTHORS = provenance._UNTRUSTED_AUTHORS   # roster "untrusted_authors"
 
 
@@ -45,6 +46,11 @@ def _env_list(name, default):
 
 def bundles():
     return _env_list("EPH_WRITE_BUNDLES", DEFAULT_BUNDLES)
+
+
+def log_startup():
+    if "docker-sync" in bundles() and not os.getenv("EPH_WRITE_DOCKER_SYNC_REPO", ""):
+        log.warning("write grants: %s; docker-rw.sh sync will be refused", DOCKER_SYNC_UNCONFIGURED)
 
 
 def wrappers(protected_commands):

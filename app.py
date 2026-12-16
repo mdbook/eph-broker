@@ -22,6 +22,7 @@ import site_env         # load config/site.conf BEFORE any module reads env at i
 import config_paths
 import inbox_accounts
 import sandbox
+import write_grant
 import coalescer as C
 from coalescer import Coalescer
 from dispatch import PrioritySlots
@@ -2176,6 +2177,7 @@ def _reload_on_hup():
 def main():
     global BROKER
     sandbox.check()                         # fail closed before any broker threads or HTTP listener start
+    write_grant.log_startup()
     PromptLoader(PROMPTS_DIR, APPROVED_PROMPTS).warn_override_drift(
         os.path.join(config_paths.HERE, "approved-prompts.json"))
     warn_ignored_site_copies(config_paths.ignored_site_prompt_copies(),

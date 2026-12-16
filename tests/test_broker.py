@@ -18030,6 +18030,7 @@ def test_name_match_and_common_word_trap():
        "package-path/alias strong, ambiguity -> model, title wins")
 
 
+@patch("repo_infer.QWEN_URL", "http://llm.example.test:8000/v1/chat/completions")
 def test_tier_b_gating():
     import repo_catalog as RC, repo_infer as RI
     cat = _catalog()
@@ -18101,6 +18102,7 @@ def test_docker_subproject_aliases():
        "collisions dropped; alias ranks docker first; tier-B alias asks with a specific repo: confirm")
 
 
+@patch("repo_infer.QWEN_URL", "http://llm.example.test:8000/v1/chat/completions")
 def test_deny_list():
     import repo_catalog as RC, repo_infer as RI
     cat = _catalog()
@@ -18155,6 +18157,22 @@ def test_review_pii_repos_denied_by_default():
     ok("repo-b-agent / mail-agent / repo-c-agent denied by default alongside repo-a-agent")
 
 
+def test_laya_4b_url_unset_skips_cross_check():
+    import repo_infer as RI
+    with patch.object(RI, "QWEN_URL", ""), patch.object(RI, "qwen_pick") as qwen, \
+            patch.object(RI.urllib.request, "urlopen") as urlopen, patch.object(RI.log, "warning") as warning:
+        d = RI.infer("x", _catalog(),
+                     laya=_laya_fixed({"gallery": 0.4, "music-mcp": 0.3, "widgets": 0.2}))
+    assert d.action == "ask" and d.repo is None and d.step == "ask", d
+    assert d.reason == "low confidence (Laya top p=0.40)", d
+    assert d.candidates == ["owner/gallery", "owner/music-mcp", "owner/widgets"], d
+    qwen.assert_not_called()
+    urlopen.assert_not_called()
+    warning.assert_not_called()
+    ok("unset 4B URL skips the cross-check without network or warning, asks with plain low confidence")
+
+
+@patch("repo_infer.QWEN_URL", "http://llm.example.test:8000/v1/chat/completions")
 def test_laya_4b_ladder_mocked():
     import repo_infer as RI
     cat = _catalog()
@@ -18171,8 +18189,11 @@ def test_laya_4b_ladder_mocked():
     assert d.action == "ask" and d.candidates == ["owner/gallery", "owner/music-mcp", "owner/widgets"], d
     # 4B failure / timeout -> ask
     def boom(*a): raise TimeoutError("4b slot busy")
-    d = RI.infer("x", cat, laya=_laya_fixed({"gallery": 0.4, "music-mcp": 0.3}), qwen=boom)
-    assert d.action == "ask" and "unavailable" in d.reason, d
+    with patch.object(RI.log, "warning") as warning:
+        d = RI.infer("x", cat, laya=_laya_fixed({"gallery": 0.4, "music-mcp": 0.3}), qwen=boom)
+    assert d.action == "ask" and d.reason == \
+        "low confidence (Laya top p=0.40) and the 4B cross-check was unavailable", d
+    warning.assert_called_once_with("repo infer: 4B unavailable (%s: %s)", "TimeoutError", "4b slot busy")
     # Laya failure -> ask WITHOUT spending the 4B slot (its answer could never be accepted)
     d = RI.infer("x", cat, laya=_laya_down, qwen=_qwen_never)
     assert d.action == "ask" and d.candidates, d
@@ -19122,6 +19143,7 @@ def test_replay_recent_dev_tickets():
        "correct deterministic picks, the rest ask, zero wrong picks; declared repo always shortlisted")
 
 
+@patch("repo_infer.QWEN_URL", "http://llm.example.test:8000/v1/chat/completions")
 def test_eph_broker_card_for_tickets_that_dont_name_it():
     """A broker ticket that never names eph-broker. Laya only sees each repo's
     card cut to 60 chars; the GitLab description cut there was jargon ("Ephemeral-worker broker (eph-workers
@@ -27597,14 +27619,14 @@ print(json.dumps(out))
 
 
 def test_repo_catalog_defaults_from_site_env():
-    """Catalog namespace, local roots/dirs, subproject repos, the 4B URL and the REQUIRED
-    REPO_TIER_B / REPO_DENY lists come from site.conf. Site values unchanged. Without a site file: tier/deny
+    """Catalog namespace, local roots/dirs, subproject repos and the REQUIRED
+    REPO_TIER_B / REPO_DENY lists come from site.conf. The 4B URL defaults to empty (step disabled). Without a site file: tier/deny
     unset -> CatalogUnavailable (never an empty protective list), explicit empty allowed; refresh() refuses with
     no namespace; the 4B rung has no URL."""
     import repo_catalog as RC, repo_infer as RI
     assert RC.CATALOG_NS == "owner" and "repo-a-agent" in RC._required_list("REPO_DENY")
     assert "docker" in RC._required_list("REPO_TIER_B") and RC.SUBPROJECT_REPOS == ["owner/docker"]
-    assert RI.QWEN_URL.startswith("http://") and "/srv/infra" in RC.LOCAL_DIRS
+    assert RI.QWEN_URL == "" and "/srv/infra" in RC.LOCAL_DIRS
     probe = ("import json, os, repo_catalog as RC, repo_infer as RI\n"
              "out = [RC.CATALOG_NS, RC.LOCAL_ROOTS, RC.LOCAL_DIRS, RC.SUBPROJECT_REPOS, RI.QWEN_URL]\n"
              "for env in ({}, {'REPO_TIER_B': ''}):\n"
@@ -27628,7 +27650,7 @@ def test_repo_catalog_defaults_from_site_env():
     got = json.loads(out.stdout.strip().splitlines()[-1])
     assert got == ["", [], [], [], "", "REPO_TIER_B", "REPO_DENY", [[], []], "REPO_CATALOG_NS"], got
     assert out.stderr.count("REPO_DENY explicitly empty: no repo is denied") == 1, out.stderr[-2000:]   # logged once
-    ok("repo catalog: namespace / local roots / tier+deny / 4B URL from site.conf; tier/deny unset -> "
+    ok("repo catalog: namespace / local roots / tier+deny from site.conf, 4B URL unset; tier/deny unset -> "
        "CatalogUnavailable, no namespace -> refresh refuses")
 
 

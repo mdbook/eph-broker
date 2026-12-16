@@ -15,7 +15,7 @@ falls through to ASK, never a silent guess.
                                               model guesses around it
   3. Laya over a lexical top-8 shortlist      accept iff top >= 0.6 AND top - second >= 0.3
   4. 4B (qwen3-4b-classifier) over the list   accepted ONLY if its pick is in Laya's top-2 (its self-reported
-                                              confidence is not trustworthy); skipped when Laya gave nothing
+                                              confidence is not trustworthy); skipped when unset or Laya gave nothing
   5. ask                                      top-3 candidates; the caller comments + applies the parked label
 
 Tier B (control plane) is reachable only via step 1 or an EXACT-name match in step 2 (the title's bare name, or
@@ -41,7 +41,7 @@ LAYA_TIMEOUT_S = float(os.getenv("REPO_INFER_LAYA_TIMEOUT", "20"))
 LAYA_TOP = float(os.getenv("REPO_INFER_LAYA_TOP", "0.6"))
 LAYA_MARGIN = float(os.getenv("REPO_INFER_LAYA_MARGIN", "0.3"))
 LAYA_TEXT_CHARS = int(os.getenv("REPO_INFER_LAYA_TEXT_CHARS", "1000"))
-QWEN_URL = os.getenv("REPO_INFER_4B_URL", "")   # from site.conf; "" means the 4B rung raises and the ladder asks
+QWEN_URL = os.getenv("REPO_INFER_4B_URL", "")   # from site.conf; "" skips the 4B rung and the ladder asks
 QWEN_MODEL = os.getenv("REPO_INFER_4B_MODEL", "qwen3-4b-classifier")
 QWEN_TIMEOUT_S = float(os.getenv("REPO_INFER_4B_TIMEOUT", "45"))
 QWEN_MAX_TOKENS = int(os.getenv("REPO_INFER_4B_MAX_TOKENS", "600"))
@@ -343,6 +343,8 @@ def infer(text, catalog, laya=None, qwen=None, lookup=None):
             return Decision("pick", pick, "laya", f"Laya p={top_p:.2f}, margin {top_p - second_p:.2f}", cands[:3])
     else:
         return _ask("no confident name match and the repo classifier was unavailable", cands)
+    if not QWEN_URL:
+        return _ask(f"low confidence (Laya top p={ranked[0][1]:.2f})", cands)
     try:
         q = qwen(text, catalog.repos)
     except Exception as e:

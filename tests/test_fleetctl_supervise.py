@@ -133,6 +133,22 @@ def test_stood_down_is_never_spawned():
     ok("a stood_down row is neither checked nor spawned; stood_down false is an ordinary row")
 
 
+def test_codex_row_resurrects_with_its_configured_launch_command():
+    rt = FakeRuntime()
+    rows = [_row("codex-agent", harness="codex", launch_cmd="codex-driver --agent codex-agent",
+                 codex_state_dir="/srv/agents/codex-agent/state", env={"CODEX_HOME": "/srv/agents/codex-agent/home"}),
+            _row("retired-codex", harness="codex", stood_down=True)]
+    sup = _sup(rows, rt)
+    st = sup.sweep(now=1000)
+    assert rt.spawns == [("codex-agent", rows[0]["launch_cmd"], rows[0]["cwd"], rows[0]["env"])]
+    assert st["sessions"]["codex-agent"]["state"] == "spawned"
+    assert st["sessions"]["retired-codex"]["state"] == "stood_down"
+    assert rt.start_server_args == [False]
+    sup.sweep(now=1001)
+    assert len(rt.spawns) == 1
+    ok("Codex resurrects through the same host, stood-down and no-new-server guards, without rewriting launch_cmd")
+
+
 def test_per_row_backoff_doubles_caps_and_resets():
     rt = FakeRuntime(alive={"steady"})
     rt.die.add("flappy")                       # starts, then is gone again by the next sweep

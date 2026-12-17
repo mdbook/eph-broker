@@ -1,0 +1,13 @@
+{
+  "agent": "helper",
+  "state": "idle",
+  "thread_id": "00000000-0000-0000-0000-000000000001",
+  "tokens": 170000,
+  "window": 258400,
+  "last_turn_ts": 900,
+  "updated": 1000,
+  "ui": "tui",
+  "queued": 0,
+  "usage": {"total_tokens": 9999999},
+  "health": {"ok": true, "reasons": []}
+}

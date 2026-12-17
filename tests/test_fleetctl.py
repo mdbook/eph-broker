@@ -91,6 +91,13 @@ def test_schema_rules():
         ([_row("a", stood_down="yes")], "stood_down"),
         ([_row("a", host="")], "host"),
         ([_row("a", host=7)], "host"),
+        ([_row("a", harness="")], "harness"),
+        ([_row("a", harness=None)], "harness"),
+        ([_row("a", codex_state_dir=7)], "codex_state_dir"),
+        ([_row("a", codex_socket=7)], "codex_socket"),
+        ([_row("a", hermes_peer_uid=True)], "hermes_peer_uid"),
+        ([_row("a", hermes_peer_uid=-1)], "hermes_peer_uid"),
+        ([_row("a", codex_context_window=0)], "codex_context_window"),
         ([_row("a", env={"K": 1})], "env"),
         ([_row("a", env=["K=V"])], "env"),
     ]
@@ -101,7 +108,8 @@ def test_schema_rules():
             assert want in str(e), (data, str(e))
         else:
             raise AssertionError("accepted %r" % (data,))
-    good = [_row("a", stood_down=False, host="box-a", env={"K": "V"}, extra={"kept": True}), _row("b")]
+    good = [_row("a", stood_down=False, host="box-a", env={"K": "V"}, extra={"kept": True}),
+            _row("b", harness="codex", codex_state_dir="/srv/agents/b/state", codex_socket="", hermes_peer_uid=1000)]
     assert R.validate({"sessions": good}) == good and R.validate(good) == good
     ok("schema: name/cwd/launch_cmd required and unique name; stood_down bool, host string, env str->str")
 

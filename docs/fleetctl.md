@@ -35,9 +35,27 @@ A bare list of rows also works. Each row:
 | `stood_down` | no | `true` or `false`. `true` means the session is retired and must not be restarted. |
 | `host` | no | Non-empty string: the host that owns the session. |
 | `env` | no | Object of string to string: extra environment for the session. |
+| `harness` | no | `claude-code` (default) or `codex`. Selects the busy gate, clear path and context source per row. An unsupported name cannot clear or supply context. |
+| `codex_state_dir` | no | Codex driver's state directory, containing `status.json` and, by default, `codex-driver.sock`. |
+| `codex_socket` | no | Override the Codex command socket path. A non-empty `<socket>.path` pointer takes precedence. |
+| `hermes_peer_uid` | no | Optional non-negative integer peer uid allowed in addition to the broker's uid for the command socket. |
+| `codex_context_window` | no | Positive integer window for the optional Codex pane-percent fallback. Unset disables the fallback. |
+| `codex_context_regex` | no | Optional fallback regex with a named `percent` group. Default: `·\s+Context\s+(?P<percent>\d+)%\s+used`. |
 
 Other keys are kept as they are. One bad row fails the whole read: the broker logs the row number and field
 and keeps using the last good copy. If the very first read fails, it has no sessions.
+
+A Codex row can sit beside Claude Code rows, for example:
+
+```json
+{"name": "coder", "host": "box-a", "cwd": "/srv/agents/coder",
+ "harness": "codex", "launch_cmd": "run-agent coder",
+ "codex_state_dir": "/srv/agents/coder/state"}
+```
+
+Here `run-agent` is the site's launch wrapper for codex-driver. The supervisor remains harness-independent:
+resurrection uses the row's existing `launch_cmd`, `cwd` and `env`,
+with the same host, stood-down, backoff and no-new-server guards. It never infers a launch command from a harness.
 
 ## Hosts
 
@@ -416,6 +434,12 @@ panes under `tests/fixtures/panes/<harness>/` and their expected states to the t
 A runtime with a scrollback mode overrides `SessionRuntime.exit_copy_mode`; the tmux runtime cancels copy mode
 when `#{pane_in_mode}` is set.
 
+Codex does not infer idle from a captured pane. `ClearDriver.observe(name)` routes Codex rows to the command
+socket's `queue` operation. A missing socket, peer-uid mismatch, failed connection, or reply without `busy` is
+`unknown`, never idle. A busy driver or queued work is `busy`. The context watcher uses this same per-row
+observer, not the global Claude Code classifier. New backends can extend `ClearDriver.handlers` and
+`ClearDriver.observers`; context routing accepts a map of harness names to `ContextSource` instances.
+
 ## The clear driver
 
 `fleetctl/clear.py` lets an agent ask for its own context to be cleared. The agent sends the control-plane bot a
@@ -454,7 +478,31 @@ is. Each request runs on its own thread, so a slow pane does not hold up the bus
 A different page sink is a subclass of `fleetctl.supervise.Escalation`; a different marker is any callable that
 takes the agent name, passed as `marker=` to `ClearDriver`.
 
-### Clear settings
+### Codex clear requests
+
+For `harness: "codex"`, the same sender, host, stood-down, single-request and cooldown guards apply, but no pane
+keys are sent. The driver makes one `{"op":"queue"}` idle peek (5-second connect/read timeouts). Busy or unknown
+refuses and pages once. It then sends exactly:
+
+```json
+{"op":"say","text":"/new","when":"idle","boot":"<configured boot nudge>"}
+```
+
+The socket uses AF_UNIX stream JSON lines, one request per connection, with peer credentials checked before
+sending. Connects time out after 5 seconds; `/new` replies after 60 seconds. `codex_socket` wins over
+`codex_state_dir/codex-driver.sock`; empty or null socket fields also use that default. Either path follows its
+`.path` pointer when present. No socket means no clear.
+The server itself refuses turns, plugin dispatches, drafts, dialogs and copy mode, including races after the idle
+peek. Unlike Claude Code's pane gate, Codex never force-clears a draft.
+
+A `boot` reply confirms the reset and queued boot even if a later error or timeout occurs. No separate nudge is
+sent in that case. Without `boot`, an error or non-finished/non-held verdict fails unless a previously readable
+status thread id changed. A confirmed reset without a boot acknowledgement sends one plain `say` containing the
+nudge, stopping at `accepted`. `held` is handled as the protocol's queued-reset response. Accepted resets start
+the cooldown even if subsequent confirmation fails. Every refusal pages once, without echoing server errors
+that could contain composer text. The marker is posted after reset and boot confirmation.
+
+### Clear settings (both harnesses)
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -468,7 +516,8 @@ takes the agent name, passed as `marker=` to `ClearDriver`.
 | `FLEETCTL_CLEAR_MARKER_TEXT` | `{name} is clearing its context (clear-request)` | The marker text; `{name}` becomes the agent's registry name. |
 
 The pane gate's own settings (`FLEETCTL_PANE_CLASSIFIER`, `FLEETCTL_IDLE_WAIT_S`) apply too. A value that is not a
-number in range is logged and the default is used.
+number in range is logged and the default is used. Those pane settings apply only to Claude Code rows; Codex
+uses the bounded socket operations above.
 
 A site whose agents DM a bot called `control` might set:
 
@@ -537,6 +586,21 @@ text further up in the transcript does not count. The default matches the claude
 `Context 45% (90k/200k)`. A custom regex must have a `(?P<used>...)` group for the token count and may have a
 `(?P<limit>...)` group; both take the `120k` forms above.
 
+`RegistryContextSource` selects that pane source for rows without a harness (or with `claude-code`). Codex rows
+use `CodexContextSource`: `<codex_state_dir>/status.json`, capped at 1 MiB, must be a JSON object with an integer
+`updated` heartbeat greater than zero, no more than 300 seconds old or 30 seconds in the future. Context used is
+`tokens` (non-negative integer, not bool), and window is `window` (positive integer, not bool). The timestamp is
+`last_turn_ts` or `updated`. Null tokens mean not measured since `/new` or compaction and yield unknown, not zero.
+Old model-turn timestamps are fine when the writer heartbeat is fresh. Rollout cumulative usage counters and
+`usage` in status are never substituted for context. Status state/health do not establish idle: only the socket
+queue gate does.
+
+If status is missing, malformed, oversized or stale, an optional fallback converts pane percent to tokens using
+the explicitly configured `codex_context_window`. It only matches a UUID-prefixed status line in the last six
+pane lines with the default regex above. The footer contract is otherwise unspecified, so sites may override
+`codex_context_regex`; there is no guessed `NN.NK used` parser. The fallback is off without a window, cannot
+override fresh post-reset null tokens, and never establishes idle. Anything unreadable stays unknown.
+
 ### Context settings
 
 | Variable | Default | Meaning |
@@ -602,3 +666,10 @@ against a fake pane, the settings and the off-by-default case.
 `tests/test_fleetctl_watchdog.py` covers the watchdog: a sweep that stalls stops the pings and they resume when
 it returns, readiness goes out once, `SdNotify` against a real datagram socket, the settings, and the refusal to
 run inside the supervised tmux server.
+
+The clear and context suites also exercise Codex with `tests/fixtures/codex_socket.py` (a same-uid fake Unix
+socket server) and `tests/fixtures/codex-status.json`: exact reset requests, busy and plugin-dispatch refusal,
+peer credentials, pointer sockets, boot confirmation, thread-change recovery, separate-nudge fallback, unknown
+and stale context, optional pane percent, mixed harness rows and a force-clear through the real dispatch path.
+The supervise suite includes resurrection and stood-down cases for a Codex row. These are protocol fakes, not
+live Codex integration; prove that separately on a canary before enabling a deployment.

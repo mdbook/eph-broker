@@ -14,12 +14,16 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests" / "fixtures"))
 
 from fleetctl import PaneFacts, SessionRuntime
 from fleetctl import clear as C
 from fleetctl.bus import Bus, BusMessage
 from fleetctl.panes import ClaudeCodeClassifier
 from fleetctl.supervise import LogEscalation
+from fleetctl import codex
+from fleetctl.panes import BUSY, IDLE, UNKNOWN
+from codex_socket import CodexSocket
 
 RULE = "─" * 40
 NUDGE = C.DEFAULT_NUDGE
@@ -183,6 +187,151 @@ def driver(pane, rows=None, marker=None, pager=None, **kw):
                         sleep=clock.sleep, idle_wait_s=kw.pop("idle_wait_s", 5), poll_s=1, **kw)
     drv.start()
     return drv, bus, pager, clock
+
+
+class CodexTests(unittest.TestCase):
+    idle = [{"type": "queue", "busy": False, "items": []}, {"type": "done", "reason": "finished"}]
+    boot = [{"type": "accepted", "id": "/new"}, {"type": "boot", "id": 7},
+            {"type": "done", "reason": "finished"}]
+
+    def run_request(self, server, **fields):
+        pane = FakePane(command="codex")
+        drv, bus, pager, _ = driver(pane, rows=[row("agent-a", harness="codex", codex_socket=server.path,
+                                                  **fields)])
+        bus.dm_from("agent-a")
+        self.assertEqual(pane.typed, [])
+        self.assertEqual(pane.keys, [])
+        return drv, pager
+
+    def test_clear_request_uses_socket_and_boot_is_not_sent_twice(self):
+        with CodexSocket([self.idle, self.boot]) as server:
+            drv, pager = self.run_request(server)
+            self.assertTrue(drv.results["agent-a"].ok)
+            self.assertEqual(server.requests, [{"op": "queue"},
+                             {"op": "say", "text": "/new", "when": "idle", "boot": NUDGE}])
+            self.assertEqual(pager.pages, [])
+            self.assertFalse(drv.handle("agent-a").ok)       # same cooldown as Claude Code
+            self.assertEqual(len(server.requests), 2)
+
+    def test_busy_and_unknown_queue_never_send_new(self):
+        for replies in ([{"type": "queue", "busy": True, "items": [{"id": 1}]}],
+                        [{"type": "queue"}], [{"type": "error", "error": "unsupported request"}]):
+            with self.subTest(replies=replies), CodexSocket([replies]) as server:
+                drv, pager = self.run_request(server)
+                self.assertFalse(drv.results["agent-a"].ok)
+                self.assertEqual(server.requests, [{"op": "queue"}])
+                self.assertEqual(len(pager.pages), 1)
+
+    def test_turn_and_plugin_dispatch_race_refuse_without_nudge(self):
+        for error in ("busy: /new refused mid-turn", "busy: plugin dispatch in progress",
+                      "busy: /new refused, the composer is not empty (a draft, a dialog, or copy mode)"):
+            replies = [{"type": "error", "error": error}, {"type": "done", "reason": "rejected"}]
+            with self.subTest(error=error), CodexSocket([self.idle, replies]) as server:
+                drv, pager = self.run_request(server)
+                self.assertFalse(drv.results["agent-a"].ok)
+                self.assertEqual(len(server.requests), 2)
+                self.assertNotIn("agent-a", drv._last)       # rejection was not a submitted reset
+                self.assertEqual(len(pager.pages), 1)
+
+    def test_boot_confirms_even_if_a_later_error_or_close_occurs(self):
+        for tail in ([{"type": "error", "error": "late error"}, {"type": "done", "reason": "error"}], []):
+            with CodexSocket([self.idle, self.boot[:2] + tail]) as server:
+                drv, pager = self.run_request(server)
+                self.assertTrue(drv.results["agent-a"].ok)
+                self.assertEqual(len(server.requests), 2)
+                self.assertEqual(pager.pages, [])
+
+    def test_finished_or_held_without_boot_sends_separate_nudge(self):
+        for reason in ("finished", "held"):
+            replies = ([{"type": "accepted", "id": "/new"}, {"type": "done", "reason": "finished"}]
+                       if reason == "finished" else [{"type": "held", "id": "/new"}])
+            with CodexSocket([self.idle, replies, [{"type": "accepted", "id": 8}]]) as server:
+                drv, pager = self.run_request(server)
+                self.assertTrue(drv.results["agent-a"].ok)
+                self.assertEqual(server.requests[-1], {"op": "say", "text": NUDGE})
+                self.assertEqual(pager.pages, [])
+
+    def test_thread_change_recovers_odd_reply_but_still_needs_nudge(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "status.json"
+            path.write_text(json.dumps({"thread_id": "old"}))
+
+            def change_thread(n):
+                if n == 2:
+                    path.write_text(json.dumps({"thread_id": "new"}))
+
+            with CodexSocket([self.idle, [], [{"type": "accepted", "id": 9}]], change_thread) as server:
+                drv, pager = self.run_request(server, codex_state_dir=directory)
+                self.assertTrue(drv.results["agent-a"].ok)
+                self.assertEqual(server.requests[-1], {"op": "say", "text": NUDGE})
+                self.assertEqual(pager.pages, [])
+
+    def test_closed_reply_and_unaccepted_nudge_fail(self):
+        for replies in ([self.idle, []], [self.idle, [{"type": "done", "reason": "finished"}],
+                                          [{"type": "error", "error": "rejected"}]]):
+            with CodexSocket(replies) as server:
+                drv, pager = self.run_request(server)
+                self.assertFalse(drv.results["agent-a"].ok)
+                self.assertEqual(len(pager.pages), 1)
+
+    def test_socket_pointer_default_path_and_missing_socket(self):
+        with CodexSocket([self.idle]) as server:
+            path = Path(server.directory.name) / "codex-driver.sock"
+            Path(str(path) + ".path").write_text(server.path + "\n")
+            entry = {"codex_state_dir": server.directory.name}
+            self.assertEqual(codex.command_socket(entry), server.path)
+            self.assertEqual(codex.observe(entry).state, IDLE)
+            Path(str(path) + ".path").write_text("\n")
+            self.assertEqual(codex.command_socket(entry), str(path))
+        self.assertEqual(codex.observe({}).state, UNKNOWN)
+        self.assertEqual(codex.observe({"codex_socket": "/nonexistent/codex.sock"}).state, UNKNOWN)
+
+    def test_wire_skips_noise_and_preserves_done_reason(self):
+        replies = [b"not json\n[]\n", {"type": "accepted", "id": 1}, {"type": "done", "reason": "finished"}]
+        with CodexSocket([replies]) as server:
+            lines, why = codex.call({"codex_socket": server.path}, {"op": "queue"})
+            self.assertIsNone(why)
+            self.assertEqual(codex.verdict(lines), (True, None, "finished"))
+
+    def test_read_timeout_and_request_limit(self):
+        with CodexSocket([[]]) as server:
+            with patch.object(codex.time, "monotonic", side_effect=[0, 2]):
+                lines, why = codex.call({"codex_socket": server.path}, {"op": "queue"}, timeout=1)
+            self.assertIsNone(why)
+            self.assertEqual(lines, [{"type": "done", "reason": "timeout"}])
+        lines, why = codex.call({"codex_socket": "/unused"}, {"op": "say", "text": "x" * codex.MAX_BYTES})
+        self.assertIsNone(lines)
+        self.assertIn("byte limit", why)
+
+    def test_foreign_uid_refuses_before_sending_and_allowed_uid_works(self):
+        peer = os.getuid() + 1
+        with CodexSocket([self.idle]) as server:
+            # A wrapper substitutes only SO_PEERCRED; the transport remains a real same-uid Unix socket.
+            real_socket = codex.socket.socket
+
+            class PeerSocket(real_socket):
+                def getsockopt(self, *args):
+                    return codex.struct.pack("3i", 1, peer, 1)
+
+            with patch.object(codex.socket, "socket", PeerSocket):
+                # Use a second listener because the refused connection sends no request.
+                with real_socket(codex.socket.AF_UNIX, codex.socket.SOCK_STREAM) as unused:
+                    path = os.path.join(server.directory.name, "foreign.sock")
+                    unused.bind(path)
+                    unused.listen()
+                    self.assertEqual(codex.call({"codex_socket": path}, {"op": "queue"}),
+                                     (None, "socket peer is another uid"))
+                self.assertEqual(codex.observe({"codex_socket": server.path, "hermes_peer_uid": peer}).state, IDLE)
+
+    def test_registry_observer_does_not_use_claude_classifier(self):
+        for busy, state in ((False, IDLE), (True, BUSY)):
+            with CodexSocket([[{"type": "queue", "busy": busy}]]) as server:
+                drv = driver(FakePane(command="bash"), rows=[row("agent-a", harness="codex",
+                                                                codex_socket=server.path)])[0]
+                self.assertEqual(drv.observe("agent-a").state, state)
+        drv = driver(FakePane(), rows=[row("agent-a", harness="unknown")])[0]
+        self.assertEqual(drv.observe("agent-a").state, UNKNOWN)
+        self.assertFalse(drv.handle("agent-a").ok)
 
 
 class HappyPathTests(unittest.TestCase):

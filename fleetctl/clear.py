@@ -1,6 +1,6 @@
 """fleetctl/clear.py: the clear driver. An agent asks the control plane to clear its own context by DMing the exact
-verb `clear-request` over the fleetctl bus; the driver types `/clear` into that agent's pane behind the pane gates,
-checks it took, and types a fixed boot nudge so the agent picks its work back up.
+verb `clear-request` over the fleetctl bus. Claude Code uses pane-gated `/clear` and a fixed boot nudge. A row
+with harness=codex uses codex-driver's queue gate and `/new` with the boot prompt in the same socket request.
 
 One request, in order. Any refusal pages once (a pluggable Escalation sink, see supervise.py) and stops:
 
@@ -38,6 +38,7 @@ import time
 from fleetctl.panes import BUSY, DIALOG, IDLE, TIMEOUT, UNSENT, PaneGate
 from fleetctl.registry import RegistryLoader
 from fleetctl.supervise import LogEscalation
+from fleetctl import codex
 
 log = logging.getLogger("eph-broker.fleetctl.clear")
 
@@ -61,6 +62,10 @@ class ClearDriver:
     fleetctl Bus. `page` is an Escalation sink (LogEscalation by default), called once per refusal. `marker`, when
     given, is a callable(name) that posts the compacting marker. `run(fn)` runs one request (a new thread by
     default). `clock` and `sleep` drive every wait, the gate's included."""
+
+    # A harness adds a handler here and an observer below. Unknown harnesses never fall through to pane typing.
+    handlers = {"claude-code": "_clear", "codex": "_clear_codex"}
+    observers = {"claude-code": "_observe_pane", "codex": "_observe_codex"}
 
     def __init__(self, loader, runtime, classifier, bus, page=None, marker=None, nudge=DEFAULT_NUDGE,
                  cooldown_s=DEFAULT_COOLDOWN_S, confirm_s=DEFAULT_CONFIRM_S, submit_s=DEFAULT_SUBMIT_S,
@@ -139,6 +144,9 @@ class ClearDriver:
             return self._refuse(name, "not a session on this host")
         if row.get("stood_down") is True:
             return self._refuse(name, "the session is stood down")
+        handler = self.handlers.get(row.get("harness", "claude-code"))
+        if handler is None:
+            return self._refuse(name, "unsupported session harness")
         with self._lock:
             if name in self._running:
                 busy = True
@@ -157,7 +165,7 @@ class ClearDriver:
             return self._refuse(name, "cooling down, the last clear was under %.0fs ago (%.0fs left)"
                                 % (self.cooldown_s, wait))
         try:
-            return self._clear(name)
+            return getattr(self, handler)(name, row)
         except Exception as e:                      # a bug must refuse and page, never kill the listener
             log.exception("fleetctl clear: %s failed", name)
             return self._refuse(name, "internal error (%s)" % type(e).__name__)
@@ -165,7 +173,57 @@ class ClearDriver:
             with self._lock:
                 self._running.discard(name)
 
-    def _clear(self, name):
+    def observe(self, name):
+        """Use the row's busy gate, also for the context watcher's idle clock."""
+        from fleetctl.panes import UNKNOWN, Classification
+        row = next((r for r in self.loader.load() if r.get("name") == name), None)
+        if row is None or row.get("stood_down") is True:
+            return Classification(UNKNOWN, None, "no active session on this host")
+        observer = self.observers.get(row.get("harness", "claude-code"))
+        if observer is not None:
+            return getattr(self, observer)(name, row)
+        return Classification(UNKNOWN, None, "unsupported session harness")
+
+    def _observe_pane(self, name, row):
+        return self.gate.observe(name)
+
+    def _observe_codex(self, name, row):
+        return codex.observe(row)
+
+    def _clear_codex(self, name, row):
+        cur = codex.observe(row)
+        if cur.state != IDLE:
+            return self._refuse(name, "/new refused: %s (%s)" % (cur.state, cur.detail))
+        tid0 = codex.thread_id(row)
+        lines, why = codex.call(row, {"op": "say", "text": "/new", "when": "idle", "boot": self.nudge},
+                                stop_on="held")
+        boot = any(d.get("type") == "boot" for d in lines or [])
+        accepted, err, reason = codex.verdict(lines)
+        if accepted or boot:
+            with self._lock:
+                self._last[name] = self.clock()
+        if not boot:
+            if lines is not None and (err or reason not in ("finished", "held")):
+                # Driver errors may contain composer text. Page the verdict, never that text.
+                why = "/new %s (done=%s)" % ("busy refusal" if err and err.startswith("busy:")
+                                              else "not confirmed", reason)
+            if why and tid0:
+                tid1 = codex.thread_id(row)
+                if tid1 and tid1 != tid0:
+                    why = None                       # reset landed despite an odd or slow socket reply
+            if why:
+                return self._refuse(name, why + "; session reset was not confirmed")
+            with self._lock:
+                self._last[name] = self.clock()
+            # No boot acknowledgement: the reset succeeded, but its nudge still needs submitting.
+            nudged, why = codex.call(row, {"op": "say", "text": self.nudge}, stop_on="accepted")
+            acc, error, _ = codex.verdict(nudged)
+            if not acc or error:
+                return self._refuse(name, "reset confirmed but boot nudge was not accepted")
+        self._post_marker(name)
+        return self._done(name, ClearResult(True, "reset confirmed and boot nudge queued by codex-driver"))
+
+    def _clear(self, name, row=None):
         sent = self.gate.deliver(name, CLEAR_COMMAND)
         if not sent.ok:
             return self._done(name, ClearResult(False, sent.reason))     # the gate has paged

@@ -3,9 +3,9 @@
 Two pieces:
 
 - A `ContextSource` answers "how many tokens is this agent's context holding?" for a registry name.
-  `PaneRegexContextSource` is the shipped one: it reads the agent's pane through the SessionRuntime and matches a
+  `RegistryContextSource` selects per-row sources. `PaneRegexContextSource` reads the Claude Code pane and matches a
   configurable regex against the bottom lines, by default the claude-hud status line (`Context 45% (90k/200k)`).
-  Another harness or a usage API is a new subclass.
+  Codex uses fresh status.json tokens/window, not cumulative rollout usage. Another harness is a new subclass.
 - A `ContextWatcher` sweeps this host's registry rows on a timer. Each agent's limits come from a floors file
   (`load_floors`): a FLOOR, below which nothing happens, and a CEILING.
 
@@ -38,6 +38,7 @@ import time
 
 from fleetctl.panes import IDLE
 from fleetctl.registry import RegistryLoader
+from fleetctl import codex
 
 log = logging.getLogger("eph-broker.fleetctl.context")
 
@@ -59,6 +60,8 @@ _COUNT = re.compile(r"^(\d+(?:\.\d+)?)\s*([kKmM]?)$")
 ContextReading = collections.namedtuple("ContextReading", "tokens limit")
 # One agent's thresholds, in tokens. floor <= ceiling.
 Floors = collections.namedtuple("Floors", "floor ceiling")
+DEFAULT_CODEX_PANE_REGEX = r"·\s+Context\s+(?P<percent>\d+)%\s+used"
+_CODEX_THREAD = re.compile(r"^\s*[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\s+·\s+\S")
 
 
 def parse_count(text):
@@ -108,6 +111,58 @@ class PaneRegexContextSource(ContextSource):
         except Exception as e:                  # a source bug must leave the agent alone, not kill the sweep
             log.warning("fleetctl context: reading %s failed: %s", name, e)
         return None
+
+
+class CodexContextSource(ContextSource):
+    """Context, not cumulative usage: fresh driver status tokens/window. Null tokens remain unmeasured.
+
+    An optional pane-percent fallback requires an explicit codex_context_window in the registry. It is only
+    used when the status document is unreadable/stale, never to override post-reset null tokens.
+    """
+
+    def __init__(self, loader, runtime, clock=time.time):
+        self.loader, self.runtime, self.clock = loader, runtime, clock
+
+    def read(self, name):
+        try:
+            row = next((r for r in self.loader.load() if r.get("name") == name), None)
+            if row is None:
+                return None
+            doc = codex.status(row)
+            if doc is not None and codex.fresh(doc, self.clock()):
+                tokens, window = doc.get("tokens"), doc.get("window")
+                ts = doc.get("last_turn_ts") or doc.get("updated")
+                if (type(tokens) is not int or tokens < 0 or type(window) is not int or window <= 0
+                        or type(ts) not in (int, float) or not math.isfinite(ts)):
+                    return None
+                return ContextReading(tokens, window)
+            window = row.get("codex_context_window")
+            if type(window) is not int or window <= 0:
+                return None
+            regex = re.compile(row.get("codex_context_regex", DEFAULT_CODEX_PANE_REGEX))
+            text = self.runtime.capture_pane(name)
+            for line in reversed((text or "").splitlines()[-6:]):
+                match = regex.search(line) if _CODEX_THREAD.match(line) else None
+                if match:
+                    percent = int(match.group("percent"))
+                    return ContextReading(window * percent // 100, window) if 0 <= percent <= 100 else None
+        except Exception as e:
+            log.warning("fleetctl context: codex reading %s failed (%s)", name, type(e).__name__)
+        return None
+
+
+class RegistryContextSource(ContextSource):
+    """Route by per-row harness. Extend sources with another ContextSource, without changing the watcher."""
+
+    def __init__(self, loader, sources):
+        self.loader, self.sources = loader, sources
+
+    def read(self, name):
+        row = next((r for r in self.loader.load() if r.get("name") == name), None)
+        if row is None or row.get("stood_down") is True:
+            return None
+        source = self.sources.get(row.get("harness", "claude-code"))
+        return source.read(name) if source is not None else None
 
 
 # ---- the floors file ----
@@ -353,11 +408,14 @@ def from_env(clear_driver=None, runtime=None, bus_factory=None):
         return None
     import fleetctl
     from fleetctl import supervise
+    loader = RegistryLoader()
     try:
         if runtime is None:
             runtime = clear_driver.runtime if clear_driver is not None else fleetctl.session_runtime_from_env()
-        source = PaneRegexContextSource(runtime, os.environ.get("FLEETCTL_CONTEXT_PANE_REGEX", "").strip()
-                                        or DEFAULT_PANE_REGEX)
+        pane_source = PaneRegexContextSource(runtime, os.environ.get("FLEETCTL_CONTEXT_PANE_REGEX", "").strip()
+                                             or DEFAULT_PANE_REGEX)
+        source = RegistryContextSource(loader, {"claude-code": pane_source,
+                                                "codex": CodexContextSource(loader, runtime)})
     except (ValueError, re.error) as e:
         log.error("fleetctl config: %s, context watcher disabled", e)
         return None
@@ -370,12 +428,12 @@ def from_env(clear_driver=None, runtime=None, bus_factory=None):
     clear = observe = None
     if clear_driver is not None:
         clear = lambda name: clear_driver.run(lambda: clear_driver.handle(name))   # noqa: E731
-        observe = clear_driver.gate.observe
+        observe = clear_driver.observe
     else:
         log.error("fleetctl config: FLEETCTL_CONTEXT is on but the clear driver is off (FLEETCTL_CLEAR), "
                   "no force-clears")
     nudge = os.environ.get("FLEETCTL_CONTEXT_NUDGE", "").strip() or DEFAULT_NUDGE
-    return ContextWatcher(RegistryLoader(), source, FloorsLoader(floors_path()), bus=bus, clear=clear,
+    return ContextWatcher(loader, source, FloorsLoader(floors_path()), bus=bus, clear=clear,
                           observe=observe, nudge=nudge,
                           idle_s=_num("FLEETCTL_CONTEXT_IDLE_S", DEFAULT_IDLE_S, 0),
                           period=_num("FLEETCTL_CONTEXT_PERIOD_S", DEFAULT_PERIOD_S, 1),

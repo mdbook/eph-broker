@@ -5,6 +5,7 @@ alone), plus one run through the real clear driver against a fake Claude Code pa
 
 No thread, tmux or real clock: sweeps take `now`, and the clear driver runs synchronously on a fake clock."""
 import os
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -185,6 +186,93 @@ class PaneSourceTests(unittest.TestCase):
                 raise RuntimeError("down")
         with self.assertLogs("eph-broker.fleetctl.context", "WARNING"):
             self.assertIsNone(X.PaneRegexContextSource(Boom()).read("a"))
+
+
+class CodexSourceTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.path = Path(self.directory.name) / "status.json"
+        self.doc = json.loads((ROOT / "tests" / "fixtures" / "codex-status.json").read_text())
+        self.path.write_text(json.dumps(self.doc))
+        self.row = row("agent-a", harness="codex", codex_state_dir=self.directory.name)
+        self.loader = TC.FakeLoader([self.row, row("claude")])
+        self.runtime = StatusRuntime({"claude": "Context 30% (60k/200k)"})
+        self.source = X.CodexContextSource(self.loader, self.runtime, clock=lambda: 1000)
+
+    def test_tokens_and_window_not_cumulative_usage(self):
+        self.assertEqual(self.source.read("agent-a"), X.ContextReading(170000, 258400))
+        self.doc.update(tokens=0, last_turn_ts=None)
+        self.path.write_text(json.dumps(self.doc))
+        self.assertEqual(self.source.read("agent-a"), X.ContextReading(0, 258400))
+
+    def test_bad_status_is_unknown(self):
+        for fields in ({"tokens": None}, {"tokens": True}, {"tokens": -1}, {"tokens": "170000"},
+                       {"window": None}, {"window": True}, {"window": 0}, {"window": -1},
+                       {"updated": True}, {"updated": 0}, {"updated": 699}, {"updated": 1031},
+                       {"last_turn_ts": "yesterday"}, {"last_turn_ts": True}):
+            with self.subTest(fields=fields):
+                self.path.write_text(json.dumps(dict(self.doc, **fields)))
+                self.assertIsNone(self.source.read("agent-a"))
+        for raw in ("{bad json", "[]", "null", " " * (X.codex.MAX_BYTES + 1)):
+            self.path.write_text(raw)
+            self.assertIsNone(self.source.read("agent-a"))
+        self.path.unlink()
+        self.assertIsNone(self.source.read("agent-a"))
+        self.assertIsNone(self.source.read("missing"))
+
+    def test_heartbeat_freshness_boundaries_not_last_model_turn(self):
+        for updated in (700, 1030):
+            self.path.write_text(json.dumps(dict(self.doc, updated=updated, last_turn_ts=1)))
+            self.assertEqual(self.source.read("agent-a").tokens, 170000)
+
+    def test_optional_pane_fallback_requires_window_and_status_line(self):
+        self.path.unlink()
+        line = "00000000-0000-0000-0000-000000000001 · model · Context 75% used"
+        self.runtime.panes["agent-a"] = line
+        self.assertIsNone(self.source.read("agent-a"))       # percent alone is not a token count
+        self.row["codex_context_window"] = 200000
+        self.assertEqual(self.source.read("agent-a"), X.ContextReading(150000, 200000))
+        self.runtime.panes["agent-a"] = "Context 75% used"
+        self.assertIsNone(self.source.read("agent-a"))       # transcript prose is not a status line
+        self.runtime.panes["agent-a"] = line + "\n" + "\n".join(["text"] * 6)
+        self.assertIsNone(self.source.read("agent-a"))
+        self.runtime.panes["agent-a"] = line.replace("75% used", "percent=75")
+        self.row["codex_context_regex"] = r"Context percent=(?P<percent>\d+)"
+        self.assertEqual(self.source.read("agent-a").tokens, 150000)
+        self.path.write_text(json.dumps(dict(self.doc, tokens=None)))
+        self.assertIsNone(self.source.read("agent-a"))       # never mask a fresh post-reset null
+
+    def test_mixed_registry_routes_and_ceiling_nudges(self):
+        source = X.RegistryContextSource(self.loader, {"claude-code": X.PaneRegexContextSource(self.runtime),
+                                                      "codex": self.source})
+        self.assertEqual(source.read("claude"), X.ContextReading(60000, 200000))
+        self.assertEqual(source.read("agent-a"), X.ContextReading(170000, 258400))
+        bus = FakeBus()
+        w = X.ContextWatcher(self.loader, source, FakeFloors({"*": X.Floors(100000, 160000)}), bus=bus)
+        status = w.sweep(now=1000)["agents"]
+        self.assertEqual(status["agent-a"]["state"], "nudged")
+        self.assertEqual(status["claude"]["state"], "below_floor")
+        self.assertEqual([name for name, _ in bus.dms], ["agent-a"])
+        self.row["harness"] = "unknown"
+        self.assertIsNone(source.read("agent-a"))
+
+    def test_from_env_routes_codex_observer_into_force_clear(self):
+        registry = Path(self.directory.name) / "registry.json"
+        fields = {"FLEETCTL_CONTEXT": "1", "BROKER_HOST": HOST, "FLEETCTL_REGISTRY_PATH": str(registry)}
+        with TC.CodexSocket([TC.CodexTests.idle, TC.CodexTests.idle, TC.CodexTests.boot]) as server:
+            self.row["codex_socket"] = server.path
+            registry.write_text(json.dumps([self.row]))
+            drv, _, pager, _ = TC.driver(TC.FakePane(command="codex"), rows=[self.row])
+            with patch.dict(os.environ, fields):
+                w = X.from_env(clear_driver=drv, bus_factory=lambda names: FakeBus())
+                w.source.sources["codex"].clock = lambda: 1000
+                w.floors = FakeFloors({"*": X.Floors(100000, 200000)})
+                w.idle_s = 0
+                w.tree_clean = lambda r: True
+                self.assertEqual(w.sweep(now=1000)["agents"]["agent-a"]["state"], "force_cleared")
+            self.assertTrue(drv.results["agent-a"].ok)
+            self.assertEqual(pager.pages, [])
 
 
 class WatcherTests(unittest.TestCase):
@@ -456,7 +544,7 @@ class ConfigTests(unittest.TestCase):
             w = X.from_env(clear_driver=drv, bus_factory=lambda names: FakeBus())
         self.assertIsInstance(w, X.ContextWatcher)
         self.assertEqual((w.idle_s, w.period, w.floors.path), (120.0, 30.0, "/nonexistent/floors.conf"))
-        self.assertIs(w.source.runtime, pane)
+        self.assertIs(w.source.sources["claude-code"].runtime, pane)
         self.assertIsNotNone(w.clear)
 
     def test_default_floors_path_is_in_the_config_dir(self):

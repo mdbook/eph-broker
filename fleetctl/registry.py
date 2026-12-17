@@ -9,6 +9,7 @@ is one standing agent session. Schema, checked on every read (a session supervis
   stood_down  optional, bool (true: the session is retired here and must not be resurrected)
   host        optional, non-empty string: the host that owns the session
   env         optional, object of string -> string
+  harness     optional, non-empty string (default claude-code; codex uses its driver socket)
   other keys  allowed and passed through untouched
 
 One bad row fails the whole read. A supervisor that silently dropped a mistyped row would stop watching that
@@ -81,6 +82,15 @@ def validate(data):
             raise RegistryError("registry: row %d (%s): stood_down must be true or false" % (i, name))
         if "host" in row and (not isinstance(row["host"], str) or not row["host"].strip()):
             raise RegistryError("registry: row %d (%s): host must be a non-empty string" % (i, name))
+        for key in ("harness", "codex_context_regex"):
+            if key in row and (not isinstance(row[key], str) or not row[key].strip()):
+                raise RegistryError("registry: row %d (%s): %s must be a non-empty string" % (i, name, key))
+        for key in ("codex_state_dir", "codex_socket"):
+            if row.get(key) is not None and not isinstance(row[key], str):
+                raise RegistryError("registry: row %d (%s): %s must be a string or null" % (i, name, key))
+        for key in ("hermes_peer_uid", "codex_context_window"):
+            if key in row and (type(row[key]) is not int or row[key] < (1 if key == "codex_context_window" else 0)):
+                raise RegistryError("registry: row %d (%s): %s must be a valid integer" % (i, name, key))
         env = row.get("env")
         if env is not None and (not isinstance(env, dict) or
                                 not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items())):

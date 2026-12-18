@@ -5,7 +5,7 @@ stdlib assert only, same runner shape as test_fleetctl.py. A fake SessionRuntime
 drive sweep(now=...) directly, so no thread, clock or tmux is needed. The one real-tmux case runs on a throwaway
 socket in a temp dir and skips (passes) on a host without tmux.
 """
-import json, os, shutil, sys, tempfile
+import json, os, shlex, shutil, sys, tempfile
 from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -220,18 +220,26 @@ def test_run_as_spawn_bypasses_tmux_and_preserves_backoff():
                launch_cmd='/opt/spawn-codex.sh "config with spaces;$(id).conf" --tmux')
     rt, sink = FakeRuntime(server=False), FakeSink()
     sup = _sup([row, _row("local")], rt, sink, backoff_s=10, backoff_max_s=40, escalate_after=2)
-    with patch.object(S.codex, "alive", return_value=False), patch.object(S.subprocess, "run") as run:
-        run.return_value.returncode = 0
+    popen = S.subprocess.Popen
+    returncode = 0
+
+    def launch(*args, **kw):
+        return popen([sys.executable, "-c", "import sys; sys.exit(%d)" % returncode],
+                     **dict(kw, cwd=ROOT))
+
+    with patch.object(S.codex, "alive", return_value=False), \
+            patch.object(S.subprocess, "Popen", side_effect=launch) as run:
         assert sup.sweep(now=1000)["sessions"]["coder"]["state"] == "spawned"
         args, kw = run.call_args
         assert args[0] == ["sudo", "-n", "-u", "agent-user", "--", "/opt/spawn-codex.sh",
                            "config with spaces;$(id).conf", "--tmux"]
-        assert kw["shell"] is False and kw["cwd"] == row["cwd"] and kw["timeout"] == S.codex.NEW_TIMEOUT_S
+        assert kw["shell"] is False and kw["cwd"] == row["cwd"]
+        assert kw["stdout"] == S.subprocess.DEVNULL and kw["stderr"] == S.subprocess.PIPE
         assert sup.sweep(now=1001)["sessions"]["coder"]["state"] == "backoff"
         sup.sweep(now=1010)
         assert run.call_count == 2
         assert "session:coder" in [s for s, _ in sink.sent]
-        run.return_value.returncode = 1
+        returncode = 1
         assert sup.sweep(now=1030)["sessions"]["coder"]["state"] == "spawn_failed"
     with patch.object(S.codex, "alive", return_value=None):
         for t in (1100, 1200, 1300):
@@ -248,6 +256,71 @@ def test_run_as_spawn_bypasses_tmux_and_preserves_backoff():
         sup.loader.rows = [dict(row, stood_down=True)]
         assert sup.sweep(now=1501)["sessions"]["coder"]["state"] == "stood_down"
     ok("run_as uses literal sudo argv even with tmux down; backoff, failures, unknown escalation and stability hold")
+
+
+def _launcher_sweep(script, timeout=None):
+    # Execute a real launcher without requiring sudo privileges or a deployment account.
+    popen = S.subprocess.Popen
+    row = _row("coder", run_as="agent-user", cwd=ROOT,
+               launch_cmd=shlex.join([sys.executable, "-c", script]))
+    sink = FakeSink()
+    sup = _sup([row], FakeRuntime(), sink)
+    with patch.object(S.codex, "alive", return_value=False), \
+            patch.object(S.codex, "NEW_TIMEOUT_S", timeout or 5), \
+            patch.object(S.subprocess, "Popen", side_effect=lambda argv, **kw: popen(argv[5:], **kw)), \
+            patch.object(S.log, "warning") as warning:
+        entry = sup.sweep(now=1000)["sessions"]["coder"]
+    return entry, sink.sent, warning.call_args
+
+
+def test_launcher_stderr_reaches_log_and_status_not_page():
+    entry, sent, warning = _launcher_sweep(
+        "import sys; print('launcher permission denied', file=sys.stderr); sys.exit(1)")
+    expected = "account launcher exited 1; stderr: launcher permission denied"
+    assert entry["state"] == "spawn_failed" and entry["last_error"] == expected, entry
+    assert str(warning.args[-1]) == expected, warning
+    assert "account launcher exited 1" in sent[0][1] and "permission denied" not in sent[0][1], sent
+    ok("a real failed launcher retains stderr in the warning and last_error, but keeps the page short")
+
+
+def test_launcher_stderr_redacted_before_tail_and_single_line():
+    # Prefixes just outside the final 400 bytes must still protect long values and PEM bodies.
+    for stderr, hidden in (("API_TOKEN=" + "s" * 450 + "\npermission denied\n", "s" * 20),
+                           ("ghp_" + "a" * 450 + "\npermission denied\n", "a" * 20),
+                           ("-----BEGIN PRIVATE KEY-----\n" + "b" * 450 +  # gitleaks:allow
+                            "\n-----END PRIVATE KEY-----\npermission denied\n", "b" * 20)):
+        entry, _, warning = _launcher_sweep("import sys; sys.stderr.write(%r); sys.exit(1)" % stderr)
+        error = entry["last_error"]
+        assert hidden not in error and "[redacted]" in error and "permission denied" in error, error
+        assert "\n" not in error and str(warning.args[-1]) == error
+    raw = ("noise\n" * 200 + "é" * 400 + " final failure\n").encode("utf-8")
+    tail = S._launcher_stderr(raw, False)
+    assert len(tail.encode("utf-8")) <= 400 and tail.endswith("final failure"), tail
+    ok("stderr is secret-guard redacted before byte-tail capping, UTF-8 safe and flattened to one line")
+
+
+def test_launcher_stderr_capture_is_bounded_and_drained():
+    entry, _, _ = _launcher_sweep(
+        "import sys; sys.stderr.write('API_TOKEN=' + 's' * 200000); sys.exit(1)")
+    assert entry["last_error"] == "account launcher exited 1; stderr: [stderr omitted: capture limit exceeded]"
+    ok("excess stderr is drained without deadlock, bounded in memory and safely omitted rather than cut raw")
+
+
+def test_launcher_empty_stderr_success_and_timeout():
+    entry, _, _ = _launcher_sweep("import sys; sys.exit(1)")
+    assert entry["last_error"] == "account launcher exited 1"
+    entry, sent, warning = _launcher_sweep("import sys; print('unused', file=sys.stderr)")
+    assert entry["state"] == "spawned" and entry["last_error"] == "" and sent == [] and warning is None
+    entry, _, _ = _launcher_sweep("import time; time.sleep(10)", timeout=0.1)
+    assert entry["state"] == "spawn_failed" and "timed out" in entry["last_error"]
+    ok("empty stderr and success stay quiet; a launcher with stderr open still times out")
+
+
+def test_launcher_does_not_wait_for_detached_child_stderr():
+    entry, _, _ = _launcher_sweep(
+        "import os, time\nif os.fork() == 0:\n time.sleep(1)\n os._exit(0)\nos._exit(0)", timeout=0.5)
+    assert entry["state"] == "spawned", entry
+    ok("a launcher returns successfully even when its detached child keeps stderr open")
 
 
 def test_failed_spawn_backs_off_and_escalates_once():

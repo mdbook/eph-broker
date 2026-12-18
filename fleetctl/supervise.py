@@ -44,6 +44,7 @@ import json
 import logging
 import math
 import os
+import selectors
 import shlex
 import subprocess
 import tempfile
@@ -53,6 +54,7 @@ import time
 from fleetctl.registry import RegistryLoader, registry_path, session_rows
 from fleetctl.runtime import ServerNotRunning, SessionError
 from fleetctl import codex
+from transcript_redaction import _redact_secretish
 
 log = logging.getLogger("eph-broker.fleetctl.supervise")
 
@@ -61,7 +63,26 @@ DEFAULT_BACKOFF_S = 30.0
 DEFAULT_BACKOFF_MAX_S = 900.0
 DEFAULT_ESCALATE_AFTER = 3
 ESCALATE_RETRY_S = 300.0
+LAUNCHER_STDERR_LIMIT = 65536
+LAUNCHER_STDERR_TAIL = 400
 _TRUE = ("1", "true", "yes", "on")
+
+
+class _LauncherError(SessionError):
+    """Keep stderr in local diagnostics, not in the escalation page."""
+
+    def __init__(self, message, stderr):
+        self.page_text = message
+        super().__init__(message + ("; stderr: " + stderr if stderr else ""))
+
+
+def _launcher_stderr(raw, overflow):
+    # Never redact an arbitrarily cut input: a lost key/token/PEM prefix could expose its value.
+    if overflow:
+        return "[stderr omitted: capture limit exceeded]"
+    text = _redact_secretish(raw.decode("utf-8", "replace"))
+    text = " ".join(text.split())
+    return text.encode("utf-8")[-LAUNCHER_STDERR_TAIL:].decode("utf-8", "ignore")
 
 
 class Escalation(abc.ABC):
@@ -259,7 +280,7 @@ class Supervisor:
             st["last_error"] = str(e)
             log.warning("fleetctl supervise: spawn of %s failed (attempt %d): %s", name, st["attempts"], e)
             self._escalate("session:" + name, "could not restart session %s (attempt %d): %s"
-                           % (name, st["attempts"], e), now)
+                           % (name, st["attempts"], getattr(e, "page_text", str(e))), now)
             return self._entry("spawn_failed", st)
         st["last_error"] = ""
         log.info("fleetctl supervise: %s was missing, spawned it (attempt %d)", name, st["attempts"])
@@ -274,13 +295,42 @@ class Supervisor:
         try:
             argv = ["sudo", "-n", "-u", row["run_as"], "--"] + shlex.split(row["launch_cmd"])
             env = dict(os.environ, **(row.get("env") or {}))
-            result = subprocess.run(argv, cwd=row["cwd"], env=env, shell=False,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                    timeout=codex.NEW_TIMEOUT_S, check=False)
+            raw, overflow = bytearray(), False
+            with subprocess.Popen(argv, cwd=row["cwd"], env=env, shell=False,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
+                deadline = time.monotonic() + codex.NEW_TIMEOUT_S
+                try:
+                    # Drain while waiting, without unbounded communicate() buffering or a reader thread
+                    # left behind when a descendant inherits stderr. No raw diagnostics go to disk.
+                    with selectors.DefaultSelector() as selector:
+                        selector.register(proc.stderr, selectors.EVENT_READ)
+                        while selector.get_map():
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise subprocess.TimeoutExpired(argv, codex.NEW_TIMEOUT_S)
+                            exited = proc.poll() is not None
+                            ready = selector.select(0 if exited else min(remaining, 0.1))
+                            # A detached child can keep the pipe open after its launcher has returned.
+                            if exited and (not ready or overflow):
+                                break
+                            for key, _ in ready:
+                                chunk = os.read(key.fd, 4096)
+                                if not chunk:
+                                    selector.unregister(key.fileobj)
+                                elif len(raw) + len(chunk) <= LAUNCHER_STDERR_LIMIT and not overflow:
+                                    raw.extend(chunk)
+                                else:
+                                    raw.clear()
+                                    overflow = True
+                    returncode = proc.wait(timeout=max(0, deadline - time.monotonic()))
+                except BaseException:
+                    proc.kill()
+                    proc.wait()
+                    raise
         except (OSError, subprocess.SubprocessError, ValueError):
             raise SessionError("account launcher failed or timed out; outcome may be indeterminate")
-        if result.returncode != 0:
-            raise SessionError("account launcher exited %s" % result.returncode)
+        if returncode != 0:
+            raise _LauncherError("account launcher exited %s" % returncode, _launcher_stderr(raw, overflow))
 
     def _delay(self, attempts):
         """min(backoff_s * 2**(attempts-1), backoff_max_s), saturating before the power so a huge count can't

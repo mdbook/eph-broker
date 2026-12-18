@@ -313,6 +313,12 @@ this host's rows. It stays reachable when the registry is missing or unreadable,
 still reaches it. This only widens who the supervisor may send to; who the bus accepts messages from is still
 checked against the registry alone. A different sink is a subclass of `fleetctl.supervise.Escalation`.
 
+Separate-account launcher failures keep a secret-shaped-text-redacted stderr tail (at most 400 UTF-8 bytes,
+flattened to one line) in the spawn warning and `last_error`. Escalation pages keep only the exit summary.
+Stdout is discarded and no environment dump is recorded. Stderr is drained with a 64 KiB in-memory capture
+limit; larger output is omitted with a marker rather than redacting a cut input that could lose a secret's
+prefix. Raw stderr is never written to disk.
+
 ### Status file
 
 Set `FLEETCTL_SUPERVISE_STATUS_PATH` and every sweep replaces that file (atomically) with JSON like:

@@ -552,7 +552,8 @@ class ConfigTests(unittest.TestCase):
             w = X.from_env(clear_driver=drv, bus_factory=lambda names: FakeBus())
         self.assertIsInstance(w, X.ContextWatcher)
         self.assertEqual((w.idle_s, w.period, w.floors.path), (120.0, 30.0, "/nonexistent/floors.conf"))
-        self.assertIs(w.source.sources["claude-code"].runtime, pane)
+        # The pane source routes each name to its row's own server, over the clear driver's runtime.
+        self.assertIs(w.source.sources["claude-code"].runtime.base, pane)
         self.assertIsNotNone(w.clear)
 
     def test_default_floors_path_is_in_the_config_dir(self):

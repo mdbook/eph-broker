@@ -19,6 +19,12 @@ someone else created between spawn's absence check and its create is left alone,
 spawn(start_server=False) runs new-session with tmux's global `-N` flag (tmux 3.2 or later), so the create call
 itself refuses when no server is running instead of starting one, and raises ServerNotRunning. A tmux without
 `-N` refuses the command too, so the mode fails closed.
+
+PER ROW: a registry row may name its own server (`tmux_socket`) and a command run in place of `tmux`
+(`tmux_cmd`, for example `sudo -n -u <account> <wrapper>`), so each agent account keeps its own tmux server.
+for_row() returns the runtime for a row; a row with neither field gets this runtime, the single configured
+server. Every call then runs `<tmux_cmd argv> -S <tmux_socket> <subcommand ...>`. docs/fleetctl.md lists the
+exact argv a wrapper must allow.
 """
 import logging
 import os
@@ -42,21 +48,46 @@ _FACTS_FORMAT = "\t".join(["#{pane_dead}", "#{pane_pid}", "#{pane_current_comman
 
 class TmuxRuntime(SessionRuntime):
     def __init__(self, socket="", timeout_s=5.0, scope_cmd=DEFAULT_SCOPE_CMD, tmux_bin="tmux",
-                 width=200, height=50):
+                 width=200, height=50, cmd=()):
         super().__init__(scope_cmd=scope_cmd, timeout_s=timeout_s)
         self.socket = socket or ""
         self.tmux_bin = tmux_bin
+        # cmd: an argv run in place of tmux_bin, for example a sudo wrapper that runs tmux as the agent's own
+        # account. tmux under another uid resolves socket names and $TMUX against that account, so the socket
+        # must then be an explicit absolute path: the one server the wrapper is allowed to reach.
+        self.cmd = tuple(cmd or ())
+        if self.cmd and not os.path.isabs(self.socket):
+            raise ValueError("fleetctl tmux: a tmux command (%s) needs an absolute socket path, got %r"
+                             % (self.cmd[0], self.socket))
         # Detached sessions started without a terminal get tmux's fallback size, which can be tiny; give new
         # sessions a usable size up front so agent TUIs don't render into a sliver.
         self.width = width
         self.height = height
+        self._row_runtimes = {}     # (socket, cmd) -> TmuxRuntime, shared by every caller of for_row
+
+    def for_row(self, row):
+        """This runtime when the row sets neither `tmux_socket` nor `tmux_cmd` (the single configured server),
+        else one runtime per distinct (socket, command), reused across calls. The row is expected to have passed
+        the registry check; a `tmux_cmd` without an absolute `tmux_socket` raises ValueError."""
+        socket = (row or {}).get("tmux_socket") or ""
+        cmd = (row or {}).get("tmux_cmd") or ""
+        if not socket and not cmd:
+            return self
+        key = (socket or self.socket, tuple(shlex.split(cmd)) if cmd else ())
+        rt = self._row_runtimes.get(key)
+        if rt is None:
+            rt = self._row_runtimes.setdefault(key, TmuxRuntime(
+                socket=key[0], timeout_s=self.timeout_s, scope_cmd=self.scope_cmd, tmux_bin=self.tmux_bin,
+                width=self.width, height=self.height, cmd=key[1]))
+        return rt
 
     def _base(self):
         # With no socket configured, pass the resolved path explicitly rather than a bare `tmux`, so the server
         # every command reaches is exactly the one socket_path() names (and hosts_current_process() checks).
+        exe = list(self.cmd) if self.cmd else [self.tmux_bin]
         if self.socket and "/" not in self.socket:
-            return [self.tmux_bin, "-L", self.socket]
-        return [self.tmux_bin, "-S", self.socket_path()]
+            return exe + ["-L", self.socket]
+        return exe + ["-S", self.socket_path()]
 
     def _run(self, args):
         """Run one tmux command. Lets TimeoutExpired and OSError through for the caller to classify."""

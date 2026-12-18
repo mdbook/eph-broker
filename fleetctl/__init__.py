@@ -30,8 +30,8 @@ import logging
 import math
 import os
 
-from fleetctl.runtime import (DEFAULT_SCOPE_CMD, PaneFacts, ScopeUnavailable, ServerNotRunning,  # noqa: F401
-                              SessionError, SessionRuntime)
+from fleetctl.runtime import (DEFAULT_SCOPE_CMD, PaneFacts, RowRoutedRuntime, ScopeUnavailable,  # noqa: F401
+                              ServerNotRunning, SessionError, SessionRuntime, runtime_for)
 from fleetctl.tmux import TmuxRuntime
 
 log = logging.getLogger("eph-broker.fleetctl")

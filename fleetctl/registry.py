@@ -12,6 +12,10 @@ is one standing agent session. Schema, checked on every read (a session supervis
   harness     optional, non-empty string (default claude-code; codex uses its driver socket)
   run_as      optional, account name (fully-qualified names allowed); codex only, launches via sudo into
               the account's own tmux
+  tmux_socket optional, the row's own tmux server: a socket name, or an absolute path (default: the
+              configured FLEETCTL_TMUX_SOCKET server)
+  tmux_cmd    optional, argv string run in place of `tmux` for this row (a sudo wrapper into the agent's
+              account); requires an absolute tmux_socket
   other keys  allowed and passed through untouched
 
 One bad row fails the whole read. A supervisor that silently dropped a mistyped row would stop watching that
@@ -100,6 +104,22 @@ def validate(data):
                 argv = []
             if not argv or not argv[0] or argv[0].startswith("-") or any("\0" in arg for arg in argv):
                 raise RegistryError("registry: row %d (%s): run_as launch_cmd must be an argv string" % (i, name))
+        if "tmux_socket" in row:
+            sock = row["tmux_socket"]
+            if (not isinstance(sock, str) or not sock.strip() or "\0" in sock
+                    or ("/" in sock and not os.path.isabs(sock))):
+                raise RegistryError("registry: row %d (%s): tmux_socket must be a socket name or an absolute "
+                                    "path" % (i, name))
+        if "tmux_cmd" in row:
+            try:
+                argv = shlex.split(row["tmux_cmd"]) if isinstance(row["tmux_cmd"], str) else []
+            except ValueError:
+                argv = []
+            if not argv or not argv[0] or argv[0].startswith("-") or any("\0" in arg for arg in argv):
+                raise RegistryError("registry: row %d (%s): tmux_cmd must be an argv string" % (i, name))
+            if not os.path.isabs(row.get("tmux_socket") or ""):
+                raise RegistryError("registry: row %d (%s): tmux_cmd requires an absolute tmux_socket path"
+                                    % (i, name))
         for key in ("codex_state_dir", "codex_socket"):
             if row.get(key) is not None and not isinstance(row[key], str):
                 raise RegistryError("registry: row %d (%s): %s must be a string or null" % (i, name, key))

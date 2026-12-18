@@ -38,6 +38,7 @@ import time
 
 from fleetctl.panes import IDLE
 from fleetctl.registry import RegistryLoader
+from fleetctl.runtime import RowRoutedRuntime, runtime_for
 from fleetctl import codex
 
 log = logging.getLogger("eph-broker.fleetctl.context")
@@ -142,7 +143,7 @@ class CodexContextSource(ContextSource):
             if type(window) is not int or window <= 0:
                 return None
             regex = re.compile(row.get("codex_context_regex", DEFAULT_CODEX_PANE_REGEX))
-            text = self.runtime.capture_pane(name)
+            text = runtime_for(self.runtime, row).capture_pane(name)
             for line in reversed((text or "").splitlines()[-6:]):
                 match = regex.search(line) if _CODEX_THREAD.match(line) else None
                 if match:
@@ -414,7 +415,8 @@ def from_env(clear_driver=None, runtime=None, bus_factory=None):
     try:
         if runtime is None:
             runtime = clear_driver.runtime if clear_driver is not None else fleetctl.session_runtime_from_env()
-        pane_source = PaneRegexContextSource(runtime, os.environ.get("FLEETCTL_CONTEXT_PANE_REGEX", "").strip()
+        # The pane source only knows a name: route it to that row's own session server.
+        pane_source = PaneRegexContextSource(RowRoutedRuntime(runtime, loader.load), os.environ.get("FLEETCTL_CONTEXT_PANE_REGEX", "").strip()
                                              or DEFAULT_PANE_REGEX)
         source = RegistryContextSource(loader, {"claude-code": pane_source,
                                                 "codex": CodexContextSource(loader, runtime)})

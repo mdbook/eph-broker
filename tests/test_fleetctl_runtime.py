@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """fleetctl SessionRuntime: command building, scope fail-closed, timeout-as-alive, and a real tmux on a throwaway
 socket. The tmux cases skip (and pass) on a host without tmux; they never touch the default tmux server."""
+import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -351,6 +353,200 @@ class RealTmuxTests(unittest.TestCase):
             self.rt.spawn("agent-9116", "exec sleep 60")
         self.assertIn("indeterminate", str(cm.exception))
         self.assertTrue(rival.has_session("agent-9116"), "the rival's session must survive our cleanup")
+
+
+class RowArgvTests(unittest.TestCase):
+    """The registry row -> tmux argv mapping (tmux_socket, tmux_cmd)."""
+
+    def run_argv(self, rt, call):
+        seen = []
+
+        def fake_run(argv, **kw):
+            seen.append(argv)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        with patch.object(fleetctl.tmux.subprocess, "run", fake_run):
+            call(rt)
+        return seen
+
+    def test_row_without_tmux_fields_is_the_configured_runtime(self):
+        base = TmuxRuntime(socket="fleet")
+        self.assertIs(base.for_row({"name": "agent-a"}), base)
+        self.assertIs(base.for_row(None), base)
+        self.assertIs(fleetctl.runtime_for(base, {"name": "agent-a"}), base)
+
+    def test_socket_only_row_keeps_tmux_and_this_uid(self):
+        base = TmuxRuntime(socket="fleet", timeout_s=3)
+        self.assertEqual(base.for_row({"tmux_socket": "agents"})._base(), ["tmux", "-L", "agents"])
+        rt = base.for_row({"tmux_socket": "/run/fleet/a.sock"})
+        self.assertEqual(rt._base(), ["tmux", "-S", "/run/fleet/a.sock"])
+        self.assertEqual(rt.timeout_s, 3)
+
+    def test_tmux_cmd_row_runs_the_wrapper_on_its_socket(self):
+        row = {"name": "agent-a", "tmux_socket": "/run/fleet/a.sock",
+               "tmux_cmd": "sudo -n -u agent-a /usr/local/libexec/fleetctl-tmux"}
+        rt = TmuxRuntime(socket="fleet").for_row(row)
+        prefix = ["sudo", "-n", "-u", "agent-a", "/usr/local/libexec/fleetctl-tmux", "-S", "/run/fleet/a.sock"]
+        self.assertEqual(rt._base(), prefix)
+        self.assertEqual(self.run_argv(rt, lambda r: r.has_session("agent-a")),
+                         [prefix + ["has-session", "-t", "=agent-a"]])
+        self.assertEqual(self.run_argv(rt, lambda r: r.send_literal("agent-a", "/clear")),
+                         [prefix + ["send-keys", "-t", "=agent-a:", "-l", "--", "/clear"]])
+        self.assertEqual(self.run_argv(rt, lambda r: r.server_running()),
+                         [prefix + ["list-sessions", "-F", "#{session_id}"]])
+
+    def test_row_runtimes_are_reused_per_socket_and_command(self):
+        base = TmuxRuntime()
+        a = {"tmux_socket": "/run/fleet/a.sock", "tmux_cmd": "sudo -n -u agent-a /w"}
+        self.assertIs(base.for_row(dict(a, name="x")), base.for_row(dict(a, name="y")))
+        self.assertIsNot(base.for_row(a), base.for_row(dict(a, tmux_socket="/run/fleet/b.sock")))
+        self.assertIsNot(base.for_row(a), base.for_row(dict(a, tmux_cmd="sudo -n -u agent-b /w")))
+
+    def test_tmux_cmd_needs_an_absolute_socket(self):
+        for sock in ("", "agents", "run/a.sock"):
+            with self.assertRaises(ValueError):
+                TmuxRuntime(socket=sock, cmd=["sudo", "/w"])
+
+    def test_router_sends_each_name_to_its_rows_runtime(self):
+        base = TmuxRuntime(socket="fleet")
+        rows = [{"name": "agent-a", "tmux_socket": "/run/fleet/a.sock"}, {"name": "agent-c"}]
+        router = fleetctl.RowRoutedRuntime(base, lambda: rows)
+        self.assertEqual(router.runtime("agent-a")._base(), ["tmux", "-S", "/run/fleet/a.sock"])
+        self.assertIs(router.runtime("agent-c"), base)
+        self.assertIs(router.runtime("unknown"), base)
+
+
+FAKE_TMUX = ROOT / "tests" / "fixtures" / "fake_tmux.py"
+
+
+class _Rows:
+    def __init__(self, rows):
+        self.rows, self.error = rows, ""
+
+    def load(self):
+        return [dict(r) for r in self.rows]
+
+
+class TwoSocketsNeverCrossTests(unittest.TestCase):
+    """Two rows, each on its own socket through its own wrapper (a fake tmux that logs every call), plus one row
+    on the configured server. Every call for a row must reach only that row's socket, as that row's account."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="fleetctl-rows-")
+        d = self.tmp.name
+        self.sock = {n: os.path.join(d, n + ".sock") for n in ("agent-a", "agent-b", "default")}
+        self.who = {"agent-a": "acct-a", "agent-b": "acct-b", "agent-c": "broker"}
+        for s in self.sock.values():                 # every server up, with no sessions
+            with open(s + ".state", "w") as f:
+                f.write("[]")
+
+        def cmd(who):
+            return " ".join(shlex.quote(a) for a in (sys.executable, str(FAKE_TMUX), "--as", who))
+
+        self.rows = [
+            {"name": "agent-a", "cwd": d, "launch_cmd": "run-agent a", "tmux_socket": self.sock["agent-a"],
+             "tmux_cmd": cmd("acct-a")},
+            {"name": "agent-b", "cwd": d, "launch_cmd": "run-agent b", "tmux_socket": self.sock["agent-b"],
+             "tmux_cmd": cmd("acct-b")},
+            {"name": "agent-c", "cwd": d, "launch_cmd": "run-agent c"},
+        ]
+        self.base = TmuxRuntime(socket=self.sock["default"], cmd=shlex.split(cmd("broker")), timeout_s=10)
+        self.calls_path = os.path.join(d, "calls.jsonl")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def calls(self):
+        with open(self.calls_path) as f:
+            return [json.loads(line) for line in f]
+
+    def sessions(self, key):
+        with open(self.sock[key] + ".state") as f:
+            return json.load(f)
+
+    def assert_never_crossed(self):
+        calls = self.calls()
+        self.assertTrue(calls)
+        names = set(self.who)
+        for c in calls:
+            text = " ".join(c["args"])
+            touched = {n for n in names if "=" + n in text or "-s " + n in text}
+            for n in touched:
+                key = n if n != "agent-c" else "default"
+                self.assertEqual((c["as"], c["socket"]), (self.who[n], self.sock[key]), c)
+            self.assertLessEqual(len(touched), 1, c)
+
+    def test_supervise_spawns_each_row_on_its_own_server(self):
+        from fleetctl.supervise import Supervisor
+        sup = Supervisor(_Rows(self.rows), self.base)
+        st = sup.sweep(now=1000.0)
+        self.assertEqual({n: s["state"] for n, s in st["sessions"].items()},
+                         {"agent-a": "spawned", "agent-b": "spawned", "agent-c": "spawned"})
+        self.assertEqual(st["server"], "up")
+        self.assertEqual((self.sessions("agent-a"), self.sessions("agent-b"), self.sessions("default")),
+                         (["agent-a"], ["agent-b"], ["agent-c"]))
+        st = sup.sweep(now=1001.0)
+        self.assertEqual({s["state"] for s in st["sessions"].values()}, {"alive"})
+        self.assert_never_crossed()
+
+    def test_one_rows_server_down_leaves_the_others_running(self):
+        from fleetctl.supervise import Supervisor
+        os.unlink(self.sock["agent-b"] + ".state")
+        pages = []
+
+        class Sink:
+            def escalate(self, text, subject):
+                pages.append(subject)
+                return True
+
+        st = Supervisor(_Rows(self.rows), self.base, escalation=Sink()).sweep(now=1000.0)
+        self.assertEqual(st["sessions"]["agent-a"]["state"], "spawned")
+        self.assertEqual(st["sessions"]["agent-b"]["state"], "unchecked")
+        self.assertEqual(st["server"], "down")
+        self.assertEqual(st["servers"][self.sock["agent-b"]], "down")
+        self.assertEqual(pages, ["server:" + self.sock["agent-b"]])
+        self.assertFalse(os.path.exists(self.sock["agent-b"] + ".state"), "a down server must not be started")
+        self.assert_never_crossed()
+
+    def test_broker_inside_a_rows_server_leaves_that_server_alone(self):
+        from fleetctl.supervise import Supervisor
+        pages = []
+
+        class Sink:
+            def escalate(self, text, subject):
+                pages.append(subject)
+                return True
+
+        # This process runs in a pane of agent-a's server: that server is never probed, swept or spawned into.
+        with patch.dict(os.environ, {"TMUX": self.sock["agent-a"] + ",4242,0"}):
+            self.assertFalse(self.base.hosts_current_process())
+            st = Supervisor(_Rows(self.rows), self.base, escalation=Sink()).sweep(now=1000.0)
+        self.assertEqual(st["sessions"]["agent-a"]["state"], "error")
+        self.assertIn("inside", st["sessions"]["agent-a"]["last_error"])
+        self.assertEqual((st["sessions"]["agent-b"]["state"], st["sessions"]["agent-c"]["state"]),
+                         ("spawned", "spawned"))
+        self.assertEqual(st["servers"][self.sock["agent-a"]], "hosts_broker")
+        self.assertEqual(pages, ["server:" + self.sock["agent-a"]])
+        self.assertEqual(self.sessions("agent-a"), [])
+        self.assertFalse([c for c in self.calls() if c["socket"] == self.sock["agent-a"]],
+                         "no tmux call may reach the server the broker runs inside")
+        self.assert_never_crossed()
+
+    def test_pane_calls_by_name_reach_only_that_rows_server(self):
+        from fleetctl.clear import ClearDriver
+        from fleetctl.panes import ClaudeCodeClassifier
+        for key, name in (("agent-a", "agent-a"), ("agent-b", "agent-b"), ("default", "agent-c")):
+            with open(self.sock[key] + ".state", "w") as f:
+                json.dump([name], f)
+        drv = ClearDriver(_Rows(self.rows), self.base, ClaudeCodeClassifier(), bus=None)
+        self.assertIs(drv.gate.runtime, drv.panes)
+        for name in ("agent-a", "agent-b", "agent-c"):
+            self.assertEqual(drv.panes.capture_pane(name).strip(), "pane of " + name)
+            self.assertIsNotNone(drv.panes.pane_facts(name))
+            self.assertTrue(drv.panes.exit_copy_mode(name))
+            self.assertTrue(drv.panes.send_literal(name, "/clear", enter=True))
+        # Each server holds only its own row's session, so a crossed call above would have failed, not passed.
+        self.assert_never_crossed()
 
 
 if __name__ == "__main__":

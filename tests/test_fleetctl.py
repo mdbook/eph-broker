@@ -158,6 +158,29 @@ def test_run_as_schema_fails_closed():
     ok("run_as requires an account name, Codex harness and parseable launch argv")
 
 
+def test_per_row_tmux_schema_fails_closed():
+    for fields in ({"tmux_socket": "agents"}, {"tmux_socket": "/run/fleet/agent-a.sock"},
+                   {"tmux_socket": "/run/fleet/agent-a.sock",
+                    "tmux_cmd": 'sudo -n -u agent-a "/usr/local/libexec/fleetctl tmux"'}):
+        row = _row("agent-a", **fields)
+        assert R.validate([row]) == [row], fields
+    for fields in ({"tmux_socket": ""}, {"tmux_socket": None}, {"tmux_socket": 3}, {"tmux_socket": "run/a.sock"},
+                   {"tmux_socket": "/run/a\0.sock"},
+                   {"tmux_cmd": "sudo -n -u a /w"},                                  # no socket
+                   {"tmux_socket": "agents", "tmux_cmd": "sudo -n -u a /w"},         # socket not a path
+                   {"tmux_socket": "/run/a.sock", "tmux_cmd": ""},
+                   {"tmux_socket": "/run/a.sock", "tmux_cmd": "'broken"},
+                   {"tmux_socket": "/run/a.sock", "tmux_cmd": "-n sudo"},
+                   {"tmux_socket": "/run/a.sock", "tmux_cmd": ["sudo"]}):
+        try:
+            R.validate([_row("agent-a", **fields)])
+        except R.RegistryError as e:
+            assert "tmux_" in str(e), e
+        else:
+            raise AssertionError("accepted %r" % fields)
+    ok("tmux_socket is a name or absolute path; tmux_cmd is argv and needs an absolute tmux_socket")
+
+
 def test_last_good_never_crosses_host_or_path():
     a = _write([_row("alpha", host="box-a"), _row("beta", host="box-b")], name="key-a.json")
     b = _write([_row("gamma", host="box-a")], name="key-b.json")

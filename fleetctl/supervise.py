@@ -5,8 +5,9 @@ sweep(now=...) directly). Each sweep:
 
 1. Loads this host's rows from the registry (fleetctl.registry.RegistryLoader: schema check, host filter,
    last good copy on a bad read).
-2. Asks the session runtime whether its server is up. When the answer is anything but a clear yes, nothing is
-   spawned this sweep. A tmux `new-session` with no server running starts a fresh server, and a server started
+2. Asks the session runtime whether its server is up: each row's own server (runtime_for: `tmux_socket`,
+   `tmux_cmd`), each distinct server once. When the answer is anything but a clear yes, nothing is spawned on
+   that server this sweep. A tmux `new-session` with no server running starts a fresh server, and a server started
    from here would be a child of the broker: the broker's user, environment and cgroup, gone when the broker
    restarts. The agents' server is someone else's to start (a login session, a systemd unit), so a down server
    is escalated, never fixed from here. The probe alone is not the guard, since the server can die right after
@@ -52,7 +53,7 @@ import threading
 import time
 
 from fleetctl.registry import RegistryLoader, registry_path, session_rows
-from fleetctl.runtime import ServerNotRunning, SessionError
+from fleetctl.runtime import ServerNotRunning, SessionError, runtime_for
 from fleetctl import codex
 from transcript_redaction import _redact_secretish
 
@@ -66,6 +67,7 @@ ESCALATE_RETRY_S = 300.0
 LAUNCHER_STDERR_LIMIT = 65536
 LAUNCHER_STDERR_TAIL = 400
 _TRUE = ("1", "true", "yes", "on")
+_HOSTS_BROKER = "hosts_broker"     # a row's own session server that this broker process runs inside
 
 
 class _LauncherError(SessionError):
@@ -186,23 +188,50 @@ class Supervisor:
         else:
             self._clear("registry")
 
+        # Each ordinary row is checked on its own runtime (runtime_for: the row's tmux server, or the configured
+        # one). Every distinct server is probed once per sweep and guards only its own rows. A row's own server
+        # that this process runs inside is never probed, swept or spawned into (from_env() already refuses the
+        # configured one): a control plane must not supervise the server it lives in.
         local_rows = [r for r in rows if not r.get("run_as")]
-        server = self.runtime.server_running() if local_rows or not rows else None
+        runtimes, servers, counts = {}, {}, {}
+        for row in local_rows or ([] if rows else [None]):
+            try:
+                rt = runtime_for(self.runtime, row)
+            except ValueError as e:                      # a row the runtime cannot address
+                log.warning("fleetctl supervise: row %s has no usable runtime: %s", row["name"], e)
+                continue
+            if row is not None:
+                runtimes[row["name"]] = rt
+            if id(rt) not in servers:
+                if rt is not self.runtime and rt.hosts_current_process():
+                    servers[id(rt)] = [rt, _HOSTS_BROKER]
+                else:
+                    servers[id(rt)] = [rt, rt.server_running()]
+            counts[id(rt)] = counts.get(id(rt), 0) + (row is not None)
         names = set()
         sessions = {}
         for row in rows:
             name = row["name"]
             names.add(name)
-            if row.get("run_as") or server is True:
+            rt = runtimes.get(name)
+            server = servers[id(rt)] if rt is not None else None
+            if row.get("run_as") or (server is not None and server[1] is True):
                 try:
-                    sessions[name] = self._sweep_row(row, now)
+                    sessions[name] = self._sweep_row(row, now, rt)
                 except ServerNotRunning as e:            # died after the probe: nothing was started
                     log.warning("fleetctl supervise: the session server went away during the sweep: %s", e)
-                    server = False
+                    if server is not None:
+                        server[1] = False
                     sessions[name] = self._entry("unchecked", self._rows.get(name))
                 except Exception as e:                   # one row's bug must not cost the other rows or status
                     log.exception("fleetctl supervise: row %s failed: %s", name, e)
                     sessions[name] = dict(self._entry("error", self._rows.get(name)), last_error=str(e))
+            elif server is not None and server[1] == _HOSTS_BROKER:
+                sessions[name] = dict(self._entry("error", self._rows.get(name)),
+                                      last_error="this broker runs inside this row's session server; not supervised")
+            elif not row.get("run_as") and rt is None and row.get("stood_down") is not True:
+                sessions[name] = dict(self._entry("error", self._rows.get(name)),
+                                      last_error="no usable session runtime for this row")
             else:
                 st = self._rows.get(name)
                 sessions[name] = self._entry("stood_down" if row.get("stood_down") is True else "unchecked", st)
@@ -211,29 +240,61 @@ class Supervisor:
             self._clear("session:" + gone)
             self._clear("liveness:" + gone)
 
+        states = {}
+        for key, (rt, state) in servers.items():
+            subject = self._server_subject(rt)
+            label = "default" if subject == "server" else subject[len("server:"):]
+            states[label] = ("up" if state is True else "down" if state is False
+                             else _HOSTS_BROKER if state == _HOSTS_BROKER else "unknown")
+            if state is True:
+                self._clear(subject)
+            elif state == _HOSTS_BROKER:
+                if counts.get(key):
+                    self._escalate(subject, "this broker runs inside the session server at %s, so its %d session(s) "
+                                   "are not checked or restarted. Start the broker from its own unit, not from an "
+                                   "agent session." % (label, counts[key]), now)
+            elif state is False:
+                if counts.get(key):
+                    self._escalate(subject, "the session server %sis not running on this host, so %d session(s) "
+                                   "cannot be checked or restarted. It is never started from the broker; start "
+                                   "it from its own unit or login session."
+                                   % ("" if subject == "server" else "at %s " % label, counts[key]), now)
+            else:
+                log.warning("fleetctl supervise: the session server %s did not answer, nothing spawned on it this "
+                            "sweep", label)
+        for subject in list(self._sent | set(self._retry_at)):  # a server no row uses any more
+            if subject.startswith("server:") and subject[len("server:"):] not in states:
+                self._clear(subject)
+        if "default" not in states:
+            self._clear("server")
         if rows and not local_rows:
-            self._clear("server")
             server_state = "not_used"
-        elif server is True:
-            self._clear("server")
+        elif not servers:
+            server_state = "unknown"
+        elif all(v == "up" for v in states.values()):
             server_state = "up"
-        elif server is False:
+        elif any(v == "down" for v in states.values()):
             server_state = "down"
-            if local_rows:
-                self._escalate("server", "the session server is not running on this host, so %d session(s) "
-                               "cannot be checked or restarted. It is never started from the broker; start it "
-                               "from its own unit or login session." % len(local_rows), now)
         else:
             server_state = "unknown"
-            log.warning("fleetctl supervise: the session server did not answer, nothing spawned this sweep")
 
         self._status = {"updated_at": now, "host": self.host, "server": server_state,
                         "registry_error": reg_error, "sessions": sessions}
+        if set(states) - {"default"}:                    # rows on their own servers: report each one
+            self._status["servers"] = states
         self._write_status()
         return self._status
 
-    def _sweep_row(self, row, now):
+    def _server_subject(self, rt):
+        """The escalation subject for a session server: `server` for the configured one (as before per-row
+        servers existed), `server:<socket>` for a row's own."""
+        if rt is self.runtime:
+            return "server"
+        return "server:" + str(getattr(rt, "socket", "") or id(rt))
+
+    def _sweep_row(self, row, now, rt=None):
         name = row["name"]
+        rt = self.runtime if rt is None else rt
         if row.get("stood_down") is True:
             self._rows.pop(name, None)
             self._clear("session:" + name)
@@ -242,7 +303,7 @@ class Supervisor:
         st = self._rows.setdefault(name, {"attempts": 0, "next_at": 0.0, "last_spawn_at": None,
                                           "last_error": ""})
         try:
-            alive = codex.alive(row, now) if row.get("run_as") else self.runtime.has_session(name)
+            alive = codex.alive(row, now) if row.get("run_as") else rt.has_session(name)
         except SessionError as e:                         # an invalid session name for this runtime
             st["last_error"] = str(e)
             self._escalate("session:" + name, "cannot check session %s: %s" % (name, e), now)
@@ -270,8 +331,8 @@ class Supervisor:
             if row.get("run_as"):
                 self._spawn_as(row)
             else:
-                self.runtime.spawn(name, row["launch_cmd"], cwd=row["cwd"], env=row.get("env") or None,
-                                   start_server=False)
+                rt.spawn(name, row["launch_cmd"], cwd=row["cwd"], env=row.get("env") or None,
+                         start_server=False)
         except ServerNotRunning:
             st.clear()
             st.update(before)                            # not an attempt: the server was down, nothing ran
@@ -459,7 +520,8 @@ def escalation_from_env(bus_factory=None, key="FLEETCTL_SUPERVISE_ESCALATE_TO"):
 
 def from_env(runtime=None, escalation=None, notifier=None):
     """The configured Supervisor, or None when FLEETCTL_SUPERVISE is off (the default), the runtime config is
-    invalid, or this process runs inside the session server it would supervise. Not started: call start().
+    invalid, or this process runs inside the configured session server it would supervise. Not started: call
+    start(). A row's own server that this process runs inside is skipped by each sweep instead (see sweep()).
     `notifier` defaults to fleetctl.watchdog.from_env() (None unless FLEETCTL_WATCHDOG is on)."""
     if not enabled():
         return None

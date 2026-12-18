@@ -114,6 +114,12 @@ class SessionRuntime(abc.ABC):
         default suits a runtime with no server process."""
         return False
 
+    def for_row(self, row):
+        """The runtime for one registry row's session. A runtime whose sessions all share one server returns
+        itself (the default); tmux returns one bound to the row's own socket and command (`tmux_socket`,
+        `tmux_cmd`), so an agent under its own account is reached on its own server and never another row's."""
+        return self
+
     def exit_copy_mode(self, name):
         """Leave any scrollback or copy mode the pane is in, so typed keys reach the program. True when the pane
         is (now) in no such mode. Runtimes without one keep this default."""
@@ -187,3 +193,63 @@ class SessionRuntime(abc.ABC):
             if time.monotonic() >= deadline:
                 return os.path.exists(ack)
             time.sleep(ACK_POLL_S)
+
+
+def runtime_for(runtime, row):
+    """`runtime.for_row(row)`, or `runtime` itself when it has no per-row hook (a test fake) or there is no row."""
+    hook = getattr(runtime, "for_row", None)
+    return hook(row) if hook is not None and row is not None else runtime
+
+
+class RowRoutedRuntime(SessionRuntime):
+    """A SessionRuntime that sends every name-keyed call to the runtime of that name's registry row
+    (runtime_for). `rows` is a callable returning this host's rows (RegistryLoader.load). A name with no row
+    goes to `base`, the single configured server, which is also every row's runtime when no row sets its own.
+
+    The pane gate and the clear driver only know a session name; routing here is what keeps a call for one row
+    off every other row's server. The row is looked up on each call, so a registry edit applies at once."""
+
+    def __init__(self, base, rows):
+        super().__init__(scope_cmd=getattr(base, "scope_cmd", DEFAULT_SCOPE_CMD),
+                         timeout_s=getattr(base, "timeout_s", 5.0))
+        self.base = base
+        self.rows = rows
+
+    def runtime(self, name):
+        row = next((r for r in self.rows() or [] if isinstance(r, dict) and r.get("name") == name), None)
+        return runtime_for(self.base, row)
+
+    def for_row(self, row):
+        return runtime_for(self.base, row)
+
+    def has_session(self, name):
+        return self.runtime(name).has_session(name)
+
+    def spawn(self, name, command, cwd=None, env=None, scope=None, start_server=True):
+        return self.runtime(name).spawn(name, command, cwd=cwd, env=env, scope=scope, start_server=start_server)
+
+    def kill(self, name):
+        return self.runtime(name).kill(name)
+
+    def capture_pane(self, name, lines=None):
+        rt = self.runtime(name)
+        return rt.capture_pane(name) if lines is None else rt.capture_pane(name, lines)
+
+    def send_keys(self, name, *keys):
+        return self.runtime(name).send_keys(name, *keys)
+
+    def send_literal(self, name, text, enter=False):
+        rt = self.runtime(name)
+        return rt.send_literal(name, text, enter=True) if enter else rt.send_literal(name, text)
+
+    def pane_facts(self, name):
+        return self.runtime(name).pane_facts(name)
+
+    def exit_copy_mode(self, name):
+        return self.runtime(name).exit_copy_mode(name)
+
+    def server_running(self):
+        return self.base.server_running()
+
+    def hosts_current_process(self):
+        return self.base.hosts_current_process()

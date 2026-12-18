@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- fleetctl registry rows can name their own tmux server (`tmux_socket`) and a command run in place of `tmux`
+  (`tmux_cmd`, a narrow sudo wrapper into the agent's account), so agents under separate accounts each keep
+  their own server. Resurrect, the pane classifier, `/clear`, the boot nudge and the context watcher all reach
+  each row on its own server only, and each server is probed and escalated on its own. Rows without the fields
+  use the configured server as before. The wrapper contract is in
+  [docs/fleetctl.md](docs/fleetctl.md#agents-on-their-own-tmux-server).
 - New setting `EPH_WRITE_GRANT_CODEX_ENABLED` (off by default): a ticket with a live-write grant can run on a
   Codex row. The broker runs the write wrapper outside Codex's sandbox, after checking the grant, so it audits
   and fails closed as it does for Claude Code. The sandbox follows the grant: granted Codex runs and their

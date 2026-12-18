@@ -37,6 +37,8 @@ A bare list of rows also works. Each row:
 | `env` | no | Object of string to string: extra environment for the session. |
 | `harness` | no | `claude-code` (default) or `codex`. Selects the busy gate, clear path and context source per row. An unsupported name cannot clear or supply context. |
 | `run_as` | no | Account name matching `[A-Za-z_][A-Za-z0-9_-]{0,63}[$]?`. Requires explicit `harness: codex`. Launches through non-interactive sudo into that account's own tmux, never the broker's server. |
+| `tmux_socket` | no | This row's own tmux server: a socket name, or an absolute path. Unset means the configured `FLEETCTL_TMUX_SOCKET` server. See [Agents on their own tmux server](#agents-on-their-own-tmux-server). |
+| `tmux_cmd` | no | Argv string run in place of `tmux` for this row, usually a sudo wrapper into the agent's account. Requires an absolute `tmux_socket`. |
 | `codex_state_dir` | no | Codex driver's state directory, containing `status.json` and, by default, `codex-driver.sock`. |
 | `codex_socket` | no | Override the Codex command socket path. A non-empty `<socket>.path` pointer takes precedence. |
 | `hermes_peer_uid` | no | Optional non-negative integer peer uid allowed in addition to the broker's uid for the command socket. |
@@ -111,6 +113,64 @@ is not probed and status reports `server: not_used`. Mixed registries still appl
 to ordinary rows only. Rows without `run_as` behave as before. Clear uses the same driver queue and `/new` socket
 operation. Context uses fresh status tokens/window; the optional pane fallback is disabled for `run_as` rows
 because the control plane cannot reach that account's tmux.
+
+### Agents on their own tmux server
+
+When each agent runs under its own account, each one has its own tmux server, and tmux before 3.3 has no
+server access lists, so the broker cannot share one server with them. Instead a row names its server and the
+command that reaches it:
+
+```json
+{"name": "helper", "host": "box-a", "cwd": "/srv/agents/helper", "launch_cmd": "run-agent helper",
+ "tmux_socket": "/run/fleet-tmux/helper/tmux.sock",
+ "tmux_cmd": "sudo -n -u agent-helper /usr/local/libexec/fleetctl-tmux"}
+```
+
+Every tmux call fleetctl makes for that row (the supervise loop's liveness check and resurrect, the pane
+classifier's reads, the clear driver's `/clear` and boot nudge, the context watcher's pane reads and its
+force-clear) runs as `<tmux_cmd argv> -S <tmux_socket> <subcommand ...>`, with `shell=False` and the
+`FLEETCTL_TMUX_TIMEOUT_S` timeout. Rows without these fields use the configured server, exactly as before, and
+two rows never share a call: each name is routed to its own row's server. Each distinct server is probed on its
+own, so one account's server being down holds back only that account's rows. It is escalated under the
+subject `server:<socket path>` and listed in the status file's `servers` map.
+
+`tmux_socket` alone (no `tmux_cmd`) points a row at another server of the broker's own account. `tmux_cmd`
+needs an absolute `tmux_socket`: tmux started under another account would resolve socket names in that
+account's directory, and the wrapper should only ever reach one fixed path.
+
+#### The wrapper contract
+
+Install the wrapper and its sudoers line through your deployment tooling. fleetctl only runs it. The wrapper
+is root-owned, not writable by either account, and runs `tmux -S <socket>` with the arguments it was given
+after checking them. It must refuse any socket other than the one fixed for that account, and should refuse
+any subcommand not listed below. A sudoers line for the example row:
+
+```sudoers
+fleet-control ALL=(agent-helper) NOPASSWD: /usr/local/libexec/fleetctl-tmux -S /run/fleet-tmux/helper/tmux.sock *
+```
+
+The `*` is unavoidable here (session commands and key text vary), which is why the wrapper, not sudoers, does
+the argument check. These are the only argv forms fleetctl sends after `-S <socket>`. `NAME` matches
+`[A-Za-z0-9_-]{1,64}`; other upper-case words are values:
+
+| Used by | Argv after `-S <socket>` |
+|---|---|
+| server probe | `list-sessions -F #{session_id}` |
+| liveness | `has-session -t =NAME` |
+| resurrect | `-N new-session -d -s NAME -x WIDTH -y HEIGHT [-c CWD] COMMAND ; set-option @fleetctl_spawn_id OWNER` |
+| resurrect cleanup | `display-message -p -t =NAME: #{session_id}<TAB>#{@fleetctl_spawn_id}`, then `kill-session -t $ID` |
+| kill | `kill-session -t =NAME` |
+| pane classifier, context | `display-message -p -t =NAME: #{pane_dead}<TAB>#{pane_pid}<TAB>#{pane_current_command}<TAB>#{pane_width}<TAB>#{pane_height}<TAB>#{pane_current_path}` |
+| pane classifier, context | `capture-pane -p -J -t =NAME:` (optionally followed by `-S -LINES`) |
+| copy mode | `display-message -p -t =NAME: #{pane_in_mode}`, then `send-keys -t =NAME: -X cancel` |
+| `/clear`, boot nudge, force-clear | `send-keys -t =NAME: -l` followed by the words `--` and `TEXT`; and `send-keys -t =NAME: KEY...` (`Enter`, and the classifier's clear keys: `C-e C-k DC C-u BSpace` for Claude Code) |
+
+`COMMAND` is the row's `launch_cmd` (with its `env` prefix), so `new-session` runs a command as the agent
+account. That is the point of resurrect, but it means the wrapper grants exactly what that account can do:
+keep the account unprivileged. A wrapper that also wants to pin `COMMAND` can compare it with the launch
+command it expects. Sudo changes uid, not cgroup, as with `run_as` above: arrange the agent server's lifetime
+outside the control plane. The supervisor never starts that server (`-N`), so start it from the account's own
+unit or login session.
 
 ## Hosts
 
@@ -269,8 +329,9 @@ owns no rows. It runs as a thread in the broker, once at startup and then every 
 Each sweep:
 
 1. Reads this host's rows from the registry (keeping the last good copy on a bad read).
-2. For ordinary rows without `run_as`, asks the session runtime whether its server is running. If the answer
-   is no, or the runtime does not answer, none of those rows is spawned this sweep. tmux starts a new server
+2. For ordinary rows without `run_as`, asks the session runtime whether its server is running (each row's own
+   server when it sets `tmux_socket` or `tmux_cmd`, each server once). If the answer is no, or the runtime does
+   not answer, none of that server's rows is spawned this sweep. tmux starts a new server
    when you create a session and none is running, and a
    server started by the broker would be a child of the broker, with its user, environment and cgroup, and would
    go away with it. Start the agents' server from its own unit or login session. The check alone is not the
@@ -329,7 +390,9 @@ Set `FLEETCTL_SUPERVISE_STATUS_PATH` and every sweep replaces that file (atomica
                          "last_error": ""}}}
 ```
 
-`server` is `up`, `down`, `unknown`, or `not_used` (only separate-account rows). A session's `state` is one of
+`server` is `up`, `down`, `unknown`, or `not_used` (only separate-account rows). With rows on their own tmux
+servers it sums them up (`up` only when every server is up, `down` when any is down) and a `servers` map gives
+each server's state, keyed `default` for the configured one and by socket path for the rest. A session's `state` is one of
 `alive`, `spawned`, `backoff`, `spawn_failed`, `stood_down`, `error`, `unknown` (driver liveness cannot be
 determined, no restart), or `unchecked` (the runtime server was not up, so an ordinary row was not looked at).
 
@@ -372,7 +435,10 @@ sweep: each row can take a few runtime calls of up to `FLEETCTL_TMUX_TIMEOUT_S` 
 with that server and is restarted by nobody, and its own agents can kill it. So the supervise loop refuses to
 start (and logs an error) when the broker's `$TMUX` points at the same server as `FLEETCTL_TMUX_SOCKET`. With
 `FLEETCTL_TMUX_SOCKET` unset, the runtime talks to the server a bare `tmux` would, which inside a pane is the
-`$TMUX` server, so a broker started from any pane is refused. Run the
+`$TMUX` server, so a broker started from any pane is refused. A row's own server (`tmux_socket`) gets the same
+check on every sweep: when the broker's `$TMUX` points at it, that server's rows are reported as `error`, nothing
+is checked or spawned on it, its entry in the status file's `servers` map is `hosts_broker`, and it is
+escalated under `server:<socket path>`. The other servers' rows are swept as usual. Run the
 broker from its own unit, and start the agents' tmux server from a separate unit or login session.
 
 An example unit, for a broker installed under `/opt/eph-broker` with its state on a separate mount. Adjust the

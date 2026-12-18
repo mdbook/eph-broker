@@ -37,6 +37,7 @@ import time
 
 from fleetctl.panes import BUSY, DIALOG, IDLE, TIMEOUT, UNSENT, PaneGate
 from fleetctl.registry import RegistryLoader
+from fleetctl.runtime import RowRoutedRuntime
 from fleetctl.supervise import LogEscalation
 from fleetctl import codex
 
@@ -72,6 +73,8 @@ class ClearDriver:
                  idle_wait_s=None, poll_s=None, host="", run=None, clock=time.monotonic, sleep=time.sleep):
         self.loader = loader
         self.runtime = runtime
+        # Every pane call for a name goes to that row's own session server (tmux_socket / tmux_cmd), never another.
+        self.panes = RowRoutedRuntime(runtime, loader.load)
         self.bus = bus
         self.page_sink = page or LogEscalation()
         self.marker = marker
@@ -89,7 +92,7 @@ class ClearDriver:
         if poll_s is not None:
             gate_kw["poll_s"] = poll_s
         # Raises ValueError when the nudge is not a single printable line: it must be typeable as one command.
-        self.gate = PaneGate(runtime, classifier, page=self._page, allowed=(CLEAR_COMMAND, nudge), **gate_kw)
+        self.gate = PaneGate(self.panes, classifier, page=self._page, allowed=(CLEAR_COMMAND, nudge), **gate_kw)
         self._lock = threading.Lock()
         self._running = set()       # names with a clear in progress
         self._last = {}             # name -> clock() when /clear was last submitted
@@ -251,7 +254,7 @@ class ClearDriver:
         if cur is not None and self._may_retry_enter(cur):
             # Enter did not take. Pressing it again is only safe on an idle prompt holding exactly the nudge.
             log.warning("fleetctl clear: %s: boot nudge still in the prompt, pressing Enter once more", name)
-            cur = self._submitted(name) if self.runtime.send_keys(name, "Enter") else cur
+            cur = self._submitted(name) if self.panes.send_keys(name, "Enter") else cur
         if cur is not None:
             what = "it is still in the prompt" if self._holds_nudge(cur) else "the pane is %s (%s)" % (
                 cur.state, cur.detail)

@@ -191,7 +191,16 @@ class ClearDriver:
         return codex.observe(row)
 
     def _clear_codex(self, name, row):
-        cur = codex.observe(row)
+        # A self-request arrives mid-turn. Give that turn time to finish, but never reset unknown state.
+        deadline = self.clock() + self.gate.idle_wait_s
+        while True:
+            cur = codex.observe(row)
+            if cur.state != BUSY:
+                break
+            left = deadline - self.clock()
+            if left <= 0:
+                return self._refuse(name, "/new refused: timed out waiting for idle (%s)" % cur.detail)
+            self.sleep(min(self._poll_s(), left))
         if cur.state != IDLE:
             return self._refuse(name, "/new refused: %s (%s)" % (cur.state, cur.detail))
         tid0 = codex.thread_id(row)

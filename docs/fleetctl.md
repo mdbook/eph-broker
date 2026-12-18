@@ -545,8 +545,10 @@ takes the agent name, passed as `marker=` to `ClearDriver`.
 ### Codex clear requests
 
 For `harness: "codex"`, the same sender, host, stood-down, single-request and cooldown guards apply, but no pane
-keys are sent. The driver makes one `{"op":"queue"}` idle peek (5-second connect/read timeouts). Busy or unknown
-refuses and pages once. It then sends exactly:
+keys are sent. The driver polls `{"op":"queue"}` until idle, waiting up to `FLEETCTL_IDLE_WAIT_S` for a busy
+turn or queue to finish (each peek has 5-second connect/read timeouts). A busy timeout or unknown state refuses
+and pages once. This lets an agent send `clear-request` as its last action before ending its turn. Once idle,
+it sends exactly:
 
 ```json
 {"op":"say","text":"/new","when":"idle","boot":"<configured boot nudge>"}
@@ -580,8 +582,8 @@ that could contain composer text. The marker is posted after reset and boot conf
 | `FLEETCTL_CLEAR_MARKER_TEXT` | `{name} is clearing its context (clear-request)` | The marker text; `{name}` becomes the agent's registry name. |
 
 The pane gate's own settings (`FLEETCTL_PANE_CLASSIFIER`, `FLEETCTL_IDLE_WAIT_S`) apply too. A value that is not a
-number in range is logged and the default is used. Those pane settings apply only to Claude Code rows; Codex
-uses the bounded socket operations above.
+number in range is logged and the default is used. The classifier applies only to Claude Code rows;
+`FLEETCTL_IDLE_WAIT_S` also bounds the Codex busy wait before the socket reset above.
 
 A site whose agents DM a bot called `control` might set:
 
@@ -692,7 +694,7 @@ All of these have working defaults. They are listed with the rest in [settings.m
 | `FLEETCTL_TMUX_TIMEOUT_S` | `5` | Seconds per runtime call. |
 | `FLEETCTL_SCOPE_CMD` | `systemd-run --user --scope --quiet --slice={slice} --` | The slice wrapper. |
 | `FLEETCTL_PANE_CLASSIFIER` | `claude-code` | Which harness's screen the pane gates read. |
-| `FLEETCTL_IDLE_WAIT_S` | `30` | Seconds the pane gate waits for an idle prompt before refusing. |
+| `FLEETCTL_IDLE_WAIT_S` | `30` | Seconds to wait for an idle pane prompt or Codex queue before refusing. |
 
 `BROKER_HOST` and `FLEETCTL_REGISTRY_PATH` are read when used, so a config reload picks up changes. Example
 values are in `config/site.example.conf`.

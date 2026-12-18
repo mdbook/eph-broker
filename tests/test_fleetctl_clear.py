@@ -191,6 +191,7 @@ def driver(pane, rows=None, marker=None, pager=None, **kw):
 
 class CodexTests(unittest.TestCase):
     idle = [{"type": "queue", "busy": False, "items": []}, {"type": "done", "reason": "finished"}]
+    busy = [{"type": "queue", "busy": True, "items": [{"id": 1}]}]
     boot = [{"type": "accepted", "id": "/new"}, {"type": "boot", "id": 7},
             {"type": "done", "reason": "finished"}]
 
@@ -229,9 +230,47 @@ class CodexTests(unittest.TestCase):
             self.assertEqual(server.requests, [{"op": "queue"},
                              {"op": "say", "text": "/new", "when": "idle", "boot": NUDGE}])
 
-    def test_busy_and_unknown_queue_never_send_new(self):
-        for replies in ([{"type": "queue", "busy": True, "items": [{"id": 1}]}],
-                        [{"type": "queue"}], [{"type": "error", "error": "unsupported request"}]):
+    def test_busy_self_request_waits_for_idle_then_resets_and_boots(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "status.json"
+            path.write_text(json.dumps({"thread_id": "old"}))
+
+            def change_thread(n):
+                if n == 4:
+                    path.write_text(json.dumps({"thread_id": "new"}))
+
+            with CodexSocket([self.busy, self.busy, self.idle, self.boot], change_thread) as server:
+                drv, pager = self.run_request(server, codex_state_dir=directory)
+                self.assertTrue(drv.results["agent-a"].ok)
+                self.assertEqual(server.requests, [{"op": "queue"}] * 3 +
+                                 [{"op": "say", "text": "/new", "when": "idle", "boot": NUDGE}])
+                self.assertEqual(codex.thread_id({"codex_state_dir": directory}), "new")
+                self.assertEqual(drv.clock(), 1001.0)
+                self.assertIn("agent-a", drv._last)
+                self.assertEqual(pager.pages, [])
+
+    def test_busy_queue_times_out_without_reset_or_cooldown(self):
+        with CodexSocket([self.busy] * 11) as server:
+            drv, pager = self.run_request(server)
+            self.assertFalse(drv.results["agent-a"].ok)
+            self.assertIn("timed out waiting for idle", drv.results["agent-a"].reason)
+            self.assertEqual(drv.clock(), 1005.0)       # the configured five-second idle wait
+            self.assertEqual(server.requests, [{"op": "queue"}] * 11)
+            self.assertNotIn("agent-a", drv._last)
+            self.assertEqual(len(pager.pages), 1)
+            self.assertNotIn("agent-a", drv._running)
+
+    def test_busy_then_unknown_queue_refuses_without_reset(self):
+        with CodexSocket([self.busy, [{"type": "queue"}]]) as server:
+            drv, pager = self.run_request(server)
+            self.assertFalse(drv.results["agent-a"].ok)
+            self.assertEqual(server.requests, [{"op": "queue"}] * 2)
+            self.assertEqual(drv.clock(), 1000.5)
+            self.assertNotIn("agent-a", drv._last)
+            self.assertEqual(len(pager.pages), 1)
+
+    def test_unknown_queue_never_sends_new(self):
+        for replies in ([{"type": "queue"}], [{"type": "error", "error": "unsupported request"}]):
             with self.subTest(replies=replies), CodexSocket([replies]) as server:
                 drv, pager = self.run_request(server)
                 self.assertFalse(drv.results["agent-a"].ok)

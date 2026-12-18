@@ -13017,6 +13017,21 @@ def test_git_diff_commit_allow_narrowed_no_broad_prefix():
        "prefix) on write, code, and inbox")
 
 
+def test_git_diff_check_allowed_and_no_index_denied():
+    import fnmatch
+    from adapters.hermes_gate.gate import split_rules
+    for capability in ("write", "code"):
+        argv = cc.capability_tool_grant(capability)
+        allowed = split_rules(argv[argv.index("--allowedTools") + 1])
+        denied = split_rules(argv[argv.index("--disallowedTools") + 1])
+        for cmd in ("git diff --check", "git diff --cached --check"):
+            assert "Bash(%s)" % cmd in allowed, (capability, cmd, allowed)
+        cmd = "git diff --cached --check --no-index a b"
+        assert any(fnmatch.fnmatchcase(cmd, r[len("Bash("):-1])
+                   for r in denied if r.startswith("Bash(")), (capability, denied)
+    ok("git diff --check and --cached --check allowed on write/code; --no-index still denied")
+
+
 def test_commit_q_m_allowed_and_file_denies_intact():
     # A code worker's `git commit -q -m ...` was refused (only `git commit -m:*` was granted) and
     # its built work was lost. `-q -m` is now allowed on write/code; the -F/--file denies still reach them

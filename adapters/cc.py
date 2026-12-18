@@ -1026,6 +1026,7 @@ _WRITE_ALLOWED = _READ_ALLOWED + ["Bash(git add:*)", "Bash(git commit -m:*)", "B
                                   "Bash(git status:*)",
                                   "Bash(git diff)", "Bash(git diff --cached)", "Bash(git diff --stat)",
                                   "Bash(git diff --cached --stat)", "Bash(git diff HEAD)",
+                                  "Bash(git diff --check)", "Bash(git diff --cached --check)",
                                   "Bash(git log:*)"]
 
 # Deny-floor a WRITE worker keeps regardless of allow-list (disallow WINS): no push/remote/history-rewrite/

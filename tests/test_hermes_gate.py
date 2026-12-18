@@ -422,7 +422,7 @@ def test_git_inspection_path_operands():
                 cmd = f"git {verb} -- {paths}"
                 v = G.decide("terminal", T(cmd), policy)
                 assert v.allowed, (cmd, v.reason)
-        for form in ("--cached", "--stat", "--cached --stat", "HEAD", "--check"):
+        for form in ("--cached", "--stat", "--cached --stat", "HEAD", "--check", "--cached --check"):
             cmd = f"git diff {form} -- f.txt src/pkg/m.py"
             v = G.decide("terminal", T(cmd), policy)
             assert v.allowed, (cmd, v.reason)
@@ -441,7 +441,8 @@ def test_git_inspection_path_operands():
                 assert not G.decide("terminal", T(cmd), policy).allowed, cmd
         for cmd in ("git -c core.pager=cat diff -- f.txt", "git -C src status -- pkg",
                     "git diff --output=/tmp/out -- f.txt", "git diff --out=out -- f.txt",
-                    "git show --output=out -- f.txt", "git diff --no-index -- f.txt lnk_out"):
+                    "git show --output=out -- f.txt", "git diff --no-index -- f.txt lnk_out",
+                    "git diff --cached --check --no-index a b"):
             assert not G.decide("terminal", T(cmd), policy).allowed, cmd
     for policy in (f.mr, f.mr_widened):
         assert not G.decide("terminal", T("git show -- f.txt"), policy).allowed
@@ -452,7 +453,7 @@ def test_git_inspection_preserves_unfiltered_grants():
     f = fx()
     for policy in (f.write, f.code):
         for cmd in ("git diff", "git diff --cached", "git diff --stat", "git diff --cached --stat",
-                    "git diff HEAD", "git diff --check", "git log", "git status"):
+                    "git diff HEAD", "git diff --check", "git diff --cached --check", "git log", "git status"):
             v = G.decide("terminal", T(cmd), policy)
             assert v.allowed, (cmd, v.reason)
     # The hard floor must not narrow other imported grants either, or widen the real policies.
@@ -1888,9 +1889,10 @@ def test_adapter_gated_write_turn():
         pol = r["policy"]
         grant = CC.capability_tool_grant("write")
         assert pol["allow"] == G.split_rules(grant[grant.index("--allowedTools") + 1]) + [
-            "Bash(git diff --check)", "Bash(git diff --no-index:*)", "Bash(sed:*)",
+            "Bash(git diff --check)", "Bash(git diff --cached --check)", "Bash(git diff --no-index:*)", "Bash(sed:*)",
             "Bash(git diff --:*)", "Bash(git diff --cached --:*)", "Bash(git diff --stat --:*)",
             "Bash(git diff --cached --stat --:*)", "Bash(git diff HEAD --:*)", "Bash(git diff --check --:*)",
+            "Bash(git diff --cached --check --:*)",
             "Bash(git show --:*)", "Bash(git show HEAD --:*)"], pol["allow"]
         assert pol["deny"] == [r for r in G.split_rules(grant[grant.index("--disallowedTools") + 1]) if r not in
                                ("Bash(git diff --no-index*)", "Bash(git * --no-index*)")], pol["deny"]

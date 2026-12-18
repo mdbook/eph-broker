@@ -257,9 +257,17 @@ class CodexSourceTests(unittest.TestCase):
         self.row["harness"] = "unknown"
         self.assertIsNone(source.read("agent-a"))
 
+    def test_run_as_context_never_falls_back_to_tmux(self):
+        self.row.update(run_as="agent-user", codex_context_window=200000)
+        with patch.object(self.runtime, "capture_pane", side_effect=AssertionError("no account tmux access")):
+            self.assertEqual(self.source.read("agent-a"), X.ContextReading(170000, 258400))
+            self.path.unlink()
+            self.assertIsNone(self.source.read("agent-a"))
+
     def test_from_env_routes_codex_observer_into_force_clear(self):
         registry = Path(self.directory.name) / "registry.json"
         fields = {"FLEETCTL_CONTEXT": "1", "BROKER_HOST": HOST, "FLEETCTL_REGISTRY_PATH": str(registry)}
+        self.row.update(run_as="agent-user", hermes_peer_uid=os.getuid())
         with TC.CodexSocket([TC.CodexTests.idle, TC.CodexTests.idle, TC.CodexTests.boot]) as server:
             self.row["codex_socket"] = server.path
             registry.write_text(json.dumps([self.row]))

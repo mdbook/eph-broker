@@ -15,7 +15,9 @@ sweep(now=...) directly). Each sweep:
 3. For each row: a stood-down row is left alone. A row whose session exists is fine. A row whose session is
    missing is spawned through the SessionRuntime (launch_cmd, cwd, env), unless it is still in backoff.
 
-Only one liveness signal is used: does the session exist (signal A). Nothing here reads the pane or a beat line.
+Rows with run_as bypass this runtime and its server guard: Codex driver liveness decides alive/dead/unknown,
+and sudo starts the configured launcher in the target account. Unknown is escalated, never respawned.
+Other rows still use session existence only. Nothing here reads the pane.
 
 BACKOFF is per row. Every spawn attempt, good or bad, counts, so a session that starts and dies at once backs off
 the same as one that fails to start. After attempt k the next try waits min(backoff_s * 2**(k-1), backoff_max_s),
@@ -42,12 +44,15 @@ import json
 import logging
 import math
 import os
+import shlex
+import subprocess
 import tempfile
 import threading
 import time
 
 from fleetctl.registry import RegistryLoader, registry_path, session_rows
 from fleetctl.runtime import ServerNotRunning, SessionError
+from fleetctl import codex
 
 log = logging.getLogger("eph-broker.fleetctl.supervise")
 
@@ -160,13 +165,14 @@ class Supervisor:
         else:
             self._clear("registry")
 
-        server = self.runtime.server_running()
+        local_rows = [r for r in rows if not r.get("run_as")]
+        server = self.runtime.server_running() if local_rows or not rows else None
         names = set()
         sessions = {}
         for row in rows:
             name = row["name"]
             names.add(name)
-            if server is True:
+            if row.get("run_as") or server is True:
                 try:
                     sessions[name] = self._sweep_row(row, now)
                 except ServerNotRunning as e:            # died after the probe: nothing was started
@@ -182,16 +188,20 @@ class Supervisor:
         for gone in set(self._rows) - names:             # dropped from the registry or moved to another host
             self._rows.pop(gone, None)
             self._clear("session:" + gone)
+            self._clear("liveness:" + gone)
 
-        if server is True:
+        if rows and not local_rows:
+            self._clear("server")
+            server_state = "not_used"
+        elif server is True:
             self._clear("server")
             server_state = "up"
         elif server is False:
             server_state = "down"
-            if rows:
+            if local_rows:
                 self._escalate("server", "the session server is not running on this host, so %d session(s) "
                                "cannot be checked or restarted. It is never started from the broker; start it "
-                               "from its own unit or login session." % len(rows), now)
+                               "from its own unit or login session." % len(local_rows), now)
         else:
             server_state = "unknown"
             log.warning("fleetctl supervise: the session server did not answer, nothing spawned this sweep")
@@ -206,15 +216,23 @@ class Supervisor:
         if row.get("stood_down") is True:
             self._rows.pop(name, None)
             self._clear("session:" + name)
+            self._clear("liveness:" + name)
             return self._entry("stood_down", None)
         st = self._rows.setdefault(name, {"attempts": 0, "next_at": 0.0, "last_spawn_at": None,
                                           "last_error": ""})
         try:
-            alive = self.runtime.has_session(name)
+            alive = codex.alive(row, now) if row.get("run_as") else self.runtime.has_session(name)
         except SessionError as e:                         # an invalid session name for this runtime
             st["last_error"] = str(e)
             self._escalate("session:" + name, "cannot check session %s: %s" % (name, e), now)
             return self._entry("error", st)
+        if alive is None:
+            st["last_error"] = "driver liveness unknown; not restarting"
+            self._escalate("liveness:" + name, "cannot determine driver liveness for %s; not restarting" % name, now)
+            return self._entry("unknown", st)
+        self._clear("liveness:" + name)
+        if st["last_error"] == "driver liveness unknown; not restarting":
+            st["last_error"] = ""
         if alive:
             if st["attempts"] and (st["last_spawn_at"] is None or now - st["last_spawn_at"] >= self.backoff_max_s):
                 st.update(attempts=0, next_at=0.0, last_error="")
@@ -228,8 +246,11 @@ class Supervisor:
         st["last_spawn_at"] = now
         st["next_at"] = now + self._delay(st["attempts"])
         try:
-            self.runtime.spawn(name, row["launch_cmd"], cwd=row["cwd"], env=row.get("env") or None,
-                               start_server=False)
+            if row.get("run_as"):
+                self._spawn_as(row)
+            else:
+                self.runtime.spawn(name, row["launch_cmd"], cwd=row["cwd"], env=row.get("env") or None,
+                                   start_server=False)
         except ServerNotRunning:
             st.clear()
             st.update(before)                            # not an attempt: the server was down, nothing ran
@@ -246,6 +267,20 @@ class Supervisor:
             self._escalate("session:" + name, "session %s keeps dying: restarted %d times without staying up "
                            "for %.0fs" % (name, st["attempts"], self.backoff_max_s), now)
         return self._entry("spawned", st)
+
+    @staticmethod
+    def _spawn_as(row):
+        # launch_cmd is argv syntax, not shell syntax. The launcher creates its own tmux and returns.
+        try:
+            argv = ["sudo", "-n", "-u", row["run_as"], "--"] + shlex.split(row["launch_cmd"])
+            env = dict(os.environ, **(row.get("env") or {}))
+            result = subprocess.run(argv, cwd=row["cwd"], env=env, shell=False,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    timeout=codex.NEW_TIMEOUT_S, check=False)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            raise SessionError("account launcher failed or timed out; outcome may be indeterminate")
+        if result.returncode != 0:
+            raise SessionError("account launcher exited %s" % result.returncode)
 
     def _delay(self, attempts):
         """min(backoff_s * 2**(attempts-1), backoff_max_s), saturating before the power so a huge count can't

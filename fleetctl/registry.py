@@ -10,6 +10,7 @@ is one standing agent session. Schema, checked on every read (a session supervis
   host        optional, non-empty string: the host that owns the session
   env         optional, object of string -> string
   harness     optional, non-empty string (default claude-code; codex uses its driver socket)
+  run_as      optional, account name; codex only, launches via sudo into the account's own tmux
   other keys  allowed and passed through untouched
 
 One bad row fails the whole read. A supervisor that silently dropped a mistyped row would stop watching that
@@ -28,7 +29,7 @@ and an unconfigured load (path or host unset) drops the cache, so a re-enable st
 The host predicates (host_matches, live_elsewhere) are shared with zulip_wake.py so the chat auto-reply and
 the supervisor agree on who owns a session.
 """
-import json, logging, os
+import json, logging, os, re, shlex
 
 log = logging.getLogger("eph-broker.fleetctl.registry")
 
@@ -85,6 +86,18 @@ def validate(data):
         for key in ("harness", "codex_context_regex"):
             if key in row and (not isinstance(row[key], str) or not row[key].strip()):
                 raise RegistryError("registry: row %d (%s): %s must be a non-empty string" % (i, name, key))
+        if "run_as" in row:
+            account = row["run_as"]
+            if not isinstance(account, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,63}\$?", account):
+                raise RegistryError("registry: row %d (%s): run_as must be an account name" % (i, name))
+            if row.get("harness") != "codex":
+                raise RegistryError("registry: row %d (%s): run_as requires harness codex" % (i, name))
+            try:
+                argv = shlex.split(row["launch_cmd"])
+            except ValueError:
+                argv = []
+            if not argv or not argv[0] or argv[0].startswith("-") or any("\0" in arg for arg in argv):
+                raise RegistryError("registry: row %d (%s): run_as launch_cmd must be an argv string" % (i, name))
         for key in ("codex_state_dir", "codex_socket"):
             if row.get(key) is not None and not isinstance(row[key], str):
                 raise RegistryError("registry: row %d (%s): %s must be a string or null" % (i, name, key))

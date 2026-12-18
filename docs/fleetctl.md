@@ -36,6 +36,7 @@ A bare list of rows also works. Each row:
 | `host` | no | Non-empty string: the host that owns the session. |
 | `env` | no | Object of string to string: extra environment for the session. |
 | `harness` | no | `claude-code` (default) or `codex`. Selects the busy gate, clear path and context source per row. An unsupported name cannot clear or supply context. |
+| `run_as` | no | Account name matching `[A-Za-z_][A-Za-z0-9_-]{0,63}[$]?`. Requires explicit `harness: codex`. Launches through non-interactive sudo into that account's own tmux, never the broker's server. |
 | `codex_state_dir` | no | Codex driver's state directory, containing `status.json` and, by default, `codex-driver.sock`. |
 | `codex_socket` | no | Override the Codex command socket path. A non-empty `<socket>.path` pointer takes precedence. |
 | `hermes_peer_uid` | no | Optional non-negative integer peer uid allowed in addition to the broker's uid for the command socket. |
@@ -56,6 +57,60 @@ A Codex row can sit beside Claude Code rows, for example:
 Here `run-agent` is the site's launch wrapper for codex-driver. The supervisor remains harness-independent:
 resurrection uses the row's existing `launch_cmd`, `cwd` and `env`,
 with the same host, stood-down, backoff and no-new-server guards. It never infers a launch command from a harness.
+
+### Codex under a separate account
+
+For an agent with its own unprivileged account, add `run_as`:
+
+```json
+{"name": "coder", "host": "box-a", "cwd": "/srv/agents/coder",
+ "harness": "codex", "run_as": "agent-user",
+ "launch_cmd": "/opt/codex-driver/spawn-codex.sh /etc/agents/coder.conf --tmux",
+ "codex_state_dir": "/srv/agents/coder/state", "hermes_peer_uid": 1201}
+```
+
+Use the actual numeric uid of `agent-user` for `hermes_peer_uid`. Despite its historical name, this existing
+field also allows the Codex socket's peer uid, in addition to the broker's own uid. The peer check stays on;
+group membership alone does not authenticate a socket server.
+
+Provision these prerequisites through your deployment tooling, not fleetctl:
+
+1. Create the dedicated agent account and a control group, for example `agent-control`. Set the driver's
+   `control_group` to that group and add the control-plane account, for example `fleet-control`, to it.
+   Restart the control-plane service after membership changes. The driver must grant the group socket access
+   and status-file reads. Parent directories and any socket pointer path also need traversal/read access.
+   Do not share the agent's tmux socket, grant root, or open permissions to everyone.
+2. Install a root-owned launcher and config that neither account can modify. Allow only that exact launcher
+   and argument list in sudoers, validated by the site's normal sudoers checks. For this example:
+
+   ```sudoers
+   fleet-control ALL=(agent-user) NOPASSWD: /opt/codex-driver/spawn-codex.sh /etc/agents/coder.conf --tmux
+   ```
+
+   Do not grant a shell, `ALL`, or wildcard arguments. The launcher must create the session under the target
+   account with `--tmux` and return, refusing duplicate sessions. Configure its own tmux socket and process
+   lifecycle there. Sudo changes uid, not the service cgroup: deployment must arrange that account's session
+   lifetime independently of control-plane restarts.
+3. Set `launch_cmd` to the launcher and arguments using shell-style quoting only for argument boundaries.
+   fleetctl splits it into argv and executes `sudo -n -u <run_as>`, then `--`, then the argv, with `shell=False`, a 60-second
+   timeout, and the row's `cwd`. No expansions, pipelines, redirections or shell operators are evaluated.
+   The row's `env` is added to sudo's input environment, but sudo's environment policy still applies. Put
+   required agent settings in the launcher's config rather than granting unrestricted environment preservation.
+
+Only `run_as` rows use driver liveness. A queue reply with a boolean `busy` flag, or a status heartbeat with
+`updated` within 300 seconds (at most 30 seconds ahead), means **alive**, including busy agents. A missing or
+connection-refused command socket plus a missing status file or a valid heartbeat older than 300 seconds means
+**dead** and permits resurrection with the existing per-row backoff. Missing status and socket allow first boot.
+Timeouts, permission failures, malformed or unconfigured status, and future timestamps mean **unknown** unless
+another signal establishes alive. Unknown never spawns or resets backoff; it escalates once until resolved,
+with the existing five-minute failed-delivery retry. A stale heartbeat alone never permits a restart while the
+socket is unresponsive. Check permissions and driver health when an unknown row is escalated.
+
+These rows are checked even if the broker's tmux server is down. When every row has `run_as`, the runtime server
+is not probed and status reports `server: not_used`. Mixed registries still apply the original server guards
+to ordinary rows only. Rows without `run_as` behave as before. Clear uses the same driver queue and `/new` socket
+operation. Context uses fresh status tokens/window; the optional pane fallback is disabled for `run_as` rows
+because the control plane cannot reach that account's tmux.
 
 ## Hosts
 
@@ -214,20 +269,22 @@ owns no rows. It runs as a thread in the broker, once at startup and then every 
 Each sweep:
 
 1. Reads this host's rows from the registry (keeping the last good copy on a bad read).
-2. Asks the session runtime whether its server is running. If the answer is no, or the runtime does not answer,
-   nothing is spawned this sweep. tmux starts a new server when you create a session and none is running, and a
+2. For ordinary rows without `run_as`, asks the session runtime whether its server is running. If the answer
+   is no, or the runtime does not answer, none of those rows is spawned this sweep. tmux starts a new server
+   when you create a session and none is running, and a
    server started by the broker would be a child of the broker, with its user, environment and cgroup, and would
    go away with it. Start the agents' server from its own unit or login session. The check alone is not the
    guard, since the server can die right after it, so every spawn from the loop also uses
    `start_server=False`: the create call refuses rather than start a server. That row is reported as
-   `unchecked`, the rest of the sweep spawns nothing, the server is reported `down` and escalated, and the
+   `unchecked`, the remaining ordinary rows spawn nothing, the server is reported `down` and escalated, and the
    refused create does not count toward the row's backoff. tmux exits when its last
    session ends, so a site that wants restarts to work after every agent has died should keep one placeholder
    session on that server.
 3. For each row: a `stood_down` row is skipped. A row whose session exists is fine. A row whose session is
    missing is spawned with its `launch_cmd`, `cwd` and `env`, unless it is waiting out its backoff.
 
-The only check is whether the session exists. The loop does not read the pane or look for a heartbeat.
+For ordinary rows the only check is whether the session exists. The loop does not read their pane or look for
+a heartbeat. Separate-account rows instead use the driver signals described above.
 
 ### Backoff
 
@@ -266,8 +323,9 @@ Set `FLEETCTL_SUPERVISE_STATUS_PATH` and every sweep replaces that file (atomica
                          "last_error": ""}}}
 ```
 
-`server` is `up`, `down` or `unknown`. A session's `state` is one of `alive`, `spawned`, `backoff`,
-`spawn_failed`, `stood_down`, `error`, or `unchecked` (the server was not up, so it was not looked at).
+`server` is `up`, `down`, `unknown`, or `not_used` (only separate-account rows). A session's `state` is one of
+`alive`, `spawned`, `backoff`, `spawn_failed`, `stood_down`, `error`, `unknown` (driver liveness cannot be
+determined, no restart), or `unchecked` (the runtime server was not up, so an ordinary row was not looked at).
 
 ### Supervise settings
 

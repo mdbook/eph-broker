@@ -213,6 +213,22 @@ class CodexTests(unittest.TestCase):
             self.assertFalse(drv.handle("agent-a").ok)       # same cooldown as Claude Code
             self.assertEqual(len(server.requests), 2)
 
+    def test_run_as_clear_uses_allowed_peer_and_no_tmux(self):
+        peer = os.getuid() + 1
+        real_socket = codex.socket.socket
+
+        class PeerSocket(real_socket):
+            def getsockopt(self, *args):
+                return codex.struct.pack("3i", 1, peer, 1)
+
+        with CodexSocket([self.idle, self.boot]) as server:
+            with patch.object(codex.socket, "socket", PeerSocket):
+                drv, pager = self.run_request(server, run_as="agent-user", hermes_peer_uid=peer)
+            self.assertTrue(drv.results["agent-a"].ok)
+            self.assertEqual(pager.pages, [])
+            self.assertEqual(server.requests, [{"op": "queue"},
+                             {"op": "say", "text": "/new", "when": "idle", "boot": NUDGE}])
+
     def test_busy_and_unknown_queue_never_send_new(self):
         for replies in ([{"type": "queue", "busy": True, "items": [{"id": 1}]}],
                         [{"type": "queue"}], [{"type": "error", "error": "unsupported request"}]):

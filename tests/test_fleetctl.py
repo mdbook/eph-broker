@@ -130,6 +130,30 @@ def test_last_good_survives_bad_read():
     ok("a bad read or schema failure keeps the last good set; the next good read replaces it")
 
 
+def test_run_as_schema_fails_closed():
+    good = _row("coder", harness="codex", run_as="agent-user", launch_cmd='/opt/spawn-codex.sh "a b.conf" --tmux')
+    assert R.validate([good]) == [good]
+    for fields in ({"run_as": None}, {"run_as": ""}, {"run_as": 1000}, {"run_as": "-root"},
+                   {"run_as": "user;id"}, {"run_as": "user name"}, {"run_as": "123"},
+                   {"harness": "claude-code"}, {"harness": "hermes"},
+                   {"launch_cmd": "'broken"}, {"launch_cmd": "''"}, {"launch_cmd": "--help"},
+                   {"launch_cmd": "a\0b"}):
+        try:
+            R.validate([dict(good, **fields)])
+        except R.RegistryError as e:
+            assert "run_as" in str(e)
+        else:
+            raise AssertionError("accepted %r" % fields)
+    legacy = _row("legacy", run_as="agent-user")
+    try:
+        R.validate([legacy])
+    except R.RegistryError:
+        pass
+    else:
+        raise AssertionError("run_as without explicit codex accepted")
+    ok("run_as requires an account name, Codex harness and parseable launch argv")
+
+
 def test_last_good_never_crosses_host_or_path():
     a = _write([_row("alpha", host="box-a"), _row("beta", host="box-b")], name="key-a.json")
     b = _write([_row("gamma", host="box-a")], name="key-b.json")

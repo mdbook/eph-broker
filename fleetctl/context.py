@@ -136,6 +136,8 @@ class CodexContextSource(ContextSource):
                         or type(ts) not in (int, float) or not math.isfinite(ts)):
                     return None
                 return ContextReading(tokens, window)
+            if row.get("run_as"):
+                return None                      # this account's tmux is deliberately inaccessible
             window = row.get("codex_context_window")
             if type(window) is not int or window <= 0:
                 return None

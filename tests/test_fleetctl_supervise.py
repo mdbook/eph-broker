@@ -6,15 +6,18 @@ drive sweep(now=...) directly, so no thread, clock or tmux is needed. The one re
 socket in a temp dir and skips (passes) on a host without tmux.
 """
 import json, os, shutil, sys, tempfile
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(HERE, "fixtures"))
 
 from fleetctl import supervise as S
 from fleetctl import bus as B
 from fleetctl.runtime import ServerNotRunning, SessionError, SessionRuntime
 from fleetctl.tmux import TmuxRuntime
+from codex_socket import CodexSocket
 
 PASS = []
 _TMP = tempfile.TemporaryDirectory()
@@ -179,6 +182,72 @@ def test_per_row_backoff_doubles_caps_and_resets():
     sup.sweep(now=t + 41)
     assert len(rt.spawns) == n + 1, "after a reset the next death restarts at once"
     ok("backoff is per row: 10, 20, 40, then capped at 40; a session alive backoff_max after its spawn resets")
+
+
+def test_run_as_driver_liveness():
+    with tempfile.TemporaryDirectory() as directory:
+        row = _row("coder", harness="codex", run_as="agent-user", codex_state_dir=directory,
+                   codex_socket=os.path.join(directory, "missing.sock"))
+        path = os.path.join(directory, "status.json")
+        assert S.codex.alive(row, 1000) is False       # first boot: socket and status absent
+        for doc, expected in (({"updated": 1000}, True), ({"updated": 700}, True),
+                              ({"updated": 699}, False), ({"updated": 1031}, None),
+                              ({"updated": True}, None), ({}, None)):
+            with open(path, "w") as f:
+                json.dump(doc, f)
+            assert S.codex.alive(row, 1000) is expected, doc
+        with open(path, "w") as f:
+            f.write("{bad json")
+        assert S.codex.alive(row, 1000) is None
+        with patch.object(S.codex, "_status", return_value=(None, "unusable")):
+            assert S.codex.alive(row, 1000) is None     # permission error is not absence
+        for busy in (True, False):
+            with CodexSocket([[{"type": "queue", "busy": busy}]]) as server:
+                assert S.codex.alive(dict(row, codex_socket=server.path), 1000) is True
+                assert server.requests == [{"op": "queue"}]
+        for replies in ([], [{"type": "queue", "busy": "false"}], [{"type": "error"}]):
+            with CodexSocket([replies]) as server:
+                assert S.codex.alive(dict(row, codex_socket=server.path), 1000) is None
+        with patch.object(S.codex, "call", return_value=(None, "command socket unusable")):
+            with open(path, "w") as f:
+                json.dump({"updated": 699}, f)
+            assert S.codex.alive(row, 1000) is None     # timeout/permissions never authorize restart
+    ok("driver queue/fresh heartbeat are alive; absent socket plus absent/stale heartbeat dead; errors unknown")
+
+
+def test_run_as_spawn_bypasses_tmux_and_preserves_backoff():
+    row = _row("coder", harness="codex", run_as="agent-user",
+               launch_cmd='/opt/spawn-codex.sh "config with spaces;$(id).conf" --tmux')
+    rt, sink = FakeRuntime(server=False), FakeSink()
+    sup = _sup([row, _row("local")], rt, sink, backoff_s=10, backoff_max_s=40, escalate_after=2)
+    with patch.object(S.codex, "alive", return_value=False), patch.object(S.subprocess, "run") as run:
+        run.return_value.returncode = 0
+        assert sup.sweep(now=1000)["sessions"]["coder"]["state"] == "spawned"
+        args, kw = run.call_args
+        assert args[0] == ["sudo", "-n", "-u", "agent-user", "--", "/opt/spawn-codex.sh",
+                           "config with spaces;$(id).conf", "--tmux"]
+        assert kw["shell"] is False and kw["cwd"] == row["cwd"] and kw["timeout"] == S.codex.NEW_TIMEOUT_S
+        assert sup.sweep(now=1001)["sessions"]["coder"]["state"] == "backoff"
+        sup.sweep(now=1010)
+        assert run.call_count == 2
+        assert "session:coder" in [s for s, _ in sink.sent]
+        run.return_value.returncode = 1
+        assert sup.sweep(now=1030)["sessions"]["coder"]["state"] == "spawn_failed"
+    with patch.object(S.codex, "alive", return_value=None):
+        for t in (1100, 1200, 1300):
+            assert sup.sweep(now=t)["sessions"]["coder"]["state"] == "unknown"
+        assert sup._rows["coder"]["attempts"] == 3
+        assert [s for s, _ in sink.sent].count("liveness:coder") == 1
+    with patch.object(S.codex, "alive", return_value=True):
+        assert sup.sweep(now=1400)["sessions"]["coder"]["attempts"] == 0
+    assert rt.checks == [] and rt.spawns == []
+    sup.loader.rows = [row]
+    with patch.object(rt, "server_running", side_effect=AssertionError("tmux must not be probed")), \
+            patch.object(S.codex, "alive", return_value=True):
+        assert sup.sweep(now=1500)["server"] == "not_used"
+        sup.loader.rows = [dict(row, stood_down=True)]
+        assert sup.sweep(now=1501)["sessions"]["coder"]["state"] == "stood_down"
+    ok("run_as uses literal sudo argv even with tmux down; backoff, failures, unknown escalation and stability hold")
 
 
 def test_failed_spawn_backs_off_and_escalates_once():

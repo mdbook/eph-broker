@@ -24,8 +24,10 @@ def command_socket(row):
     try:
         with open(path + ".path") as f:
             return f.read(MAX_BYTES).strip() or path
-    except (OSError, TypeError):
+    except (FileNotFoundError, TypeError):
         return path
+    except OSError:
+        return None
 
 
 def call(row, request, timeout=NEW_TIMEOUT_S, stop_on=None):
@@ -86,6 +88,8 @@ def call(row, request, timeout=NEW_TIMEOUT_S, stop_on=None):
                 if len(pending) > MAX_BYTES:
                     return out + [{"type": "done", "reason": "oversize"}], None
             return out + [{"type": "done", "reason": "timeout"}], None
+    except (FileNotFoundError, ConnectionRefusedError):
+        return None, "command socket absent"
     except (OSError, TypeError, ValueError):
         # Do not include arbitrary server or OS text (or pane contents) in pages.
         return None, "command socket unusable"
@@ -113,18 +117,43 @@ def verdict(lines):
 
 def status(row):
     """Unvalidated status document, capped at 1 MiB. None for missing, oversized or malformed files."""
+    return _status(row)[0]
+
+
+def _status(row):
+    """Keep absence distinct from unreadable state for safe resurrection decisions."""
     directory = row.get("codex_state_dir")
     if not directory:
-        return None
+        return None, "unconfigured"
     try:
         with open(os.path.join(directory, "status.json"), "rb") as f:
             raw = f.read(MAX_BYTES + 1)
         if len(raw) > MAX_BYTES:
-            return None
+            return None, "unusable"
         doc = json.loads(raw)
-        return doc if isinstance(doc, dict) else None
+        return (doc, None) if isinstance(doc, dict) else (None, "unusable")
+    except FileNotFoundError:
+        return None, "missing"
     except (OSError, ValueError, TypeError):
-        return None
+        return None, "unusable"
+
+
+def alive(row, now):
+    """True: driver queue reply or fresh heartbeat. False: absent/refused socket and missing or stale
+    heartbeat. None: permission errors, timeout, malformed/unconfigured state or future timestamps.
+    Unknown must never authorize a spawn. No tmux access or cross-account process probing is needed.
+    """
+    lines, why = call(row, {"op": "queue"}, timeout=CONNECT_TIMEOUT_S)
+    if any(d.get("type") == "queue" and type(d.get("busy")) is bool for d in lines or []):
+        return True
+    doc, error = _status(row)
+    if doc is not None and fresh(doc, now):
+        return True
+    updated = (doc or {}).get("updated")
+    stale = type(updated) is int and updated > 0 and now - updated > STATUS_MAX_AGE_S
+    if why == "command socket absent" and (error == "missing" or stale):
+        return False
+    return None
 
 
 def thread_id(row):

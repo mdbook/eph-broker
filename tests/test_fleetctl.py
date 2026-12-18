@@ -132,9 +132,13 @@ def test_last_good_survives_bad_read():
 
 def test_run_as_schema_fails_closed():
     good = _row("coder", harness="codex", run_as="agent-user", launch_cmd='/opt/spawn-codex.sh "a b.conf" --tmux')
-    assert R.validate([good]) == [good]
+    for account in ("agent-user", "agent-user@example.com", "first.last@ad.example.com", "first.last", "agent-user$"):
+        row = dict(good, run_as=account)
+        assert R.validate([row]) == [row]
     for fields in ({"run_as": None}, {"run_as": ""}, {"run_as": 1000}, {"run_as": "-root"},
                    {"run_as": "user;id"}, {"run_as": "user name"}, {"run_as": "123"},
+                   {"run_as": "user@"}, {"run_as": "@example.com"}, {"run_as": "user@-x"},
+                   {"run_as": "user@a b"}, {"run_as": "user@x;id"}, {"run_as": "-root@x"},
                    {"harness": "claude-code"}, {"harness": "hermes"},
                    {"launch_cmd": "'broken"}, {"launch_cmd": "''"}, {"launch_cmd": "--help"},
                    {"launch_cmd": "a\0b"}):

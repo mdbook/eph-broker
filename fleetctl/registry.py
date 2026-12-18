@@ -10,7 +10,8 @@ is one standing agent session. Schema, checked on every read (a session supervis
   host        optional, non-empty string: the host that owns the session
   env         optional, object of string -> string
   harness     optional, non-empty string (default claude-code; codex uses its driver socket)
-  run_as      optional, account name; codex only, launches via sudo into the account's own tmux
+  run_as      optional, account name (fully-qualified names allowed); codex only, launches via sudo into
+              the account's own tmux
   other keys  allowed and passed through untouched
 
 One bad row fails the whole read. A supervisor that silently dropped a mistyped row would stop watching that
@@ -88,7 +89,8 @@ def validate(data):
                 raise RegistryError("registry: row %d (%s): %s must be a non-empty string" % (i, name, key))
         if "run_as" in row:
             account = row["run_as"]
-            if not isinstance(account, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,63}\$?", account):
+            if not isinstance(account, str) or not re.fullmatch(
+                    r"[A-Za-z_][A-Za-z0-9_.-]{0,63}(@[A-Za-z0-9][A-Za-z0-9.-]{0,252})?\$?", account):
                 raise RegistryError("registry: row %d (%s): run_as must be an account name" % (i, name))
             if row.get("harness") != "codex":
                 raise RegistryError("registry: row %d (%s): run_as requires harness codex" % (i, name))

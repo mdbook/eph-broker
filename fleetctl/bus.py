@@ -87,8 +87,9 @@ class Bus(abc.ABC):
     # Optional: when did an agent last get a DM? The supervise loop's stall check asks (fleetctl/supervise.py).
     def watch_inboxes(self, inboxes):
         """Watch exactly these agents' own inboxes from now on: {registry name: source}. A source is the path of the
-        agent's bot env file, a list (the argv to run as the listener, the row's `inbox_cmd`) or None. Called again with the current set on every sweep; an agent left out is no longer watched, {} watches
-        nobody. Only arrival times may be kept, never a sender or text. The default watches nobody."""
+        agent's bot env file, a list (the argv to run as the listener, the row's `inbox_cmd`) or None. Called again with
+        the current set on every sweep; an agent left out is no longer watched, {} watches nobody. Only arrival times
+        may be kept, never a sender or text. The default watches nobody."""
 
     def waiting_dm(self, name, since):
         """When the oldest DM to `name`, from anyone but itself, that arrived after `since` arrived (both epoch

@@ -434,9 +434,9 @@ A `Bus` (`fleetctl/bus.py`) does three things:
 - `stop()`.
 
 Two more calls are optional and serve the [stalled-session check](#stalled-sessions). `watch_inboxes({name: source})`
-names the agents whose own inboxes to watch (a source is the row's `bot_env` path, or its `inbox_cmd` as a list), and `waiting_dm(name, since)` answers when the oldest DM to that agent
-after `since` arrived: `0.0` for none, None when the bus cannot tell. A bus without them answers None, so nobody is
-judged stalled.
+names the agents whose own inboxes to watch (a source is the row's `bot_env` path, or its `inbox_cmd` as a list), and
+`waiting_dm(name, since)` answers when the oldest DM to that agent after `since` arrived: `0.0` for none, None when the
+bus cannot tell. A bus without them answers None, so nobody is judged stalled.
 
 Callers only ever deal in registry names. The bus turns them into addresses and back.
 
@@ -672,9 +672,15 @@ wrapper sets everything its listener needs. An example, with placeholder paths:
 ```sh
 #!/bin/sh
 export ZBUS_ENV=/etc/agents/bots/.helper-bot-env
+set -a; . "$ZBUS_ENV"; set +a
+# After the env file, so that it cannot override these.
 export ZULIP_CHANNEL_POLL=10
 export CHANNEL_DEBUG_LOG=/dev/null
-set -a; . "$ZBUS_ENV"; set +a
+export ZULIP_CHANNEL_INBOX="$HOME/.local/state/inbox-listener/inbox"
+export ZULIP_CHANNEL_IMAGES=0
+export ZULIP_CHANNEL_HOLD=0
+export WAKE_GOVERNOR=off
+unset ZULIP_CHANNEL_IDLE_FILE ZULIP_CHANNEL_FOLLOW WAKE_GOVERNOR_LOG
 exec /usr/local/bin/uv run /usr/local/lib/chat-listener.py --channel
 ```
 
@@ -688,6 +694,14 @@ fleet-control ALL=(agent-helper) NOPASSWD: /usr/local/libexec/inbox-listener ""
 - **The listener must exit when its stdin closes.** The broker often may not signal a process of another account, so it
   closes stdin to stop one, and does not wait for it. A listener that stays alive keeps running until you end it. If it
   only closed its output, that is logged, and no second one is started until it is gone.
+- **The listener must not share state files with the agent's own listener.** It runs next to that one, under the same
+  account. A listener that keeps held messages or downloads on disk can otherwise deliver and delete messages meant for
+  the agent. Point it at its own state folder and turn off any holding or batching. The `ZULIP_CHANNEL_*` and
+  `WAKE_GOVERNOR*` names in the example are the ones the zulip-mcp listener uses.
+- The agent's bot address must match `FLEETCTL_BUS_ADDRESS_PATTERN`. A row with `inbox_cmd` has no file name to fall
+  back on, so otherwise the agent's own messages can count as waiting.
+- Run the command by hand once, as the broker's account, before turning it on. The broker discards its error output, so
+  a refused sudo only shows as repeated "exited" and restart lines in the log.
 - A command that fails or exits is started again with the same growing delay as any other listener. Until it runs, the
   agent's waiting messages are unknown, so nobody is paged.
 

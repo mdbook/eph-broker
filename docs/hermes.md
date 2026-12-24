@@ -87,8 +87,8 @@ placeholders are denied, including the space/plus/minus formatting modifiers. Or
 ## Test-runner environment assignments (hermes and Codex)
 
 For code workers, eph-gate allows environment assignments only before the granted test runner.
-The default name allow-list is `PORTCULLIS_PYTHON`, `PYTHONDONTWRITEBYTECODE`, `NO_COLOR`, `CI`, `TERM`,
-`LANG` and `LC_*` locale variables. Every other name is denied, including unknown runtime configuration
+The default name allow-list is `PYTHONDONTWRITEBYTECODE`, `NO_COLOR`, `CI`, `TERM`, `LANG` and `LC_*` locale
+variables. Every other name is denied, including unknown runtime configuration
 knobs. Values still undergo the existing read-root and secret-file checks; the runner and its arguments
 still undergo all normal checks.
 
@@ -100,6 +100,40 @@ would explicitly trust that variable to change how tests execute. Invalid names 
 For a repo-specific `PORTCULLIS_SRC` selector, prefer a [companion `test_env` binding](configuration.md#companion-source-repositories).
 It exports the pinned source path to test shells and allows only that exact value in a runner prefix,
 without adding a global environment-name exception for other repos.
+
+## Extra test commands per repo (hermes and Codex)
+
+A repo that uses the `repo-test` runner gets `./run-tests.sh` and nothing else. If its workers also need to run
+single test scripts, list them in `EPH_GATE_TEST_COMMANDS`, a JSON object on one line. Unset or empty means no extra
+commands. Spread out for reading:
+
+```json
+{"/srv/git/app": [
+  {"script": "run-tests.sh", "args": "any", "env": {"APP_PYTHON": ["/opt/app-test/bin/python"]}},
+  {"script": "tools/compare.py", "interpreters": ["python3", "/opt/app-test/bin/python"], "args": "any",
+   "refuse_options": ["--sample"], "write_options": ["--output"]},
+  {"script": "check.py", "interpreters": ["python3"], "args": [["--selftest"], ["--selftest", "--slow"]]}
+]}
+```
+
+The key is the absolute path of the repo's checkout, as in `CODE_REPO_RUNNER_SEEDS`. Worktrees of that checkout
+match through its shared Git directory. A repo that isn't listed, or doesn't use the `repo-test` runner, gets nothing.
+
+| Key | Meaning | Left out |
+|---|---|---|
+| `script` | Path of the script from the repo root. Must exist inside the worktree. | required |
+| `interpreters` | Words allowed in front of the script: program names or absolute paths. `./script` always works. | only `./script` |
+| `args` | `"any"`, or a list of exact argument lists. | no arguments |
+| `refuse_options` | Long options to refuse with `"args": "any"`. Matched as written: list short spellings too if the script accepts them. | none |
+| `write_options` | Long options whose value is a file the script writes. The path must be writable for the worker. Shortened spellings are checked too. | none |
+| `env` | Variables allowed in front of this command, each with its exact values. A value may point outside the worktree. | only the names in the section above |
+
+Arguments still pass the worktree and secret-file checks, and deny rules still win. An entry for `run-tests.sh` is how
+you allow a variable in front of the runner itself.
+
+A malformed value refuses every code turn on hermes and Codex, with an error that names `EPH_GATE_TEST_COMMANDS` and
+the bad entry, so no extra command is ever granted by mistake. On a reload the last good settings stay. Every entry
+lets workers run a script they can edit, so review a change to this list like a change to the gate.
 
 ## Non-secret filename exceptions (hermes and Codex)
 

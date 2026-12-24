@@ -372,6 +372,30 @@ def hermes_config(system_prompt, provider, model, toolsets=(), gated=False, cwd=
 _READ_ONLY_FORBIDDEN_RULES = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"})
 
 
+def _git_common_dir(path):
+    """The Git directory a checkout and all its worktrees share, or None."""
+    try:
+        r = subprocess.run(["git", "-C", path, "rev-parse", "--git-common-dir"],
+                           capture_output=True, text=True, timeout=30)
+        if r.returncode == 0 and r.stdout.strip():
+            return os.path.realpath(os.path.join(path, r.stdout.strip()))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _test_commands(root):
+    """The site's extra test commands for this worktree's repo. Keys are checkout paths, like
+    CODE_REPO_RUNNER_SEEDS, bound by the shared Git directory. An unlisted repo gets none."""
+    mapping = _gate.test_command_map(os.getenv("EPH_GATE_TEST_COMMANDS", ""))
+    shared = _git_common_dir(root) if mapping else None
+    if shared:
+        for repo, commands in mapping.items():
+            if _git_common_dir(repo) == shared:
+                return commands
+    return []
+
+
 def _nonsecret_paths(root):
     """Site-only declarations, bound to a catalog repo by its shared Git directory, not its basename
     or a worker-controlled origin URL. No catalog access with the default empty mapping; without
@@ -391,21 +415,11 @@ def _nonsecret_paths(root):
     except Exception:
         return []
 
-    def common_dir(path):
-        try:
-            r = subprocess.run(["git", "-C", path, "rev-parse", "--git-common-dir"],
-                               capture_output=True, text=True, timeout=30)
-            if r.returncode == 0 and r.stdout.strip():
-                return os.path.realpath(os.path.join(path, r.stdout.strip()))
-        except (OSError, subprocess.SubprocessError):
-            pass
-        return None
-
-    shared = common_dir(root)
+    shared = _git_common_dir(root)
     if shared:
         for name, globs in mapping.items():
             repo = catalog.by_path.get(name)
-            if repo and globs and common_dir(catalog.local_path(repo)) == shared:
+            if repo and globs and _git_common_dir(catalog.local_path(repo)) == shared:
                 return globs
     return []
 
@@ -473,6 +487,7 @@ def gate_policy(capability, cwd, test_runner=None, test_repo=None, nonce=None, b
         if capability == "code":
             extra = [n.strip() for n in os.getenv("EPH_GATE_TEST_ENV_ALLOW", "").split(",") if n.strip()]
             pol["test_env_allow"] = sorted(_gate.test_env_names(extra))
+            pol["test_commands"] = _test_commands(read_root)
             pol["test_env_bindings"] = _cc.repo_companions.test_environment(companions)
         pol["floor"] = _providers.floor()
         judge = _providers.judge_config(agent=agent) if general else None

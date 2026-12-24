@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Extra test commands for a repo are now a setting (ticket 4781). `EPH_GATE_TEST_COMMANDS` lists the scripts, arguments
+  and environment values that code workers with the `repo-test` runner may use on hermes and Codex. Before, one
+  site's scripts were built into the gate. The default is none, so **a site that relied on the built-in
+  `PORTCULLIS_PYTHON` or parser suites has to list them**. See
+  [docs/hermes.md](docs/hermes.md#extra-test-commands-per-repo-hermes-and-codex).
 - The shipped worker prompts no longer carry one site's house rules (ticket 4780). `scopes/fleet-rules` is now a short
   generic set and `capabilities/fleet-dm` is an empty slot. **If you rely on the old text, put it in `modules/site/`
   under the same path before you re-render.** See [docs/prompts.md](docs/prompts.md#site-overrides).

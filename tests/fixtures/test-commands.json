@@ -1,0 +1,13 @@
+[
+  {"script": "run-tests.sh", "args": "any",
+   "env": {"PORTCULLIS_PYTHON": ["/opt/portcullis-test/venv/bin/python"]}},
+  {"script": "tools/parser_diff.py", "interpreters": ["python", "python3", "/opt/portcullis-test/venv/bin/python"],
+   "args": "any", "refuse_options": ["--limit"], "write_options": ["--json"],
+   "env": {"PORTCULLIS_PYTHON": ["/opt/portcullis-test/venv/bin/python"], "PARSER": ["shfmt", "bashlex"]}},
+  {"script": "tier0.py", "interpreters": ["python", "python3", "/opt/portcullis-test/venv/bin/python"],
+   "args": [["--selftest"], ["--selftest", "--evals"]],
+   "env": {"PORTCULLIS_PYTHON": ["/opt/portcullis-test/venv/bin/python"], "PARSER": ["shfmt", "bashlex"]}},
+  {"script": "decider.py", "interpreters": ["python", "python3", "/opt/portcullis-test/venv/bin/python"],
+   "args": [["--selftest"], ["--selftest", "--evals"]],
+   "env": {"PORTCULLIS_PYTHON": ["/opt/portcullis-test/venv/bin/python"], "PARSER": ["shfmt", "bashlex"]}}
+]

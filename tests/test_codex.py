@@ -1007,18 +1007,23 @@ def test_gate_mapping_code():
                     "rg -z x pkg", "cat README.md > out", "curl https://example.invalid", "rm README.md",
                     "cat $(echo README.md)", "sed -i 1p README.md"):
             assert not _allowed(p, _bash(wt, cmd)), cmd
-        repo_runner = _policy("code", wt, test_runner="repo-test")
+        with open(os.path.join(HERE, "fixtures", "test-commands.json"), encoding="utf-8") as f:
+            commands = json.load(f)
+        python = "/opt/portcullis-test/venv/bin/python"
+        unlisted = _policy("code", wt, test_runner="repo-test")
+        with _Env(EPH_GATE_TEST_COMMANDS=json.dumps({wt: commands})):
+            repo_runner = _policy("code", wt, test_runner="repo-test")
         os.makedirs(os.path.join(wt, "tools"))
         for script in ("run-tests.sh", "tools/parser_diff.py", "tier0.py", "decider.py"):
             open(os.path.join(wt, script), "w").write("# synthetic runner\n")
         for tool in ("Bash", "exec_command"):
             for cmd in ("./run-tests.sh", "python3 tools/parser_diff.py",
-                        GATE.PORTCULLIS_PYTHON + " tools/parser_diff.py",
+                        python + " tools/parser_diff.py",
                         "PARSER=shfmt python3 tier0.py --selftest",
                         "PARSER=bashlex python3 decider.py --selftest --evals"):
                 assert _allowed(repo_runner, _exec(wt, tool, cmd)), cmd
-                assert _allowed(repo_runner, _exec(wt, tool, "PORTCULLIS_PYTHON=" +
-                                                 GATE.PORTCULLIS_PYTHON + " " + cmd)), cmd
+                assert _allowed(repo_runner, _exec(wt, tool, "PORTCULLIS_PYTHON=" + python + " " + cmd)), cmd
+                assert _allowed(unlisted, _exec(wt, tool, cmd)) == (cmd == "./run-tests.sh"), cmd
             with _Env(EPH_GATE_TEST_ENV_ALLOW=None):
                 repo = H.gate_policy("code", wt, test_runner="repo-test")
                 check = dict(repo, allow=["Bash(tools/check.sh:*)"], test_allow=["Bash(tools/check.sh:*)"])

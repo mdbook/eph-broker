@@ -55,6 +55,10 @@ from envelope import EnvelopeParser
 from routing import Route
 
 PASS = []
+# One site's reviewed list, used to prove the gate runs exactly what config names (config/site.conf keeps the same one)
+with open(os.path.join(HERE, "fixtures", "test-commands.json"), encoding="utf-8") as _f:
+    TEST_COMMANDS = json.load(_f)
+TEST_PYTHON = "/opt/portcullis-test/venv/bin/python"
 
 
 def ok(name):
@@ -90,7 +94,7 @@ class Fixture:
         self.write = G.Policy(H.gate_policy("write", self.wt, nonce="N-W"))
         self.code = G.Policy(H.gate_policy("code", self.wt, test_runner="pytest", nonce="N-C"))
         self.code_bashn = G.Policy(H.gate_policy("code", self.wt, test_runner="bash-n"))
-        self.code_repo = G.Policy(H.gate_policy("code", self.wt, test_runner="repo-test"))
+        self.code_repo = self.repo_policy()
         self.code_check = G.Policy(dict(H.gate_policy("code", self.wt),
                                        allow=["Bash(tools/check.sh:*)"], test_allow=["Bash(tools/check.sh:*)"]))
         self.wiki = G.Policy(H.gate_policy("write", os.path.join(self.wt, "content")))
@@ -106,6 +110,13 @@ class Fixture:
                                "allow": ["Read", "Grep", "Glob", "Bash(git add:*)", "Bash(git commit:*)",
                                          "Bash(git diff:*)", "Bash(git log:*)", "Bash(git status:*)",
                                          "Bash(pytest:*)", "Bash(python -m pytest:*)", "Bash(bash -n:*)"]})
+
+    def repo_policy(self, runner="repo-test", **over):
+        """A code policy with this worktree's repo listed in EPH_GATE_TEST_COMMANDS."""
+        with _env(EPH_GATE_TEST_COMMANDS=json.dumps({self.wt: TEST_COMMANDS})):
+            pol = H.gate_policy("code", self.wt, test_runner=runner)
+        assert len(pol["test_commands"]) == len(TEST_COMMANDS)
+        return G.Policy(json.loads(json.dumps(dict(pol, **over))))
 
     def close(self):
         self.tmp.cleanup()
@@ -1288,12 +1299,12 @@ def test_portcullis_parser_runners():
         os.makedirs(os.path.join(f.wt, "tools"))
         for path in ("run-tests.sh", "tools/parser_diff.py", "tier0.py", "decider.py"):
             open(os.path.join(f.wt, path), "w").write("# synthetic runner\n")
-        prefix = "PORTCULLIS_PYTHON=" + G.PORTCULLIS_PYTHON + " "
+        prefix = "PORTCULLIS_PYTHON=" + TEST_PYTHON + " "
         allowed = ["./run-tests.sh", "./run-tests.sh --verbose"]
         helpers = ["tools/parser_diff.py", "./tools/parser_diff.py --json results.json",
                    "tier0.py --selftest", "./tier0.py --selftest",
                    "decider.py --selftest", "./decider.py --selftest --evals"]
-        for python in ("python", "python3", G.PORTCULLIS_PYTHON):
+        for python in ("python", "python3", TEST_PYTHON):
             for script in helpers:
                 cmd = python + " " + script
                 allowed += [cmd, "PARSER=shfmt " + cmd, "PARSER=bashlex " + cmd]
@@ -1324,7 +1335,7 @@ def test_portcullis_parser_runners():
                   "PARSER=shfmt ./run-tests.sh", "PARSER=shfmt git status"]
         for assignment in ("PORTCULLIS_PYTHON=", "PORTCULLIS_PYTHON=tools/python",
                            "PORTCULLIS_PYTHON=/usr/bin/python3",
-                           "PORTCULLIS_PYTHON=" + G.PORTCULLIS_PYTHON + "/",
+                           "PORTCULLIS_PYTHON=" + TEST_PYTHON + "/",
                            "PORTCULLIS_PYTHON=/opt/portcullis-test/venv/bin/../bin/python",
                            "LD_PRELOAD=local", "PATH=tools", "OTHER=1"):
             denied += [assignment + " " + cmd for cmd in
@@ -1334,11 +1345,33 @@ def test_portcullis_parser_runners():
                 assert not G.decide("terminal", T(wrapped), f.code_repo).allowed, wrapped
         # Imported deny rules still win, including rules against the original env-prefixed form.
         for rule in ("Bash(python3 tools/parser_diff.py:*)", "Bash(PORTCULLIS_PYTHON=*:*)"):
-            pol = G.Policy(dict(H.gate_policy("code", f.wt, test_runner="repo-test"), deny=[rule]))
+            pol = f.repo_policy(deny=[rule])
             assert not G.decide("terminal", T(prefix + "python3 tools/parser_diff.py"), pol).allowed
-        # No runner means no new command/env grant, even on a code row.
-        no_runner = G.Policy(H.gate_policy("code", f.wt, test_runner="none"))
-        assert not G.decide("terminal", T(prefix + "python3 tools/parser_diff.py"), no_runner).allowed
+        # Without the repo-test runner the list grants nothing, even on a code row of the listed repo.
+        for runner in ("none", "pytest"):
+            pol = f.repo_policy(runner)
+            for cmd in ("python3 tools/parser_diff.py", prefix + "python3 tools/parser_diff.py",
+                        prefix + "./run-tests.sh"):
+                assert not G.decide("terminal", T(cmd), pol).allowed, (runner, cmd)
+        # Empty config, and config for another repo: the plain runner stays, every extra command goes.
+        other = Fixture()
+        try:
+            for value in (None, "", "{}", json.dumps({f.wt: []}), json.dumps({other.wt: TEST_COMMANDS}),
+                          json.dumps({os.path.join(f.d, "missing"): TEST_COMMANDS})):
+                with _env(EPH_GATE_TEST_COMMANDS=value):
+                    pol = G.Policy(H.gate_policy("code", f.wt, test_runner="repo-test"))
+                assert not pol.test_commands, value
+                for cmd in allowed:
+                    assert G.decide("terminal", T(cmd), pol).allowed == cmd.startswith("./run-tests.sh"), (value, cmd)
+                    assert not G.decide("terminal", T(prefix + cmd), pol).allowed, (value, cmd)
+        finally:
+            other.close()
+        # A worktree of the listed checkout gets the list, the way the broker cuts workers.
+        wt = os.path.join(f.d, "worker")
+        subprocess.run(["git", "-C", f.wt, "worktree", "add", "--detach", "-q", wt], check=True)
+        with _env(EPH_GATE_TEST_COMMANDS=json.dumps({f.wt: TEST_COMMANDS})):
+            assert H.gate_policy("code", wt, test_runner="repo-test")["test_commands"]
+            assert "test_commands" not in H.gate_policy("write", wt)
         # Symlink aliases must not turn a relative script word into an outside/secret-file execution.
         for path, target in (("tools/parser_diff.py", "../lnk_out"),
                              ("tier0.py", "lnk_secret"), ("run-tests.sh", "lnk_out")):
@@ -1353,6 +1386,61 @@ def test_portcullis_parser_runners():
        "capabilities, interpreters/scripts, escaping paths and deny-rule matches remain denied")
 
 
+def test_extra_test_commands_config_fails_closed():
+    f = fx()
+    bad_entries = ["x", {}, {"script": "/abs.py"}, {"script": "../x.py"}, {"script": "a/../x.py"},
+                   {"script": "./x.py"}, {"script": "-c"}, {"script": "x y.py"}, {"script": "x.py\n"},
+                   {"script": "x.py", "arg": "any"}, {"script": "x.py", "args": "all"},
+                   {"script": "x.py", "args": []}, {"script": "x.py", "args": ["--selftest"]},
+                   {"script": "x.py", "args": [[1]]}, {"script": "x.py", "interpreters": "python"},
+                   {"script": "x.py", "interpreters": ["bin/python"]},
+                   {"script": "x.py", "interpreters": ["/opt/../bin/python"]},
+                   {"script": "x.py", "write_options": ["-o"]}, {"script": "x.py", "refuse_options": "--x"},
+                   {"script": "x.py", "env": {"A": "1"}}, {"script": "x.py", "env": {"A": []}},
+                   {"script": "x.py", "env": {"A*": ["1"]}}, {"script": "x.py", "env": ["A"]}]
+    lists = [[e] for e in bad_entries] + ["x.py", {"script": "x.py"}, None, [{"script": "x.py"}] * 2]
+    raws = [json.dumps({f.wt: v}) for v in lists]
+    raws += ["not json", "[]", "null", '{"relative/repo": []}', '{"/srv/git/app/": []}', '{"/a": [], "/a": []}',
+             # one bad repo entry drops the whole setting, also for the repo whose own list is fine
+             json.dumps({f.wt: TEST_COMMANDS, "/srv/git/app": [{"script": "../x"}]})]
+    for raw in raws:
+        with _env(EPH_GATE_TEST_COMMANDS=raw):
+            try:
+                H.gate_policy("code", f.wt, test_runner="repo-test")
+                raise AssertionError(("malformed test commands accepted", raw))
+            except H.HermesRefused as e:
+                assert "EPH_GATE_TEST_COMMANDS" in str(e), e
+            H.gate_policy("write", f.wt)        # only code turns read the setting
+    base = H.gate_policy("code", f.wt, test_runner="repo-test")
+    for value in lists:
+        try:
+            G.Policy(dict(base, test_commands=value))
+            raise AssertionError(("malformed policy list accepted", value))
+        except ValueError:
+            pass
+    # Omitted keys are the narrow choice: no interpreter, no arguments, no variables.
+    pol = G.Policy(dict(base, test_commands=[{"script": "t.sh"}]))
+    assert G.decide("terminal", T("./t.sh"), pol).allowed
+    for cmd in ("t.sh", "./t.sh --x", "bash t.sh", "python3 t.sh", "A=1 ./t.sh"):
+        assert not G.decide("terminal", T(cmd), pol).allowed, cmd
+    ok("eph-gate: malformed extra test commands refuse the code turn and name the setting; omitted keys grant nothing")
+
+
+def test_site_config_keeps_the_reviewed_test_commands():
+    """The gate itself names no site script; this deployment's list (absent in the public export) is unchanged."""
+    source = open(G.__file__, encoding="utf-8").read()
+    for word in ("parser_diff", "tier0", "decider", "portcullis-test", "PORTCULLIS_PYTHON", "PARSER"):
+        assert word not in source, word
+    site = os.path.join(ROOT, "config", "site.conf")
+    if os.path.exists(site):
+        values = [ln.split("=", 1)[1] for ln in open(site, encoding="utf-8")
+                  if ln.startswith("EPH_GATE_TEST_COMMANDS=")]
+        assert len(values) == 1
+        mapping = G.test_command_map(values[0])
+        assert len(mapping) == 2 and all(v == G.test_commands(TEST_COMMANDS) for v in mapping.values()), mapping
+    ok("eph-gate: no site test script in the gate; site.conf carries the reviewed list")
+
+
 def test_portcullis_parser_json_write_paths():
     f = Fixture()
     try:
@@ -1365,9 +1453,9 @@ def test_portcullis_parser_json_write_paths():
                   ".git/hooks/new-hook", ".git/output_alias", "git_alias/hooks/new-hook",
                   "git_file_alias", "content/dirlink_out/new.json", "lnk_out", "lnk_secret",
                   "sec/.db-env"]
-        prefix = "PORTCULLIS_PYTHON=" + G.PORTCULLIS_PYTHON + " PARSER=shfmt "
+        prefix = "PORTCULLIS_PYTHON=" + TEST_PYTHON + " PARSER=shfmt "
         for runner in ("./tools/parser_diff.py", "python tools/parser_diff.py",
-                       "python3 ./tools/parser_diff.py", G.PORTCULLIS_PYTHON + " tools/parser_diff.py"):
+                       "python3 ./tools/parser_diff.py", TEST_PYTHON + " tools/parser_diff.py"):
             for env in ("", prefix):
                 for flag in ("--json ", "--json=", "--j ", "--jso="):
                     for path in ("out.json", "tools/new.json", "lnk_ok", os.path.join(f.wt, "out.json")):
@@ -1385,16 +1473,14 @@ def test_portcullis_parser_json_write_paths():
                     assert not G.decide("terminal", T(cmd), f.code_repo).allowed, cmd
         # A readable output is not necessarily writable. Resolve relative to terminal workdir,
         # while enforcing the policy's (potentially narrower) write root.
-        pol = G.Policy(dict(H.gate_policy("code", f.wt, test_runner="repo-test"),
-                            write_root=os.path.join(f.wt, "tools")))
+        pol = f.repo_policy(write_root=os.path.join(f.wt, "tools"))
         cmd = "python3 tools/parser_diff.py --json "
         assert G.decide("terminal", T(cmd + "tools/out.json"), pol).allowed
         assert not G.decide("terminal", T(cmd + "out.json"), pol).allowed
         # An allowed ./tools spelling under another workdir uses that directory for the JSON path.
         os.makedirs(os.path.join(f.wt, "content/tools"))
         open(os.path.join(f.wt, "content/tools/parser_diff.py"), "w").write("# synthetic runner\n")
-        content = G.Policy(dict(H.gate_policy("code", f.wt, test_runner="repo-test"),
-                                write_root=os.path.join(f.wt, "content")))
+        content = f.repo_policy(write_root=os.path.join(f.wt, "content"))
         cmd = "python3 tools/parser_diff.py --json out.json"
         assert G.decide("terminal", T(cmd, workdir="content"), content).allowed
         assert not G.decide("terminal", T(cmd), content).allowed

@@ -50,8 +50,9 @@ their file extracted before path checking (colon-bearing addresses/filenames rem
 sed: only `-n '<range>p' <files>` (numeric/$
 print addresses). Test env assignments may wrap only the policy's reviewed runner, with an explicit allow-list
 of benign names (plus site-reviewed additions); the unwrapped command still passes all rules and argument checks.
-pytest: PYTEST_DENY_LONG prefixes and `-o`. bash/sh: only `-n <file>`. Parser-diff `--json`
-outputs also pass the write-path floor (including `.git/` and write_root confinement).
+pytest: PYTEST_DENY_LONG prefixes and `-o`. bash/sh: only `-n <file>`. The site's extra test commands
+(policy test_commands, see test_commands()) are matched by script, arguments and exact environment values;
+their declared write_options also pass the write-path floor (including `.git/` and write_root confinement).
 NOT checked: what a program reads from a word the candidate split doesn't model (e.g. an option value in a
 syntax other than `=` / `,` / `:`), and where an allowed program WRITES: it is confined to read_root (the repo),
 not write_root (the cwd), apart from the pytest writers denied above. Those pytest denies are defence in depth
@@ -97,10 +98,9 @@ ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 # Unknown runtimes have unknown execution/configuration knobs: deny every name not explicitly reviewed.
 # Site additions are exact, case-sensitive names, never wildcard patterns. Values remain path-checked.
-TEST_ENV_ALLOW = frozenset({"PORTCULLIS_PYTHON", "PYTHONDONTWRITEBYTECODE", "NO_COLOR", "CI", "TERM", "LANG"})
+TEST_ENV_ALLOW = frozenset({"PYTHONDONTWRITEBYTECODE", "NO_COLOR", "CI", "TERM", "LANG"})
 TEST_ENV_LOCALE = re.compile(r"LC_[A-Za-z0-9_]+\Z")
-# The root-owned test venv is the sole out-of-tree value exception, never a general path exemption.
-PORTCULLIS_PYTHON = "/opt/portcullis-test/venv/bin/python"
+TEST_COMMAND_KEYS = frozenset({"script", "interpreters", "args", "refuse_options", "write_options", "env"})
 
 
 def test_env_names(extra):
@@ -108,6 +108,77 @@ def test_env_names(extra):
     if not isinstance(extra, list) or any(not isinstance(n, str) or not ENV_NAME.fullmatch(n) for n in extra):
         raise ValueError("test_env_allow must be a list of exact environment variable names")
     return TEST_ENV_ALLOW.union(extra)
+
+
+def test_commands(value):
+    """Validate one repo's extra test commands (docs/hermes.md) and return them with every key filled in.
+
+    Each entry names one worktree-relative script. Everything is exact and closed by default: without `args` the
+    script takes none, without `interpreters` it only runs as ./script, without `env` it adds no variable.
+    Anything malformed raises ValueError, so a typo never becomes a wider grant.
+    """
+    def strings(v):
+        return isinstance(v, list) and all(isinstance(s, str) and s and "\x00" not in s for s in v)
+
+    if not isinstance(value, list):
+        raise ValueError("test commands must be a list of objects")
+    out = []
+    for i, e in enumerate(value, 1):
+        where = "test command %d: " % i
+        if not isinstance(e, dict):
+            raise ValueError(where + "must be an object")
+        if set(e) - TEST_COMMAND_KEYS:
+            raise ValueError(where + "unknown key(s) %s" % sorted(map(str, set(e) - TEST_COMMAND_KEYS)))
+        script = e.get("script")
+        if not isinstance(script, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)*",
+                                                           script):
+            raise ValueError(where + "script must be a plain path relative to the repo root")
+        if any(script == o["script"] for o in out):
+            raise ValueError(where + "script %r is listed twice" % script)
+        interpreters = e.get("interpreters", [])
+        if not strings(interpreters) or any(
+                not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", p)
+                and not (p.startswith("/") and os.path.normpath(p) == p) for p in interpreters):
+            raise ValueError(where + "interpreters must be a list of program names or normalized absolute paths")
+        args = e.get("args", [[]])
+        if args != "any" and not (isinstance(args, list) and args and all(strings(a) for a in args)):
+            raise ValueError(where + 'args must be "any" or a non-empty list of exact argument lists')
+        options = {k: e.get(k, []) for k in ("refuse_options", "write_options")}
+        for key, v in options.items():
+            if not strings(v) or any(not re.fullmatch(r"--[A-Za-z0-9][A-Za-z0-9-]*", o) for o in v):
+                raise ValueError(where + key + " must be a list of long options such as --output")
+        env = e.get("env", {})
+        if not isinstance(env, dict) or any(
+                not isinstance(n, str) or not ENV_NAME.fullmatch(n) or not v or not strings(v)
+                for n, v in env.items()):
+            raise ValueError(where + "env must map variable names to non-empty lists of exact values")
+        out.append(dict(options, script=script, interpreters=interpreters, args=args, env=env))
+    return out
+
+
+def test_command_map(text):
+    """EPH_GATE_TEST_COMMANDS: a JSON object of absolute repo path -> test_commands() list. Empty = none."""
+    def pairs(items):
+        if len({k for k, _ in items}) != len(items):
+            raise ValueError("duplicate key in %s" % sorted(k for k, _ in items))
+        return dict(items)
+
+    try:
+        mapping = json.loads(text.strip() or "{}", object_pairs_hook=pairs)
+        if not isinstance(mapping, dict):
+            raise ValueError("must be an object of repo path to command list")
+        for repo in mapping:
+            if not repo.startswith("/") or os.path.normpath(repo) != repo:
+                raise ValueError("repo key %r must be a normalized absolute path" % repo)
+        out = {}
+        for repo, commands in mapping.items():
+            try:
+                out[repo] = test_commands(commands)
+            except ValueError as e:
+                raise ValueError("%s: %s" % (repo, e))
+        return out
+    except (ValueError, RecursionError) as e:
+        raise ValueError("EPH_GATE_TEST_COMMANDS: %s" % e)
 
 # Deliberately only print addresses, never a general sed program (no scripts, writes, or exec).
 SED_PRINT = re.compile(r"(?:[1-9][0-9]*|\$)(?:,(?:[1-9][0-9]*|\$|\+[0-9]+))?p\Z")
@@ -396,6 +467,7 @@ class Policy(object):
         self.test_allow = [parse_rule(r) for r in d.get("test_allow") or []]
         self.git_history_forms = git_history_forms(d.get("git_history_forms", []))
         self.test_env_allow = test_env_names(d.get("test_env_allow", []))
+        self.test_commands = test_commands(d.get("test_commands", []))
         self.test_env_bindings = d.get("test_env_bindings", {})
         if (not isinstance(self.test_env_bindings, dict) or any(
                 name != "PORTCULLIS_SRC" or not isinstance(path, str) or not os.path.isabs(path)
@@ -1075,51 +1147,45 @@ def _is_pytest(argv):
     return prog in ("pytest", "py.test") or (prog.startswith("python") and argv[1:3] == ["-m", "pytest"])
 
 
-def _portcullis_test(policy, argv, cwd):
-    """Extra parser suites for code rows with the repo-test runner, not a general Python grant.
+def _test_command(policy, argv, cwd):
+    """(entry, its arguments) when argv is one of the site's extra test commands, else None. Only for code rows
+    with the repo-test runner; not a general interpreter grant.
 
     Match script words literally (optionally ./), never absolute paths, interpreter flags or -m/-c.
     All remaining operands still go through the ordinary argument/secret/deny floors.
     """
     if policy.capability != "code" or ("Bash", "./run-tests.sh:*") not in policy.test_allow or not argv:
-        return False
-    script_at = 1 if argv[0] in ("python", "python3", PORTCULLIS_PYTHON) else 0
-    if len(argv) <= script_at:
-        return False
-    script = argv[script_at]
-    if script_at == 0 and "/" not in script:
-        return False                    # bare names execute from PATH, not necessarily the worktree
-    name = script[2:] if script.startswith("./") else script
-    if name == "tools/parser_diff.py":
-        pass
-    elif name in ("tier0.py", "decider.py") and argv[script_at + 1:] in (
-            ["--selftest"], ["--selftest", "--evals"]):
-        pass
-    else:
-        return False
-    real, why = _check_read_path(policy, script, cwd)
-    return why is None and os.path.isfile(real)
-
-
-def _portcullis_parser_hard(policy, argv, cwd):
-    script_at = 1 if argv[0] in ("python", "python3", PORTCULLIS_PYTHON) else 0
-    if argv[script_at].removeprefix("./") != "tools/parser_diff.py":
         return None
-    args = argv[script_at + 1:]
+    for entry in policy.test_commands:
+        script_at = 1 if argv[0] in entry["interpreters"] else 0
+        if len(argv) <= script_at:
+            continue
+        script, args = argv[script_at], argv[script_at + 1:]
+        if script_at == 0 and "/" not in script:
+            continue                    # bare names execute from PATH, not necessarily the worktree
+        if (script[2:] if script.startswith("./") else script) != entry["script"]:
+            continue
+        if entry["args"] != "any" and args not in entry["args"]:
+            return None
+        real, why = _check_read_path(policy, script, cwd)
+        return (entry, args) if why is None and os.path.isfile(real) else None
+    return None
+
+
+def _test_command_options(policy, entry, args, cwd):
     for i, arg in enumerate(args):
         if arg == "--":
             break
         flag, sep, value = arg.partition("=")
-        # --limit was an unverified sample, not part of the reviewed parser/selftest grant.
-        if flag == "--limit":
-            return "parser_diff: --limit is not a reviewed test flag"
+        if flag in entry["refuse_options"]:
+            return "%s: %s is not a reviewed test flag" % (entry["script"], flag)
         # argparse accepts unambiguous long-option prefixes too. Check every occurrence, not just
         # the last one, so repeated options cannot hide an unsafe output target.
-        if flag.startswith("--") and len(flag) > 2 and "--json".startswith(flag):
+        if flag.startswith("--") and len(flag) > 2 and any(o.startswith(flag) for o in entry["write_options"]):
             if not sep:
                 value = args[i + 1] if i + 1 < len(args) else ""
             if not value or value.startswith("-"):
-                return "parser_diff: --json requires an output path"
+                return "%s: %s requires an output path" % (entry["script"], flag)
             _, why = _check_write_path(policy, os.path.join(cwd, value))
             if why:
                 return why
@@ -1133,9 +1199,9 @@ def check_segment(policy, argv, cwd):
     while argv and ENV_ASSIGN.match(argv[0]):
         assignments.append(argv[0])
         argv = argv[1:]
-    parser_test = _portcullis_test(policy, argv, cwd)
+    test_command = _test_command(policy, argv, cwd)
     if assignments:
-        if policy.capability != "code" or not argv or not (parser_test or any(
+        if policy.capability != "code" or not argv or not (test_command or any(
                 t == "Bash" and bash_rule_matches(s, argv, for_allow=True) for t, s in policy.test_allow)):
             return "environment assignments may only prefix the granted test runner"
         checked_assignments = []
@@ -1146,17 +1212,10 @@ def check_segment(policy, argv, cwd):
                     return "test environment variable %r must name the pinned companion source exactly" % name
                 checked_assignments.append(a)
                 continue
-            if name == "PORTCULLIS_PYTHON":
-                if a != "PORTCULLIS_PYTHON=" + PORTCULLIS_PYTHON:
-                    return "PORTCULLIS_PYTHON must name the reviewed test venv exactly"
-                if ("Bash", "./run-tests.sh:*") not in policy.test_allow:
-                    return "PORTCULLIS_PYTHON is only granted for repo-test rows"
-                if not parser_test:
-                    _, why = _check_read_path(policy, argv[0], cwd)
-                    if why:
-                        return why
-                continue
-            if parser_test and a in ("PARSER=shfmt", "PARSER=bashlex"):
+            if test_command and name in test_command[0]["env"]:
+                # Reviewed exact values may name a file outside the worktree, never a general path exemption.
+                if value not in test_command[0]["env"][name]:
+                    return "test environment variable %r must have one of its configured values exactly" % name
                 continue
             if name not in policy.test_env_allow and not TEST_ENV_LOCALE.fullmatch(name):
                 return "test environment variable %r is not on the allow-list" % name
@@ -1171,11 +1230,11 @@ def check_segment(policy, argv, cwd):
         if t == "Bash" and (bash_rule_matches(s, argv, for_allow=False) or
                             bash_rule_matches(s, original, for_allow=False)):
             return "matches deny rule Bash(%s)" % s if s is not None else "Bash is denied for this capability"
-    if history is None and not parser_test and not any(
+    if history is None and not test_command and not any(
             t == "Bash" and bash_rule_matches(s, argv, for_allow=True) for t, s in policy.allow):
         return "%r is not on the allow-list" % " ".join(argv)[:200]
-    if parser_test:
-        why = _portcullis_parser_hard(policy, argv, cwd)
+    if test_command:
+        why = _test_command_options(policy, *test_command, cwd)
         if why:
             return why
     skip = set()

@@ -928,6 +928,7 @@ def test_live_settings_bad_file_and_bad_values_keep_last_good():
                               ("MR_REVIEWER_BACKEND", "unresolvable-test-backend"),
                               ("CODE_CHANGE_ADAPTER", "typo"), ("CODEX_REASONING_SUMMARY", "typo"),
                               ("WORKER_SANDBOX", "typo"), ("EPH_GATE_NONSECRET_PATHS", "[]"),
+                              ("EPH_GATE_TEST_COMMANDS", '{"/srv/git/app":[{"script":"../x"}]}'),
                               ("EPH_WRITE_GRANT_CODEX_FALLBACK", '{"adapter":"codex"}'),
                               ("INITIAL_WINDOWS", "[]"), ("EVENTS_WEBHOOK_KINDS", "no-such-kind")):
             with patch.object(logging.getLogger("eph-broker.settings"), "error") as error:

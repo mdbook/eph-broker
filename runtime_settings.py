@@ -223,6 +223,7 @@ ENVIRONMENT["BROKER_PUSH_HOSTS"] = lambda v: _push_hosts(v)
 ENVIRONMENT["WORKER_SANDBOX"] = lambda v: _sandbox_mode(v)
 ENVIRONMENT["EPH_GATE_NONSECRET_PATHS"] = lambda v: _nonsecret_paths(v)
 ENVIRONMENT["EPH_GATE_TEST_ENV_ALLOW"] = lambda v: _passthrough(v)
+ENVIRONMENT["EPH_GATE_TEST_COMMANDS"] = lambda v: _test_commands(v)
 ENVIRONMENT["EPH_WRITE_GRANT_CODEX_FALLBACK"] = lambda v: _write_grant_codex_fallback(v)
 
 
@@ -237,6 +238,16 @@ def _sandbox_mode(value):
     if mode == "bwrap" and not shutil.which("bwrap"):
         raise ValueError("bubblewrap unavailable")
     return mode
+
+
+def _test_commands(value):
+    from adapters.hermes_gate import gate
+    try:
+        gate.test_command_map(text(value))
+    except ValueError as e:
+        log.error("settings reload: %s", e)   # apply() names only the setting; say which entry is wrong
+        raise
+    return text(value)
 
 
 def _nonsecret_paths(value):

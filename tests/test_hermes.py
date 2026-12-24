@@ -228,12 +228,18 @@ def _seam_adapter(d, row, alerts, parser=None):
 _MR_BRIEF = {"mr": {"project": "x/y", "mr_iid": 7, "repo_path": "/srv/x", "source_branch": "b", "target_ref": "main"}}
 
 
-def _gone(pid):
+def _proc_state(pid):
+    """State letter from /proc/PID/stat, or "gone". A process that dies between open() and read() makes the read
+    raise ProcessLookupError (ESRCH), not FileNotFoundError (ticket 4778)."""
     try:
         with open(f"/proc/{pid}/stat") as f:
-            return f.read().rsplit(")", 1)[1].split()[0] == "Z"
-    except FileNotFoundError:
-        return True
+            return f.read().rsplit(")", 1)[1].split()[0]
+    except (FileNotFoundError, ProcessLookupError):
+        return "gone"
+
+
+def _gone(pid):
+    return _proc_state(pid) in ("gone", "Z")
 
 
 # =====================================================================================
@@ -477,6 +483,19 @@ def test_parse_stream():
     ok("hermes: parse_stream takes the LAST result record, ignores noise, repacks into the CC wrapper")
 
 
+def test_proc_state_process_dies_mid_read():
+    from unittest.mock import MagicMock, patch
+    assert not _gone(os.getpid()), "a live process is not gone"
+    opened = MagicMock()
+    opened.return_value.__enter__.return_value.read.side_effect = ProcessLookupError(3, "No such process")
+    with patch("builtins.open", opened):
+        assert _proc_state(9001) == "gone" and _gone(9001)
+    opened.assert_called_with("/proc/9001/stat")
+    with patch("builtins.open", side_effect=FileNotFoundError):
+        assert _gone(9001)
+    ok("hermes: a process that dies before or during the /proc stat read counts as gone")
+
+
 def test_hermes_timeout_hard_kill_and_escalate():
     alerts, escalations = [], []
 
@@ -493,11 +512,7 @@ def test_hermes_timeout_hard_kill_and_escalate():
         dt = time.time() - t0
         gpid = int(open(child).read())
         time.sleep(0.2)
-        try:
-            with open(f"/proc/{gpid}/stat") as f:
-                state = f.read().rsplit(")", 1)[1].split()[0]
-        except FileNotFoundError:
-            state = "gone"
+        state = _proc_state(gpid)
     assert env is None and dt < 5, (env, dt)                     # seed + re-prompt both killed at ~1s
     assert sum("hard-killed" in m for m in alerts) == 2, alerts
     assert escalations and escalations[0][0] == "run-t" and escalations[0][2] == 55, escalations

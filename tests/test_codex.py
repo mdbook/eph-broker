@@ -40,6 +40,16 @@ def ok(name):
     PASS.append(name); print(f"  PASS  {name}")
 
 
+def _proc_state(pid):
+    """State letter from /proc/PID/stat, or "gone". A process that dies between open() and read() makes the read
+    raise ProcessLookupError (ESRCH), not FileNotFoundError (ticket 4778)."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0]
+    except (FileNotFoundError, ProcessLookupError):
+        return "gone"
+
+
 FAKE_CODEX = r'''#!/usr/bin/env python3
 import hashlib, json, os, shlex, shutil, subprocess, sys, time
 home = os.environ.get("CODEX_HOME", "")
@@ -3125,6 +3135,18 @@ def test_codex_pass_gating():
        "no-event last_output drop tool output")
 
 
+def test_proc_state_process_dies_mid_read():
+    assert _proc_state(os.getpid()) not in ("gone", "Z"), "a live process is not gone"
+    opened = MagicMock()
+    opened.return_value.__enter__.return_value.read.side_effect = ProcessLookupError(3, "No such process")
+    with patch("builtins.open", opened):
+        assert _proc_state(9001) == "gone"
+    opened.assert_called_once_with("/proc/9001/stat")
+    with patch("builtins.open", side_effect=FileNotFoundError):
+        assert _proc_state(9001) == "gone"
+    ok("codex: a process that dies before or during the /proc stat read counts as gone")
+
+
 def test_codex_timeout_and_teardown_kill_group():
     alerts = []
     with tempfile.TemporaryDirectory() as d, _Codex(d):
@@ -3137,11 +3159,7 @@ def test_codex_timeout_and_teardown_kill_group():
         dt = time.time() - t0
         gpid = int(open(child).read())
         time.sleep(0.2)
-        try:
-            with open(f"/proc/{gpid}/stat") as f:
-                state = f.read().rsplit(")", 1)[1].split()[0]
-        except FileNotFoundError:
-            state = "gone"
+        state = _proc_state(gpid)
         assert w.hard_killed and dt < 15 and state in ("gone", "Z"), (w.hard_killed, dt, state)
         assert any("hard-killed" in m and "codex" in m for m in alerts), alerts
         assert w.in_turn is False and w.turn_started is None
@@ -3414,10 +3432,7 @@ def test_codex_stream_timeout_with_live_events_and_inherited_pipes():
             pid = int(open(child).read())
             deadline = time.monotonic() + 1
             while True:
-                try:
-                    state = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0]
-                except FileNotFoundError:
-                    state = "gone"
+                state = _proc_state(pid)
                 if state in ("gone", "Z") or time.monotonic() >= deadline:
                     break
                 time.sleep(0.01)
@@ -3467,10 +3482,7 @@ def test_codex_reaped_parent_timeout_and_teardown():
                     assert w.done and not w.hard_killed, "teardown must kill without waiting for the deadline"
                 deadline = time.monotonic() + 1
                 while True:
-                    try:
-                        state = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0]
-                    except FileNotFoundError:
-                        state = "gone"
+                    state = _proc_state(pid)
                     if state in ("gone", "Z") or time.monotonic() >= deadline:
                         break
                     time.sleep(0.01)

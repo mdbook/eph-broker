@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A merge request review ignores the model and harness labels (`model:`, `hermes`, `codex`) on its source ticket and
+  runs on the review row's own harness. Before, some of them stopped the review without a word. A review that is still
+  refused before it starts gets one comment on the ticket saying nobody reviewed the merge request, and why.
 - Broken sync clones stay in place while a linked worktree still exists or their worktree metadata cannot
   be checked safely. Stale worktree entries still allow replacement. Changes to `sync_clone.py`, `sandbox.py`
   and `write_grant.py` now receive full review as engine code.

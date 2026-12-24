@@ -434,6 +434,11 @@ def _ops_ref(key):
     return tickets.vikunja_ref(tickets.vikunja_id(key))
 
 
+def _is_mr_review_key(key):
+    """True for the subject of a merge request review (`mr:<project>!<iid>`), not a fix round (`mr:note:...`)."""
+    return key.startswith("mr:") and not key.startswith("mr:note:")
+
+
 # A worker summary quoted in an MR description must not close, link or ping anything: gitlab_mr.break_refs
 # breaks its references (GitLab reads closing patterns in a description) and gitlab_mr._api defuses quick
 # actions and @mentions.
@@ -2867,6 +2872,7 @@ class CCAdapter(Adapter):
         # / _pop_comment_respawn above). Generalizes the `_repo_rerun` queue beyond the repo ladder.
         self._comment_respawn_lock = threading.Lock()
         self._comment_respawn_queue = {}
+        self._review_refusals = {}                # MR review key -> refusal reason already on its ticket
         self._model_choice = {}                   # subject_key -> model for its next run (queue_model_choice)
         # The startup sweep used to run HERE (once per CCAdapter construction),
         # but the test suite constructs ~117 CCAdapter/Broker instances and every dev run shares the SAME
@@ -3678,6 +3684,30 @@ class CCAdapter(Adapter):
                     "the operator has been notified and must re-trigger once fixed.</p>"), run_id)
             except Exception as e:
                 log.warning("spawn-failed ticket comment failed ref=%s run_id=%s: %s", ref, run_id, e)
+
+    def _note_review_refused(self, key, brief, run_id, why):
+        """An MR review was refused before its reviewer started: say on the MR's source ticket that nobody
+        reviewed it, and why, on top of the alert. No-op for any other subject, or with no Vikunja ticket. A retry
+        refused for the same reason stays quiet; a comment that did not post is tried again. Never raises."""
+        if not _is_mr_review_key(key):
+            return
+        mr = brief.get("mr") or {}
+        task_id = mr.get("task_id") if mr.get("task_id") is not None else brief.get("task_id")
+        ref, why = tickets.vikunja_ref(task_id), str(why)
+        if ref is None or self._review_refusals.get(key) == why:
+            return
+        name = html.escape(key.split(":", 1)[1])
+        if mr.get("web_url"):
+            name = f"<a href=\"{html.escape(mr['web_url'])}\">{name}</a>"
+        try:
+            if self._tracker_comment(ref, (
+                    f"<p><b>Nobody reviewed {name}:</b> the review was refused before it started.</p>"
+                    f"<p>Why: <code>{html.escape(why)}</code></p>"
+                    "<p>There is no PASS or BLOCK. Fix the cause, then re-trigger the review.</p>"),
+                    run_id) is not False:
+                self._review_refusals[key] = why
+        except Exception as e:                             # never let a poster failure wedge the worker
+            log.warning("review-refused ticket comment failed key=%s run_id=%s: %s", key, run_id, e)
 
     # ---- MR-reviewer: post the review verdict as an MR note (the reviewer posts nothing itself) ----
     def _post_mr_verdict(self, mr, run_id, env, harness="cc"):
@@ -4562,6 +4592,7 @@ class CCAdapter(Adapter):
                 # after _PER_SUBJECT_CAP, which silently blackholed every labelled ticket.
                 self._alert_ops(f"eph worker {key} aborted: ticket #{_task_id} fetch returned no body "
                                 f"(fail-closed, no contextless spawn){self._dash_url(_ref)}", subject=f"abort:{key}")
+                self._note_review_refused(key, brief, run_id, "the ticket could not be read")
                 return
             # A comment-respawn (app._comment_respawn) queues the human comment(s) that woke
             # this spawn; merge the whole queued thread onto the fetched ticket text so the FIRST turn sees
@@ -4635,6 +4666,7 @@ class CCAdapter(Adapter):
                 except ValueError as e:
                     log.warning("spawn REJECT (repo pin): key=%s run_id=%s: %s", key, run_id, e)
                     self._alert_ops(f"eph worker {key} not spawned: {e}", subject=f"abort:{key}")
+                    self._note_review_refused(key, brief, run_id, e)
                     return False
                 # A `model:<name>` ticket label picks this worker's model/backend (routing.apply_model_label:
                 # pin wins, unknown name / untrusted creator picking a non-Anthropic backend: fail-closed). Read
@@ -4646,10 +4678,19 @@ class CCAdapter(Adapter):
                 repo_pin = getattr(route, "repo_model_pin", "")
                 selection_source = ("repo pin: " + repo_pin if repo_pin else
                                     "pin" if getattr(route, "backend_pinned", False) else "row default")
-                if (_task_id is not None and not repo_pin
+                # A review started from an MR only inherits its ticket: those labels picked who does the ticket's
+                # own work, so none of them (readable or not) may move or stop the reviewer. Keyed on the subject
+                # too: a ticket whose own row is a review row still gets the ordinary label checks.
+                inherited = _is_mr_review_key(key) and getattr(route, "capability", "") == "mr-review"
+                if inherited:
+                    skipped = routing.worker_choice_labels(ticket.labels) if ticket is not None else []
+                    if skipped:
+                        log.info("ticket labels skipped: key=%s run_id=%s %r pick the ticket's own worker, "
+                                 "not its MR review", key, run_id, skipped)
+                elif (_task_id is not None and not repo_pin
                         and self._park_untrusted_ticket_labels(key, ticket, run_id)):
                     return False
-                if _task_id is not None and ticket is not None and not trusted:
+                elif _task_id is not None and ticket is not None and not trusted:
                     log.info("model label: key=%s run_id=%s -> ticket labels/creator untrusted (truncated/fallback/"
                              "duplicate fields) -> no model label applied", key, run_id)
                 if choice and route.backend_pinned:
@@ -4666,8 +4707,9 @@ class CCAdapter(Adapter):
                     except ValueError as e:
                         log.warning("spawn REJECT (model choice): key=%s run_id=%s: %s", key, run_id, e)
                         self._alert_ops(f"eph worker {key} not spawned: {e}{self._dash_url(_ref)}", subject=f"abort:{key}")
+                        self._note_review_refused(key, brief, run_id, e)
                         return
-                if _task_id is not None and trusted:
+                if _task_id is not None and trusted and not inherited:
                     try:
                         from routing_overrides import backend_ok
                         labelled = route if choice else routing.apply_model_label(
@@ -5191,10 +5233,10 @@ class CCAdapter(Adapter):
                 # never reaches here; the review is skipped above.)
                 # Tiered review: pick quick/standard/full from the diff just fetched, and
                 # (unless an operator pin wins, see routing.resolve_mr_review_tier) that tier's model.
-                # Precedence: a per-ticket `model:`/`hermes`/`codex` label already resolved above
-                # (model_override is not None) is MORE specific than a diff-shape default and wins,
-                # same rule apply_model_label documents (an explicit choice beats a computed one) - the
-                # tier is still picked and still named on the note, it just doesn't re-pick the model.
+                # Precedence: an operator's one-run pick already resolved above (model_override is not
+                # None) is MORE specific than a diff-shape default and wins (an explicit choice beats a
+                # computed one) - the tier is still picked and still named on the note, it just doesn't
+                # re-pick the model. The source ticket's labels never reach a review (select_model).
                 # prompt_class DOES still switch on the quick tier regardless (scope is orthogonal to
                 # which model runs it). Mutates `route` in place (Route isn't frozen; the `model:`-label
                 # path a few hundred lines up does the same), so every downstream read of `route` (the
@@ -5355,6 +5397,7 @@ class CCAdapter(Adapter):
                 # in the same session/budget. Gmail subjects remain re-armable via settle_self.
                 worker.done = True
             if mr_review is not None:                     # MR-reviewer: broker posts the verdict as an
+                self._review_refusals.pop(key, None)      # it started: a later refusal is news again
                 self._post_mr_verdict(mr_review, run_id, env,   # MR note (reviewer is cred-free; seed only)
                                       harness=getattr(route, "adapter", "cc"))   # From the route
             if not worker.api_overloaded and not worker.done:  # Retiring runs settle without accepting forwards
@@ -5426,10 +5469,15 @@ class CCAdapter(Adapter):
             self._alert_ops(f"worker {key} run_id={run_id} failed: {e}" +
                             ("; continuation cleared; owner action required" if failed_start else ""),
                             subject=f"worker:{key}")
-            if not failed_start and isinstance(e, (WorkerSpawnFailed, site_env.ModelDenied)):
+            spawn_failed = not failed_start and isinstance(e, (WorkerSpawnFailed, site_env.ModelDenied))
+            if spawn_failed:
                 if mr_review is not None:
                     review_skipped = True                # no review ran -> re-armable, like a diff-unavailable skip
                 self._note_spawn_failure(key, run_id, mr_review, e)
+            # Anything else that stopped a review before its reviewer process ran (an unsigned prompt, a failed
+            # cut, a harness refusal) also leaves the MR without a verdict. The branch above already comments.
+            if not (spawn_failed and mr_review is not None) and not getattr(worker, "process_started", False):
+                self._note_review_refused(key, brief, run_id, e)
             self._chat_notice(chat_zc, CHAT_LIMIT_REPLY, run_id)   # A dead chat worker tells its sender
         finally:
             # Judge the committed deliverable on every stop, not the presence of a final envelope.

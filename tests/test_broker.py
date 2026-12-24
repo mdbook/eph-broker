@@ -9669,6 +9669,138 @@ def test_skipped_review_settles_unstamped_so_it_can_rerun():
     ok("a skipped MR review settles un-stamped (re-armable); a review that ran still stamps completed")
 
 
+class _ReviewWT:
+    """A review worktree stub that always cuts at the MR head."""
+    def __init__(self, d): self.d = d
+    def make(self, k, **kw): return self.d
+    def mr_diff(self, k, target_ref, remote="origin"): return "DIFF"
+    def cut_sha(self, k): return "c" * 40
+    def remove(self, k): pass
+
+
+def _review_sink():
+    return {k: [] for k in ("notes", "alerts", "comments", "verdicts", "turns")}
+
+
+def _one_review_turn(seen):
+    """A _turn stub that passes the review and retires the worker, so a direct _run_worker call returns."""
+    def turn(worker, route, *args, **kw):
+        seen(route)
+        worker.done = True
+        return {"status": "pass", "summary": "x", "wake": []}
+    return turn
+
+
+def test_mr_review_ignores_inherited_ticket_labels():
+    """An MR's source ticket labels pick the ticket's own worker. The review starts on its row's own harness and
+    backend whatever they say, logs one line naming them, and posts no refusal comment."""
+    import routing as R
+    key, brief = "mr:owner/ops!30", {**_BRIEF, "task_id": 9380}
+    registry = {"sol": {"kind": "cloud", "model": "test", "codex": {"model": "gpt-test"}}}
+    cases = [(["hermes", "model:sol"], "owner"), (["codex"], "owner"), (["model:sol"], "owner"),
+             (["hermes", "codex"], "owner"),                 # conflicting harness labels
+             (["model:no-such-backend"], "owner"), (["model:sol"], "someguest"), (["model:opus", "haiku"], "owner")]
+    for row_adapter in ("cc", "codex"):
+        for labels, creator in cases:
+            sink, ran = _review_sink(), []
+            with tempfile.TemporaryDirectory() as d:
+                a = _review_adapter(_ReviewWT(d), sink)
+                a.router.route(key, brief).adapter = row_adapter
+                a._ticket_fetcher = lambda tid: _respawn_blob(labels=["bug", *labels], creator=creator)
+                a._turn = _one_review_turn(lambda route: ran.append((route.adapter, route.backend)))
+                with patch.object(cc, "_backend_entry", registry.get), \
+                        patch.object(R, "model_label_trusted_creators", lambda: {"owner"}), \
+                        patch.object(cc.log, "info") as info:
+                    a._run_worker(key, brief, "run-labels")
+            assert ran == [(row_adapter, "")], (row_adapter, labels, ran, sink)
+            assert len(sink["verdicts"]) == 1, (labels, sink)
+            assert not any("Nobody reviewed" in body for _, body in sink["comments"]), sink["comments"]
+            lines = [c.args for c in info.call_args_list if "ticket labels skipped" in c.args[0]]
+            assert len(lines) == 1 and lines[0][-1] == labels, (labels, lines)
+    ok("an MR review ignores its ticket's hermes/codex/model labels, runs on its own row and logs one line")
+
+
+def test_mr_review_starts_when_ticket_labels_are_unreadable():
+    """Labels a review never uses cannot park it: an untrusted ticket blob still gets its review."""
+    key, sink = "mr:owner/ops!30", _review_sink()
+    with tempfile.TemporaryDirectory() as d:
+        a = _review_adapter(_ReviewWT(d), sink)
+        blob = _respawn_blob(labels=["hermes"]).split("**created_by:**")[0]
+        a._ticket_fetcher = lambda tid: blob
+        a._turn = _one_review_turn(sink["turns"].append)
+        a._run_worker(key, {**_BRIEF, "task_id": 9380}, "run-unreadable")
+    assert len(sink["turns"]) == 1 and len(sink["verdicts"]) == 1, sink
+    ok("an MR review still starts when its ticket's labels cannot be trusted")
+
+
+def test_ticket_on_a_review_row_still_refuses_harness_label():
+    """Only a review started from an MR skips labels. A person's label on a ticket whose own row can't use it
+    stays a refusal, and that refusal posts no MR comment."""
+    import routing as R
+    sink = _review_sink()
+    a = _review_adapter(None, sink)
+    a._ticket_fetcher = lambda tid: _respawn_blob(labels=["codex"], creator="owner")
+    with patch.object(R, "model_label_trusted_creators", lambda: {"owner"}):
+        a._run_worker("vikunja:task:9380", {"task_id": 9380}, "run-own")
+    assert sink["turns"] == [] and sink["comments"] == [], sink
+    assert len(sink["alerts"]) == 1 and "not enabled for the codex harness" in sink["alerts"][0], sink["alerts"]
+    ok("a harness label on a ticket whose own row is a review row is still refused")
+
+
+def test_refused_mr_review_comments_once_on_the_ticket():
+    """A review refused at start says so once on the source ticket, with the reason. A retry refused the same way
+    is quiet, a failed post is retried, and a review that runs makes a later refusal news again."""
+    import routing as R
+    key, brief, sink = "mr:owner/ops!30", {**_BRIEF, "task_id": 9380}, _review_sink()
+    blob = _respawn_blob(creator="owner")
+    refused = lambda: [(t, b) for t, b in sink["comments"] if "Nobody reviewed" in b]
+    with tempfile.TemporaryDirectory() as d:
+        a = _review_adapter(_ReviewWT(d), sink)
+        a._ticket_fetcher, a._ticket_fetch_sleep = lambda tid: blob, lambda s: None
+        good_turn = _one_review_turn(sink["turns"].append)
+
+        def refuse(*args, **kw):
+            raise ValueError("harness <gate> not live")
+        a._turn = refuse
+        a._comment_poster = lambda tid, body, rid: False
+        a._run_worker(key, brief, "r0")                     # the post fails: still owed
+        a._comment_poster = lambda tid, body, rid: sink["comments"].append((tid, body))
+        a._run_worker(key, brief, "r1")
+        a._run_worker(key, brief, "r2")
+        assert len(refused()) == 1 and refused()[0][0] == 9380, sink["comments"]
+        body = refused()[0][1]
+        assert "harness &lt;gate&gt; not live" in body and _BRIEF["mr"]["web_url"] in body, body
+        a._turn = good_turn
+        a._run_worker(key, brief, "r3")
+        assert len(refused()) == 1, "a normal review posts no refusal comment"
+        a._turn = refuse
+        a._run_worker(key, brief, "r4")
+        assert len(refused()) == 2, sink["comments"]
+
+        # The refusals that return before any worktree is cut each say so too.
+        a._ticket_fetcher = lambda tid: None
+        a._run_worker(key, brief, "r5")
+        assert len(refused()) == 3 and "could not be read" in refused()[-1][1], sink["comments"]
+        a._ticket_fetcher = lambda tid: blob
+        with patch.object(R, "apply_repo_model_pin", side_effect=ValueError("bad repo pin")):
+            a._run_worker(key, brief, "r6")
+        assert len(refused()) == 4 and "bad repo pin" in refused()[-1][1], sink["comments"]
+        a.router.route(key, brief).backend_pinned = False   # the stub route is shared; earlier tier picks pinned it
+        a.queue_model_choice(key, "no-such-backend")
+        a._run_worker(key, brief, "r7")
+        assert len(refused()) == 5 and "no-such-backend" in refused()[-1][1], sink["comments"]
+
+        # A failed process launch already comments on the ticket; it does not get a second comment.
+        before = len(sink["comments"])
+
+        def no_exec(*args, **kw):
+            raise cc.WorkerSpawnFailed("could not start claude")
+        a._turn = no_exec
+        a._run_worker(key, brief, "r8")
+        assert len(sink["comments"]) == before + 1 and len(refused()) == 5, sink["comments"]
+    ok("a refused MR review comments once on its ticket with the reason; a normal review does not")
+
+
 def _launch_review(heads, *, head_sha="a" * 40, make=None, extra=None, wt=None):
     """Run one mr-review launch. `heads` = what GitLab answers on each mr_head read (the last one repeats).
     `make(expect_sha)` may raise CutShaMismatch; the stub cut is always at the sha it was asked for.

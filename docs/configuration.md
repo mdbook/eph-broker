@@ -809,10 +809,14 @@ or `MR_REVIEW_FULL_MODEL`; widen the path lists with `MR_REVIEW_QUICK_PATHS` / `
 case-insensitively; each env var only ADDS onto its built-in list, never replaces it); adjust the size
 cutoffs with `MR_REVIEW_QUICK_MAX_DIFF_LINES` / `MR_REVIEW_FULL_DIFF_LINES`. `MR_REVIEWER_MODEL` or
 `MR_REVIEWER_PIN=true`, if set, overrides every tier's model unconditionally. A backend default keeps
-its backend instead of using a tier's native model, but still accepts ticket labels. The tier is still
-computed and named on the MR note. A per-ticket `model:`/`hermes`/`codex` label on the MR's source ticket also wins
-over a tier's model pick, same precedence as everywhere else (an explicit choice beats a computed one). These
-can be edited in broker config settings and applied with SIGHUP.
+its backend instead of using a tier's native model. The tier is still computed and named on the MR note. An
+operator's one-run model pick wins over a tier's model (an explicit choice beats a computed one). These can be
+edited in broker config settings and applied with SIGHUP.
+
+A `model:`, bare model, `hermes` or `codex` label on the MR's source ticket picks the worker for the ticket's own work.
+The review ignores it, logs one `ticket labels skipped` line and runs on the review row's own harness and model. If a
+review is refused before its reviewer starts, the broker comments on the source ticket that nobody reviewed the MR,
+and why. A retry refused for the same reason does not comment again until a review has run or the broker restarts.
 
 The `quick` tier's lighter prompt (`prompts/mr-review/quick.md`) needs its own operator sign-off
 ([prompts.md](prompts.md#signing)) before it runs; until then, a `quick`-tier review automatically falls back

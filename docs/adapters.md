@@ -140,6 +140,7 @@ adds after parsing, like hermes' `gate_denials`, has to come from its own record
   Both labels on one ticket refuse. A hermes ticket also needs a non-Anthropic backend, normally from a `model:`
   label; a Codex ticket takes its model from `CODEX_BACKEND` unless its backend has a `codex` block. A label on
   the wrong capability or with an Anthropic backend (hermes) refuses the spawn; it never falls back to `cc`.
+  The review of an MR opened from the ticket ignores the label and keeps the review row's own harness.
 
 ## What the three harnesses do differently
 

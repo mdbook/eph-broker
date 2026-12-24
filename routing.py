@@ -1482,6 +1482,16 @@ CODEX_LABEL_CAPABILITIES = frozenset({"general", "code"})
 ADAPTER_LABELS = {HERMES_LABEL: HERMES_LABEL_CAPABILITIES, CODEX_LABEL: CODEX_LABEL_CAPABILITIES}
 
 
+def worker_choice_labels(labels):
+    """The labels that pick a worker's model or harness (`model:<name>`, a bare model label, `hermes`, `codex`), as
+    written. No validation or trust check: for naming the labels a merge request review skips."""
+    if isinstance(labels, str):
+        labels = [labels]
+    names = [str(lab).strip() for lab in labels or []]
+    return [n for n in names if n.lower() in ADAPTER_LABELS or n.lower().startswith(MODEL_LABEL_PREFIX)
+            or _is_bare_model_label(n)]
+
+
 def apply_adapter_label(route, labels, creator, capabilities=None):
     """Return `route` with a ticket's harness label (`hermes` or `codex`, see the blocks above) applied. Run AFTER
     apply_model_label (its backend choice is kept when it is a registry backend). No label, untrusted creator,

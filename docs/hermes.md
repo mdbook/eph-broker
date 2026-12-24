@@ -140,8 +140,14 @@ doesn't care which one. You pick it with `EXEC_GATE` in your site config:
 | `none` | nothing: eph-gate's floors only. You have to ask for this explicitly | nothing |
 | `exec` | your program, in any language | `EXEC_GATE_COMMAND` |
 | `portcullis` | Portcullis, the reference gate, through its hook-mode wrapper | `EXEC_GATE_PORTCULLIS_WRAPPER`, `_HOOK`, `_PYTHON`, `_DIR`, optionally `_PROJECT_DIR` |
+| `portcullis03` | a Portcullis 0.3 server, through its hook client | `EXEC_GATE_PORTCULLIS03_ADDRESS` (`unix:/absolute/socket`), optionally `_BIN` |
 
-Shared knobs: `EXEC_GATE_TIMEOUT` (seconds per decision, default 5.0), `EXEC_GATE_INHERIT_ENV` (env names the gate may
+`portcullis03` has no gate directory: modes live on the server, for the name the broker gives each worker
+(`eph-general-<ticket id>`). A question comes back as a deny that says what to do, and the worker retries the same call
+after a yes, so there is no allow-once token. Only an explicit allow passes: an agent in shadow mode gets no output,
+which is a deny here. See [Portcullis 0.3](configuration.md#portcullis-03) for the code and infra workers.
+
+Shared knobs: `EXEC_GATE_TIMEOUT` (seconds per decision, default 5.0; `portcullis03` always waits up to 30), `EXEC_GATE_INHERIT_ENV` (env names the gate may
 inherit, default `TMPDIR,LANG,TZ`) and `EXEC_GATE_PROTECTED_TERMS` (extra literal names a general terminal command
 may never mention; `portcullis` already protects its own home dir without it). `config/site.example.conf` has a
 commented block for all of them.

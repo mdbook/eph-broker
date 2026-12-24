@@ -330,6 +330,8 @@ own separate repo settings.
 | `CODE_JUDGED_BASH_ENABLED` | off | Opt into adjudicated code shell calls instead of the legacy allowlist. See the same-UID security tradeoffs in [security-residual-same-uid.md](security-residual-same-uid.md). |
 | `CODE_PORTCULLIS_HOOK` | unset | Hook command for code shell adjudication on Claude Code and Codex. Codex keeps its mechanical floors and additionally requires an explicit hook allow. Set together with the gate directory; missing/invalid configuration retains the legacy allowlist, but release canaries refuse it. |
 | `CODE_PORTCULLIS_GATE_DIR` | unset | Absolute worker-only gate state directory, armed with `mode=enforce` and `full=on`; required with the hook. |
+| `CODE_PORTCULLIS_ADDRESS` | unset | Opt in to a Portcullis 0.3 server for code and infra workers: `unix:/absolute/socket`. Replaces the hook and gate directory above, which are then not read. A bad value refuses the spawn. See [Portcullis 0.3](configuration.md#portcullis-03). |
+| `CODE_PORTCULLIS_BIN` | `/opt/portcullis/venv/bin/portcullis` | Absolute path of the `portcullis` command for that server. It must be an executable file. |
 | `CODE_ZBUS_ENV` | unset | Chat identity file handed to the worker (zbus only). |
 
 ### UI code worker
@@ -441,14 +443,16 @@ CC local-thinking and upstream fail-fast switches are per-row booleans in `routi
 | `HERMES_HOME_ROOT` | `~/.cache/eph-hermes-homes` | Where each hermes worker's private config home is created. |
 | `EPH_GATE_NONSECRET_PATHS` | `{}` | JSON object of exact catalog `namespace/repo` keys to repo-relative non-secret path globs for the Hermes/Codex secret-name floor ([hermes.md](hermes.md#non-secret-filename-exceptions-hermes-and-codex)). |
 | `CD_ACCEPT_HERMES` | off | Lets a hermes reviewer's PASS auto-merge under CD. |
-| `EXEC_GATE` | `deny` | Who judges a general worker's shell and write calls: `deny`, `none`, `exec` or `portcullis` ([hermes.md](hermes.md#plugging-in-your-own-exec-gate-general-worker-only)). |
+| `EXEC_GATE` | `deny` | Who judges a general worker's shell and write calls: `deny`, `none`, `exec`, `portcullis` or `portcullis03` ([hermes.md](hermes.md#plugging-in-your-own-exec-gate-general-worker-only)). |
 | `EXEC_GATE_COMMAND` | unset | With `exec`: the program that gets each request as JSON on stdin. |
 | `EXEC_GATE_PORTCULLIS_WRAPPER` | unset (required) | With `portcullis`: absolute path of the hook-mode wrapper. |
 | `EXEC_GATE_PORTCULLIS_HOOK` | unset (required) | Absolute path of the hook script. |
 | `EXEC_GATE_PORTCULLIS_PYTHON` | unset (required) | Absolute path of the hook's interpreter. |
 | `EXEC_GATE_PORTCULLIS_DIR` | unset (required) | Absolute gate state directory. |
 | `EXEC_GATE_PORTCULLIS_PROJECT_DIR` | `EXEC_GATE_PORTCULLIS_DIR` | Neutral judge policy directory, outside the worker's write root. |
-| `EXEC_GATE_TIMEOUT` | `5.0` | Seconds per gate decision. |
+| `EXEC_GATE_PORTCULLIS03_ADDRESS` | unset (required) | With `portcullis03`: the Portcullis 0.3 server, `unix:/absolute/socket`. |
+| `EXEC_GATE_PORTCULLIS03_BIN` | `/opt/portcullis/venv/bin/portcullis` | Absolute path of the `portcullis` command. It must be an executable file. |
+| `EXEC_GATE_TIMEOUT` | `5.0` | Seconds per gate decision. Not used by `portcullis03`, which always waits up to 30. |
 | `EXEC_GATE_INHERIT_ENV` | `TMPDIR,LANG,TZ` | Comma list of env names the gate process may inherit. |
 | `EXEC_GATE_PROTECTED_TERMS` | unset | Extra literal names a general terminal command may never mention. |
 
@@ -531,7 +535,7 @@ SIGHUP; see [CD deploy paths](cd-deploy-paths.md#configdeploy-pathsjson) for com
 | `BROKER_ACTIONS_AUDIT_HANDLE` | unset | Where each action is also sent as a message. |
 | `BROKER_STEER_MID_TURN` | on | Deliver dashboard messages at the next main-agent tool call on supported harnesses. `0/false/no/off` waits until the turn boundary. |
 | `BROKER_STEER_ROOT` | `steer/` next to `EVENTS_LOG` | Private per-subject message delivery state. Keep outside workers' writable paths when OS isolation is off. |
-| `FLEET_STATUS_PATH`, `FLEET_MD_PATH`, `SUPERVISOR_STATUS_PATH` | unset | Sources for the optional Fleet view ([configuration.md](configuration.md#the-dashboard)). |
+| `FLEET_STATUS_PATH`, `FLEET_MD_PATH`, `SUPERVISOR_STATUS_PATH` | unset | Sources for the optional Fleet view ([configuration.md](configuration.md#the-dashboard)). The Agents tab also reads `SUPERVISOR_STATUS_PATH` for **Needs you at the pane**. |
 | `FLEET_STATUS_GEN` | unset | Executable the broker runs (background, at most once/60s, 30s timeout) as `FLEET_STATUS_GEN <FLEET_STATUS_PATH>` to refresh `FLEET_STATUS_PATH`; it must write argv[1], not its own default. Unset (either knob): nothing refreshes it for you. |
 | `FLEET_CONTAINER_SOURCE` | unset | Opt-in Docker TFA discovery JSON file. See [configuration.md](configuration.md#container-tfas) and `config/fleet-containers.example.json`. Unset: no Docker calls or changes to the Fleet API output. |
 
@@ -560,10 +564,14 @@ The optional [agent directory](agent-directory.md#listeners-and-authentication) 
 |---|---|---|
 | `AGENTDIR_AGENT_BIND` | `127.0.0.1:8790` | Agent API TCP listener, separate from the UI socket. |
 | `AGENTDIR_TAIL_LINES` | `2000` | Per-agent in-memory transcript ring, 1..10000 lines. Each line is at most 24 KiB. Invalid values refuse startup. Restart to apply. The tail client's separate `--lines` replay ring also defaults to 2000. |
+| `AGENTDIR_MESSAGE_MAX_AGE_S` | `3600` | Seconds a message from the Agents tab may wait for the agent's next tool call before it shows "Not delivered: expired" and is withdrawn. `0` never expires. Invalid values refuse startup. Restart to apply. |
 | `AGENTDIR_QUICK_REPLIES` | three defaults | One-tap replies under the message box: a JSON list of up to 8 items, each a string or `{"label": "...", "text": "..."}` (label up to 40 characters, text up to 4000). `[]` turns them off. Invalid values log an error and use the defaults (Ask for status, Wrap up, Pause after this step). Restart to apply. |
 | `AGENTDIR_WAKE_CHANNELS` | `{}` | Administrator-owned JSON map from directory name to its `wake` field: `null` or `"none"` disables waking; `{"kind":"zulip-dm","handle":"demo-bot@chat.example.com"}` sends idle-agent messages by DM instead of the tool-call inbox. Agents cannot supply or override recipients at registration. Invalid maps log an error and disable waking. Requires `steer-pull` registration. See [idle-agent delivery](agent-directory.md#idle-agent-delivery). Restart to apply. |
 | `AGENTDIR_WAKE_ZBUS` | unset | Path to the `zbus` executable used by the optional `zulip-dm` wake transport. No shell; message text is passed on stdin. Unset or failed transport produces a visible not-delivered state. Each send has a five-second timeout. |
 | `AGENTDIR_WAKE_ZBUS_ENV` | unset | Optional credentials-file path passed to the transport as `ZBUS_ENV`, never read by the directory. Unset inherits the directory process's `ZBUS_ENV` or the CLI default. Use a sender identity admitted by the target's bus listener. |
+| `AGENTDIR_DM_CHANNELS` | `{}` | Administrator-owned JSON map, same format as `AGENTDIR_WAKE_CHANNELS`, naming each agent's bot for the DM fallback. When an idle agent's wake cannot be sent, the message goes as a plain DM through the same transport and shows **Sent as DM**. An agent missing here falls back to its wake channel's handle. See [idle-agent delivery](agent-directory.md#idle-agent-delivery). Restart to apply. |
+| `AGENTDIR_DM_PREFIX` | `From {doer} via broker view:` | First line of a fallback DM. `{doer}` is replaced with the dashboard user who sent it, on one line and cut to letters, digits, spaces and `._@+:-`. The message follows in the same untrusted frame a wake uses. |
+| `AGENTDIR_PANE_HOSTS` | `[]` | JSON list of `{"match": "PATTERN", "url": "/pane/box-a"}`: which [pane server](agent-directory.md#live-panes) shows which agent's terminal. `match` is a regular expression for the whole agent name, first match wins. `url` is a path on the dashboard's own host. Add `"messages": true` if that server has `message` set up, so messages to an idle agent go through it, and `"sender"` and `"prefix"` so the page [shows them as yours](agent-directory.md#messages-to-an-idle-agent). Invalid values log an error and turn panes off. Restart to apply. |
 | `AGENTDIR_AGENT_MAX_CONNECTIONS` | `64` | Positive maximum concurrent agent API connections, including idle and keep-alive connections. Excess connections close immediately without an HTTP response. Invalid values log an error and use 64. Each connection has a 10-second socket idle timeout from setup, covering request lines, headers and bodies. UI listeners are unchanged. Restart to apply. |
 
 ## Other built-in rows
@@ -639,6 +647,7 @@ default.
 | `ZULIP_WAKE_SENDERS`, `ZULIP_WAKE_BOT_SENDERS` | unset | Human user ids, and bot user ids, allowed to wake a bot (comma-separated). Unset means nobody. `*` in `ZULIP_WAKE_BOT_SENDERS` (not in `ZULIP_WAKE_SENDERS`) means any bot the bus lists as a bot, except a wake-mapped bot and the broker's own identities (`NOTIFY_ZBUS_ENV`, `FLEETCTL_BUS_BOT_ENV`). `*` needs `NOTIFY_ZBUS_ENV` to be a path named `.<handle>-env`, where `<handle>` is the part before `@` in the bot's email: if an excluded bot's user id can't be found, every bot `*` would admit is refused and a warning is logged. |
 | `ZULIP_AUTOREPLY_EXCLUDE`, `ZULIP_AUTOREPLY_TEXT`, `ZULIP_AUTOREPLY_WINDOW_S` | unset, a neutral line, `86400` | The auto-reply's exclusions, text (`{bot}` is replaced) and once-per window. |
 | `ZULIP_REGISTRY_PATH`, `ZULIP_MCP_SCRIPT`, `ZULIP_UV_BIN`, `ZULIP_STATE_DIR` | unset, unset, `uv` on `PATH`, next to `COMPLETED_PATH` | The bot registry, the listener script, its runner and the state directory. A bot whose registry row names a `host` and is not stood down is never listened for, and with `BROKER_HOST` set only that host's rows count ([fleetctl.md](fleetctl.md#chat-wake-and-hosts)). |
+| `ZULIP_LIVE_REGISTRY_PATH` | `FLEETCTL_REGISTRY_PATH` | A second registry, read for agents that moved: a bot with a row there that is not stood down is never listened for ([fleetctl.md](fleetctl.md#chat-wake-and-hosts)). |
 | `ZULIP_WAKE_POLL`, `ZULIP_AUTOREPLY_POLL`, `ZULIP_RECONCILE_S`, `ZULIP_MAX_AGE_S`, `ZULIP_HISTORY_TIMEOUT_S`, `ZULIP_REGISTRY_TTL_S`, `ZULIP_BOT_CACHE_TTL_S` | `2`, `10`, `60`, `300`, `3`, `300`, `3600` | Timings, in seconds. |
 | `DM_HISTORY_MAX_CHARS` | `4000` | Earlier messages added to a chat worker's first turn. |
 | `ZULIP_THREAD_ROOT` | `~/.cache/eph-thread-files` | Per-subject chat thread input files. |
@@ -667,7 +676,7 @@ for the original deployment and still experimental.
 | `REPO_INFER_SHADOW` | off | Log the pick it would make, change nothing. |
 | `REPO_INFER_COMMENT_RERUN_ENABLED` | off | A human comment on a parked ticket runs the pick again. |
 | `REPO_INFER_RERUN_USERS` | unset | Users besides the ticket's creator whose comment may do that. |
-| `REPO_CATALOG_NS` | unset | GitLab namespace listed as the catalog. Unset: no catalog. |
+| `REPO_CATALOG_NS` | unset | GitLab group listed as the catalog, or a comma list of groups with the main one first ([details](configuration.md#repo-catalog-groups)). Unset: no catalog. |
 | `REPO_TIER_B`, `REPO_DENY` | required | Globs: repos reachable only by explicit name, and repos never reachable. Empty is allowed, unset isn't. |
 | `REPO_LOCAL_ROOTS`, `REPO_LOCAL_DIRS`, `REPO_LOCAL_MAP` | unset | Where existing checkouts are found (`REPO_LOCAL_MAP` is `ns/name=/path,...`). |
 | `REPO_CLONE_ROOT` | `~/.cache/eph-repo-cache` | Where repos without a checkout are cloned. |
@@ -704,6 +713,9 @@ reads the registry until both `BROKER_HOST` and `FLEETCTL_REGISTRY_PATH` are set
 | `FLEETCTL_SUPERVISE_BACKOFF_MAX_S` | `900` | Longest wait between attempts, and how long a session must stay up before its attempt count resets. |
 | `FLEETCTL_SUPERVISE_ESCALATE_AFTER` | `3` | Restart attempts without staying up before a crash loop is escalated. |
 | `FLEETCTL_SUPERVISE_ESCALATE_TO` | unset | Name to DM escalations to over the fleetctl bus. Unset, or no bus configured: escalations go to the broker log only. |
+| `FLEETCTL_SUPERVISE_DIALOG_PAGE_S` | `180` | Seconds an agent may sit on a dialog or permission prompt before one escalation goes out, with its name and the duration only. `0` turns it off ([fleetctl.md](fleetctl.md#stuck-dialogs)). |
+| `FLEETCTL_SUPERVISE_STALL_S` | `0` (off) | Seconds a direct message may wait for an agent that is alive and idle but does nothing, before one escalation goes out with its name and the waiting time. Set it longer than any time a message bridge holds messages. Needs `FLEETCTL_BUS` and a `bot_env` in the agent's registry row; try it on one agent first ([fleetctl.md](fleetctl.md#stalled-sessions)). |
+| `FLEETCTL_SUPERVISE_STALL_RESTART` | unset (off) | `1`, `true`, `yes` or `on` also restarts such a session, at most once per episode, and reports it ([fleetctl.md](fleetctl.md#restarting-a-stalled-session)). |
 | `FLEETCTL_SUPERVISE_STATUS_PATH` | unset | JSON status file replaced after every sweep. Unset: no file. |
 | `FLEETCTL_WATCHDOG` | unset (off) | `1`, `true`, `yes` or `on` makes the supervise thread send systemd `READY=1` after its first sweep and `WATCHDOG=1` after every sweep, so a hung sweep gets the broker restarted. Needs `FLEETCTL_SUPERVISE` and a `Type=notify` unit with `WatchdogSec`; without `NOTIFY_SOCKET` it logs and sends nothing ([fleetctl.md](fleetctl.md#watchdog-systemd)). |
 | `FLEETCTL_PANE_CLASSIFIER` | `claude-code` | Which harness's screen the pane gates read ([details](fleetctl.md#pane-classifier-and-gates)). Only `claude-code` ships. An unknown value refuses. |
@@ -720,5 +732,6 @@ reads the registry until both `BROKER_HOST` and `FLEETCTL_REGISTRY_PATH` are set
 | `FLEETCTL_CONTEXT_FLOORS_PATH` | `context-floors.conf` in the config directory | The floors file: `name floor ceiling` per line, a `*` row as the default ([format](fleetctl.md#the-floors-file)). Missing: no agent is watched. |
 | `FLEETCTL_CONTEXT_PERIOD_S` | `60` | Seconds between context sweeps (at least 1). |
 | `FLEETCTL_CONTEXT_IDLE_S` | `600` | Seconds an agent above its floor must sit idle, with an unchanged token count, before the force-clear. `0`: the first idle read is enough. |
+| `FLEETCTL_CONTEXT_UNTRACKED_S` | `0` | An untracked file in the agent's working tree blocks the force-clear only if it changed within this many seconds. `0`: any untracked file blocks. Changes to tracked files always block ([details](fleetctl.md#the-context-watcher)). |
 | `FLEETCTL_CONTEXT_NUDGE` | `Your context is at {tokens} tokens, past your ceiling of {ceiling}. Reach a clean stopping point, save your state, then send clear-request.` | The ceiling DM. `{name}`, `{tokens}`, `{floor}` and `{ceiling}` are filled in. |
 | `FLEETCTL_CONTEXT_PANE_REGEX` | the claude-hud status line (`Context 45% (90k/200k)`) | Regex the pane context source matches against the pane's bottom 8 lines. Needs a `(?P<used>...)` group; an invalid one keeps the watcher off and logs an error. |

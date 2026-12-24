@@ -5,12 +5,18 @@
 // turn is a full-width row with a left gutter (sender, source, time) and a thin rule in the sender's colour; replies
 // are set in the mockup's reading serif; a turn's tool steps fold behind one tally line. One header row for every
 // agent kind. A hermes agent with a view streams its sidecar's rows through this module's re-typed JSON/SSE proxy
-// (api/a/NAME/...); no sidecar page, script or stylesheet is loaded. A claude-code or codex agent with the tail cap
-// streams its transcript records (api/agents/NAME/transcript) into the same rows (tailView), with steer-pull a
+// (api/a/NAME/...); no sidecar page, script or stylesheet is loaded. A claude-code, codex or generic agent
+// with the tail cap streams its transcript records (api/agents/NAME/transcript) into the same rows (tailView), with steer-pull a
 // composer under it. Inbound channel events (<channel ...> prompts, held batches) read as messages with their sender,
 // kind, channel and topic, never as raw markup (ticket 3543).
 // The optional host hook ctx.agentSummary(name) adds what the host knows (what it is doing, model, context).
 const DIR_STATE = {busy: ['run', 'Working'], idle: ['idle', 'Idle'], live: ['run', 'Online'], grey: ['off', 'Offline']};
+// The directory's pane reading (from the supervisor): a harness dialog or unsent prompt text. A person has to act at
+// the pane, so it wins over a busy beat, a live view's run state and a host summary that only says working/idle.
+const PANE_NEEDS = ['wait', 'Needs you at the pane'];
+export function paneNeeds(agent) {
+  return !!agent && agent.status !== 'grey' && (agent.pane === 'dialog' || agent.pane === 'unsent');
+}
 const STATES = new Set(['run', 'wait', 'idle', 'block', 'off']);
 const KIND = {'claude-code': 'Claude Code', codex: 'Codex', hermes: 'Hermes', generic: 'Agent'};
 
@@ -216,8 +222,8 @@ const BASE_CSS = `
 .ov-cb{height:var(--ctl);min-width:var(--ctl);border-radius:7px;padding:0 .95rem;font:600 .84rem var(--sans);cursor:pointer;border:1px solid transparent;white-space:nowrap}
 .ov-cb:active:not(:disabled){transform:scale(.97)}
 .ov-cb:disabled{opacity:.5;cursor:default}
-.ov-send{background:var(--iris);color:var(--onbrand)}
-.ov-send:hover:not(:disabled){background:color-mix(in srgb,var(--iris) 85%,var(--ink))}
+:is(.ov-send,.ov-pri){background:var(--iris);color:var(--onbrand)}
+:is(.ov-send,.ov-pri):hover:not(:disabled){background:color-mix(in srgb,var(--iris) 85%,var(--ink))}
 .ov-stop{background:transparent;color:var(--bad);border-color:color-mix(in srgb,var(--bad) 50%,transparent)}
 .ov-stop:hover:not(:disabled){background:color-mix(in srgb,var(--bad) 10%,transparent)}
 .ov-force{background:color-mix(in srgb,var(--bad) 14%,transparent);color:var(--bad);border-color:color-mix(in srgb,var(--bad) 60%,transparent)}
@@ -272,6 +278,18 @@ const BASE_CSS = `
 .ov-latest{position:sticky;bottom:10px;display:flex;margin:8px 0 0 auto;align-items:center;gap:6px;height:32px;padding:0 12px;border-radius:99px;
   border:1px solid var(--rule2);background:var(--ground);color:var(--ink);font:600 .8rem var(--sans);box-shadow:var(--pop);cursor:pointer}
 
+/* Transcript | Pane, for agents whose terminal can be opened here (ticket 4664; the pane itself is pane.js) */
+.ov-seg{display:inline-flex;flex:none;box-sizing:border-box;height:var(--ctl);padding:3px;gap:2px;border-radius:9px;background:var(--s3,var(--panel))}
+.ov-seg button{min-width:88px;padding:0 12px;border:0;border-radius:7px;background:none;color:var(--dim);font:600 13px var(--sans);cursor:pointer;white-space:nowrap}
+.ov-seg button[aria-pressed=true]{background-color:var(--ground);color:var(--ink);box-shadow:var(--shadow,none)}
+.ov.v-pane > :is(.log,.ov-compose,.ov-search,.ov-note,.ov-ask),.ov.v-pane :is(.ov-sesswrap,.ov-sessname,.ov-state,.ov-txt){display:none}
+.ov:not(.v-pane) .ov-pt{display:none}
+.ov-brk{display:none}
+.ov-ask{flex:none;display:flex;align-items:center;gap:12px;padding:10px 20px calc(10px + env(safe-area-inset-bottom));border-top:1px solid var(--rule);
+  background:color-mix(in srgb,var(--amber) 9%,var(--ground));font-size:14px}
+.ov-ask span{flex:1;min-width:0}.ov-ask b{color:var(--amber)}
+.ov.asks > .ov-compose{display:none}
+
 /* ---- compact view: under 720px of VIEW width (phone, quick view, narrow window). The gutter folds inline, the
    header is one row (back, name, status dot, ···) over one truncated line (harness, host, session, live state). */
 @container ov (max-width:720px){
@@ -283,6 +301,12 @@ const BASE_CSS = `
     font-size:.8rem;color:var(--dim)}
   .ov-sub > *{flex:none}
   .ov-sub > .ov-state{flex:0 1 auto}
+  .ov.has-pane .ov-sub{flex:1 1 0}
+  .ov.has-pane .ov-brk{display:block;order:4;flex-basis:100%}
+  .ov-seg{order:6;height:44px;padding:0;overflow:hidden}
+  .ov-seg button{min-width:84px;border:3px solid transparent;border-radius:12px;background-clip:padding-box}
+  .ov-seg button[aria-pressed=true]{background-color:var(--ground);box-shadow:none}
+  .ov-ask{padding:8px 16px calc(8px + env(safe-area-inset-bottom))}
   .ov-sub > * + *::before{content:'· ';color:var(--faint)}
   .ov-hz,.ov-state{font-size:.8rem}
   .ov-sesswrap{display:none!important}
@@ -309,6 +333,12 @@ const BASE_CSS = `
   .ov-compose{padding:8px 0 calc(8px + env(safe-area-inset-bottom))}
   .ov-cin{padding:0 12px}
 }
+@container ov (min-width:350px) and (max-width:720px){
+  .ov.asks .ov-idn .ad-st{gap:4px;padding:0 10px;background:color-mix(in srgb,currentColor 13%,var(--s1))}
+  .ov.asks .ov-idn .ad-st::after{content:'Needs you';font-size:13px}
+}
+/* Touch screens of any size get the 44px tap target too. */
+@media (pointer:coarse){.adir,.aqv{--ctl:44px}.ov-seg{padding-top:0;padding-bottom:0}.ov-seg button{border:3px solid transparent;border-radius:12px;background-clip:padding-box}}
 /* Phones: 44px tap targets; iOS does not zoom a 16px field. The composer is ONE row: attach, text, one primary button
    (Send, or Queue while the agent works) and Stop / Interrupt behind a small secondary control. No hint line. */
 @media (max-width:720px){
@@ -337,11 +367,13 @@ const CSS = BASE_CSS + `
 .adir-it[aria-current=true]{background:color-mix(in srgb,var(--brand) 7%,var(--s1));border-left-color:var(--brand,currentColor)}
 .adir-it.grey{color:var(--t2,inherit)}.adir-grow{flex:1;min-width:0}.adir-nm{font-weight:600;overflow-wrap:anywhere}
 .adir-meta,.adir-sub{font-size:13px;color:var(--t2,inherit)}
+.adir-meta b{font-weight:600;color:var(--wait)}
 .adir-dot{width:8px;height:8px;border-radius:50%;background:var(--brand,currentColor)}
 .adir-detail.full > .ov{border-radius:inherit;overflow:hidden}
 .ov > .adir-view{flex:1;min-height:0;position:relative;overflow:hidden}
 .adir-note{margin:0;padding:16px 20px;color:var(--t2,inherit)}
 .adir-empty{padding:12px 14px;color:var(--t2,inherit)}
+.adir-unsent{margin:0;font-size:13px}.adir-unsent:empty{display:none}
 /* Hosted (data-fill, the dash's Agents tab): the host gives the directory exactly the space under its header, so the
    page never scrolls. Only the transcript and a long list scroll, and the card header and composer stay on screen
    (ticket 3322). Standalone keeps the sticky card above. */
@@ -481,12 +513,19 @@ export function viewFetch(url, init = {}) {
 export function steerState(state, reason) {
   if (state === 'not_delivered') return 'Not delivered: ' + (reason || 'wake channel failed');
   if (state === 'sent' || state === 'waking') return 'Sent, awaiting consumption';
+  if (state === 'dm_sent') return 'Sent as DM';   // the wake could not be sent; the text went as a DM to its bot
   return state === 'delivered' ? 'Delivered' : 'Queued';
 }
 
+// An idle agent runs no hook. If its pane server takes messages, that server sends them, not the directory.
+const viaPane = (agent) => !!(agent && agent.status === 'idle' && agent.pane_url && agent.pane_messages);
+const paneBase = (agent) => agent.pane_url + '/' + encodeURIComponent(agent.name) + '/';
+
 export function steerHint(agent) {
+  if (viaPane(agent)) return 'Goes out as a direct message, which wakes this agent.';
   return agent.status === 'idle' ? agent.wake ? 'Wakes this agent through its configured channel.'
-    : 'Not delivered: agent idle, no wake channel' : 'Arrives at its next tool call.';
+    : agent.can_dm ? 'Sends as a DM to this agent\'s bot.'
+      : 'Not delivered: agent idle, no wake channel' : 'Arrives at the next tool call.';
 }
 
 // The composer's buttons. Idle, or with no way to interrupt: one Send. Working with an interrupt route: Stop,
@@ -507,13 +546,24 @@ export function splitNow(text) {
   return {doing: doing && !/[.!?]$/.test(doing) ? doing + '.' : doing, waiting: waiting[0].toUpperCase() + waiting.slice(1)};
 }
 
-// Directory presence plus the host's optional summary, in one shape for every view.
+// A model id as the dashboard shortens it (model_label in dash.py): claude-opus-5-5 -> opus 5.5.
+export function shortModel(id) {
+  const s = typeof id === 'string' ? id.trim().toLowerCase() : '';
+  const m = /^(?:claude-)?(opus|sonnet|haiku|fable)-(\d+)(?:-(\d+))?(?:-\d{8})?$/.exec(s);
+  if (m) return m[1] + ' ' + m[2] + (m[3] ? '.' + m[3] : '');
+  return s.startsWith('local') || s.includes('vllm') ? 'local' : s.includes('deepseek') ? 'deepseek' : s.slice(0, 24);
+}
+
+// Directory presence plus the host's optional summary, in one shape for every view. Model and context come from the
+// agent's own transcript when it has them, also when that says "not known right now" (after a clear or a compaction).
 export function describe(agent, summary) {
-  const s = summary && typeof summary === 'object' ? summary : {};
-  const [state, label] = DIR_STATE[agent && agent.status] || ['off', 'Unknown'];
+  let s = summary && typeof summary === 'object' ? summary : {};
+  const [state, label] = paneNeeds(agent) ? PANE_NEEDS : DIR_STATE[agent && agent.status] || ['off', 'Unknown'];
+  if (paneNeeds(agent) && (s.state === 'run' || s.state === 'idle')) s = {...s, state: '', label: ''};
+  const c = agent && agent.context && typeof agent.context === 'object' ? agent.context : null;
   return {state: STATES.has(s.state) ? s.state : state, label: typeof s.label === 'string' && s.label ? s.label : label,
-    ...splitNow(typeof s.doing === 'string' ? s.doing : ''), model: typeof s.model === 'string' ? s.model : '',
-    tokens: num(s.context_tokens), limit: num(s.context_limit),
+    ...splitNow(typeof s.doing === 'string' ? s.doing : ''), model: shortModel(c && c.model) || (typeof s.model === 'string' ? s.model : ''),
+    tokens: num(c ? c.used : s.context_tokens), limit: num(s.context_limit) || num(c && c.window), read: num(c && c.age),
     detail: typeof s.detail === 'string' && s.detail ? s.detail : agent ? KIND[agent.kind] || agent.kind : '',
     age: agent ? agent.age : null};
 }
@@ -644,7 +694,7 @@ function composer(opts) {
       reason: rec.reason, text: rec.text, timestamp: new Date().toISOString()});
     if (rec.li) {
       rec.li.lastChild.textContent = steerState(rec.state, rec.reason);
-      rec.li.lastChild.className = 'ov-qs' + (rec.state === 'delivered' ? ' ok' : '');
+      rec.li.lastChild.className = 'ov-qs' + (rec.state === 'delivered' || rec.state === 'dm_sent' ? ' ok' : '');
     }
   }
   async function submit(text, via) {
@@ -747,8 +797,22 @@ function composer(opts) {
   };
 }
 
-function steerSend(base, name, signal) {
+let paneSent = 0;
+let paneLeft = null;   // settles when the pane left last has no keys on their way
+let paneNote = null;   // shows a line in the tab as it is mounted now: the host mounts it again on every route change
+async function paneMessage(agent, text, signal) {
+  const r = await fetch(paneBase(agent) + 'message', {method: 'POST', credentials: 'same-origin', redirect: 'manual', signal,
+    headers: {'Content-Type': 'application/json', 'X-Broker-Action': '1'}, body: JSON.stringify({text})});
+  if (r.type === 'opaqueredirect') throw new Error('your sign-in ran out, reload the page');
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || 'HTTP ' + r.status);
+  return {id: 'pane-' + Date.now() + '-' + ++paneSent, state: 'dm_sent', via: 'dm'};
+}
+
+// current() is the agent as last polled: whether it is idle decides the way the message goes.
+function steerSend(base, name, signal, current) {
   return async (text) => {
+    if (viaPane(current())) return paneMessage(current(), text, signal);
     const response = await viewFetch(base + 'api/agents/' + encodeURIComponent(name) + '/steer', {
       method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({text}), signal,
     });
@@ -841,6 +905,8 @@ export function toolResult(row) {
     exit = Number.isInteger(code) ? code : null;
     if (typeof v.error === 'string' && v.error) { out = out ? out + '\n' + v.error : v.error; failed = true; }
     if (v.success === false) failed = true;
+    // JSON that is not a result envelope (a command that printed a JSON file) is the output itself.
+    if (!out && o == null && exit == null && !('success' in v)) out = typeof row.content === 'string' ? row.content : JSON.stringify(v);
   } else out = v == null ? '' : String(v);
   return {out: clip(out), exit, failed: failed || !!exit};
 }
@@ -1111,6 +1177,21 @@ function stepNode(s) {
     const pre = el('pre', 'ov-cmd');
     pre.append(el('span', 'ov-ps', '$ '), s.cmd);
     t.append(pre);
+  } else if (s.patches) {
+    // Codex edits: a unified diff per file.
+    t.append(el('div', 'ov-tool', s.verb || 'Edited'));
+    for (const f of s.patches) {
+      const dp = el('div', 'ov-dpath', String(f.path || ''));
+      dp.append(' ', el('span', null, '+' + (f.added || 0) + ' −' + (f.removed || 0)));
+      const pre = el('pre'), lines = f.diff.split('\n'), cap = 80;
+      lines.slice(0, cap).forEach((l, i) => {
+        const cls = l[0] === '+' ? 'ov-add' : l[0] === '-' ? 'ov-del' : l.startsWith('@@') ? 'ov-hunk' : null;
+        pre.append(i ? '\n' : '', cls ? el('span', cls, l) : l);
+      });
+      const cut = Math.max(0, lines.length - cap) + (f.cut || 0);
+      if (cut) pre.append('\n', el('span', 'ov-hunk', '… ' + cut + ' more lines'));
+      t.append(dp, pre);
+    }
   } else if (s.diff) {
     const path = (s.args && s.args.find((a) => a[0] === 'path') || [])[1] || s.code || '';
     const del = s.diff.old ? s.diff.old.split('\n') : [], add = s.diff.new ? s.diff.new.split('\n') : [];
@@ -1331,13 +1412,13 @@ function newest(items, n) {
 // o: {name, url, limit, scroll, empty, onNote(text), onPaint(), onCount(hidden)}.
 const TAIL_CAP = 1000;
 function tailView(log, o) {
-  const items = new Map(), openKeys = new Set();
+  const items = new Map(), twins = new Map(), openKeys = new Set();
   let es = null, retry = null, stopped = false, follow = true, allOpen = false, every = false, seq = 0, frame = 0;
   const lw = el('div', 'ov-lw'), latest = latestButton(log, () => { follow = true; });
   log.replaceChildren(lw);
   function put(list) {
-    for (const it of list) {
-      const old = items.get(it.key);
+    for (const one of list) {
+      const it = joinSent(items, twins, one, o.from), old = items.get(it.key);
       // a web message moves through states (queued, delivered, reply) under one key; keep what earlier states said
       items.set(it.key, old && it.web ? {...old, ...it, text: it.text || old.text} : old && it.kind === 'channel' ? old : it);
     }
@@ -1368,7 +1449,7 @@ function tailView(log, o) {
       put(recordItems(r, o.name, 'k' + (m.lastEventId || 'n' + seq++)));
       schedule();
     };
-    current.addEventListener('reset', () => { items.clear(); schedule(); });
+    current.addEventListener('reset', () => { items.clear(); twins.clear(); schedule(); });
     current.addEventListener('end', () => {
       current.close();
       if (o.onNote) o.onNote(o.name + ' is not sharing its transcript right now. Retrying…');
@@ -1419,7 +1500,7 @@ export function channelMark() {
 
 // The view's frame, shared by the Agents tab and the Fleet quick view: the one header row, the search row, the
 // quick view's "Now" line, a note line, and the transcript (.log). o: {name, quick, back, onSteps(), onEvery(),
-// onSession(id)}.
+// onSession(id), onView(pane)}. With onView the header gets the Transcript | Pane switch once hasPane() says so.
 // On a compact view the header tools and the session list move into the ··· menu (the ov-c items).
 function viewShell(o) {
   const ov = el('div', 'ov mark-' + channelMark()), bar = el('header', 'ov-bar'), idn = el('div', 'ov-idn'), status = el('span');
@@ -1448,11 +1529,19 @@ function viewShell(o) {
   every.title = 'Also show system events: hooks, compaction and harness records';
   hn.hidden = true; every.append(' ', hn);
   const tools = el('div', 'ov-tools');
-  tools.append(statsMenu.wrap, files.wrap, find, every, steps);
+  for (const n of [statsMenu.wrap, files.wrap, find, every, steps]) n.classList.add('ov-txt');
+  const copy = el('button', 'ov-hb ov-pt', 'Copy text'), zoom = el('button', 'ov-hb ov-pt');
+  copy.type = zoom.type = 'button'; copy.title = 'Copy what is on the screen'; copy.hidden = zoom.hidden = true;
+  tools.append(statsMenu.wrap, files.wrap, find, every, steps, zoom, copy);
+  const seg = el('div', 'ov-seg'), toLog = el('button', null, 'Transcript'), toPane = el('button', null, 'Pane');
+  seg.setAttribute('role', 'group'); seg.setAttribute('aria-label', 'View'); seg.hidden = true;
+  toLog.type = toPane.type = 'button';
+  toLog.onclick = () => setPane(false); toPane.onclick = () => setPane(true);
+  seg.append(toLog, toPane);
   const moreBtn = el('button', 'ov-hb ov-ic', '···');
   moreBtn.setAttribute('aria-label', 'More actions'); moreBtn.title = 'More actions';
   const actions = popMenu(moreBtn, []);
-  bar.append(idn, sub, el('span', 'ov-grow'), tools, actions.wrap);
+  bar.append(idn, sub, el('span', 'ov-grow'), seg, tools, actions.wrap, el('span', 'ov-brk'));
 
   const search = el('form', 'ov-search'), q = el('input'), qn = el('span', 'ov-qn'), qx = el('button', 'ov-hb', 'Esc');
   search.setAttribute('role', 'search'); search.hidden = true; search.onsubmit = (e) => e.preventDefault();
@@ -1465,7 +1554,30 @@ function viewShell(o) {
   log.tabIndex = 0; log.setAttribute('aria-label', o.name + ' conversation');
   ov.append(bar, search, qnow, note, log);
 
-  let extra = [], sessions = [], session = null, ctxItems = [], stepsOn = false;
+  // Shown under the transcript while the agent waits on something only its pane can answer.
+  const ask = el('div', 'ov-ask'), askText = el('span'), askGo = el('button', 'ov-cb ov-pri', 'Open the pane');
+  ask.hidden = true; askGo.type = 'button'; askGo.onclick = () => setPane(true);
+  askText.append(el('b', null, 'Needs you at the pane.'), ' ' + o.name + ' waits for an answer there.');
+  ask.append(askText, askGo); ov.append(ask);
+
+  let extra = [], sessions = [], session = null, ctxItems = [], stepsOn = false, hasPane = false, pane = null, paneOn = false;
+  function setPane(on) {
+    paneOn = on && hasPane;
+    ov.classList.toggle('v-pane', paneOn);
+    toLog.setAttribute('aria-pressed', String(!paneOn)); toPane.setAttribute('aria-pressed', String(paneOn));
+    o.onView(paneOn); paintPane();
+  }
+  const copyPane = () => {
+    if (navigator.clipboard) navigator.clipboard.writeText(pane.text()).then(() => {
+      copy.textContent = 'Copied'; setTimeout(() => { copy.textContent = 'Copy text'; }, 1200);
+    }).catch(() => {});
+  };
+  copy.onclick = copyPane; zoom.onclick = () => pane.toggleZoom();
+  function paintPane() {
+    const z = pane && pane.live() ? pane.zoom() : null;
+    copy.hidden = !(pane && pane.live()); zoom.hidden = !z; zoom.textContent = z || '';
+    paintActions();
+  }
   function hits() {
     const t = q.value.trim().toLowerCase();
     let n = 0;
@@ -1499,6 +1611,13 @@ function viewShell(o) {
     run: () => { if (s.id !== session && o.onSession) o.onSession(s.id); }}));
   function paintActions() {
     const c = 'ov-c', items = [];
+    if (paneOn) {
+      if (!zoom.hidden) items.push({label: zoom.textContent, cls: c, run: () => pane.toggleZoom()});
+      if (!copy.hidden) items.push({label: 'Copy text', cls: c, run: copyPane});
+      if (extra.length) items.push(...(items.length ? [{hr: c}] : []), ...extra);
+      actions.set(items);
+      return;
+    }
     if (sessions.length > 1) items.push({heading: 'Session', cls: c}, ...sessionItems(c), {hr: c});
     if (ctxItems.length) items.push(...ctxItems.map((it) => ({...it, cls: c})));
     items.push({label: 'Search', cls: c, run: openFind});
@@ -1510,7 +1629,7 @@ function viewShell(o) {
   paintActions();
   return {ov, log, note,
     setStatus(st, label) { status.replaceChildren(chip(st, label)); },
-    // m: {detail, host, model, tokens, limit, session, sessions}
+    // m: {detail, host, model, tokens, limit, read, session, sessions}
     setMeta(m) {
       hz.textContent = [m.detail, m.host].filter(Boolean).join(' · '); hz.hidden = !hz.textContent;
       sessions = m.sessions || []; session = m.session || null;
@@ -1524,6 +1643,7 @@ function viewShell(o) {
       if (m.tokens != null) stats.append(m.model ? ', ' : '', el('b', null, kTok(m.tokens)), ' tokens');
       ctxItems = known ? [{heading: m.tokens != null ? kTok(m.tokens) + (m.limit ? ' of ' + kTok(m.limit) : '') + ' context' : 'Model'},
         {text: m.model || 'Model not reported.'}] : [];
+      if (m.tokens != null && m.read != null) ctxItems.push({text: 'Measured ' + ago(m.read)});
       statsMenu.set(ctxItems);
       paintActions();
     },
@@ -1542,6 +1662,18 @@ function viewShell(o) {
       if (o.onEvery && every.hidden) { every.hidden = false; paintActions(); }
     },
     setActions(items) { extra = items || []; paintActions(); },
+    // Whether this agent's pane can be opened here, and whether it waits for somebody at it.
+    setPaneState(has, needs) {
+      if (has !== hasPane) {
+        hasPane = has; seg.hidden = !has; ov.classList.toggle('has-pane', has);
+        if (has || paneOn) setPane(paneOn);
+      }
+      ask.hidden = !(has && needs); ov.classList.toggle('asks', !ask.hidden);
+    },
+    setPane,
+    // The mounted pane.js view, or null.
+    usePane(view) { pane = view; if (view) ov.append(view.root); paintPane(); },
+    paintPane,
     refind: hits,
   };
 }
@@ -1565,16 +1697,18 @@ export function mount(el0, ctx = {}) {
   list.setAttribute('aria-label', 'Agents');
   const empty = el('p', 'adir-empty', 'No agents registered yet.');
   const error = el('p', 'adir-sub'); error.setAttribute('role', 'status');
-  listCard.append(list, empty, error);
+  const unsent = el('p', 'adir-empty adir-unsent'); unsent.setAttribute('role', 'status');
+  listCard.append(unsent, list, empty, error);
   const detail = el('section', 'adir-card adir-detail');
   wrap.append(listCard, detail);
   el0.replaceChildren(style, wrap);
 
   let stopped = false, route = parseRoute(routeNow()), shown = null, view = null, agents = [];
   let shell = null, viewStatus = null, replies = [], session = null, working = false, hermesComp = false;
-  let sessions = [], cfgInfo = {};
+  let sessions = [], cfgInfo = {}, pane = null;
   const items = new Map();
   let comp = null;
+  paneNote = (text) => { if (shell) shell.setNote(text); else unsent.textContent = text; };
 
   function renderList() {
     empty.hidden = agents.length > 0;
@@ -1593,8 +1727,9 @@ export function mount(el0, ctx = {}) {
       it.classList.toggle('grey', agent.status === 'grey');
       it.setAttribute('aria-current', String(agent.name === route.name));
       it.querySelector('.adir-nm').textContent = agent.name;
-      const label = agent.name === shown && viewStatus && !summaryOf(agent.name) ? viewStatus[1] : info.label;
-      it.querySelector('.adir-meta').textContent = [label, KIND[agent.kind] || agent.kind, ago(agent.age)].join(' · ');
+      const label = agent.name === shown && viewStatus && !(summaryOf(agent.name) || {}).label && !paneNeeds(agent) ? viewStatus[1] : info.label;
+      it.querySelector('.adir-meta').replaceChildren(paneNeeds(agent) ? el('b', null, label) : label,
+        ' · ' + [KIND[agent.kind] || agent.kind, ago(agent.age)].join(' · '));
       it.querySelector('.adir-dot').hidden = true;
       list.append(it);
     }
@@ -1606,13 +1741,34 @@ export function mount(el0, ctx = {}) {
     if (navigator.clipboard) navigator.clipboard.writeText(url).catch(() => {});
   }
 
+  function closePane() {
+    if (pane) paneLeft = pane.destroy();
+    pane = null;
+  }
+  async function showPane(agent, mine, on) {
+    closePane(); mine.usePane(null);
+    if (!on) return;
+    unsent.textContent = '';
+    try {
+      const {paneView} = await import(new URL(base + 'pane.js', location.href).href);
+      await paneLeft;   // or keys typed now could overtake the last ones
+      if (stopped || shell !== mine || pane || !mine.ov.classList.contains('v-pane')) return;
+      pane = paneView({name: agent.name, url: paneBase(agent),
+        assets: new URL(base, location.href).href, onTranscript: () => mine.setPane(false),
+        onUnsent: () => paneNote('The last keys typed to ' + agent.name + ' may not have arrived. Check its pane.'),
+        onChange: () => { if (pane) mine.paintPane(); }});
+      mine.usePane(pane);
+    } catch (err) { if (shell === mine) { mine.setPane(false); mine.setNote('The pane did not load. Reload the page to try again. ' + err.message); } }
+  }
+
   function updateHead(agent) {
     if (!shell) return;
+    shell.setPaneState(!!(agent.pane_url && agent.pane_open && ctx.canAct), paneNeeds(agent));
     const info = describe(agent, summaryOf(agent.name));
-    const [state, label] = viewStatus && !summaryOf(agent.name) ? viewStatus : [info.state, info.label];
+    const [state, label] = viewStatus && !(summaryOf(agent.name) || {}).label && !paneNeeds(agent) ? viewStatus : [info.state, info.label];
     shell.setStatus(state, label);
     shell.setMeta({detail: info.detail, host: cfgInfo.host, model: info.model || cfgInfo.model, tokens: info.tokens,
-      limit: info.limit, session: hermesComp ? session : null, sessions: hermesComp ? sessions : []});
+      limit: info.limit, read: info.read, session: hermesComp ? session : null, sessions: hermesComp ? sessions : []});
     shell.setNow(info.doing, info.waiting);
     if (!hermesComp) shell.setClock(agent.age != null ? 'last seen ' + ago(agent.age) : '', false);
     if (!comp) return;
@@ -1626,22 +1782,25 @@ export function mount(el0, ctx = {}) {
     shown = agent.name;
     comp = null; viewStatus = null; session = null; working = false; hermesComp = false; sessions = []; cfgInfo = {};
     const live = agent.can_tail || agent.can_view;
-    shell = viewShell({name: agent.name, back: standalone ? '#' : location.hash.split('/').slice(0, 2).join('/'),
+    closePane();
+    const mine = shell = viewShell({name: agent.name, back: standalone ? '#' : location.hash.split('/').slice(0, 2).join('/'),
       onSteps: live ? () => !!(view && view.toggleSteps()) : null,
       onEvery: agent.can_tail ? () => !!(view && view.toggleEvery()) : null,
-      onSession: (id) => navigate(makeRoute(agent.name, id))});
+      onSession: (id) => navigate(makeRoute(agent.name, id)), onView: (on) => showPane(agent, mine, on)});
     shell.setActions([{label: 'Copy link', run: () => copyLink(agent.name)}]);
     detail.classList.add('full');
     detail.setAttribute('aria-label', agent.name);
     detail.replaceChildren(shell.ov);
     if (agent.can_steer_pull) {
-      comp = composer({name: agent.name, send: steerSend(base, agent.name, ctx.signal), signal: ctx.signal,
+      comp = composer({name: agent.name, signal: ctx.signal,
+        send: steerSend(base, agent.name, ctx.signal, () => agents.find((a) => a.name === agent.name)),
         hint: steerHint(agent), sink: () => view && view.note});
     }
     if (agent.can_tail) {
       updateHead(agent);
       if (comp) shell.ov.append(comp.form);
-      view = tailView(shell.log, {name: agent.name, url: base + 'api/agents/' + encodeURIComponent(agent.name) + '/transcript',
+      view = tailView(shell.log, {name: agent.name, from: agent.pane_from,
+        url: base + 'api/agents/' + encodeURIComponent(agent.name) + '/transcript',
         onNote: (text) => shell.setNote(text), onPaint: () => shell.refind(), onCount: (n) => shell.setHidden(n)});
       return;
     }
@@ -1694,6 +1853,7 @@ export function mount(el0, ctx = {}) {
     wrap.classList.toggle('picked', !!route.name);
     const agent = agents.find((a) => a.name === route.name);
     if (!route.name) {
+      closePane();
       shown = null; shell = null;
       detail.classList.remove('full');
       detail.replaceChildren(el('p', 'adir-note', 'Pick an agent to see it live.'));
@@ -1701,7 +1861,7 @@ export function mount(el0, ctx = {}) {
     }
     if (!agent) {
       if (shown !== route.name) {
-        shell = null; detail.classList.remove('full');
+        closePane(); shell = null; detail.classList.remove('full');
         detail.replaceChildren(el('p', 'adir-note', route.name + ' is not registered.'));
       }
       return;
@@ -1725,6 +1885,7 @@ export function mount(el0, ctx = {}) {
   const cleanup = () => {
     stopped = true; stopPoll();
     if (standalone) window.removeEventListener('hashchange', onHash);
+    closePane();
     if (view) { view.destroy(); view = null; }
   };
   if (ctx.signal) ctx.signal.addEventListener('abort', cleanup);
@@ -1845,10 +2006,11 @@ export function channelItems(text, ts, key = 'c') {
 // A web message the broker relayed (steer.py's broker/web_message records): one user item whose state chip moves
 // from queued to delivered (or not delivered), and a reply when the worker answers.
 const WEB_STATE = {
-  queued: (via) => via === 'wake' ? 'Sent, awaiting consumption' : via === 'tool' ? 'Queued for its next tool call'
+  queued: (via) => via === 'wake' ? 'Sent, awaiting consumption' : via === 'tool' ? 'Queued for the next tool call'
     : 'Queued for the end of this turn',
-  delivered: (via) => via === 'wake' ? 'Delivered' : via === 'tool' ? 'Read mid-turn' : 'Read at its next turn',
+  delivered: (via) => via === 'wake' ? 'Delivered' : via === 'tool' ? 'Read mid-turn' : 'Read at the next turn',
   not_delivered: (via, why) => 'Not delivered: ' + (why || 'wake channel failed'),
+  dm_sent: () => 'Sent as DM',
   reply: () => 'Replied',
 };
 function webItem(o, ts) {
@@ -1859,6 +2021,37 @@ function webItem(o, ts) {
   if (state === 'reply') item.reply = String(o.text || '');
   else if (o.text) item.text = String(o.text);
   return item;
+}
+
+// The page's own message, back in the transcript: the pane server sent it to the agent as a direct message. from is
+// the directory's pane_from {sender, prefix}. Any other channel message stays as it is, whatever its text says.
+export function sentItem(it, from) {
+  if (!from || it.kind !== 'channel' || it.sender !== from.sender) return it;
+  const head = from.prefix ? from.prefix + '\n' : '';
+  if (!it.text.startsWith(head)) return it;
+  return {...webItem({id: '', state: 'delivered', via: 'wake', text: it.text.slice(head.length).trim()}, it.ts), key: it.key, id: it.id, arrived: true};
+}
+
+// One row per message sent from here: the composer's receipt and the copy the agent got become one item, whichever
+// comes first. items: the view's items by key. twins: key of a copy -> key of the row it became. Returns the item to
+// store. Limit: a receipt from the pane server has no bus id, so those pair on text and time.
+const PAIR_MS = 120000;
+export function joinSent(items, twins, it, from) {
+  it = sentItem(it, from);
+  const receipt = it.web && !it.arrived, row = twins.get(it.key);
+  if (row && items.has(row)) return receipt ? {...items.get(row), ...it, key: row} : items.get(row);
+  if (items.has(it.key) || !(receipt || it.arrived || it.kind === 'channel')) return it;
+  const flat = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+  const pair = (r, a) => a.arrived ? flat(r.text) === flat(a.text) && Math.abs(r.ts - a.ts) < PAIR_MS
+    : r.key.length > 8 && a.text.includes(r.key.slice(1));   // a wake's text names the message id
+  for (const other of items.values()) {
+    const r = receipt ? it : other, a = receipt ? other : it;
+    if (other.paired || !r.web || r.arrived || !(a.arrived || a.kind === 'channel') || !pair(r, a)) continue;
+    // A receipt that comes second still takes over the row of a wake, whose text is a frame around the message.
+    twins.set(it.key, other.key);
+    return a.arrived ? {...r, ...a, key: other.key, paired: true} : {...r, key: other.key, paired: true};
+  }
+  return it;
 }
 
 const toolTitle = (n) => {
@@ -1889,7 +2082,7 @@ function blockText(c) {
 const CODEX_QUIET = {'thread.started': 'Session started', 'turn.started': 'Turn started', 'item.started': 'Step started',
   'item.updated': 'Step updated'};
 const CODEX_VERB = {command_execution: 'Ran', file_change: 'Edited', mcp_tool_call: 'Used', web_search: 'Searched the web',
-  todo_list: 'Plan', reasoning: 'Thought'};
+  todo_list: 'Plan', reasoning: 'Thought', image_view: 'Viewed'};
 function codexItems(ev, key, ts, agentName) {
   if (CODEX_QUIET[ev.type]) return [{kind: 'sys', key, label: CODEX_QUIET[ev.type], text: String(ev.item_type || ''), ts}];
   if (ev.type === 'turn.completed') {
@@ -1905,21 +2098,25 @@ function codexItems(ev, key, ts, agentName) {
   if (ev.type !== 'item.completed') return [{kind: 'sys', key, label: 'codex', text: String(ev.type), ts}];
   const t = String(ev.item_type || ''), s = (v) => typeof v === 'string' && v.trim() ? v.trim() : '';
   if (t === 'agent_message' && s(ev.text)) return [{kind: 'agent', key, who: agentName || 'agent', text: s(ev.text), ts}];
-  const step = {kind: 'step', key, ts, verb: CODEX_VERB[t] || 'Finished a step', code: ''};
+  const step = {kind: 'step', key, ts, verb: CODEX_VERB[t] || 'Finished a step', code: '', callId: s(ev.id) || null};
   if (t === 'reasoning') step.text = s(ev.text);
   else if (t === 'command_execution') {
     Object.assign(step, {cmd: s(ev.command).slice(0, 2000), code: s(ev.command).split('\n')[0].slice(0, 120),
       out: clip(s(ev.output)), exit: Number.isInteger(ev.exit_code) ? ev.exit_code : null});
-    step.failed = !!step.exit;
+    step.failed = !!step.exit || ev.failed === true;
   } else if (t === 'file_change') {
     const files = (Array.isArray(ev.files) ? ev.files.map((f) => f && (f.path || f.file)) : ev.paths || []).filter(Boolean);
     step.code = files.map((f) => base0(f)).join(', ');
     step.args = files.slice(0, 4).map((f) => ['path', String(f).slice(0, 200)]);
+    const patches = (Array.isArray(ev.files) ? ev.files : []).filter((f) => f && typeof f.diff === 'string' && f.diff);
+    if (patches.length) step.patches = patches;
   } else if (t === 'todo_list' && Array.isArray(ev.todo)) {
     step.code = ev.todo.filter((i) => i && i.done).length + ' of ' + ev.todo.length + ' done';
     step.out = ev.todo.map((i) => (i && i.done ? '✓ ' : '○ ') + String(i && i.text || '')).join('\n');
   } else if (t === 'mcp_tool_call') step.code = s(ev.tool);
   else if (t === 'web_search') step.code = s(ev.query);
+  else if (t === 'image_view') step.code = base0((ev.paths || [])[0] || '');
+  if (ev.failed === true && t !== 'command_execution') Object.assign(step, {failed: true, out: clip(s(ev.output))});
   return [step];
 }
 
@@ -1937,7 +2134,8 @@ export function recordItems(o, agentName, key = 'k') {
   const att = o.attachment && typeof o.attachment === 'object' ? o.attachment : null;
   if (type === 'attachment' && att && att.type === 'queued_command' && typeof att.prompt === 'string') {
     const origin = att.origin && att.origin.kind;
-    if (origin === 'channel') return channelItems(att.prompt, ts, key);
+    const inbound = origin === 'channel' || /^\s*<channel\s/.test(att.prompt) ? channelItems(att.prompt, ts, key) : [];
+    if (origin === 'channel' || inbound.length) return inbound;   // some runners queue one without naming its origin
     if (origin === 'human' || att.commandMode === 'prompt') return [{kind: 'user', key, who: 'you', text: att.prompt.trim(), ts}];
   }
   if (type === 'user' || type === 'assistant') {
@@ -2008,11 +2206,11 @@ export function quickView(el0, agentName, ctx = {}) {
 
   function paintSummary() {
     const info = describe(agent, summaryOf());
-    // Without a host summary, the sidecar's own run state is the better signal than directory presence.
-    const [state, label] = running && !summaryOf() ? ['run', 'Working'] : [info.state, info.label];
+    // Without a status from the host, the sidecar's own run state is the better signal than directory presence.
+    const [state, label] = running && !(summaryOf() || {}).label && !paneNeeds(agent) ? ['run', 'Working'] : [info.state, info.label];
     shell.setStatus(state, label);
     shell.setMeta({detail: info.detail, host: cfgInfo.host, model: info.model || cfgInfo.model, tokens: info.tokens,
-      limit: info.limit, session, sessions: []});
+      limit: info.limit, read: info.read, session, sessions: []});
     shell.setNow(info.doing, info.waiting);
     if (mode !== 'view') shell.setClock(agent && agent.age != null ? 'last seen ' + ago(agent.age) : '', false);
   }
@@ -2028,7 +2226,8 @@ export function quickView(el0, agentName, ctx = {}) {
   // Claude Code / Codex: the tail stream, the newest few turns.
   function startTail() {
     mode = 'tail';
-    feed = tailView(shell.log, {name: agentName, url: base + 'api/agents/' + encodeURIComponent(agentName) + '/transcript',
+    feed = tailView(shell.log, {name: agentName, from: agent.pane_from,
+      url: base + 'api/agents/' + encodeURIComponent(agentName) + '/transcript',
       limit: QUICK_ROWS, onNote: (text) => shell.setNote(text), onPaint: () => shell.refind(), onCount: (n) => shell.setHidden(n)});
   }
 
@@ -2067,7 +2266,7 @@ export function quickView(el0, agentName, ctx = {}) {
       else if (agent.can_view) startView();
       else shell.setNote(agentName + ' does not share its transcript, so only its presence shows here.');
       if (agent.can_steer_pull && mode === 'tail') {
-        comp = composer({name: agentName, send: steerSend(base, agentName, controller.signal), signal: controller.signal,
+        comp = composer({name: agentName, send: steerSend(base, agentName, controller.signal, () => agent), signal: controller.signal,
           hint: steerHint(agent), sink: () => feed && feed.note});
       } else if (mode === 'view') {
         comp = composer({name: agentName, max: 8000, slash: true, signal: controller.signal,

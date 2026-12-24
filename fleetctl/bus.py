@@ -84,6 +84,18 @@ class Bus(abc.ABC):
     def stop(self):
         """Stop receiving. Safe to call more than once."""
 
+    # Optional: when did an agent last get a DM? The supervise loop's stall check asks (fleetctl/supervise.py).
+    def watch_inboxes(self, inboxes):
+        """Watch exactly these agents' own inboxes from now on: {registry name: path of the agent's bot env file, or
+        None}. Called again with the current set on every sweep; an agent left out is no longer watched, {} watches
+        nobody. Only arrival times may be kept, never a sender or text. The default watches nobody."""
+
+    def waiting_dm(self, name, since):
+        """When the oldest DM to `name`, from anyone but itself, that arrived after `since` arrived (both epoch
+        seconds). 0.0 when there is none, None when the bus cannot tell. `since` never goes back for a name, so
+        older arrivals may be forgotten. The default cannot tell."""
+        return None
+
 
 def _zulip_from_env(sender_map, **kw):
     from fleetctl import zulip_bus           # lazy: only a deployment that picks zulip loads its transport

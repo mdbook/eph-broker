@@ -201,6 +201,122 @@ def test_bad_max_age_falls_back_to_default():
     ok("bad_max_age_falls_back_to_default")
 
 
+# ---- inbox watch (ticket 4680) ----
+class FakeProc:
+    def __init__(self):
+        self.code = None
+
+    def poll(self):
+        return self.code
+
+
+class FakeListener:
+    def __init__(self, bot_env, on_event):
+        self.bot_env, self.on_event, self.proc, self.stopped = bot_env, on_event, FakeProc(), False
+
+    def stop(self):
+        self.stopped = True
+
+
+class WatchTransport(FakeTransport):
+    def __init__(self):
+        super().__init__()
+        self.listeners = []
+
+    def watch(self, bot_env, on_event):
+        self.listeners.append(FakeListener(bot_env, on_event))
+        return self.listeners[-1]
+
+
+def _bot_env(directory, name):
+    path = os.path.join(directory, ".%s-bot-env" % name)
+    with open(path, "w") as f:
+        f.write("SECRET_MARK=9001\n")
+    return path
+
+
+def test_waiting_dm_keeps_arrival_times_only():
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        t, now = WatchTransport(), [1000.0]
+        zb = Z.ZulipBus(smap(), t, clock=lambda: now[0])
+        zb.watch_inboxes({"builder": _bot_env(d, "builder")})
+        li = t.listeners[0]
+        assert zb.waiting_dm("builder", 0) == 0.0
+        a = "watcher-bot@bus.example.com"
+        for ev in (event("builder-bot@bus.example.com"), event(a, kind="stream"), event(a, recipients=[1, 2]),
+                   event(a, age="soon"), event(a, age="2h ago"), event("")):
+            li.on_event(ev)
+        assert zb.waiting_dm("builder", 0) == 0.0              # its own, not 1:1, or not datable
+        li.on_event(event("person@elsewhere.example.net", content="private words", age="3s ago"))
+        now[0] = 1100.0
+        li.on_event(event(a, age="1m ago"))                    # up to 119 s old: the earliest it can have come
+        assert zb.waiting_dm("builder", 0) == 980.0 and zb.waiting_dm("builder", 990) == 996.0
+        assert "private" not in repr(vars(zb)) + repr([vars(b) for b in zb._inboxes.values()])
+        assert zb.waiting_dm("builder", 996) == 0.0 and zb.waiting_dm("watcher", 0) is None
+        li.proc.code = 1
+        assert zb.waiting_dm("builder", 996) is None           # the listener died
+        li.proc = None
+        assert zb.waiting_dm("builder", 996) is None           # or never came up
+    ok("waiting_dm gives the oldest DM from someone else after a time, 0.0 for none, None when it cannot tell")
+
+
+def test_watch_inboxes_follows_the_set_and_refuses_bad_paths():
+    import tempfile
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as d:
+        t = WatchTransport()
+        zb = Z.ZulipBus(smap(), t)
+        one, two = _bot_env(d, "builder"), _bot_env(d, "watcher")
+        bad = {"mail-sorter": None, "gone": os.path.join(d, "missing"), "rel": ".x-env", "num": 5, "dir": d}
+        with patch.object(Z.log, "warning") as warned:
+            for _ in range(3):
+                zb.watch_inboxes(dict(bad, builder=one))
+        assert [li.bot_env for li in t.listeners] == [one] and warned.call_count == len(bad)   # once each
+        assert all(zb.waiting_dm(name, 0) is None for name in bad)
+        zb.watch_inboxes({"builder": two})                     # another identity: a new listener
+        assert t.listeners[0].stopped and t.listeners[1].bot_env == two
+        with patch.object(os, "access", return_value=False):   # no longer readable
+            zb.watch_inboxes({"builder": two})
+        assert t.listeners[1].stopped and zb.waiting_dm("builder", 0) is None
+        zb.watch_inboxes({"builder": two})
+        zb.stop()
+        assert t.listeners[2].stopped and zb._inboxes == {}
+    ok("one listener per usable bot_env, stopped when the agent leaves; anything else is unknown, logged once")
+
+
+def test_inbox_listener_is_the_shared_one_and_env_file_stays_closed():
+    import tempfile
+    from unittest.mock import patch
+    import zulip_wake
+    with tempfile.TemporaryDirectory() as d:
+        path, started = _bot_env(d, "builder"), []
+        zb = Z.ZulipBus(smap(), Z.ZbusTransport("/nonexistent/.ctl-bot-env", popen=None, zbus="zbus"))
+        with patch.object(zulip_wake._Listener, "start", lambda self: started.append(self)), \
+                patch("builtins.open", side_effect=AssertionError("the env file must not be opened")):
+            zb.watch_inboxes({"builder": path})
+        assert len(started) == 1 and started[0].env()["ZBUS_ENV"] == path
+        assert started[0].bot == "inbox-builder-bot"           # its debug log is not the agent's own
+        assert zb.waiting_dm("builder", 0) is None             # not running yet
+    ok("the inbox watch runs the zulip_wake listener with the path only")
+
+
+def test_bus_without_inbox_support_cannot_tell():
+    class Plain(B.Bus):
+        def send_dm(self, name, text):
+            return False
+
+        def start(self, on_message):
+            pass
+
+        def stop(self):
+            pass
+    bus = Plain()
+    bus.watch_inboxes({"builder": "/x"})
+    assert bus.waiting_dm("builder", 0) is None
+    ok("the Bus defaults watch nobody and answer unknown")
+
+
 def test_callback_failure_is_contained_and_unstarted_bus_drops():
     calls = []
 

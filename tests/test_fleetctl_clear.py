@@ -21,7 +21,7 @@ from fleetctl import clear as C
 from fleetctl.bus import Bus, BusMessage
 from fleetctl.panes import ClaudeCodeClassifier
 from fleetctl.supervise import LogEscalation
-from fleetctl import codex
+from fleetctl import codex, hermes
 from fleetctl.panes import BUSY, IDLE, UNKNOWN
 from codex_socket import CodexSocket
 
@@ -94,6 +94,9 @@ class FakePane(SessionRuntime):
         body = self.composer.split("\n")
         out += [RULE, "❯ " + body[0]] + ["  " + b for b in body[1:]] + [RULE, "  ? for shortcuts"]
         return "\n".join(out) + "\n"
+
+    def capture_styled(self, name):
+        return self.capture_pane(name)
 
     def send_literal(self, name, text, enter=False):
         self.typed.append(text)
@@ -389,6 +392,121 @@ class CodexTests(unittest.TestCase):
         self.assertFalse(drv.handle("agent-a").ok)
 
 
+class HermesTests(unittest.TestCase):
+    idle = [{"type": "queue", "busy": False, "session_id": "s-9001"}]
+    busy = [{"type": "queue", "busy": True, "session_id": "s-9001"}]
+    finished = [{"type": "accepted", "id": 1}, {"type": "done", "reason": "finished"}]
+    held = [{"type": "held", "id": 1}]
+    accepted = [{"type": "accepted", "id": 2}]
+    new = {"op": "say", "text": "/new", "when": "idle", "silent": True}
+    nudge = {"op": "say", "text": NUDGE}
+
+    def request(self, path, **fields):
+        class NoPane(FakePane):
+            def __getattribute__(self, attr):
+                if attr in ("has_session", "session_state", "capture_pane", "capture_styled", "pane_facts",
+                            "send_keys", "send_literal", "exit_copy_mode", "server_running"):
+                    raise AssertionError("a hermes row used tmux: " + attr)
+                return super().__getattribute__(attr)
+
+        drv, bus, pager, _ = driver(NoPane(), rows=[row("agent-a", harness="hermes", hermes_socket=path, **fields)])
+        bus.dm_from("agent-a")
+        return drv, pager
+
+    def refused(self, drv, pager, text, cooldown):
+        result = drv.results["agent-a"]
+        self.assertFalse(result.ok)
+        self.assertIn(text, result.reason)
+        self.assertEqual(len(pager.pages), 1)
+        self.assertEqual("agent-a" in drv._last, cooldown)
+        self.assertNotIn("SECRET", pager.pages[0][1] + result.reason)
+
+    def test_finished_or_held_reset_then_nudge(self):
+        for reply in (self.finished, self.held, [{"type": "done", "reason": "held"}]):
+            with self.subTest(reply=reply), CodexSocket([self.idle, reply, self.accepted]) as server:
+                drv, pager = self.request(server.path)
+                self.assertTrue(drv.results["agent-a"].ok, drv.results["agent-a"])
+                self.assertEqual(server.requests, [{"op": "queue"}, self.new, self.nudge])
+                self.assertEqual(pager.pages, [])
+                self.assertFalse(drv.handle("agent-a").ok)      # cooling down
+                self.assertEqual(len(server.requests), 3)
+
+    def test_busy_at_the_start_waits_for_idle(self):
+        with CodexSocket([self.busy, self.busy, self.idle, self.finished, self.accepted]) as server:
+            drv, pager = self.request(server.path)
+            self.assertTrue(drv.results["agent-a"].ok)
+            self.assertEqual(server.requests, [{"op": "queue"}] * 3 + [self.new, self.nudge])
+        with CodexSocket([self.busy] * 11) as server:
+            drv, pager = self.request(server.path)
+            self.refused(drv, pager, "timed out waiting for idle", False)
+            self.assertEqual(server.requests, [{"op": "queue"}] * 11)
+
+    def test_busy_refusal_sends_no_nudge_and_starts_no_cooldown(self):
+        reply = [{"type": "error", "error": "busy: SECRET draft"}, {"type": "done", "reason": "rejected"}]
+        with CodexSocket([self.idle, reply]) as server:
+            drv, pager = self.request(server.path)
+            self.refused(drv, pager, "busy refusal", False)
+            self.assertEqual(server.requests, [{"op": "queue"}, self.new])
+
+    def test_any_other_outcome_refuses_without_server_text(self):
+        for reply, text in (([{"type": "error", "error": "SECRET"}, {"type": "done", "reason": "finished"}], "error"),
+                            ([{"type": "error", "error": "SECRET"}] + self.held, "error"),
+                            ([{"type": "done", "reason": "SECRET"}], "done=other"),
+                            ([{"type": "done", "reason": ["SECRET"]}], "done=other"),
+                            (self.finished[:1], "done=closed"), ([], "done=closed")):
+            with self.subTest(reply=reply), CodexSocket([self.idle, reply]) as server:
+                drv, pager = self.request(server.path)
+                self.refused(drv, pager, text, True)
+                self.assertEqual(server.requests, [{"op": "queue"}, self.new])
+
+    def test_unknown_queue_never_sends_new(self):
+        for reply in ([{"type": "queue"}, {"type": "done"}], [{"type": "queue", "busy": "false"}],
+                      [{"type": "queue", "busy": 0}], [{"type": "error", "error": "SECRET"}]):
+            with self.subTest(reply=reply), CodexSocket([reply]) as server:
+                drv, pager = self.request(server.path)
+                self.refused(drv, pager, "no busy flag", False)
+                self.assertEqual(server.requests, [{"op": "queue"}])
+
+    def test_socket_gone_before_or_after_the_idle_read(self):
+        drv, pager = self.request("/nonexistent/control.sock")
+        self.refused(drv, pager, "command socket absent", False)
+        with CodexSocket([self.idle]) as server:
+            def remove(n):
+                os.unlink(server.path)
+            server.before_reply = remove
+            drv, pager = self.request(server.path)
+            self.refused(drv, pager, "command socket absent", False)
+
+    def test_nudge_not_accepted_is_paged(self):
+        for reply in ([{"type": "error", "error": "SECRET"}], []):
+            with self.subTest(reply=reply), CodexSocket([self.idle, self.held, reply]) as server:
+                drv, pager = self.request(server.path)
+                self.refused(drv, pager, "boot nudge was not accepted", True)
+
+    def test_wrong_peer_uid_is_refused_before_anything_is_sent(self):
+        peer = os.getuid() + 1
+        real_socket = hermes.socket.socket
+
+        class PeerSocket(real_socket):
+            def getsockopt(self, *args):
+                return codex.struct.pack("3i", 1, peer, 1)
+
+        with CodexSocket([]) as server, patch.object(hermes.socket, "socket", PeerSocket):
+            drv, pager = self.request(server.path)
+            self.refused(drv, pager, "socket peer is another uid", False)
+            self.assertEqual(server.requests, [])
+        with CodexSocket([self.idle, self.finished, self.accepted]) as server, \
+                patch.object(hermes.socket, "socket", PeerSocket):
+            drv, _ = self.request(server.path, run_as="agent-user", hermes_peer_uid=peer)
+            self.assertTrue(drv.results["agent-a"].ok)
+
+    def test_observer(self):
+        for reply, state in ((self.idle, IDLE), (self.busy, BUSY), ([{"type": "queue"}, {"type": "done"}], UNKNOWN)):
+            with CodexSocket([reply]) as server:
+                drv = driver(FakePane(), rows=[row("agent-a", harness="hermes", hermes_socket=server.path)])[0]
+                self.assertEqual(drv.observe("agent-a").state, state)
+
+
 class HappyPathTests(unittest.TestCase):
     def test_clear_request_clears_confirms_and_nudges(self):
         pane = FakePane()
@@ -416,6 +534,23 @@ class HappyPathTests(unittest.TestCase):
         self.assertTrue(drv.results["agent-a"].ok, drv.results["agent-a"])
         self.assertEqual(pane.submitted, ["/clear", NUDGE])
         self.assertEqual(pager.pages, [])
+
+    def test_nudge_completed_by_dim_text_gets_no_second_enter(self):
+        class Ghost(FakePane):
+            """After the first (lost) Enter the prompt holds half the nudge and the harness draws the rest dim."""
+
+            def capture_styled(self, name):
+                text = self.capture_pane(name)
+                if self.enter_ignored == 0 and NUDGE in text:
+                    text = text.replace(NUDGE, NUDGE[:9] + "\x1b[2m" + NUDGE[9:] + "\x1b[0m")
+                return text
+
+        pane = Ghost(enter_ignored=1)
+        drv, bus, pager, _ = driver(pane)
+        bus.dm_from("agent-a")
+        self.assertFalse(drv.results["agent-a"].ok)
+        self.assertEqual((pane.submitted, pane.keys.count("Enter")), (["/clear"], 2))    # one each, no retry
+        self.assertEqual(len(pager.pages), 1)
 
     def test_verb_is_exact_but_case_and_space_tolerant(self):
         pane = FakePane()
@@ -594,6 +729,33 @@ class RefusalTests(unittest.TestCase):
                 self.assertNotIn("Enter", pane.keys)
                 self.assertEqual(pane.submitted, [])
                 self.assertIn("did not hold exactly the command", drv.results["agent-a"].reason)
+
+    def test_refusal_is_dmed_to_the_requester_with_the_reason(self):
+        for name, pane, why in (("agent-a", FakePane(busy_forever=True), "pane is not idle"),
+                                ("agent-a", FakePane(command="bash"), "foreground process"),
+                                ("agent-b", FakePane(), "not a session on this host")):
+            with self.subTest(why=why):
+                drv, bus, pager, _ = driver(pane)
+                bus.dm_from(name)
+                self.assertRefusedOnce(drv, pager, name)
+                self.assertEqual([to for to, _ in bus.dms], [name])
+                self.assertIn(why, bus.dms[0][1])
+                self.assertIn(drv.results[name].reason, bus.dms[0][1])
+
+    def test_no_refusal_dm_for_success_prose_or_a_forced_clear(self):
+        drv, bus, _, _ = driver(FakePane())
+        bus.dm_from("agent-a")
+        self.assertTrue(drv.results["agent-a"].ok)
+        bus.dm_from("agent-a", "please clear me")
+        self.assertFalse(drv.handle("agent-a").ok)         # cooling down; the context watcher's entry point
+        self.assertEqual(bus.dms, [])
+
+    def test_failing_refusal_dm_never_raises(self):
+        for send in (lambda name, text: False, lambda name, text: 1 / 0):
+            drv, bus, pager, _ = driver(FakePane(command="bash"))
+            bus.send_dm = send
+            bus.dm_from("agent-a")
+            self.assertRefusedOnce(drv, pager)
 
     def test_page_failure_never_raises(self):
         for deliver in (False, "raise"):

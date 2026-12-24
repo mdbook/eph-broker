@@ -300,7 +300,8 @@ The hook maps Codex's tools onto eph-gate:
 
 A deny is exit 2 with the reason on stderr; an allow is silence. Denials are reported in the result, as on hermes.
 Codex lets a call through when a hook runs past its timeout (`HOOK_TIMEOUT_S`, 30 s), so the hook sets its own
-alarm 5 s before that and denies the call if the alarm fires first.
+alarm 5 s before that and denies the call if the alarm fires first. A Portcullis 0.3 server may take 27.5 s, so on
+such a turn every limit is longer: 30 s for the Portcullis hook, 40 s for the alarm, 45 s for Codex.
 Codex silently skips an untrusted hook and lets a call through when a hook never answers, so before every turn
 the harness writes the policy and `hooks.json`, records trust for exactly that hook (`hooks.state.<key>`), asks
 `codex app-server` (`hooks/list`) to confirm Codex resolved it as an enabled, trusted `preToolUse` hook with

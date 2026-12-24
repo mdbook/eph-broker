@@ -5,7 +5,7 @@ stdlib assert only, same runner shape as test_fleetctl.py. A fake SessionRuntime
 drive sweep(now=...) directly, so no thread, clock or tmux is needed. The one real-tmux case runs on a throwaway
 socket in a temp dir and skips (passes) on a host without tmux.
 """
-import json, os, shlex, shutil, sys, tempfile
+import json, logging, os, shlex, shutil, sys, tempfile, threading, time
 from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -18,12 +18,15 @@ from fleetctl import bus as B
 from fleetctl.runtime import ServerNotRunning, SessionError, SessionRuntime
 from fleetctl.tmux import TmuxRuntime
 from codex_socket import CodexSocket
+from hermes_health import GOOD, HealthServer, http_reply, refused_url
 
 PASS = []
 _TMP = tempfile.TemporaryDirectory()
 _ENV_KEYS = ("FLEETCTL_SUPERVISE", "FLEETCTL_SUPERVISE_PERIOD_S", "FLEETCTL_SUPERVISE_BACKOFF_S",
              "FLEETCTL_SUPERVISE_BACKOFF_MAX_S", "FLEETCTL_SUPERVISE_ESCALATE_AFTER",
              "FLEETCTL_SUPERVISE_STATUS_PATH", "FLEETCTL_SUPERVISE_ESCALATE_TO", "FLEETCTL_REGISTRY_PATH",
+             "FLEETCTL_SUPERVISE_DIALOG_PAGE_S", "FLEETCTL_PANE_CLASSIFIER",
+             "FLEETCTL_SUPERVISE_STALL_S", "FLEETCTL_SUPERVISE_STALL_RESTART",
              "BROKER_HOST", "FLEETCTL_SESSION_RUNTIME", "FLEETCTL_BUS", "FLEETCTL_BUS_DOMAIN",
              "FLEETCTL_BUS_ADDRESS_PATTERN", "FLEETCTL_BUS_BOT_ENV")
 
@@ -125,6 +128,517 @@ def test_dead_session_is_spawned_and_alive_left_alone():
     sup.sweep(now=1001)
     assert len(rt.spawns) == 1 and sup.status()["sessions"]["beta"]["state"] == "alive"
     ok("a missing session is spawned with its launch_cmd, cwd and env; a live one is never touched")
+
+
+def test_alive_session_reports_pane_state_from_the_classifier():
+    """Ticket 4590: the sweep's one pane read gives the dashboard dialog / unsent text (fleetctl/panes.py)."""
+    from fleetctl.panes import ClaudeCodeClassifier
+    panes_dir = os.path.join(HERE, "fixtures", "panes", "claude-code")
+    screens = {n: open(os.path.join(panes_dir, f), encoding="utf-8").read() for n, f in (
+        ("ask", "dialog-permission.txt"), ("typed", "unsent-ruled.txt"), ("work", "busy-ruled.txt"))}
+
+    class Panes(FakeRuntime):
+        def capture_styled(self, name):
+            if name == "boom":
+                raise RuntimeError("tmux went away")
+            return screens.get(name)
+
+    names = ["ask", "typed", "work", "blank", "boom", "cdx", "gone"]
+    rt = Panes(alive=set(names) - {"gone"})
+    rows = [_row(n) for n in names[:5]] + [_row("cdx", harness="codex"), _row("gone")]
+    st = _sup(rows, rt, classifier=ClaudeCodeClassifier()).sweep(now=1000)["sessions"]
+    got = {n: st[n].get("pane_state") for n in names}
+    assert got == {"ask": "dialog", "typed": "unsent", "work": "busy", "blank": None, "boom": None, "cdx": None,
+                   "gone": None}, got
+    assert st["boom"]["state"] == "alive" and st["gone"]["state"] == "spawned"
+    st = _sup(rows, Panes(alive=set(names))).sweep(now=1000)["sessions"]
+    assert all("pane_state" not in v for v in st.values()), st
+    ok("an alive session of the classifier's harness gets pane_state; others, dead ones and failed reads do not")
+
+
+PRIVATE = "guest-private-9001"        # stands for what a pane may show; must never reach a page, log or status
+
+
+class ScreenRuntime(FakeRuntime):
+    """Panes are scripted by name: a state from _SCREENS, None (unreadable), or a callable run on the read thread.
+    `rows_served` is what for_row() routed; a row with its own socket gets its own runtime."""
+
+    _SCREENS = {"dialog": PRIVATE + "\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel\n",
+                "idle": PRIVATE + "\n" + "─" * 40 + "\n❯ \n" + "─" * 40 + "\n",
+                "unknown": PRIVATE + " $ \n"}
+
+    def __init__(self, panes, own=None, **kw):
+        super().__init__(alive=set(panes), **kw)
+        self.panes, self.own, self.reads = panes, own or {}, []
+
+    def for_row(self, row):
+        return self.own.get(row.get("tmux_socket"), self)
+
+    def capture_styled(self, name):
+        self.reads.append(name)
+        screen = self.panes[name]
+        return screen() if callable(screen) else self._SCREENS.get(screen)
+
+
+def _dialog_sup(rows, rt, sink, **kw):
+    from fleetctl.panes import ClaudeCodeClassifier
+    return _sup(rows, rt, sink, classifier=ClaudeCodeClassifier(), **kw)
+
+
+def _play(states, sink=None, step=30, **kw):
+    """Sweep one agent through `states`, `step` seconds apart. Returns (sink, the sweep times that paged)."""
+    sink, rt, paged = sink or FakeSink(), ScreenRuntime({"helper-b": None}), []
+    sup = _dialog_sup([_row("helper-b")], rt, sink, **kw)
+    for i, state in enumerate(states):
+        rt.panes["helper-b"] = state
+        before = len(sink.sent)
+        sup.sweep(now=1000 + i * step)
+        paged += [i * step] * (len(sink.sent) - before)
+    return sink, paged
+
+
+def test_stuck_dialog_pages_once_per_episode():
+    d, i = "dialog", "idle"
+    assert _play([d] * 6 + [i] * 3)[1] == []                    # 150 s of dialog: under the limit
+    sink, paged = _play([d] * 40)
+    assert paged == [180], paged
+    assert sink.sent == [("dialog:helper-b", "PROMPT stuck: helper-b (3 min)")], sink.sent
+    assert _play([d] * 7 + [i] + [d] * 7)[1] == [180, 420]      # two episodes, the second timed from its own start
+    assert _play([d] * 4 + [i] + [d] * 4)[1] == []              # a real answer in between restarts the clock
+    ok("a dialog pages once when it reaches the limit; a shorter one never; an answered one starts a new episode")
+
+
+def test_unknown_reading_keeps_the_episode_without_counting():
+    d, u = "dialog", "unknown"
+    for gap in (u, None):                                       # not recognized, or not readable at all
+        assert _play([d] * 4 + [gap] * 10 + [d] * 4)[1] == [480], gap    # 120 s, 300 s not counted, 60 s more
+        assert _play([d] * 7 + [gap] * 3 + [d] * 7)[1] == [180], gap     # still the episode already paged
+        assert _play([gap] * 20)[1] == [], gap
+    ok("an unknown or failed reading neither ends an episode nor counts toward its time")
+
+
+def test_dead_session_ends_the_episode():
+    sink, rt = FakeSink(), ScreenRuntime({"helper-b": "dialog"})
+    sup = _dialog_sup([_row("helper-b")], rt, sink, dialog_page_s=30)
+    sup.sweep(now=1000); sup.sweep(now=1030)
+    rt.alive.clear()
+    assert sup.sweep(now=1060)["sessions"]["helper-b"]["state"] == "spawned"
+    sup.sweep(now=1090); sup.sweep(now=1120)
+    assert [s for s, _ in sink.sent] == ["dialog:helper-b"] * 2, sink.sent
+    sup.loader.rows = []
+    sup.sweep(now=1150)
+    assert not sup._dialogs and "dialog:helper-b" not in sup._sent
+    ok("a session that died or left the registry ends its episode")
+
+
+def test_failed_dialog_page_is_retried_and_zero_is_off():
+    class Flaky(FakeSink):
+        def escalate(self, text, subject):
+            super().escalate(text, subject)
+            if len(self.sent) == 1:
+                raise RuntimeError("bus down")
+            return len(self.sent) > 2
+
+    sink, paged = _play(["dialog"] * 60, sink=Flaky())
+    retry = S.ESCALATE_RETRY_S
+    assert paged == [180, 180 + retry, 180 + 2 * retry], paged
+    assert sink.sent[-1][1] == "PROMPT stuck: helper-b (13 min)", sink.sent
+    assert _play(["dialog"] * 60, dialog_page_s=0)[1] == []
+    ok("a page that fails or raises is tried again until one gets through; 0 turns the page off")
+
+
+def test_run_as_pane_is_read_on_its_own_server_and_paged():
+    helper = _row("helper", harness="claude-code", run_as="agent-helper", tmux_cmd="sudo -n -u agent-helper wrap",
+                  tmux_socket="/run/helper.sock")
+    coder = _row("coder", harness="codex", run_as="agent-coder")
+    own, sink = ScreenRuntime({"helper": "dialog"}), FakeSink()
+    rt = ScreenRuntime({"helper-b": "idle", "coder": "dialog"}, own={"/run/helper.sock": own})
+    sup = _dialog_sup([helper, coder, _row("helper-b")], rt, sink)
+    with patch.object(S.codex, "alive", return_value=True):
+        for t in range(1000, 1241, 30):
+            st = sup.sweep(now=t)["sessions"]
+    assert st["helper"]["pane_state"] == "dialog" and st["helper-b"]["pane_state"] == "idle"
+    assert "pane_state" not in st["coder"]
+    assert set(own.reads) == {"helper"} and set(rt.reads) == {"helper-b"}, (own.reads, rt.reads)
+    assert sink.sent == [("dialog:helper", "PROMPT stuck: helper (3 min)")], sink.sent
+    ok("a run_as Claude Code row is read through its own runtime and paged; a Codex row's pane is never read")
+
+
+def test_bad_pane_reads_do_not_hold_up_the_sweep():
+    release = threading.Event()
+
+    def boom():
+        raise RuntimeError(PRIVATE)
+
+    def hang():
+        release.wait(30)
+        return ScreenRuntime._SCREENS["idle"]
+
+    rt = ScreenRuntime({"boom": boom, "hang": hang, "helper-b": "dialog"})
+    sink = FakeSink()
+    sup = _dialog_sup([_row(n) for n in ("boom", "hang", "helper-b")] + [_row("gone")], rt, sink)
+    try:
+        with patch.object(S, "PANE_WAIT_S", 0.3):
+            began = time.monotonic()
+            st = sup.sweep(now=1000)["sessions"]
+            first = time.monotonic() - began
+            for t in range(1030, 1241, 30):
+                sup.sweep(now=t)
+            assert time.monotonic() - began < 10 and first < 5, "a hung read must not block the sweep"
+        assert st["helper-b"]["pane_state"] == "dialog" and st["gone"]["state"] == "spawned"
+        assert all(st[n]["state"] == "alive" and "pane_state" not in st[n] for n in ("boom", "hang")), st
+        assert rt.reads.count("hang") == 1, "a hung read must not pile up threads"
+        assert [s for s, _ in sink.sent] == ["dialog:helper-b"], sink.sent
+        read = sup._reads["hang"]
+        release.set()
+        assert read.done.wait(10)
+        st = sup.sweep(now=1270)["sessions"]
+        assert rt.reads.count("hang") == 2 and st["hang"]["pane_state"] == "idle"    # recovered, on a fresh read
+    finally:
+        release.set()
+    ok("a pane read that raises or hangs costs only its own agent, and a hung one is not stacked")
+
+
+def test_late_pane_read_counts_for_the_next_sweep():
+    release = threading.Event()
+
+    def slow():
+        release.wait(30)
+        return ScreenRuntime._SCREENS["dialog"]
+
+    rt = ScreenRuntime({"helper-b": slow})
+    sup = _dialog_sup([_row("helper-b")], rt, FakeSink())
+    try:
+        with patch.object(S, "PANE_WAIT_S", 0.05):
+            assert "pane_state" not in sup.sweep(now=1000)["sessions"]["helper-b"]
+            read = sup._reads["helper-b"]
+            release.set()
+            assert read.done.wait(10)
+            assert sup.sweep(now=1030)["sessions"]["helper-b"]["pane_state"] == "dialog"
+        assert rt.reads == ["helper-b"]
+    finally:
+        release.set()
+    ok("a read that finishes between two sweeps is the next sweep's reading")
+
+
+def test_no_pane_text_in_pages_logs_or_status():
+    def boom():
+        raise RuntimeError(PRIVATE)
+
+    lines = []
+    handler = logging.Handler()
+    handler.emit = lambda record: lines.append(logging.Formatter().format(record))
+    root, status = logging.getLogger("eph-broker"), os.path.join(_TMP.name, "dialog-status.json")
+    level = root.level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    try:
+        rt = ScreenRuntime({"helper-b": "dialog", "boom": boom, "odd": "unknown"})
+        sink = FakeSink(result=False)
+        sup = _dialog_sup([_row(n) for n in rt.panes], rt, sink, status_path=status)
+        logged = _dialog_sup([_row("helper-b")], rt, S.LogEscalation())
+        for t in range(1000, 1241, 30):
+            sup.sweep(now=t)
+            logged.sweep(now=t)
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(level)
+    with open(status) as f:
+        out = "\n".join(lines) + repr(sink.sent) + f.read()
+    assert "PROMPT stuck: helper-b (3 min)" in "\n".join(lines) and sink.sent and "boom's pane failed" in out
+    assert PRIVATE not in out and "proceed" not in out, out
+    ok("pages, logs and the status file carry the name and duration, never pane text")
+
+
+# ---- stalled sessions (ticket 4680) ----
+class InboxBus:
+    """The two inbox calls of a Bus. `dms` are arrival times by name; a name in `blind` cannot be told."""
+
+    def __init__(self):
+        self.dms, self.blind, self.watched = {}, set(), None
+
+    def watch_inboxes(self, inboxes):
+        self.watched = dict(inboxes)
+
+    def waiting_dm(self, name, since):
+        if name in self.blind or name not in self.watched:
+            return None
+        return min((t for t in self.dms.get(name, ()) if t > since), default=0.0)
+
+
+class StallRuntime(ScreenRuntime):
+    """ScreenRuntime whose transcript text is scripted too (`said`), and whose sessions can be ended."""
+
+    _END = {"idle": "─" * 40 + "\n❯ \n" + "─" * 40 + "\n",
+            "busy": "✻ Pondering… (3s · esc to interrupt)\n" + "─" * 40 + "\n❯ \n" + "─" * 40 + "\n",
+            "unsent": "─" * 40 + "\n❯ half a thought\n" + "─" * 40 + "\n"}
+
+    def __init__(self, panes, own=None, sessions=5, **kw):
+        super().__init__(panes, own, **kw)
+        self.said, self.kills, self.sessions, self.kill_works = {}, [], sessions, True
+
+    def capture_styled(self, name):
+        state = self.panes[name]
+        if state not in self._END:
+            return super().capture_styled(name)
+        self.reads.append(name)
+        return "%s %s\n%s" % (PRIVATE, self.said.get(name, ""), self._END[state])
+
+    def session_count(self):
+        return self.sessions
+
+    def kill(self, name):
+        self.kills.append(name)
+        if self.kill_works:
+            self.alive.discard(name)
+        return self.kill_works
+
+
+class Stall:
+    """One agent, `helper-b`, swept every 30 s from t=1000 with a 600 s limit."""
+
+    def __init__(self, sink=None, row=None, rt=None, **kw):
+        self.rt, self.sink, self.bus, self.t = rt or StallRuntime({"helper-b": "idle"}), sink or FakeSink(), InboxBus(), 970
+        self.sup = _dialog_sup([row or _row("helper-b")], self.rt, self.sink, stall_s=600, bus=self.bus,
+                               dialog_page_s=0, **kw)
+
+    def run(self, seconds):
+        for _ in range(seconds // 30):
+            self.t += 30
+            self.sup.sweep(now=self.t)
+        return self.texts()
+
+    def dm(self):
+        self.bus.dms.setdefault("helper-b", []).append(self.t + 5)
+
+    def say(self, text):
+        self.rt.said["helper-b"] = text
+
+    def texts(self):
+        return [text for _, text in self.sink.sent]
+
+
+def test_stalled_session_pages_once_and_rearms():
+    s = Stall()
+    s.run(300)
+    s.dm()                                                      # at 5 s after a sweep, so due on the 21st after it
+    assert s.run(600) == [] and s.run(30) == ["STALLED: helper-b (10 min)"], s.texts()
+    assert s.run(3000) == ["STALLED: helper-b (10 min)"] and s.rt.kills == []
+    s.say("answered")                                           # reacts: the episode is over
+    s.run(3000)
+    assert len(s.texts()) == 1 and "stall:helper-b" not in s.sup._sent
+    s.dm()
+    assert s.run(660) == ["STALLED: helper-b (10 min)"] * 2
+    ok("a stalled session pages once, restart off never ends it, and an answer re-arms the page")
+
+
+def test_healthy_agents_are_never_stalled():
+    s = Stall(stall_restart=True)
+    assert s.run(9000) == []                                    # quiet, and nobody wrote
+    s.dm(); s.run(300); s.say("done")
+    assert s.run(9000) == []                                    # answered, then quiet again
+    s.dm(); s.run(60); s.rt.panes["helper-b"] = "busy"; s.run(30); s.rt.panes["helper-b"] = "idle"
+    assert s.run(9000) == []                                    # caught working, screen the same afterwards
+    s.dm()
+    assert s.run(600) == [] and s.rt.kills == []                # newer than the limit
+    ok("no message, a message newer than the limit, and activity after the message are all healthy")
+
+
+def test_only_an_idle_pane_can_be_stalled():
+    for state in ("busy", "dialog", "unsent", "unknown", None):
+        s = Stall(stall_restart=True)
+        s.run(60); s.dm()
+        s.rt.panes["helper-b"] = state
+        assert s.run(3000) == [] and s.rt.kills == [], state
+    ok("busy, dialog, unsent, unknown and unreadable panes are never judged stalled")
+
+
+def test_unreadable_source_means_no_page_and_no_restart():
+    s = Stall(stall_restart=True)
+    s.run(60); s.dm()
+    s.bus.blind.add("helper-b")
+    assert s.run(3000) == [] and s.rt.kills == []
+    s = Stall(stall_restart=True)
+    s.sup.classifier.above_prompt = lambda text: None           # a classifier that cannot tell what is above
+    s.run(60); s.dm()
+    assert s.run(3000) == [] and s.rt.kills == []
+    s = Stall(row=_row("helper-b", bot_env="/etc/agents/.helper-b-env"))
+    s.run(30)
+    assert s.bus.watched == {"helper-b": "/etc/agents/.helper-b-env"}
+    s.sup.loader.rows = [_row("helper-b", stood_down=True), _row("cdx", harness="codex")]
+    s.run(30)
+    assert s.bus.watched == {} and s.sup._stalls == {}
+    ok("an inbox or activity that cannot be read is unknown; stood-down and Codex rows are not watched")
+
+
+def test_restart_happens_once_then_pages():
+    s = Stall(stall_restart=True)
+    s.run(300); s.dm()
+    assert s.run(630) == ["STALLED: helper-b (10 min), restarted"], s.texts()
+    assert s.rt.kills == ["helper-b"] and [x[0] for x in s.rt.spawns] == ["helper-b"]
+    assert s.sup.status()["sessions"]["helper-b"]["state"] == "spawned"
+    for i in range(5):
+        s.say("booting %d" % i); s.run(30)                      # boot output does not end the episode
+    s.run(60); s.dm()
+    assert s.run(3000)[1:] == ["STALLED again after a restart: helper-b (10 min), not restarting it again"]
+    assert s.rt.kills == ["helper-b"], "one restart per episode"
+    s.say("answered"); s.run(60)                                # reacts to the later message: over
+    s.dm()
+    assert s.run(660)[2:] == ["STALLED: helper-b (10 min), restarted"] and len(s.rt.kills) == 2
+    ok("a stalled session is restarted once per episode and reported; still stalled after that only pages")
+
+
+def test_restart_rechecks_the_rule_first():
+    for change in ("said", "busy", "blind", "dms"):
+        s = Stall(stall_restart=True)
+        s.run(300); s.dm(); s.run(600)
+        real = s.rt.session_count
+
+        def moved(change=change, s=s):                          # called between the verdict and the second look
+            if change == "said":
+                s.say("answered just now")
+            elif change == "busy":
+                s.rt.panes["helper-b"] = "busy"
+            elif change == "blind":
+                s.bus.blind.add("helper-b")
+            else:
+                s.bus.dms.clear()
+            return real()
+
+        s.rt.session_count = moved
+        assert s.run(30) == [] and s.rt.kills == [], change
+    ok("the pane and the inbox are read again right before the restart, and any change calls it off")
+
+
+def test_restart_refusals_and_failures_are_reported():
+    for count in (1, None):
+        s = Stall(stall_restart=True, rt=StallRuntime({"helper-b": "idle"}, sessions=count))
+        s.run(300); s.dm()
+        assert s.run(3000) == ["STALLED: helper-b (10 min), not restarted: it may be the only session on its server"]
+        assert s.rt.kills == []
+    s = Stall(stall_restart=True, backoff_max_s=100)
+    s.run(300); s.dm(); s.run(600)
+    s.sup._rows["helper-b"].update(attempts=2, next_at=s.t + 100, last_spawn_at=s.t)
+    assert s.run(30) == ["STALLED: helper-b (10 min), not restarted: still in restart backoff"] and s.rt.kills == []
+    assert s.run(120)[1:] == ["STALLED: helper-b (11 min), restarted"], s.texts()
+    s = Stall(stall_restart=True)
+    s.rt.kill_works = False
+    s.run(300); s.dm()
+    assert s.run(3000) == ["STALLED: helper-b (10 min), restart failed, the session could not be ended"]
+    assert s.rt.kills == ["helper-b"] and s.rt.spawns == []
+    s = Stall(stall_restart=True)
+    s.rt.fail.add("helper-b")
+    s.run(300); s.dm(); s.run(630)
+    assert "STALLED: helper-b (10 min), ended the session, but it has not started again yet" in s.texts()
+    ok("a lone session, a row in backoff, a failed kill and a failed start are each reported, never retried blindly")
+
+
+def test_restart_report_is_kept_until_delivered():
+    s = Stall(sink=FakeSink(result=False), stall_restart=True)
+    s.run(300); s.dm(); s.run(630)
+    s.say("booted"); s.run(60); s.dm(); s.say("answered")
+    s.sink.result = True
+    assert s.run(600) == ["STALLED: helper-b (10 min), restarted"] * 2
+    ok("a restart report that could not be sent goes out later, even when the agent works again")
+
+
+def test_stalled_run_as_row_restarts_through_its_launcher():
+    row = _row("helper-b", harness="claude-code", run_as="agent-helper", tmux_cmd="sudo -n -u agent-helper wrap",
+               tmux_socket="/run/helper.sock", launch_cmd="/opt/spawn-claude helper.conf")
+    for restart in (False, True):
+        own = StallRuntime({"helper-b": "idle"}, sessions=1)    # alone on its own server: its launcher starts that
+        base = StallRuntime({}, own={"/run/helper.sock": own}, server=False)
+        s = Stall(row=row, rt=base, stall_restart=restart)
+        launched = []
+        with patch.object(s.sup, "_spawn_as", side_effect=lambda r: launched.append(r["name"]) or own.alive.add(r["name"])):
+            s.run(300); s.dm()
+            s.run(1500)
+        assert s.texts() == ["STALLED: helper-b (10 min)" + (", restarted" if restart else "")], s.texts()
+        assert own.kills == launched == (["helper-b"] if restart else []) and base.kills == base.spawns == []
+    ok("a run_as row is judged and ended on its own server and started by its own launcher")
+
+
+def test_slow_sweep_does_not_make_an_answer_look_old():
+    s = Stall()
+    s.run(300)
+    s.bus.dms["helper-b"] = [s.t + 40]                          # arrives while the next sweep, at t+30, is held up
+    s.say("answered")                                           # and is answered before that sweep reads the pane
+    with patch.object(S.time, "monotonic", side_effect=[0.0] + [60.0] * 50):
+        s.run(30)
+    assert s.run(3000) == []
+    ok("activity is stamped with the time of the reading, not with the start of a slow sweep")
+
+
+def test_stall_check_keeps_pane_text_out():
+    lines, status = [], os.path.join(_TMP.name, "stall-status.json")
+    handler = logging.Handler()
+    handler.emit = lambda record: lines.append(logging.Formatter().format(record))
+    root = logging.getLogger("eph-broker")
+    level = root.level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    try:
+        s = Stall(sink=S.LogEscalation(), stall_restart=True, status_path=status)
+        for _ in range(10):
+            s.t += 30; s.sup.sweep(now=s.t)
+        s.dm()
+        for _ in range(21):
+            s.t += 30; s.sup.sweep(now=s.t)
+        digest = s.sup._stalls["helper-b"]["digest"] or "no-digest"
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(level)
+    with open(status) as f:
+        out = "\n".join(lines) + f.read()
+    assert "STALLED: helper-b (10 min), restarted" in out and PRIVATE not in out and digest not in out, out
+    ok("a stall page, the log and the status file hold no pane text and no digest")
+
+
+def test_stall_settings():
+    def build():
+        return S.from_env(runtime=FakeRuntime(), escalation=FakeSink())
+    base = {"FLEETCTL_SUPERVISE": "1", "FLEETCTL_SUPERVISE_DIALOG_PAGE_S": "0"}
+    sup = _with_env(base, build)
+    assert (sup.stall_s, sup.stall_restart, sup.bus, sup.classifier) == (0, False, None, None)
+    assert _with_env(dict(base, FLEETCTL_SUPERVISE_STALL_S="-5"), build).stall_s == 0
+    sup = _with_env(dict(base, FLEETCTL_SUPERVISE_STALL_S="3600"), build)
+    assert sup.stall_s == 0 and sup.bus is None                 # no bus: off, with an error in the log
+    bus = {"FLEETCTL_BUS": "zulip", "FLEETCTL_BUS_DOMAIN": "bus.example.com",
+           "FLEETCTL_BUS_BOT_ENV": "/nonexistent/.ctl-bot-env"}
+    sup = _with_env(dict(base, FLEETCTL_SUPERVISE_STALL_S="3600", **bus), build)
+    assert sup.stall_s == 3600 and sup.stall_restart is False and sup.classifier is not None
+    assert isinstance(sup.bus, B.Bus)
+    sup = _with_env(dict(base, FLEETCTL_SUPERVISE_STALL_S="3600", FLEETCTL_SUPERVISE_STALL_RESTART="on", **bus), build)
+    assert sup.stall_restart is True
+    # Off: the bus is never asked and no digest is taken, even with everything else in place.
+    inbox = InboxBus()
+    sup = _dialog_sup([_row("helper-b")], StallRuntime({"helper-b": "idle"}), FakeSink(), bus=inbox, stall_restart=True)
+    sup.sweep(now=1000)
+    assert inbox.watched is None and sup._stalls == {} and sup._pane_state(_row("helper-b")) == ("idle", None)
+    ok("the stall check is off by default, needs a bus, and does nothing at all while off")
+
+
+def test_above_prompt_ignores_the_prompt_and_footer():
+    from fleetctl.panes import ClaudeCodeClassifier
+    c, rule = ClaudeCodeClassifier(), "─" * 40
+    screen = "one\n\x1b[2mtwo\x1b[0m\n" + rule + "\n❯ %s\n" + rule + "\n  footer %s\n"
+    assert c.above_prompt(screen % ("", "1")) == c.above_prompt(screen % ("typed", "2")) == "one\ntwo"
+    assert c.above_prompt("no prompt here") is c.above_prompt("") is c.above_prompt(None) is None
+    assert c.above_prompt("\x1b[5q" + screen) is None
+    ok("above_prompt returns the transcript lines only, and None when there is no trusted prompt")
+
+
+def test_tmux_session_count():
+    class R:
+        def __init__(self, code, out):
+            self.returncode, self.stdout, self.stderr = code, out, b""
+    rt, calls = TmuxRuntime(socket="/tmp/fleetctl-none/s"), []
+    for answer, want in ((R(0, b"$0\n$3\n"), 2), (R(0, b"$1\n"), 1), (R(1, b""), None)):
+        rt._run = lambda args, answer=answer: calls.append(args) or answer
+        assert rt.session_count() == want
+    assert calls[0] == ["list-sessions", "-F", "#{session_id}"]     # what a wrapper already allows
+    assert SessionRuntime.session_count(rt) is None
+    ok("tmux counts its sessions with the server probe's own argv; a failure or another runtime cannot tell")
 
 
 def test_stood_down_is_never_spawned():
@@ -233,7 +747,7 @@ def test_run_as_spawn_bypasses_tmux_and_preserves_backoff():
         args, kw = run.call_args
         assert args[0] == ["sudo", "-n", "-u", "agent-user", "--", "/opt/spawn-codex.sh",
                            "config with spaces;$(id).conf", "--tmux"]
-        assert kw["shell"] is False and kw["cwd"] == row["cwd"]
+        assert kw["shell"] is False and kw["cwd"] == "/"
         assert kw["stdout"] == S.subprocess.DEVNULL and kw["stderr"] == S.subprocess.PIPE
         assert sup.sweep(now=1001)["sessions"]["coder"]["state"] == "backoff"
         sup.sweep(now=1010)
@@ -258,19 +772,198 @@ def test_run_as_spawn_bypasses_tmux_and_preserves_backoff():
     ok("run_as uses literal sudo argv even with tmux down; backoff, failures, unknown escalation and stability hold")
 
 
-def _launcher_sweep(script, timeout=None):
+class NoTmux:
+    """A runtime no hermes row may use: any call at all fails the test."""
+
+    def __getattr__(self, name):
+        raise AssertionError("a hermes row used the session runtime: " + name)
+
+
+def _hermes_row(url, **kw):
+    return _row("gateway", harness="hermes", hermes_health_url=url, hermes_socket="/nonexistent/control.sock", **kw)
+
+
+def test_hermes_liveness():
+    def alive(reply=None, **kw):
+        with HealthServer(reply, **kw) as server:
+            began = time.monotonic()
+            answer = S.hermes.alive(_hermes_row(server.url + "?full=1"))
+            assert time.monotonic() - began < 2
+            assert server.requests == ["GET /health?full=1 HTTP/1.1"], server.requests
+            return answer
+
+    assert alive(http_reply()) is True
+    assert S.hermes.alive(_hermes_row(refused_url())) is False
+    with HealthServer(http_reply()) as good:
+        for reply in (http_reply(status="503 Service Unavailable"), http_reply(status="201 Created"),
+                      http_reply(status="302 Found", headers="Location: %s\r\n" % good.url),
+                      http_reply(dict(GOOD, status="starting")), http_reply({}), http_reply([]),
+                      http_reply(b"{bad json"), http_reply(b"[" * 60000), http_reply(b""),
+                      http_reply(dict(GOOD, pad="x" * S.hermes.HEALTH_MAX_BYTES)), b"not http\r\n\r\n", b""):
+            assert alive(reply) is None, reply[:80]
+        assert good.requests == [], "a redirect was followed"
+    with patch.object(S.hermes, "HEALTH_TIMEOUT_S", 0.3):
+        assert alive(None) is None
+        assert alive(http_reply(), drip=0.05) is None       # every read is quick, the whole is not
+    dead_proxy = {k: refused_url() for k in ("http_proxy", "HTTP_PROXY", "all_proxy")}
+    with patch.dict(os.environ, dict(dead_proxy, no_proxy="", NO_PROXY="")):
+        assert alive(http_reply()) is True
+    ok("hermes health: 200 with status ok is alive, refused is dead; timeouts, redirects and bad replies are unknown")
+
+
+def test_hermes_dead_row_starts_with_backoff_and_no_tmux():
+    popen = S.subprocess.Popen
+    url = refused_url()
+    for account, prefix, cwd in ((None, [], ROOT), ("agent-user", ["sudo", "-n", "-u", "agent-user", "--"], "/")):
+        # tmux fields on the row change nothing either. The start command gets its argv literally.
+        row = _hermes_row(url, launch_cmd='start-gateway "agent 9001;$(id)"', cwd=ROOT, env={"GATEWAY": "a"},
+                          tmux_socket="/run/fleet/a.sock", **({"run_as": account} if account else {}))
+        sink, code = FakeSink(), [0]
+        sup = _sup([row], NoTmux(), sink, backoff_s=10, backoff_max_s=40, escalate_after=2)
+        launch = lambda argv, **kw: popen([sys.executable, "-c", "import sys; sys.exit(%d)" % code[0]], **kw)
+        with patch.object(S.subprocess, "Popen", side_effect=launch) as run:
+            status = sup.sweep(now=1000)
+            assert status["sessions"]["gateway"]["state"] == "spawned" and status["server"] == "not_used", status
+            args, kw = run.call_args
+            assert args[0] == prefix + ["start-gateway", "agent 9001;$(id)"], args
+            assert kw["shell"] is False and kw["cwd"] == cwd and kw["env"]["GATEWAY"] == "a"
+            assert sup.sweep(now=1009)["sessions"]["gateway"]["state"] == "backoff" and run.call_count == 1
+            sup.sweep(now=1010)
+            assert run.call_count == 2 and [s for s, _ in sink.sent] == ["session:gateway"]
+            code[0] = 3
+            entry = sup.sweep(now=1030)["sessions"]["gateway"]
+            assert entry["state"] == "spawn_failed" and "exited 3" in entry["last_error"], entry
+            with patch.object(S.hermes, "HEALTH_TIMEOUT_S", 0.2), HealthServer(None) as hung:
+                sup.loader.rows = [dict(row, hermes_health_url=hung.url)]
+                for t in (1100, 1200):
+                    assert sup.sweep(now=t)["sessions"]["gateway"]["state"] == "unknown"
+            assert run.call_count == 3 and [s for s, _ in sink.sent].count("liveness:gateway") == 1
+            with HealthServer(http_reply()) as up:
+                sup.loader.rows = [dict(row, hermes_health_url=up.url)]
+                entry = sup.sweep(now=1300)["sessions"]["gateway"]
+                assert entry["state"] == "alive" and entry["attempts"] == 0 and "pane_state" not in entry, entry
+            sup.loader.rows = [dict(row, stood_down=True)]
+            assert sup.sweep(now=1400)["sessions"]["gateway"]["state"] == "stood_down" and run.call_count == 3
+    ok("a dead hermes row runs its launch argv, directly or via sudo, with backoff; unknown never starts; no tmux")
+
+
+def test_hermes_row_does_not_need_the_tmux_server():
+    with tempfile.TemporaryDirectory() as directory:
+        mark = os.path.join(directory, "started")
+        gateway = _hermes_row(refused_url(), cwd=directory,
+                              launch_cmd=shlex.join([sys.executable, "-c", "open('started', 'a').write('x')"]))
+        rt = FakeRuntime(server=False)
+        status = _sup([_row("alpha"), gateway], rt).sweep(now=1000)
+        assert status["sessions"]["gateway"]["state"] == "spawned", status
+        assert status["sessions"]["alpha"]["state"] == "unchecked" and status["server"] == "down"
+        with open(mark) as f:
+            assert f.read() == "x"
+        assert rt.checks == [] and rt.spawns == []
+    with patch.object(S, "LAUNCH_TIMEOUT_S", 0.2):
+        slow = _hermes_row(refused_url(), cwd=ROOT, launch_cmd=shlex.join([sys.executable, "-c",
+                                                                           "import time; time.sleep(30)"]))
+        entry = _sup([slow], NoTmux()).sweep(now=1000)["sessions"]["gateway"]
+        assert entry["state"] == "spawn_failed" and "timed out" in entry["last_error"], entry
+    ok("a hermes row starts with the tmux server down, beside an ordinary row that waits; a stuck start is cut off")
+
+
+def test_run_as_claude_code_uses_its_own_tmux_server():
+    row = _row("helper", harness="claude-code", run_as="agent-user", launch_cmd="/opt/spawn-claude.sh helper",
+               tmux_socket="/run/fleet/helper.sock", tmux_cmd="sudo -n -u agent-user /opt/fleetctl-tmux")
+    base, sink = TmuxRuntime(socket="/run/fleet/broker.sock"), FakeSink()
+    own = base.for_row(row)
+    sup = _sup([row], base, sink, backoff_s=10, backoff_max_s=40, escalate_after=99)
+    popen = S.subprocess.Popen
+    calls, answer = [], []
+
+    class R:
+        def __init__(self, returncode, stderr):
+            self.returncode, self.stdout, self.stderr = returncode, b"", stderr.encode()
+
+    def tmux(args):
+        calls.append(list(args))
+        if isinstance(answer[0], BaseException):
+            raise answer[0]
+        return R(*answer[0])
+
+    def sweep(now, reply):
+        answer[:] = [reply]
+        return sup.sweep(now=now)["sessions"]["helper"]
+
+    def broker_server(args):
+        raise AssertionError("the broker's server was used")
+
+    own._run, base._run = tmux, broker_server
+    sock = row["tmux_socket"]
+    with patch.object(S.codex, "alive", side_effect=AssertionError("not a Codex row")), \
+            patch.object(S.subprocess, "Popen",
+                         side_effect=lambda argv, **kw: popen([sys.executable, "-c", ""],
+                                                              **dict(kw, cwd=ROOT))) as launch:
+        assert sweep(1000, (0, ""))["state"] == "alive"
+        for reply in ((1, "sudo: a password is required\n"), (1, "wrapper: refused\n"), (1, ""),
+                      (1, "error connecting to %s (Permission denied)\n" % sock),
+                      (1, "no server running on /run/fleet/other.sock\n"),
+                      S.subprocess.TimeoutExpired("tmux", 5), OSError("no sudo")):
+            entry = sweep(1001, reply)
+            assert entry["state"] == "unknown" and entry["attempts"] == 0, (reply, entry)
+        assert launch.call_count == 0 and [s for s, _ in sink.sent] == ["liveness:helper"]
+        assert "session liveness" in sink.sent[0][1]
+        absent = ("can't find session: helper\n", "no sessions\n", "no server running on %s\n" % sock,
+                  "sudo: unable to resolve host box-a\nerror connecting to %s (No such file or directory)\n" % sock)
+        for i, stderr in enumerate(absent):
+            assert sweep(1100 + 100 * i, (1, stderr))["state"] == "spawned", stderr
+        assert launch.call_count == len(absent)
+        assert launch.call_args[0][0] == ["sudo", "-n", "-u", "agent-user", "--", "/opt/spawn-claude.sh", "helper"]
+        entry = sweep(2000, (0, ""))
+        assert entry["state"] == "alive" and entry["attempts"] == 0 and entry["last_error"] == ""
+    assert all(c == ["has-session", "-t", "=helper"] for c in calls), calls
+    ok("a Claude Code run_as row is checked on its own server and launched via sudo only when clearly absent")
+
+
+def test_real_tmux_session_state():
+    if shutil.which("tmux") is None:
+        ok("real tmux session_state (skipped: no tmux)")
+        return
+    d = tempfile.mkdtemp(prefix="fleetctl-state-")
+    rt = TmuxRuntime(socket=os.path.join(d, "s"), timeout_s=5)
+    try:
+        assert rt.session_state("agent-9001") is False      # no socket yet
+        rt.spawn("keeper-9002", "sleep 60")
+        assert rt.session_state("keeper-9002") is True and rt.session_state("agent-9001") is False
+        rt._safe("kill-server", ["kill-server"])
+        assert rt.session_state("keeper-9002") is False     # server gone
+    finally:
+        rt._safe("kill-server", ["kill-server"])
+        shutil.rmtree(d, ignore_errors=True)
+    ok("real tmux: session_state reads tmux's own absent-session and no-server messages")
+
+
+def _launcher_sweep(script, timeout=None, cwd=ROOT):
     # Execute a real launcher without requiring sudo privileges or a deployment account.
     popen = S.subprocess.Popen
-    row = _row("coder", run_as="agent-user", cwd=ROOT,
+    row = _row("coder", harness="codex", run_as="agent-user", cwd=cwd,
                launch_cmd=shlex.join([sys.executable, "-c", script]))
     sink = FakeSink()
     sup = _sup([row], FakeRuntime(), sink)
     with patch.object(S.codex, "alive", return_value=False), \
-            patch.object(S.codex, "NEW_TIMEOUT_S", timeout or 5), \
+            patch.object(S, "LAUNCH_TIMEOUT_S", timeout or 5), \
             patch.object(S.subprocess, "Popen", side_effect=lambda argv, **kw: popen(argv[5:], **kw)), \
             patch.object(S.log, "warning") as warning:
         entry = sup.sweep(now=1000)["sessions"]["coder"]
     return entry, sink.sent, warning.call_args
+
+
+def test_launcher_starts_when_control_account_cannot_enter_agent_cwd():
+    private = tempfile.mkdtemp(prefix="fleetctl-private-")
+    try:
+        os.chmod(private, 0)
+        # The launcher also checks where it starts: root could enter a mode 0 directory.
+        entry, sent, _ = _launcher_sweep("import os, sys; sys.exit(os.getcwd() != '/')", cwd=private)
+        assert entry["state"] == "spawned" and entry["last_error"] == "" and sent == [], entry
+    finally:
+        os.chmod(private, 0o700)
+        os.rmdir(private)
+    ok("a run_as launcher starts from / when the control account cannot enter the agent's cwd")
 
 
 def test_launcher_stderr_reaches_log_and_status_not_page():
@@ -578,14 +1271,22 @@ def test_from_env_settings():
     sup = _with_env({"FLEETCTL_SUPERVISE": "1"}, build)
     assert (sup.period, sup.backoff_s, sup.backoff_max_s, sup.escalate_after, sup.status_path) == (
         S.DEFAULT_PERIOD_S, S.DEFAULT_BACKOFF_S, S.DEFAULT_BACKOFF_MAX_S, S.DEFAULT_ESCALATE_AFTER, "")
+    assert sup.dialog_page_s == S.DEFAULT_DIALOG_PAGE_S == 180
+    assert sup.classifier is not None                               # paging reads panes without a status file
+    for raw, want in (("0", 0), ("45", 45), ("-1", 180), ("nan", 180), ("soon", 180)):
+        sup = _with_env({"FLEETCTL_SUPERVISE": "1", "FLEETCTL_SUPERVISE_DIALOG_PAGE_S": raw}, build)
+        assert sup.dialog_page_s == want, (raw, sup.dialog_page_s)
+        assert (sup.classifier is None) == (want == 0)              # no page and no status file: no pane reads
     # Enabled but unconfigured (no BROKER_HOST / registry): owns nothing, spawns nothing.
     assert _with_env({"FLEETCTL_SUPERVISE": "1"}, lambda: (build().sweep(now=1)["sessions"])) == {}
     sup = _with_env({"FLEETCTL_SUPERVISE": "yes", "FLEETCTL_SUPERVISE_PERIOD_S": "5",
                      "FLEETCTL_SUPERVISE_BACKOFF_S": "2", "FLEETCTL_SUPERVISE_BACKOFF_MAX_S": "60",
                      "FLEETCTL_SUPERVISE_ESCALATE_AFTER": "4", "FLEETCTL_SUPERVISE_STATUS_PATH": "/tmp/s.json",
+                     "FLEETCTL_SUPERVISE_DIALOG_PAGE_S": "0",
                      "BROKER_HOST": "box-a"}, build)
     assert (sup.period, sup.backoff_s, sup.backoff_max_s, sup.escalate_after, sup.status_path, sup.host) == (
         5, 2, 60, 4, "/tmp/s.json", "box-a")
+    assert sup.classifier is not None and sup.classifier.harness == "claude-code"   # a status file reads panes
     sup = _with_env({"FLEETCTL_SUPERVISE": "1", "FLEETCTL_SUPERVISE_PERIOD_S": "nan",
                      "FLEETCTL_SUPERVISE_BACKOFF_S": "-1", "FLEETCTL_SUPERVISE_ESCALATE_AFTER": "two"}, build)
     assert (sup.period, sup.backoff_s, sup.escalate_after) == (

@@ -37,7 +37,12 @@ GUARDS, strictly in this order, each fail-closed (handle()):
 WHICH BOTS: registry (`ZULIP_REGISTRY_PATH`, the supervisor registry JSON) entries with stood_down: true + a bot_env,
 re-read with a TTL. Host filter (fleetctl/registry.py): with BROKER_HOST set only rows whose `host` equals it
 count (a row with no host is legacy, not ours); in every mode a bot whose row is live (not stood_down) on another
-host is never listened for, so a stale stood-down row cannot answer for an agent that moved. Wake-mapped bots listen in wake mode (needs ZULIP_WAKE_ENABLED); the rest minus
+host is never listened for, so a stale stood-down row cannot answer for an agent that moved.
+LIVE REGISTRY: a second registry, ZULIP_LIVE_REGISTRY_PATH (default: FLEETCTL_REGISTRY_PATH), is read the same
+way for moved agents whose live row is only there. Any not-stood_down row in it, on any host, drops the bot. Rows
+match by bot_env handle or by name (the row name, or the handle minus "-bot"), since its rows need no bot_env.
+A configured file that cannot be read counts as a registry read failure.
+Wake-mapped bots listen in wake mode (needs ZULIP_WAKE_ENABLED); the rest minus
 ZULIP_AUTOREPLY_EXCLUDE listen in auto-reply mode (needs ZULIP_AUTOREPLY_ENABLED). A bot whose stood_down
 flips false loses its listener at the next reconcile (the standing agent owns its bot again). Both flags 0 ->
 start() returns without starting a thread or a child. A config reload calls start() again so enabling
@@ -45,7 +50,7 @@ either feature later starts the single reconciliation loop.
 
 Env knobs (read at call time): ZULIP_WAKE_ENABLED=0 · ZULIP_AUTOREPLY_ENABLED=0 · ZULIP_WAKE_SENDERS= (empty: nobody wakes) ·
 ZULIP_WAKE_BOT_SENDERS= (empty; numeric BOT ids allowed to wake, e.g. a monitoring bot, or * = any bot) · ZULIP_MAX_AGE_S=300 · ZULIP_AUTOREPLY_WINDOW_S=86400 · ZULIP_AUTOREPLY_EXCLUDE= ·
-ZULIP_REGISTRY_TTL_S=300 · ZULIP_REGISTRY_PATH · BROKER_HOST (unset: no host filter) · ZULIP_WAKE_POLL=2 / ZULIP_AUTOREPLY_POLL=10 (the child's
+ZULIP_REGISTRY_TTL_S=300 · ZULIP_REGISTRY_PATH · ZULIP_LIVE_REGISTRY_PATH · BROKER_HOST (unset: no host filter) · ZULIP_WAKE_POLL=2 / ZULIP_AUTOREPLY_POLL=10 (the child's
 ZULIP_CHANNEL_POLL) · ZULIP_RECONCILE_S=60 · ZULIP_BOT_CACHE_TTL_S=3600 · ZULIP_MCP_SCRIPT · ZULIP_UV_BIN ·
 ZULIP_AUTOREPLY_TEXT ({bot} placeholder) · ZULIP_HISTORY_TIMEOUT_S=3 (prior-DM fetch).
 
@@ -176,6 +181,27 @@ def parse_age(age):
     return int(m.group(1)) * _AGE_UNIT[m.group(2)] if m else None
 
 
+def live_registry_path():
+    """The second registry whose live rows keep a bot out of the retired set. "" when neither is set."""
+    return os.getenv("ZULIP_LIVE_REGISTRY_PATH", "").strip() or fleet_registry.registry_path()
+
+
+def _live_claims():
+    """(bot handles, row names) claimed by a not-stood_down row of the live registry. Raises on a read or
+    parse failure, or on a file with no row list."""
+    path = live_registry_path()
+    if not path:
+        return set(), set()
+    with open(path) as f:
+        data = json.load(f)
+    if not (isinstance(data, list) or (isinstance(data, dict) and isinstance(data.get("sessions"), list))):
+        raise ValueError("%s: no session list" % path)
+    live = [e for e in fleet_registry.session_rows(data)
+            if isinstance(e, dict) and e.get("stood_down") is not True]
+    return ({bot_handle(e.get("bot_env")) for e in live},
+            {e["name"] for e in live if isinstance(e.get("name"), str)})
+
+
 # ---------------------------------------------------------------------------------------------------------
 class RegistryCache:
     """stood_down bots from the supervisor registry, re-read at most every ZULIP_REGISTRY_TTL_S. Returns
@@ -200,6 +226,10 @@ class RegistryCache:
             # A bot whose session is live on another host belongs to that host's agent: never auto-reply or
             # wake as it here, whatever a stood-down row says (dual run during a move, ticket 3991).
             claimed = {bot_handle(e.get("bot_env")) for e in sessions if fleet_registry.live_elsewhere(e, host)}
+            # A moved agent's live row may exist only in the live registry, on any host including this one.
+            live_handles, live_names = _live_claims()
+            claimed |= live_handles
+            claimed |= live_names | {n + "-bot" for n in live_names}
             if host:
                 # With BROKER_HOST set only this host's rows count; a legacy row (no host) is not ours.
                 sessions = fleet_registry.ours(sessions, host)
@@ -207,7 +237,7 @@ class RegistryCache:
             for e in sessions:
                 if isinstance(e, dict) and e.get("stood_down") is True and e.get("bot_env"):
                     h = bot_handle(e["bot_env"])
-                    if h and h not in claimed:
+                    if h and h not in claimed and e.get("name") not in live_names:
                         out[h] = str(e["bot_env"])
             self._retired = out
         except Exception as e:

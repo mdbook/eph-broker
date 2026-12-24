@@ -9,9 +9,14 @@ is one standing agent session. Schema, checked on every read (a session supervis
   stood_down  optional, bool (true: the session is retired here and must not be resurrected)
   host        optional, non-empty string: the host that owns the session
   env         optional, object of string -> string
-  harness     optional, non-empty string (default claude-code; codex uses its driver socket)
-  run_as      optional, account name (fully-qualified names allowed); codex only, launches via sudo into
-              the account's own tmux
+  harness     optional, non-empty string (default claude-code; codex uses its driver socket, hermes its gateway's
+              health URL and socket and no tmux at all)
+  run_as      optional, account name (fully-qualified names allowed); launches via sudo into the account's own
+              tmux. Needs an explicit harness: codex, hermes (starts a service, no tmux), or claude-code with
+              tmux_cmd and tmux_socket
+  hermes_*    hermes_health_url (http/https) and hermes_socket (absolute path) are required with harness hermes,
+              whose launch_cmd must be an argv string; hermes_home (absolute path, default the socket's folder)
+              and hermes_context_window (positive int) are optional
   tmux_socket optional, the row's own tmux server: a socket name, or an absolute path (default: the
               configured FLEETCTL_TMUX_SOCKET server)
   tmux_cmd    optional, argv string run in place of `tmux` for this row (a sudo wrapper into the agent's
@@ -34,11 +39,32 @@ and an unconfigured load (path or host unset) drops the cache, so a re-enable st
 The host predicates (host_matches, live_elsewhere) are shared with zulip_wake.py so the chat auto-reply and
 the supervisor agree on who owns a session.
 """
-import json, logging, os, re, shlex
+import json, logging, os, re, shlex, urllib.parse
 
 log = logging.getLogger("eph-broker.fleetctl.registry")
 
 REQUIRED_STR = ("name", "cwd", "launch_cmd")
+
+
+def _is_argv(text):
+    """True when `text` splits into a runnable argv: quoted properly, with a program name that is not an option."""
+    try:
+        argv = shlex.split(text) if isinstance(text, str) else []
+    except ValueError:
+        return False
+    return bool(argv) and bool(argv[0]) and not argv[0].startswith("-") and not any("\0" in arg for arg in argv)
+
+
+def _is_http_url(url):
+    """True for a plain http(s) URL with a host. No credentials: the registry is not a place for them."""
+    if not isinstance(url, str) or not re.fullmatch(r"[!-~]+", url):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(url)
+        parts.port                                  # raises on a port that is not a number in range
+    except ValueError:
+        return False
+    return parts.scheme in ("http", "https") and bool(parts.hostname) and "@" not in parts.netloc
 
 
 class RegistryError(ValueError):
@@ -96,14 +122,27 @@ def validate(data):
             if not isinstance(account, str) or not re.fullmatch(
                     r"[A-Za-z_][A-Za-z0-9_.-]{0,63}(@[A-Za-z0-9][A-Za-z0-9.-]{0,252})?\$?", account):
                 raise RegistryError("registry: row %d (%s): run_as must be an account name" % (i, name))
-            if row.get("harness") != "codex":
-                raise RegistryError("registry: row %d (%s): run_as requires harness codex" % (i, name))
-            try:
-                argv = shlex.split(row["launch_cmd"])
-            except ValueError:
-                argv = []
-            if not argv or not argv[0] or argv[0].startswith("-") or any("\0" in arg for arg in argv):
+            if row.get("harness") not in ("codex", "claude-code", "hermes"):
+                raise RegistryError("registry: row %d (%s): run_as requires harness codex, hermes or claude-code"
+                                    % (i, name))
+            # Claude Code has no driver socket: its account's tmux server is the only way to see or clear it.
+            if row["harness"] == "claude-code" and "tmux_cmd" not in row:
+                raise RegistryError("registry: row %d (%s): run_as with harness claude-code requires tmux_cmd and "
+                                    "tmux_socket" % (i, name))
+            if not _is_argv(row["launch_cmd"]):
                 raise RegistryError("registry: row %d (%s): run_as launch_cmd must be an argv string" % (i, name))
+        if "hermes_health_url" in row and not _is_http_url(row["hermes_health_url"]):
+            raise RegistryError("registry: row %d (%s): hermes_health_url must be an http or https URL without "
+                                "credentials" % (i, name))
+        for key in ("hermes_socket", "hermes_home"):
+            if key in row and (not isinstance(row[key], str) or not os.path.isabs(row[key]) or "\0" in row[key]):
+                raise RegistryError("registry: row %d (%s): %s must be an absolute path" % (i, name, key))
+        if row.get("harness") == "hermes":
+            if "hermes_health_url" not in row or "hermes_socket" not in row:
+                raise RegistryError("registry: row %d (%s): harness hermes requires hermes_health_url and "
+                                    "hermes_socket, with or without run_as" % (i, name))
+            if not _is_argv(row["launch_cmd"]):              # run directly, never through a shell or tmux
+                raise RegistryError("registry: row %d (%s): hermes launch_cmd must be an argv string" % (i, name))
         if "tmux_socket" in row:
             sock = row["tmux_socket"]
             if (not isinstance(sock, str) or not sock.strip() or "\0" in sock
@@ -111,11 +150,7 @@ def validate(data):
                 raise RegistryError("registry: row %d (%s): tmux_socket must be a socket name or an absolute "
                                     "path" % (i, name))
         if "tmux_cmd" in row:
-            try:
-                argv = shlex.split(row["tmux_cmd"]) if isinstance(row["tmux_cmd"], str) else []
-            except ValueError:
-                argv = []
-            if not argv or not argv[0] or argv[0].startswith("-") or any("\0" in arg for arg in argv):
+            if not _is_argv(row["tmux_cmd"]):
                 raise RegistryError("registry: row %d (%s): tmux_cmd must be an argv string" % (i, name))
             if not os.path.isabs(row.get("tmux_socket") or ""):
                 raise RegistryError("registry: row %d (%s): tmux_cmd requires an absolute tmux_socket path"
@@ -123,8 +158,8 @@ def validate(data):
         for key in ("codex_state_dir", "codex_socket"):
             if row.get(key) is not None and not isinstance(row[key], str):
                 raise RegistryError("registry: row %d (%s): %s must be a string or null" % (i, name, key))
-        for key in ("hermes_peer_uid", "codex_context_window"):
-            if key in row and (type(row[key]) is not int or row[key] < (1 if key == "codex_context_window" else 0)):
+        for key, least in (("hermes_peer_uid", 0), ("codex_context_window", 1), ("hermes_context_window", 1)):
+            if key in row and (type(row[key]) is not int or row[key] < least):
                 raise RegistryError("registry: row %d (%s): %s must be a valid integer" % (i, name, key))
         env = row.get("env")
         if env is not None and (not isinstance(env, dict) or
@@ -150,6 +185,22 @@ def live_elsewhere(row, host=""):
 def ours(rows, host):
     """The rows this host owns (host_matches), in file order."""
     return [r for r in rows if host_matches(r, host)]
+
+
+def named_row(name):
+    """Look up a local row for a one-shot caller. Refuse missing config, bad reads and unknown names rather
+    than falling back to the default server for an agent that might live on another server."""
+    loader = RegistryLoader()
+    if not loader.path or not loader.host:
+        raise RegistryError("fleetctl: set FLEETCTL_REGISTRY_PATH and BROKER_HOST")
+    rows = loader.load()
+    if loader.error:
+        raise RegistryError("fleetctl: cannot load registry: %s" % loader.error)
+    for row in rows:
+        if row["name"] == name:
+            return row
+    raise RegistryError("fleetctl: unknown agent %r on host %s (valid names: %s)"
+                        % (name, loader.host, ", ".join(sorted(r["name"] for r in rows)) or "none"))
 
 
 class RegistryLoader:

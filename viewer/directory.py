@@ -1,6 +1,8 @@
 """In-memory presence with durable revocation and steering queues; clock injected for reaping."""
 import hmac
 import json
+import logging
+import os
 import re
 import threading
 import time
@@ -11,8 +13,92 @@ from . import adapters, auth, transcripts, wake
 from .allowlist import Allowlist
 from .steer import TEXT_MAX_CHARS
 
+log = logging.getLogger('eph-broker.viewer')
 MESSAGE_LIMIT = 32
-TERMINAL = ('delivered', 'not_delivered')
+# Ids one beat may acknowledge. Clients from before messages expired keep every message their hook never took, so
+# they hold more than the queue does; refusing their list would end them for good.
+ACK_LIMIT = 4096
+EXPIRED = 'expired'
+# Reasons a message counts as not delivered although a late receipt may still prove otherwise.
+DOUBTFUL = ('wake channel failed', EXPIRED)
+# dm_sent: the wake could not be sent and the fallback DM to the agent's bot went out. It carries no receipt
+# frame, so it is history, not an outstanding message.
+TERMINAL = ('delivered', 'not_delivered', 'dm_sent')
+# The supervisor status file (SUPERVISOR_STATUS_PATH) is rewritten every sweep; older than this, its pane readings
+# are history and the agent shows its own busy/idle again (same bound as the dash's Fleet flags).
+PANE_STALE_S = 180
+PANE_NEEDS = ('dialog', 'unsent')   # fleetctl/panes.py DIALOG and UNSENT: a person has to act in the pane
+
+
+def pane_states(path, now, cache=None):
+    """{agent name: 'dialog'|'unsent'} from the supervisor status file, for agents a person must go to.
+
+    Reads `pane_state` (the pane classifier's names) or the older `prompt_dialog`. A session reported dead, a stale
+    or unreadable file, or no path gives nothing. `cache` keeps the last parse until the file changes, so a
+    presence poll costs one stat, not a JSON parse. `cache` is a one-item list, swapped whole so concurrent
+    snapshots never see half an update. Never raises."""
+    if not path:
+        return {}
+    try:
+        st = os.stat(path)
+        key = (st.st_mtime_ns, st.st_size)
+        parsed = cache[0] if cache else None
+        if parsed is None or parsed['key'] != key:
+            with open(path, encoding='utf-8') as f:
+                data = json.load(f)
+            sessions = data.get('sessions') if isinstance(data, dict) else None
+            panes = {}
+            for name, s in (sessions.items() if isinstance(sessions, dict) else ()):
+                if not isinstance(s, dict) or s.get('stood_down') is True or s.get('alive') is False:
+                    continue
+                pane = 'dialog' if s.get('prompt_dialog') is True else s.get('pane_state')
+                if pane in PANE_NEEDS:
+                    panes[str(name)] = pane
+            parsed = {'key': key, 'panes': panes}
+            if cache is not None:
+                cache[:] = [parsed]
+    except (OSError, ValueError):
+        return {}
+    # The supervisor rewrites the file every sweep, so its age is the reading's age.
+    return parsed['panes'] if now - st.st_mtime <= PANE_STALE_S else {}
+
+
+def pane_hosts(raw=None):
+    """AGENTDIR_PANE_HOSTS: which pane server (viewer/panes.py) has whose pane, first match wins.
+
+    A URL is a path on this dashboard's own host, because the pane server only answers pages of the same origin.
+    "messages": true says that server also takes messages for these agents while they are idle.
+    "pane": false leaves the Pane switch out of the page, for a server that only takes messages. It hides, it does
+    not lock: the proxy and the pane server decide what gets through.
+    "sender" and "prefix" say how those messages look when they reach the agent (its address for the server, and
+    the server's message.prefix), so the page can show them as the reader's own."""
+    try:
+        value = json.loads((os.environ.get('AGENTDIR_PANE_HOSTS', '') if raw is None else raw) or '[]')
+        if not isinstance(value, list):
+            raise ValueError('expected a JSON list')
+        hosts = []
+        for item in value:
+            if (not isinstance(item, dict) or set(item) - {'messages', 'pane', 'sender', 'prefix'} != {'match', 'url'} or
+                    not isinstance(item['match'], str) or
+                    not all(isinstance(item.get(k, False), bool) for k in ('messages', 'pane')) or
+                    not all(isinstance(item.get(k, 'x'), str) and item.get(k, 'x').strip() for k in ('sender', 'prefix')) or
+                    ('prefix' in item and 'sender' not in item) or
+                    not isinstance(item['url'], str) or not re.fullmatch(r'(?:/[A-Za-z0-9._-]+)+', item['url'])):
+                raise ValueError('each item needs match, a pattern for agent names, and url, a path such as /pane/box-a; '
+                                 'messages and pane are true or false; sender and prefix are text, prefix only with sender')
+            sent_as = {'sender': item['sender'], 'prefix': item.get('prefix', '')} if 'sender' in item else None
+            hosts.append((re.compile(item['match']), item['url'], item.get('messages', False), item.get('pane', True), sent_as))
+        return hosts
+    except (ValueError, re.error) as exc:
+        log.error('AGENTDIR_PANE_HOSTS: %s; panes are off', exc)
+        return []
+
+
+def message_max_age():
+    value = float(os.environ.get('AGENTDIR_MESSAGE_MAX_AGE_S', '3600'))
+    if not 0 <= value < float('inf'):
+        raise ValueError('AGENTDIR_MESSAGE_MAX_AGE_S must be 0 (never) or a number of seconds')
+    return value
 
 
 class Refused(ValueError):
@@ -22,17 +108,27 @@ class Refused(ValueError):
 
 
 class Directory:
-    def __init__(self, key, state_dir, allowlist=None, clock=time.time, wake_sender=None):
+    def __init__(self, key, state_dir, allowlist=None, clock=time.time, wake_sender=None, dm_sender=None,
+                 pane_path=None):
         if len(key) < 32:
             raise ValueError('enrollment key must contain at least 32 bytes')
         self.key, self.clock = key, clock
+        # The supervisor's per-sweep pane readings: an agent on a dialog or holding unsent text needs a person at its
+        # pane, whatever its own busy beat says (ticket 4590). Read on demand, no polling of its own.
+        self.pane_path = os.environ.get('SUPERVISOR_STATUS_PATH', '') if pane_path is None else pane_path
+        self._pane_cache = []
+        self.pane_hosts = pane_hosts()
         self.wake_channels = wake.channels()
         self.wake_sender = wake_sender or wake.send
+        # Fallback recipients when a wake cannot be sent; an agent with a wake channel falls back to its handle.
+        self.dm_channels = wake.channels('AGENTDIR_DM_CHANNELS')
+        self.dm_sender = dm_sender or wake.send_dm
         self.allowlist = allowlist if allowlist is not None else Allowlist()
         self.lock = threading.RLock()
         self.entries, self.seen, self.timestamps = {}, {}, {}
         self.tails = {}
         self.tail_lines = transcripts.line_limit()
+        self.max_age = message_max_age()
         auth.private_dir(state_dir)
         self.revocation_path = Path(state_dir) / 'revoked.json'
         try:
@@ -168,7 +264,7 @@ class Directory:
                 not all(c in ('view', 'steer', 'steer-pull', 'tail') for c in caps)):
             raise Refused('invalid name, kind, caps, or ttl (3..86400 seconds)')
         url = data.get('view_url')
-        if 'tail' in caps and data['kind'] in ('claude-code', 'codex'):
+        if transcripts.can_tail(data):
             try:
                 transcripts.require_shared()
             except ImportError:
@@ -208,15 +304,20 @@ class Directory:
                 raise Refused('this agent does not accept pull steering', 403)
             if not isinstance(text, str) or not text.strip() or len(text) > TEXT_MAX_CHARS:
                 raise Refused('message must contain 1..4000 characters')
-            messages = list(entry['messages'])
+            # A lone surrogate is valid JSON but cannot be encoded for the wake transport or the agent's own API.
+            text = re.sub('[\ud800-\udfff]', '\ufffd', text)
+            messages = self._aged(entry['messages'])
             if sum(m['state'] not in TERMINAL for m in messages) >= MESSAGE_LIMIT:
                 raise Refused('agent message queue is full', 409)
             message = dict(id=steer.new_id(), ns=str(time.time_ns()), text=text,
-                           doer=str(doer)[:64], state='pending')
-            channel = entry['wake'] if entry['status'] == 'idle' else None
-            if entry['status'] == 'idle':
+                           doer=str(doer)[:64], state='pending', at=self.clock())
+            idle = entry['status'] == 'idle'
+            channel = entry['wake'] if idle else None
+            # When the wake cannot be sent, the text goes as a plain DM to the agent's bot (ticket 4590).
+            fallback = (self.dm_channels.get(name) or channel) if idle else None
+            if idle:
                 message['via'] = 'wake'
-                if channel:
+                if channel or fallback:
                     # Persist before sending; a fast consumption receipt can race the transport reply.
                     message['state'] = 'waking'
                 else:
@@ -229,22 +330,44 @@ class Directory:
             entry['messages'] = messages
             kid = entry['kid']
         # Never hold the directory lock across external I/O: beats and consumption receipts must progress.
-        if channel:
-            sent = self.wake_sender(channel, message)
+        if channel or fallback:
+            sent = bool(channel) and self.wake_sender(channel, message)
+            dm = False
+            # A consumption receipt can land while the wake transport times out; then nothing is resent.
+            if not sent and fallback and self._waking(kid, message['id']):
+                dm = self.dm_sender(fallback, message)
             with self.lock:
                 messages = [dict(m) for m in self.steering.get(kid, [])]
                 for current in messages:
                     if current['id'] == message['id']:
                         if current['state'] == 'waking':
-                            current['state'] = 'sent' if sent else 'not_delivered'
-                            if not sent:
-                                current['reason'] = 'wake channel failed'
+                            if sent:
+                                current['state'] = 'sent'
+                            elif dm:
+                                current.update(state='dm_sent', via='dm')
+                            else:
+                                current.update(state='not_delivered', reason='wake channel failed' if channel
+                                               else 'agent idle, no wake channel')
                         message = current
                 self._save_messages(kid, messages)
                 current_entry = self.entries.get(name)
                 if current_entry and current_entry['kid'] == kid:
                     current_entry['messages'] = messages
         return dict(ok=True, **{k: message[k] for k in ('id', 'state', 'via', 'reason') if k in message})
+
+    def _left(self, message):
+        """Seconds a message for the hook has left. Messages stored before `at` existed carry only their ns."""
+        return message.get('at', int(message['ns']) / 1e9) + self.max_age - self.clock()
+
+    def _aged(self, messages):
+        """Copies, with messages the hook did not take in time marked as expired. Wakes keep their own states."""
+        return [dict(m, state='not_delivered', reason=EXPIRED)
+                if self.max_age and m['state'] in ('pending', 'queued') and self._left(m) <= 0 else dict(m)
+                for m in messages]
+
+    def _waking(self, kid, mid):
+        with self.lock:
+            return any(m['id'] == mid and m['state'] == 'waking' for m in self.steering.get(kid, []))
 
     def _save_messages(self, kid, messages):
         updated = dict(self.steering)
@@ -261,22 +384,24 @@ class Directory:
         reports = {}
         for field in ('steer_queued', 'steer_delivered'):
             ids = data.get(field, [])
-            if (not isinstance(ids, list) or len(ids) > MESSAGE_LIMIT or
+            if (not isinstance(ids, list) or len(ids) > ACK_LIMIT or
                     not all(isinstance(mid, str) and len(mid) <= 64 for mid in ids)):
                 raise Refused('invalid steering acknowledgement')
             reports[field] = set(ids)
         messages = [dict(m) for m in entry['messages']]
         for message in messages:
             if (message['id'] in reports['steer_delivered'] and
-                    (message['state'] != 'not_delivered' or message.get('reason') == 'wake channel failed')):
+                    (message['state'] != 'not_delivered' or message.get('reason') in DOUBTFUL)):
                 message['state'] = 'delivered'
                 message.pop('reason', None)
             elif message['id'] in reports['steer_queued'] and message['state'] == 'pending':
                 message['state'] = 'queued'
+        messages = self._aged(messages)
         if messages != entry['messages']:
             self._save_messages(entry['kid'], messages)
             entry['messages'] = messages
-        pending = [{k: m[k] for k in ('id', 'ns', 'text', 'doer')}
+        pending = [dict({k: m[k] for k in ('id', 'ns', 'text', 'doer')},
+                        **({'expires_in': self._left(m)} if self.max_age else {}))
                    for m in entry['messages'] if m['state'] == 'pending']
         return dict(ok=True, steer=pending) if pending else {'ok': True}
 
@@ -284,7 +409,7 @@ class Directory:
         entry = self.entries.get(name)
         if entry is None or entry['kid'] != kid:
             raise Refused('register before pushing events', 409)
-        if 'tail' not in entry['caps'] or entry['kind'] not in ('claude-code', 'codex'):
+        if not transcripts.can_tail(entry):
             raise Refused('agent requires tail capability and a transcript harness', 403)
         lines, source, start = data.get('lines'), data.get('source'), data.get('start')
         if (not isinstance(lines, list) or len(lines) > transcripts.BATCH_LINES or
@@ -305,7 +430,7 @@ class Directory:
         consumed = wake.consumed_ids(lines) | wake.consumed_ids(normalized)
         messages = [dict(m) for m in entry['messages']]
         for message in messages:
-            if (message['id'] in consumed and (message['state'] in ('waking', 'sent') or
+            if (message['id'] in consumed and (message['state'] in ('waking', 'sent', 'dm_sent') or
                     message.get('reason') == 'wake channel failed')):
                 message['state'] = 'delivered'
                 message.pop('reason', None)
@@ -316,6 +441,7 @@ class Directory:
         return dict(ok=True, epoch=tail.epoch, replay=False)
 
     def snapshot(self):
+        panes = pane_states(self.pane_path, self.clock(), self._pane_cache)   # file I/O stays outside the lock
         with self.lock:
             self.reap()
             now = self.clock()
@@ -323,15 +449,25 @@ class Directory:
             for entry in sorted(self.entries.values(), key=lambda e: e['name']):
                 public = {k: v for k, v in entry.items() if k not in ('kid', 'view_url', 'messages')}
                 public['steer_messages'] = [{k: m[k] for k in ('id', 'state', 'via', 'reason') if k in m}
-                                            for m in entry['messages']]
+                                            for m in self._aged(entry['messages'])]
                 public['age'] = max(0, now - entry['last_beat'])
                 if public['age'] >= entry['ttl']:
                     public['status'] = 'grey'
+                elif entry['name'] in panes:
+                    public['pane'] = panes[entry['name']]
                 adapter = adapters.get(entry['kind'])
                 public['can_view'] = bool(entry['view_url'] and 'view' in entry['caps'] and
                                           callable(getattr(adapter, 'view', None)))
                 public['can_steer'] = 'steer' in entry['caps']
                 public['can_steer_pull'] = 'steer-pull' in entry['caps']
-                public['can_tail'] = 'tail' in entry['caps'] and entry['kind'] in ('claude-code', 'codex')
+                public['can_dm'] = bool(self.dm_channels.get(entry['name']) or entry['wake'])
+                public['can_tail'] = transcripts.can_tail(entry)
+                context = entry['name'] in self.tails and self.tails[entry['name']].context
+                if context:
+                    # `age` of the reading, so that a page need not compare its clock with the agent's.
+                    public['context'] = dict({k: context[k] for k in ('model', 'used', 'window')},
+                                             age=None if context['at'] is None else max(0, now - context['at']))
+                public['pane_url'], public['pane_messages'], public['pane_open'], public['pane_from'] = next(
+                    (rest for match, *rest in self.pane_hosts if match.fullmatch(entry['name'])), (None, False, False, None))
                 result.append(public)
             return result

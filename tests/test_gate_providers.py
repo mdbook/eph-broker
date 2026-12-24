@@ -18,7 +18,7 @@ import site_env  # noqa: F401
 
 from adapters import hermes as H
 from adapters.hermes_gate import gate as G, providers as P
-from adapters.hermes_gate.providers import portcullis as PC
+from adapters.hermes_gate.providers import portcullis as PC, portcullis03 as PC3
 
 PASS = []
 
@@ -68,7 +68,7 @@ def test_selection_default_known_unknown():
         assert P.selected().NAME == "deny", "EXEC_GATE unset must select deny"
         assert P.judge_config()["provider"] == "deny"
         assert P.floor() == {"files": [], "terms": []}, "deny adds no floors"
-    for name in ("deny", "none", "exec", "portcullis"):
+    for name in ("deny", "none", "exec", "portcullis", "portcullis03"):
         assert P.get(name).NAME == name
     for bad in ("Portcullis", "gatehome", "", None, "none "):
         try:
@@ -76,7 +76,7 @@ def test_selection_default_known_unknown():
         except ValueError:
             continue
         raise AssertionError("unknown provider %r must raise" % bad)
-    ok("selection: unset -> deny; the four built-ins resolve by NAME; unknown / mis-cased / empty -> ValueError")
+    ok("selection: unset -> deny; the five built-ins resolve by NAME; unknown / mis-cased / empty -> ValueError")
 
 
 def test_gate_policy_refuses_misconfig():
@@ -383,6 +383,95 @@ def test_portcullis_wire_payload_and_env():
     ok("portcullis wire: the wrapper gets the same PreToolUse event (tool, exact input, cwd, eph-<nonce>) and "
        "the same env (PORTCULLIS_HOOK / PORTCULLIS_PY / PORTCULLIS_GATE_DIR / PORTCULLIS_HOOK_TIMEOUT / neutral CLAUDE_PROJECT_DIR + "
        "pass-through) as before; allow / deny reasons and the allow-once sha are unchanged")
+
+
+# ==========================================================================================================
+# portcullis03: a Portcullis 0.3 server, through its hook client
+# ==========================================================================================================
+FAKE_HOOK_03 = r'''import json, os, socket, sys, time
+d = os.path.dirname(os.path.abspath(__file__))
+ev = json.load(sys.stdin)
+open(os.path.join(d, "calls.jsonl"), "a").write(json.dumps({"argv": sys.argv[1:], "ev": ev, "env": dict(os.environ),
+                                                            "cwd": os.getcwd()}) + "\n")
+mode = open(os.path.join(d, "mode")).read()
+if mode == "silence": sys.exit(0)
+if mode == "garbage": print("allow"); sys.exit(0)
+if mode == "list": print("[]"); sys.exit(0)
+if mode == "sleep": time.sleep(5)
+if mode == "socket": socket.socket(socket.AF_UNIX).connect(sys.argv[-1][len("unix:"):])
+print(json.dumps({"hookSpecificOutput": {"permissionDecision": "deny" if mode == "question" else
+      "ask" if mode == "ask" else "allow", "permissionDecisionReason": open(os.path.join(d, "question")).read()}}))
+sys.exit(3 if mode == "nonzero" else 0)
+'''
+
+
+def test_portcullis03_decisions():
+    question = 'Question PC-0a1b2c3d4e5f: "make test" needs a yes.\nWait, then retry the same call. ' + "x" * 700
+    with repo() as (d, wt):
+        hook = script(d, "portcullis", FAKE_HOOK_03)
+        open(os.path.join(d, "question"), "w").write(question)
+        env = dict(EXEC_GATE="portcullis03", EXEC_GATE_PORTCULLIS03_ADDRESS="unix:" + os.path.join(d, "missing.sock"),
+                   EXEC_GATE_PORTCULLIS03_BIN=hook, EXEC_GATE_INHERIT_ENV="CLAUDE_PROJECT_DIR")
+        with gate_env(**env):
+            p = G.Policy(json.loads(json.dumps(H.gate_policy("general", wt, nonce="N-3", agent="eph-general-9686"))))
+        old_timeout, old_project = PC3.TIMEOUT_S, os.environ.get("CLAUDE_PROJECT_DIR")
+        os.environ["CLAUDE_PROJECT_DIR"] = "/from/the/worker/env"
+        try:
+            for mode in ("allow", "question", "ask", "silence", "garbage", "list", "nonzero", "socket", "sleep"):
+                open(os.path.join(d, "mode"), "w").write(mode)
+                PC3.TIMEOUT_S = 1 if mode == "sleep" else old_timeout
+                v = G.decide("terminal", {"command": "make test"}, p)
+                assert v.allowed is (mode == "allow") and v.kind == "judge" and v.sha is None, (mode, v)
+                assert mode != "question" or question in v.reason, v.reason
+        finally:
+            PC3.TIMEOUT_S = old_timeout
+            if old_project is None:
+                del os.environ["CLAUDE_PROJECT_DIR"]
+            else:
+                os.environ["CLAUDE_PROJECT_DIR"] = old_project
+        calls = [json.loads(l) for l in open(os.path.join(d, "calls.jsonl"))]
+        assert len(calls) == 9
+        for c in calls:
+            assert c["argv"] == ["hook", "--harness", "claude-code", "--agent", "eph-general-9686", "--address",
+                                 env["EXEC_GATE_PORTCULLIS03_ADDRESS"]], c["argv"]
+            assert c["env"]["CLAUDE_PROJECT_DIR"] == wt == c["cwd"] and "PORTCULLIS_GATE_DIR" not in c["env"], c
+            assert c["ev"] == {"hook_event_name": "PreToolUse", "tool_name": "Bash", "session_id": "eph-N-3",
+                               "tool_input": {"command": "make test"}, "cwd": wt}, c["ev"]
+        os.unlink(hook)
+        assert not G.decide("terminal", {"command": "make test"}, p).allowed, "a hook gone mid-turn denies"
+        n = len(calls)
+        for cmd in ("curl --unix-socket %s/missing.sock x" % d, hook + " approve PC-1", "cat AUTHORIZED.md"):
+            v = G.decide("terminal", {"command": cmd}, p)
+            assert not v.allowed and v.kind == "floor", (cmd, v)
+        assert len(open(os.path.join(d, "calls.jsonl")).readlines()) == n, "a floor deny never asks the server"
+    assert old_timeout >= 28.5, "the server may take 27.5 s"
+    ok("portcullis03: exact command, agent name, event and project dir; only an explicit allow passes (question, ask, "
+       "silence, bad JSON, non-zero exit, missing socket, timeout, missing hook all deny); question text is whole; "
+       "its socket and command are on the terminal floor")
+
+
+def test_portcullis03_bad_config_refuses():
+    with repo() as (d, wt):
+        good = dict(EXEC_GATE="portcullis03", EXEC_GATE_PORTCULLIS03_ADDRESS="unix:/run/portcullis/sock",
+                    EXEC_GATE_PORTCULLIS03_BIN=script(d, "portcullis", ""))
+        for change, agent in (({"EXEC_GATE_PORTCULLIS03_ADDRESS": ""}, "eph-general-1"),
+                              ({"EXEC_GATE_PORTCULLIS03_ADDRESS": "/run/portcullis/sock"}, "eph-general-1"),
+                              ({"EXEC_GATE_PORTCULLIS03_BIN": "portcullis"}, "eph-general-1"),
+                              ({"EXEC_GATE_PORTCULLIS03_BIN": "/nonexistent/portcullis"}, "eph-general-1"),
+                              ({}, None), ({}, "Eph General")):
+            with gate_env(**dict(good, **change)):
+                try:
+                    H.gate_policy("general", wt, nonce="N", agent=agent)
+                except H.HermesRefused as e:
+                    assert "fail-closed" in str(e), e
+                    continue
+                raise AssertionError("%r agent=%r must refuse the turn" % (change, agent))
+        with gate_env(**good):
+            assert H.gate_policy("general", wt, nonce="N", agent="eph-general-1")["judge"]["agent"] == "eph-general-1"
+            assert "judge" not in H.gate_policy("code", wt, test_runner="pytest", nonce="N")
+        with gate_env(**SITE):
+            assert "agent" not in P.judge_config(agent="eph-general-1"), "the 0.2 judge block is unchanged"
+    ok("portcullis03: a missing or bad address, bin or agent name refuses the general turn; 0.2 config unchanged")
 
 
 if __name__ == "__main__":

@@ -5,14 +5,12 @@ again when executing /new, including plugin dispatch locks. Unknown replies alwa
 """
 import json
 import os
-import socket
-import struct
-import time
 
+from fleetctl import control_socket
+# The client moved to control_socket. verdict and the client's modules stay reachable here for callers and tests.
+from fleetctl.control_socket import CONNECT_TIMEOUT_S, MAX_BYTES, socket, struct, time, verdict  # noqa: F401
 from fleetctl.panes import BUSY, IDLE, UNKNOWN, Classification
 
-MAX_BYTES = 1 << 20
-CONNECT_TIMEOUT_S = 5
 NEW_TIMEOUT_S = 60
 STATUS_MAX_AGE_S = 300
 
@@ -31,68 +29,8 @@ def command_socket(row):
 
 
 def call(row, request, timeout=NEW_TIMEOUT_S, stop_on=None):
-    """One JSON-line request. Return (dict replies, None), or (None, safe failure reason).
-
-    done/timeout/closed are distinct. A stop_on reply is followed by a synthetic done, as in codex-driver's
-    client contract. Both connect and reads are bounded, including a peer that never sends a newline.
-    """
-    path = command_socket(row)
-    if not path:
-        return None, "no command socket"
-    raw = json.dumps(request).encode() + b"\n"
-    if len(raw) > MAX_BYTES:
-        return None, "command request over byte limit"
-    out, pending = [], b""
-    stops = (stop_on,) if isinstance(stop_on, str) else (stop_on or ())
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(CONNECT_TIMEOUT_S)
-            sock.connect(path)
-            uid = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
-            allowed = {os.getuid()}
-            peer = row.get("hermes_peer_uid")
-            if type(peer) is int:
-                allowed.add(peer)
-            if uid not in allowed:
-                return None, "socket peer is another uid"
-            sock.sendall(raw)
-            deadline = time.monotonic() + timeout
-            while True:
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    break
-                sock.settimeout(left)
-                try:
-                    chunk = sock.recv(65536)
-                except socket.timeout:
-                    break
-                except OSError:
-                    return out + [{"type": "done", "reason": "closed"}], None
-                if not chunk:
-                    return out + [{"type": "done", "reason": "closed"}], None
-                pending += chunk
-                while b"\n" in pending:
-                    line, pending = pending.split(b"\n", 1)
-                    try:
-                        reply = json.loads(line)
-                    except (ValueError, UnicodeError):
-                        continue
-                    if not isinstance(reply, dict):
-                        continue
-                    out.append(reply)
-                    kind = reply.get("type")
-                    if kind == "done":
-                        return out, None
-                    if kind in stops:
-                        return out + [{"type": "done", "reason": kind}], None
-                if len(pending) > MAX_BYTES:
-                    return out + [{"type": "done", "reason": "oversize"}], None
-            return out + [{"type": "done", "reason": "timeout"}], None
-    except (FileNotFoundError, ConnectionRefusedError):
-        return None, "command socket absent"
-    except (OSError, TypeError, ValueError):
-        # Do not include arbitrary server or OS text (or pane contents) in pages.
-        return None, "command socket unusable"
+    """One request on the row's command socket: see control_socket.call for the reply contract."""
+    return control_socket.call(command_socket(row), request, timeout, stop_on, row.get("hermes_peer_uid"))
 
 
 def observe(row):
@@ -105,14 +43,6 @@ def observe(row):
     if queue["busy"]:
         return Classification(BUSY, None, "driver or queue is busy")
     return Classification(IDLE, "", "driver queue is idle")
-
-
-def verdict(lines):
-    lines = lines or []
-    accepted = any(d.get("type") == "accepted" for d in lines)
-    error = next((str(d.get("error") or "error") for d in lines if d.get("type") == "error"), None)
-    reason = next((d.get("reason") for d in lines if d.get("type") == "done"), None)
-    return accepted, error, reason
 
 
 def status(row):

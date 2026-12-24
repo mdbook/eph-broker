@@ -1488,6 +1488,9 @@ def _code_hook_settings(worktree_root=None, judged_bash=False, bypass_classifier
     return {"hooks": {"PreToolUse": entries}}
 
 
+PORTCULLIS_03_HOOK_TIMEOUT_S = 35   # Claude Code's own limit for the 0.3 hook; the server alone may take 27.5 s
+
+
 def _code_portcullis_entries(portcullis, write_grant=False, network_probes=(), ssh_floored=False,
                              curl_probe_options=None):
     """The adjudicated-turn PreToolUse(Bash) entries for a code turn, or [] when `portcullis` (the
@@ -1499,7 +1502,8 @@ def _code_portcullis_entries(portcullis, write_grant=False, network_probes=(), s
     PreToolUse hooks in parallel, so there is no ordering between the two entries (list order is cosmetic);
     the floor holds because a hook deny beats a hook allow. The gate dir is selected by
     PORTCULLIS_GATE_DIR on the Portcullis command line (`env`), so it never depends on the worker's ambient
-    env; the dir comes from config."""
+    env; the dir comes from config. A gate_dir of None is Portcullis 0.3: the command is already complete, and
+    Claude Code itself sets the CLAUDE_PROJECT_DIR that hook needs."""
     cfg = portcullis
     if cfg is None:
         return []
@@ -1508,9 +1512,15 @@ def _code_portcullis_entries(portcullis, write_grant=False, network_probes=(), s
                          ["python3", "-I", _CODE_FLOOR_GUARD,
                           json.dumps(_code_floor(cfg, write_grant, network_probes, ssh_floored,
                                                  curl_probe_options))])
-    cmd = f"env PORTCULLIS_GATE_DIR={shlex.quote(gate_dir)} {hook_cmd}"
+    if gate_dir is None:
+        # Without these two, Claude Code runs the call when the hook crashes or times out. A CLI older than 2.1.295
+        # doesn't know onFailure; there `|| exit 2` still blocks a crash.
+        hook = {"type": "command", "command": hook_cmd + " || exit 2", "timeout": PORTCULLIS_03_HOOK_TIMEOUT_S,
+                "onFailure": "block"}
+    else:
+        hook = {"type": "command", "command": f"env PORTCULLIS_GATE_DIR={shlex.quote(gate_dir)} {hook_cmd}"}
     return [{"matcher": "Bash", "hooks": [{"type": "command", "command": floor_cmd}]},
-            {"matcher": "Bash", "hooks": [{"type": "command", "command": cmd}]}]
+            {"matcher": "Bash", "hooks": [hook]}]
 
 # ============================================================================================
 # General-purpose worker: the FIRST class that INVERTS the posture:
@@ -3684,7 +3694,7 @@ class CCAdapter(Adapter):
                    site_capability="", thread_dir=None, judged_bash=False, worktree_root=None, network_probes=(),
                    ssh_floored=False, curl_probe_options=None,
                    browser_config=None, steer_hook=None, companions=False, bus_enabled=None, mail_event_only=False,
-                   mail_account=None, workdir_row=False, require_portcullis=False):
+                   mail_account=None, workdir_row=False, require_portcullis=False, portcullis_agent=None):
         if not system_prompt:
             raise ValueError("refusing to spawn without a system prompt (constraint #1: never --bare)")
         # Constraint 4, charter-strip: setting-sources defaults to self.setting_sources ("") so every existing worker
@@ -3714,7 +3724,8 @@ class CCAdapter(Adapter):
         # Read the Portcullis config ONCE per spawn (it warns when refused) and thread the result to the
         # grant AND the hooks below, so a mode/full change mid-spawn can never yield the adjudicated grant
         # without the floor + Portcullis hooks.
-        portcullis = routing.code_portcullis() if capability == "code" and not bypass_classifier else None
+        portcullis = (routing.code_portcullis(portcullis_agent) if capability == "code" and not bypass_classifier
+                      else None)
         if require_portcullis and portcullis is None:
             raise ValueError("canary requires the live Portcullis hook; refusing legacy grant fallback")
         grant = capability_tool_grant(capability, test_runner=test_runner,
@@ -3972,10 +3983,11 @@ class CCAdapter(Adapter):
     def _code_repo_park(self, key, run_id, headline, detail_html, alert, quiet=False):
         """No worker: tell the author on the ticket (WAITING ON YOU + the operator-wait label) and send one alert DM. `quiet`
         (a comment-rerun re-park): the first park already sent its DM, so this one is journal-only."""
+        group = next(iter(repo_catalog.catalog_groups()), "<namespace>")      # the main (first) group
         self._post_ticket_note(key, (
             f"<p><b>⏳ WAITING ON YOU:</b> {headline}{' (re-checked with your comment)' if quiet else ''} - "
             f"no worker was spawned.</p>{detail_html}"
-            f"<p>Add a bare line <code>repo:{html.escape(os.getenv('REPO_CATALOG_NS', ''), quote=False) or '&lt;namespace&gt;'}/&lt;name&gt;</code> (or <code>repo:&lt;absolute-path&gt;</code>) "
+            f"<p>Add a bare line <code>repo:{html.escape(group, quote=False)}/&lt;name&gt;</code> (or <code>repo:&lt;absolute-path&gt;</code>) "
             "to the ticket description, then re-trigger"
             + (" - or just reply here with a comment naming the repo" if routing.repo_infer_comment_rerun_enabled()
                else "") + ".</p>"), run_id, parked=True)
@@ -4271,7 +4283,7 @@ class CCAdapter(Adapter):
         if (route is None or route.capability != "code" or route.adapter not in ("cc", "codex")
                 or (route.adapter == "cc" and not self._backend_first_party(route.backend))):
             raise ValueError("canary requires a configured cc (first-party) or codex code row")
-        if not routing.code_portcullis():
+        if not (routing.code_portcullis_03() or routing.code_portcullis()):
             raise ValueError("canary requires the live code Portcullis gate armed enforce/full")
         return route
 
@@ -6021,6 +6033,9 @@ class CCAdapter(Adapter):
         # hands the harness step to adapters/hermes.py (same Worker fields, caps, envelope parser, sinks); any
         # other value raises, and _run_worker's except sends an alert (fail-closed; Route already rejects it at load).
         harness = getattr(route, "adapter", "cc")
+        # A bad Portcullis 0.3 setting refuses every code turn, also one that would not call the hook (hermes, a
+        # non-native backend): it must never look like a quiet fallback to the legacy grant.
+        portcullis_03 = routing.code_portcullis_03() if capability == "code" else None
         # The code lane's OPT-IN browser (CODE_BROWSER_MCP_CONFIG) is a cc-harness grant: the strict
         # --mcp-config + the reviewed playwright ids are appended in build_argv, which only the cc arm reaches.
         # hermes disables the browser toolset and codex skips PreToolUse for MCP tools (so its gate could never
@@ -6130,6 +6145,8 @@ class CCAdapter(Adapter):
         stream_kw = {}
         if getattr(worker, "require_portcullis", False):
             stream_kw["require_portcullis"] = True
+        if portcullis_03:                                # only when set, so an unconfigured call is unchanged
+            stream_kw["portcullis_agent"] = routing.portcullis_agent(route, worker.key)
         if not resume_session:
             worker.stream_session = str(uuid.uuid4())
             stream_kw["session_uuid"] = worker.stream_session

@@ -15,10 +15,15 @@ GUARDS on every received event, in order, each fail-closed:
      a NaN, infinite or negative setting is logged and the default is used).
 Then on_message(BusMessage). A raising callback is logged and the listener keeps running.
 
-The transport is injectable (`transport=`): anything with listen(on_event), send(address, text) and stop().
-Tests use a fake one; the default is ZbusTransport.
+INBOX WATCH (watch_inboxes / waiting_dm, for the supervise loop's stall check): one more listener child per watched
+agent, as that agent's own bot, next to the one the agent runs itself. It only notes when a 1:1 DM from someone
+else arrived; sender, text and message id are dropped at once. The agent's bot env PATH goes to the child as ZBUS_ENV
+and the broker never opens the file. No path, an unreadable file or a child that is not running: "cannot tell".
+
+The transport is injectable (`transport=`): anything with listen(on_event), send(address, text) and stop(), plus
+watch(bot_env, on_event) for the inbox watch. Tests use a fake one; the default is ZbusTransport.
 """
-import logging, math, os, subprocess, threading, time
+import collections, logging, math, os, subprocess, threading, time
 
 import notify
 import zulip_wake
@@ -29,6 +34,7 @@ log = logging.getLogger("eph-broker.fleetctl.zulip_bus")
 DEDUP_TTL_S = 3600
 DEFAULT_MAX_AGE_S = 300.0
 SEND_TIMEOUT_S = 30
+MAX_ARRIVALS = 1000         # arrival times kept per watched inbox; the oldest go first
 
 
 def _max_age_s():
@@ -64,6 +70,14 @@ class ZbusTransport:
                                             self.popen, self.state_dir)
         self._listener.start()
 
+    def watch(self, bot_env, on_event):
+        """A started listener as the bot of `bot_env`. Its own label keeps its debug log apart from the agent's, and
+        the slower auto-reply poll is enough: arrival times are corrected by the message's age."""
+        li = zulip_wake._Listener("inbox-" + (zulip_wake.bot_handle(bot_env) or "agent"), bot_env, "autoreply",
+                                  lambda _bot, params: on_event(params), self.popen, self.state_dir)
+        li.start()
+        return li
+
     def send(self, address, text):
         """`zbus dm <address> --stdin` as the control-plane bot. True on exit 0, False on any failure (logged).
         Deliberately not notify.dm: that follows NOTIFY_BACKEND, and a bus DM must stay on the bus."""
@@ -85,9 +99,24 @@ class ZbusTransport:
             li.stop()
 
 
+class _Inbox:
+    """One watched agent: its bot env path, its listener, and when DMs reached it. Nothing else about a DM is kept."""
+
+    def __init__(self, bot_env):
+        self.bot_env, self.listener = bot_env, None
+        self.arrivals = collections.deque(maxlen=MAX_ARRIVALS)
+
+    def up(self):
+        proc = getattr(self.listener, "proc", None)
+        return proc is not None and proc.poll() is None
+
+
 class ZulipBus(Bus):
     def __init__(self, sender_map, transport, clock=time.time):
         self.sender_map, self.transport, self.clock = sender_map, transport, clock
+        self._inboxes = {}                              # name -> _Inbox
+        self._unwatched = set()                         # names already logged as having no usable bot env
+        self._inbox_lock = threading.Lock()             # guards every _Inbox.arrivals
         self._on_message = None
         self._seen = {}                                 # msg_id -> first-seen ts
         self._lock = threading.Lock()
@@ -121,7 +150,58 @@ class ZulipBus(Bus):
         self.transport.listen(self.handle)
 
     def stop(self):
+        self.watch_inboxes({})
         self.transport.stop()
+
+    # ---- inbox watch (see module docstring) ----
+    def watch_inboxes(self, inboxes):
+        usable = {}
+        for name, bot_env in inboxes.items():
+            # os.access asks about the file without opening it. The child would source a bad path and run on
+            # without an identity, which looks like an inbox nobody writes to.
+            if isinstance(bot_env, str) and os.path.isabs(bot_env) and os.path.isfile(bot_env) \
+                    and os.access(bot_env, os.R_OK):
+                usable[name] = bot_env
+                self._unwatched.discard(name)
+            elif name not in self._unwatched:
+                self._unwatched.add(name)
+                log.warning("fleetctl bus: %s has no readable bot_env, its waiting messages are unknown", name)
+        self._unwatched &= set(inboxes)
+        for name in list(self._inboxes):
+            if usable.get(name) != self._inboxes[name].bot_env:
+                self._inboxes.pop(name).listener.stop()
+        for name, bot_env in usable.items():
+            if name not in self._inboxes:
+                box = _Inbox(bot_env)
+                box.listener = self.transport.watch(
+                    bot_env, lambda params, name=name, box=box: self._arrived(name, box, params))
+                self._inboxes[name] = box
+
+    def _arrived(self, name, box, params):
+        meta = (params or {}).get("meta") or {}
+        address = str(meta.get("sender") or "").strip().lower()
+        if meta.get("kind") != "dm" or meta.get("recipients") or not address:
+            return
+        if self.sender_map.name_for(address) == name or address.split("@")[0] == zulip_wake.bot_handle(box.bot_env):
+            return                                      # the agent's own message
+        age = zulip_wake.parse_age(meta.get("age"))
+        if age is None or age > _max_age_s():
+            return
+        # When it was sent, not when this child polled it: the agent may have answered in between, and that answer
+        # must not look older than the message. `age` is cut to whole seconds or minutes, so round it up.
+        arrived = self.clock() - age - (60 if age >= 60 else 1)
+        with self._inbox_lock:
+            box.arrivals.append(arrived)
+
+    def waiting_dm(self, name, since):
+        box = self._inboxes.get(name)
+        if box is None or not box.up():
+            return None
+        with self._inbox_lock:
+            newer = [t for t in box.arrivals if t > since]
+            box.arrivals.clear()
+            box.arrivals.extend(newer)
+        return min(newer, default=0.0)
 
     # ---- receive guards (order matters, see module docstring) ----
     def handle(self, params):

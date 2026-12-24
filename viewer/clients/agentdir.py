@@ -6,23 +6,19 @@ import http.client
 import json
 import os
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
 
-from .. import auth
+from .. import adapters, auth
 from . import inbox
+from .errors import APIError
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
-
-
-class APIError(ValueError):
-    def __init__(self, status, message):
-        super().__init__(message)
-        self.status = status
 
 
 class Client:
@@ -45,7 +41,7 @@ class Client:
             self.state = json.loads(auth.private_read(self.path))
         except FileNotFoundError:
             self.state = {}
-        self.seen = seen
+        self.seen, self.saved = seen, seen and json.dumps(self.state).encode()
 
     @contextlib.contextmanager
     def locked(self):
@@ -77,8 +73,27 @@ class Client:
                            (exc.code, exc.read(16384).decode(errors='replace'))) from None
 
     def save(self):
-        auth.private_write(self.path, json.dumps(self.state).encode())
-        self.seen = self.identity()
+        state = json.dumps(self.state).encode()
+        if state == self.saved:
+            return  # Every write is synced to disk, and most beats of a quiet agent change only the timestamp.
+        auth.private_write(self.path, state)
+        self.seen, self.saved = self.identity(), state
+
+    def steer_off(self):
+        """Forget the steer directory and withdraw what the hook has not taken; return delivered ids to report."""
+        with self.locked():
+            messages = self.state.pop('steer_pending', {})
+            path = self.state.pop('steer_dir', None)
+            if path:
+                for message in messages.values():
+                    message['expires'] = 0
+                try:
+                    inbox.sync(path, messages)
+                except (OSError, ValueError) as exc:
+                    # A broken inbox must not keep messaging on.
+                    print('agentdir: messages may be left in %s: %s' % (path, exc), file=sys.stderr)
+                self.save()
+            return [mid for mid, m in messages.items() if m['state'] == 'delivered']
 
     def call(self, action, data=None, recover=True):
         with self.locked():
@@ -140,7 +155,10 @@ class Client:
                 messages.pop(mid, None)
             for message in result.get('steer', []):
                 if message['id'] not in messages:
-                    messages[message['id']] = dict(message, state='pending')
+                    messages[message['id']] = message = dict(message, state='pending')
+                    # Relative on the wire, so the two hosts' clocks need not agree.
+                    if 'expires_in' in message:
+                        message['expires'] = time.time() + message.pop('expires_in')
             # Save before publishing files: a crash must not forget an unacknowledged delivery.
             self.save()
             inbox.sync(self.state['steer_dir'], messages)
@@ -160,6 +178,12 @@ def alive(pid=None, tmux=None):
         except PermissionError:
             pass
     if tmux is not None:
+        # Standalone clients keep their local tmux behavior. On a fleetctl host, the same session name may
+        # exist on several servers: resolve the registry row instead of probing the broker's default server.
+        if os.environ.get('FLEETCTL_REGISTRY_PATH', '').strip():
+            from fleetctl import runtime_for, session_runtime_from_env
+            from fleetctl.registry import named_row
+            return runtime_for(session_runtime_from_env(), named_row(tmux)).has_session(tmux)
         return subprocess.run(['tmux', 'has-session', '-t', tmux],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
     return True
@@ -177,11 +201,12 @@ def main(argv=None):
     enroll.add_argument('--name', required=True)
     enroll.add_argument('--token', help='or read token from stdin')
     register = commands.add_parser('register')
-    register.add_argument('--kind', choices=('hermes', 'claude-code', 'codex', 'generic'), default='generic')
+    register.add_argument('--kind', choices=adapters.KINDS, default='generic')
     register.add_argument('--caps', default='', help='comma-separated view,steer,tail')
     register.add_argument('--view-url')
     register.add_argument('--ttl', type=int, default=60)
-    register.add_argument('--steer-dir', help='private per-agent inbox/log directory for the PostToolUse hook')
+    register.add_argument('--steer-dir', help='private per-agent inbox/log directory for the PostToolUse '
+                          'hook; without it, messages are turned off and undelivered ones withdrawn')
     beat = commands.add_parser('beat')
     beat.add_argument('--every', type=float, help='defaults to registered ttl/3')
     lifetime = beat.add_mutually_exclusive_group()
@@ -191,8 +216,17 @@ def main(argv=None):
     status.add_argument('status', choices=('busy', 'idle'))
     ack = commands.add_parser('ack-wake', help='acknowledge a dashboard wake after the agent consumes it')
     ack.add_argument('id')
-    tail = commands.add_parser('tail', help='follow and push a Claude Code or Codex transcript')
-    tail.add_argument('--transcript', required=True)
+    tail = commands.add_parser('tail', help='follow and push a session transcript')
+    source = tail.add_mutually_exclusive_group(required=True)
+    source.add_argument('--transcript', help='the session file')
+    source.add_argument('--transcript-dir', help='follow the newest *.jsonl directly in this directory '
+                        '(codex: anywhere below it, normally $CODEX_HOME/sessions)')
+    tail.add_argument('--cwd', help='codex with --transcript-dir: only sessions started in this directory')
+    tail.add_argument('--skip-sources', default='exec', help='codex with --transcript-dir: comma-separated session '
+                      'sources to ignore (default: exec, so a nested "codex exec" is not taken for the agent; '
+                      '"" follows every source)')
+    tail.add_argument('--pull-every', type=float, default=5, help='seconds between checks for messages from the '
+                      'Agents tab, with a steer directory (default 5, at most ttl/3)')
     tail.add_argument('--lines', type=int, default=2000, help='local replay ring (1..10000)')
     owner = tail.add_mutually_exclusive_group()
     owner.add_argument('--while-pid', type=int)
@@ -220,6 +254,9 @@ def main(argv=None):
                 inbox.sync(args.steer_dir, {})
                 client.state['steer_dir'] = os.path.abspath(args.steer_dir)
                 client.save()
+            delivered = [] if args.steer_dir else client.steer_off()
+            if delivered:  # before registering: the server takes receipts only while messages are on
+                client.call('beat', {'steer_delivered': delivered})
             client.call('register', data)
         elif args.command == 'ack-wake':
             client.call('beat', {'steer_delivered': [args.id]})
@@ -252,12 +289,21 @@ def main(argv=None):
         elif args.command == 'status':
             client.call('beat', {'status': args.status})
         elif args.command == 'tail':
-            from .tail import follow
+            from .tail import Newest, NewestCodex, follow
             if not 1 <= args.lines <= 10000:
                 raise ValueError('--lines must be 1..10000')
+            if not args.pull_every > 0:
+                raise ValueError('--pull-every must be positive')
             if args.while_pid is not None and args.while_pid <= 0:
                 raise ValueError('--while-pid must be positive')
-            follow(client, args.transcript, lambda: alive(args.while_pid, args.while_tmux), lines=args.lines)
+            codex = client.state.get('registration', {}).get('kind') == 'codex'
+            if args.cwd and not (codex and args.transcript_dir):
+                raise ValueError('--cwd needs --transcript-dir and an agent registered as --kind codex')
+            skip = tuple(filter(None, args.skip_sources.split(',')))
+            path = args.transcript or (NewestCodex(args.transcript_dir, args.cwd, skip=skip) if codex
+                                       else Newest(args.transcript_dir))
+            follow(client, path, lambda: alive(args.while_pid, args.while_tmux), lines=args.lines,
+                   pull_every=args.pull_every)
         else:
             client.call('deregister')
     except KeyboardInterrupt:

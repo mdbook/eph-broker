@@ -6,7 +6,9 @@ REPO_INFER_ENABLED=1 the broker instead infers the repo (repo_infer.py) from THI
 
   * listing   - GitLab `/projects?membership=true&simple=true&archived=false`, paginated, via the broker's
                 GITLAB_MR_TOKEN (read from the env at RUNTIME by NAME; never logged, never stored). Filtered to
-                `<REPO_CATALOG_NS>/*` (from site.conf; unset means the catalog is unavailable). Cached as JSON with
+                `<group>/*` for each group in REPO_CATALOG_NS (from site.conf, a comma list with the main group
+                first; unset means the catalog is unavailable). A bare name means the first group that has it; a
+                later group's repo of the same name goes by its full path. Cached as JSON with
                 a TTL; a failed refresh falls back to the stale cache, and no cache at all raises
                 CatalogUnavailable (the caller asks, never guesses). `gitlab_project_exists` answers the
                 ladder's "named but not listed" check (a project the broker account is not a member of).
@@ -58,7 +60,9 @@ _WARNED_EMPTY = set()
 GITLAB_API = site_env.gitlab_api_url()   # GITLAB_API / GITLAB_WEB_URL (site.conf); "" means catalog unavailable
 GITLAB_TOKEN_ENV = os.getenv("GITLAB_MR_TOKEN_ENV", "GITLAB_MR_TOKEN")   # NAME only (same var gitlab_mr uses)
 GITLAB_HOST = urllib.parse.urlparse(GITLAB_API).netloc
-CATALOG_NS = os.getenv("REPO_CATALOG_NS", "")   # from site.conf; "" means catalog unavailable
+# From site.conf: the listed groups, main one first, normalized to "a,b" (also the cache key). "" means catalog
+# unavailable. Split it with catalog_groups().
+CATALOG_NS = ",".join(dict.fromkeys(_env_list("REPO_CATALOG_NS", "")))
 CACHE_FILE = os.path.expanduser(os.getenv("REPO_CATALOG_CACHE", "~/.cache/eph-broker/repo-catalog.json"))
 CACHE_TTL_S = float(os.getenv("REPO_CATALOG_TTL_S", "3600"))
 HTTP_TIMEOUT_S = float(os.getenv("REPO_CATALOG_HTTP_TIMEOUT", "15"))
@@ -87,10 +91,40 @@ class CatalogUnavailable(RuntimeError):
     """No listing and no cache: the caller must ASK (never guess)."""
 
 
+def catalog_groups():
+    """The listed GitLab groups, main one first; [] when REPO_CATALOG_NS is unset."""
+    return [g for g in CATALOG_NS.split(",") if g]
+
+
+def group_of(path, groups):
+    """The listed group `path` is under ("" for none). Whole names only; a listed subgroup beats its parent."""
+    return max((g for g in groups if path.startswith(g + "/")), key=len, default="")
+
+
+def _short_name(path, groups):
+    g = group_of(path, groups)
+    return path[len(g) + 1:] if g else path
+
+
+def _unique_names(paths, groups):
+    """path -> the name matchers see: the short name, or with several groups the full path when an earlier group
+    already has that short name, or when the short name itself reads as a path in a listed group."""
+    rank = {g: i for i, g in enumerate(groups)}
+    names, taken = {}, set()
+    for path in sorted(paths, key=lambda p: rank.get(group_of(p, groups), len(groups))):
+        short = _short_name(path, groups)
+        if len(groups) > 1 and (short.lower() in taken or group_of(short, groups)):
+            names[path] = path
+        else:
+            names[path] = short
+            taken.add(short.lower())
+    return names
+
+
 @dataclass
 class Repo:
     path: str                         # "owner/eph-broker" (full namespace path)
-    name: str                         # "eph-broker" (path minus the catalog namespace)
+    name: str                         # "eph-broker" (path minus its group; the full path if an earlier group has it)
     desc: str = ""
     default_branch: str = "main"
     http_url: str = ""
@@ -102,6 +136,10 @@ class Repo:
     aliases: tuple = ()
     card_override: str = ""
     subprojects: dict = field(default_factory=dict)   # generated alias -> "box/sub" inside the checkout
+    short: str = ""                   # path minus its group, always (deny/tier globs match it); "" -> name
+
+    def __post_init__(self):
+        self.short = self.short or self.name
 
     @property
     def card(self):
@@ -109,13 +147,14 @@ class Repo:
 
 
 def _glob_hit(repo, globs):
-    return any(fnmatch.fnmatch(repo.name, g) or fnmatch.fnmatch(repo.path, g) for g in globs)
+    return any(fnmatch.fnmatch(repo.short, g) or fnmatch.fnmatch(repo.path, g) for g in globs)
 
 
 class Catalog:
     def __init__(self, repos, tier_b=None, deny=None):
         self.tier_b_globs = list(tier_b if tier_b is not None else _required_list("REPO_TIER_B"))
         self.deny_globs = list(deny if deny is not None else _required_list("REPO_DENY"))
+        self.groups = catalog_groups()
         self.all = list(repos)
         # DENY: filtered out entirely; never reachable, never offered to a model, never shown as a candidate.
         self.repos = [r for r in self.all if not self.is_denied(r)]
@@ -136,7 +175,8 @@ class Catalog:
 
     def resolve_ref(self, ref):
         """An explicit `repo:` value -> Repo (or None). Accepts an absolute local path (a mapped checkout or
-        a cache clone), a full `ns/name` path, or a bare name. A denied repo is never returned."""
+        a cache clone), a full `ns/name` path (always that exact repo), or a bare name (the first group that has
+        it; if that one is denied the answer is None, not a later group's repo). A denied repo is never returned."""
         ref = (ref or "").strip().rstrip("/")
         if not ref:
             return None
@@ -144,7 +184,12 @@ class Catalog:
             return self.by_local_path(ref)
         if ref.endswith(".git"):
             ref = ref[:-4]
-        return self.by_path.get(ref) or self.by_name.get(ref) or self.by_path.get(f"{CATALOG_NS}/{ref}")
+        hit = self.by_path.get(ref)
+        if hit or (len(self.groups) > 1 and group_of(ref, self.groups)):
+            return hit
+        listed = {r.path for r in self.all}
+        first = next((p for p in (f"{g}/{ref}" for g in self.groups) if p in listed), None)
+        return self.by_name.get(ref) or self.by_path.get(first)
 
     def names_listed(self, ref):
         """True iff an explicit `repo:` value names ANY listed repo, denied/archived ones included
@@ -215,8 +260,8 @@ def gitlab_project_exists(path):
         return None
 
 
-def _gitlab_list(token, ns=CATALOG_NS, max_pages=20):
-    out = []
+def _gitlab_list(token, max_pages=20):
+    out, groups = [], catalog_groups()
     for page in range(1, max_pages + 1):
         q = urllib.parse.urlencode({"membership": "true", "simple": "true", "archived": "false",
                                     "per_page": 100, "page": page, "order_by": "path", "sort": "asc"})
@@ -226,7 +271,7 @@ def _gitlab_list(token, ns=CATALOG_NS, max_pages=20):
             nxt = r.headers.get("X-Next-Page", "")
         for p in batch:
             path = p.get("path_with_namespace") or ""
-            if not path.startswith(ns + "/") or p.get("archived"):
+            if not group_of(path, groups) or p.get("archived"):
                 continue
             out.append({"path": path, "desc": (p.get("description") or "").strip(),
                         "default_branch": p.get("default_branch") or "main",
@@ -342,10 +387,12 @@ def build(entries, aliases=None, tier_b=None, deny=None):
     taken = set()
     for e in entries:
         taken |= {e["path"].lower(), e["path"].rsplit("/", 1)[-1].lower()}
+    groups = catalog_groups()
+    names = _unique_names([e["path"] for e in entries], groups)
     repos = []
     for e in entries:
         path = e["path"]
-        name = path[len(CATALOG_NS) + 1:] if path.startswith(CATALOG_NS + "/") else path
+        name = names[path]
         a = aliases.get(path) or aliases.get(name) or {}
         curated = [x.lower() for x in a.get("aliases", [])]
         subs = {s.lower(): w for s, w in (e.get("subprojects") or {}).items()
@@ -355,7 +402,7 @@ def build(entries, aliases=None, tier_b=None, deny=None):
                           archived=bool(e.get("archived")), local=e.get("local", ""), remote=e.get("remote", ""),
                           charter=bool(e.get("charter")), readme=e.get("readme", ""),
                           aliases=tuple(curated + [s for s in sorted(subs) if s not in curated]),
-                          card_override=a.get("card", ""), subprojects=subs))
+                          card_override=a.get("card", ""), subprojects=subs, short=_short_name(path, groups)))
     return Catalog(repos, tier_b=tier_b, deny=deny)
 
 
@@ -365,7 +412,7 @@ def _read_cache(max_age=None):
             data = json.load(f)
     except (OSError, ValueError):
         return None
-    # The cache is namespace-keyed. No namespace, or a cache written for another one (a config change,
+    # The cache is keyed by the group list. No group, or a cache written for another list (a config change,
     # an OSS install over an old cache file, an old file with no "ns"), is no cache: never serve its repos.
     if not CATALOG_NS or data.get("ns") != CATALOG_NS:
         return None
@@ -397,7 +444,8 @@ def refresh():
         if e["path"] in SUBPROJECT_REPOS and e.get("local"):
             e["subprojects"] = _scan_subprojects(e["local"])
     _write_cache(entries)
-    log.info("repo catalog refreshed: %d repos under %s/*", len(entries), CATALOG_NS)
+    log.info("repo catalog refreshed: %d repos under %s", len(entries),
+             ", ".join(f"{g}/*" for g in catalog_groups()))
     return entries
 
 

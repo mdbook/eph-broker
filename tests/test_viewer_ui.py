@@ -2,6 +2,7 @@ import contextlib
 import http.client
 import io
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -69,6 +70,33 @@ def agent_listener(directory, timeout=10):
 
 
 class UI(ViewerTest):
+    def test_snapshot_carries_the_supervisor_pane_reading(self):
+        """Ticket 4590: a dialog or unsent prompt text from the supervisor status shows in the Agents tab."""
+        status = self.tmp_path / 'supervisor.json'
+        directory = Directory(KEY, self.tmp_path / 'state', clock=lambda: 100, pane_path=str(status))
+        for name in ('demo', 'other', 'gone'):
+            credentials = enrolled(directory, name)
+            directory.request('/v1/register', *signed(credentials, '/v1/register',
+                              dict(name=name, kind='claude-code', caps=[], ttl=30, status='busy')))
+        assert all('pane' not in a for a in directory.snapshot())        # no file yet: busy as before
+
+        def write(sessions, mtime=100):
+            status.write_text(json.dumps({'sessions': sessions}))
+            os.utime(status, (mtime, mtime))
+
+        write({'demo': {'pane_state': 'unsent', 'alive': True}, 'other': {'prompt_dialog': True},
+               'gone': {'pane_state': 'dialog', 'alive': False}})
+        panes = {a['name']: a.get('pane') for a in directory.snapshot()}
+        assert panes == {'demo': 'unsent', 'other': 'dialog', 'gone': None}, panes
+        assert all(a['status'] == 'busy' for a in directory.snapshot())    # the beat is kept; the UI prefers pane
+        write({'demo': {'pane_state': 'busy'}, 'other': {'pane_state': 'dialog'}}, mtime=101)
+        panes = {a['name']: a.get('pane') for a in directory.snapshot()}
+        assert panes == {'demo': None, 'other': 'dialog', 'gone': None}, panes
+        write({'other': {'pane_state': 'dialog'}}, mtime=100 - 181)       # a stale supervisor vouches for nothing
+        assert all('pane' not in a for a in directory.snapshot())
+        status.write_text('not json')
+        assert all('pane' not in a for a in directory.snapshot())
+
     def test_pull_steer_route_is_action_gated_and_presence_only(self):
         directory = Directory(KEY, self.tmp_path, clock=lambda: 100)
         credentials = enrolled(directory)
@@ -292,7 +320,7 @@ class UI(ViewerTest):
                           dict(name='demo', kind='hermes', caps=[], ttl=30)))
         assert request(directory, '/fleet-index')[0] == 401
         status, body = request(directory, '/fleet-index', 'X-Forwarded-User: test\r\n')
-        assert status == 200 and json.loads(body) == ['demo']
+        assert status == 200 and json.loads(body) == ['demo', {'name': 'demo', 'status': 'live'}]
         script = request(directory, '/ui.js', 'X-Forwarded-User: test\r\n')[1]
         assert b'export function quickView' in script and b'ctx.signal' in script
 
@@ -771,15 +799,18 @@ console.log('ok');
         if not node:
             self.skipTest('node unavailable')
         script = """
-import {parseRoute, makeRoute, viewFetch, rowSummary, tailRows, plainText, splitNow, describe, toolLine, steerState, steerHint,
+import {parseRoute, makeRoute, viewFetch, rowSummary, tailRows, plainText, splitNow, describe, paneNeeds, toolLine, steerState, steerHint,
   recordItems, channelItems, foldResults, attrTime, rowItems, groupTurns, stepsSummary, workState, sessionList, dur, attachResults, toolResult, dayLabel,
-  mmss, secs, liveState} from %s;
+  mmss, secs, liveState, joinSent} from %s;
 const assert = (c, m) => { if (!c) { console.error('FAIL', m); process.exit(1); } };
 assert(steerState('not_delivered', 'agent idle, no wake channel') === 'Not delivered: agent idle, no wake channel', 'failure');
 assert(steerState('sent') === 'Sent, awaiting consumption' && steerState('delivered') === 'Delivered', 'wake states');
 assert(steerHint({status: 'idle', wake: null}) === 'Not delivered: agent idle, no wake channel', 'idle without wake');
 assert(steerHint({status: 'idle', wake: {kind: 'zulip-dm'}}).includes('Wakes'), 'idle wake hint');
+assert(steerHint({status: 'idle', pane_url: '/p', pane_messages: true}).includes('direct message'), 'idle pane hint');
 assert(steerHint({status: 'busy', wake: {kind: 'zulip-dm'}}).includes('next tool call'), 'busy hint');
+assert(steerState('dm_sent') === 'Sent as DM', 'dm fallback state');
+assert(steerHint({status: 'idle', wake: null, can_dm: true}).includes('as a DM'), 'idle dm fallback hint');
 const r = makeRoute('books', 'a/b c', '42');
 assert(JSON.stringify(parseRoute(r)) === JSON.stringify({name: 'books', session: 'a/b c', id: '42'}), r);
 assert(JSON.stringify(parseRoute('books')) === JSON.stringify({name: 'books', session: null, id: null}), 'bare');
@@ -815,6 +846,19 @@ d = describe({status: 'idle', kind: 'claude-code'}, {state: 'wait', label: 'Need
   model: 'opus', context_tokens: 70000, context_limit: 200000, detail: 'Temporary'});
 assert(d.state === 'wait' && d.label === 'Needs you' && d.waiting === 'Waiting for CI' && d.limit === 200000, 'summary wins');
 assert(describe({status: 'grey'}, {state: 'evil', doing: 7}).state === 'off' && describe(null, null).label === 'Unknown', 'untrusted');
+d = describe({status: 'busy', kind: 'claude-code', pane: 'unsent'}, null);
+assert(d.state === 'wait' && d.label === 'Needs you at the pane' && paneNeeds({status: 'busy', pane: 'dialog'}), 'pane beats busy');
+d = describe({status: 'busy', pane: 'dialog'}, {state: 'run', label: 'Working', model: 'opus'});
+assert(d.label === 'Needs you at the pane' && d.model === 'opus', 'pane beats a working summary');
+assert(describe({status: 'busy', pane: 'dialog'}, {state: 'block', label: 'Down'}).label === 'Down', 'a bad summary still wins');
+assert(describe({status: 'grey', pane: 'dialog'}, null).label === 'Offline' && !paneNeeds({status: 'idle', pane: 'busy'}), 'pane gated');
+const host = {model: 'opus', context_tokens: 70000, context_limit: 200000}, read = {model: 'claude-sonnet-5-6', used: 51042, window: 1000000, age: 90};
+d = describe({status: 'busy', context: read}, host);
+assert(d.model === 'sonnet 5.6' && d.tokens === 51042 && d.limit === 200000 && d.read === 90, 'the transcript beats the host');
+d = describe({status: 'busy', context: read}, null);
+assert(d.tokens === 51042 && d.limit === 1000000, 'an agent the host does not list');
+d = describe({status: 'busy', context: {model: null, used: null, window: null, age: null}}, host);
+assert(d.model === 'opus' && d.tokens === null, 'blank after a clear, never the old size');
 assert(JSON.stringify(toolLine('Bash', {command: 'ls', description: 'List files'})) === '["Bash","List files"]', 'desc');
 assert(JSON.stringify(toolLine('Edit', {file_path: '/a/b/ui.js', old_string: 'secret'})) === '["Edited","ui.js"]', 'edit');
 assert(toolLine('Bash', {command: 'x'.repeat(500)})[1].length === 120 && toolLine('Task', 5)[1] === '', 'short, odd input');
@@ -855,6 +899,41 @@ assert(!channelItems('no tags here').length, 'no tag');
 const web = (state, extra = {}) => recordItems({type: 'broker', subtype: 'web_message', id: 'm1', state, via: 'tool', text: 'stop', ...extra})[0];
 assert(web('queued').stateCls === 'pend' && web('delivered').stateLabel === 'Read mid-turn' && web('reply').reply === 'stop', 'web states');
 assert(web('not_delivered', {reason: 'agent idle'}).stateLabel === 'Not delivered: agent idle' && web('sent').key === 'wm1', 'failure');
+// A message sent from the page comes back as a DM. It shows once, as typed, whichever copy arrives first and whether
+// the agent was idle (a user prompt) or working (a queued command, here from a runner that names no origin).
+const from = {sender: 'pane@x', prefix: 'Kim, from the tab:'}, t0 = Date.parse('2026-12-01T16:07:04Z');
+const dm = (id, body, sender = 'pane@x') => '<channel source="zulip-channel" msg_id="' + id + '" sender="' + sender +
+  '" kind="dm" time="2026-12-01 11:07:04 EST">\\n' + body + '\\n</channel>\\n[runner: a note for the agent]';
+const queued = (text) => recordItems({type: 'attachment', attachment: {type: 'queued_command', prompt: text, commandMode: 'prompt'}})[0];
+const prompted = (text) => recordItems(rec('user', text))[0];
+const receipt = (n, text, ts = t0 + 3000) => recordItems({type: 'broker', subtype: 'web_message', id: 'pane-' + n, state: 'dm_sent',
+  via: 'dm', text, timestamp: new Date(ts).toISOString()})[0];
+const shown = (list, f = from) => {
+  const items = new Map(), twins = new Map();
+  for (const one of list) { const it = joinSent(items, twins, one, f); items.set(it.key, it); }
+  return [...items.values()].map((i) => i.kind + '|' + i.text + '|' + (i.stateLabel || ''));
+};
+assert(queued(dm(1, 'x')).kind === 'channel' && queued(dm(1, 'x')).text === 'x', 'queued without origin');
+assert(queued('<channel is a tag').kind === 'user', 'typed text is never lost');
+for (const arrive of [queued, prompted]) {
+  const copy = arrive(dm(1, 'Kim, from the tab:\\nstop\\nnow'));
+  for (const order of [[receipt(1, 'stop\\nnow'), copy, copy], [copy, receipt(1, 'stop\\nnow'), copy], [copy]]) {
+    assert(shown(order).join() === 'user|stop\\nnow|Delivered', JSON.stringify(shown(order)));
+  }
+}
+const two = [receipt(1, 'test'), receipt(2, 'test'), prompted(dm(1, 'Kim, from the tab:\\ntest')), queued(dm(2, 'Kim, from the tab:\\ntest'))];
+assert(shown(two).length === 2, 'the same text twice is two messages');
+assert(shown([receipt(1, 'test', t0 + 9e5), two[2]]).length === 2, 'an old message is not this one');
+// Only the configured sender counts, and only with the prefix: anyone can type the prefix.
+assert(shown([prompted(dm(3, 'Kim, from the tab:\\nhi', 'sam@x'))])[0].startsWith('channel|Kim, from'), 'other sender');
+assert(shown([prompted(dm(4, 'hi'))])[0] === 'channel|hi|', 'no prefix');
+assert(shown([receipt(1, 'hi'), prompted(dm(5, 'Kim, from the tab:\\nhi'))], null).length === 2, 'not configured');
+// A wake frames the text but names the message id. Later states still reach the row.
+const wake = (state) => recordItems({type: 'broker', subtype: 'web_message', id: '0123456789abcdef', state, via: 'wake', text: 'hi'})[0];
+const framed = prompted(dm(6, 'A frame. id 0123456789abcdef\\nhi', 'wake@x'));
+for (const order of [[wake('sent'), framed, wake('delivered')], [framed, wake('sent'), wake('delivered')]]) {
+  assert(shown(order, null).join() === 'user|hi|Delivered', JSON.stringify(shown(order, null)));
+}
 // Codex events become the same items.
 const cx = (ev) => recordItems({type: 'system', subtype: 'codex', content: JSON.stringify(ev)}, 'juniper')[0];
 assert(cx({type: 'item.completed', item_type: 'agent_message', text: 'Hi'}).kind === 'agent', 'codex reply');
@@ -906,6 +985,42 @@ console.log('ok');
         out = subprocess.run([node, '--input-type=module', '-e', script], capture_output=True, text=True, timeout=60)
         assert out.returncode == 0 and out.stdout.strip() == 'ok', out.stderr + out.stdout
 
+    def test_stood_down_row_leaves_the_status_to_the_directory(self):
+        # Ticket 4761: an agent that moved to another host stays stood down in this host's fleet file.
+        import dash
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node unavailable')
+        cut = lambda text, start, end: text[text.index(start):text.index(end, text.index(start))]
+        script = 'import {describe} from %s;\n' % json.dumps((Path(__file__).parent.parent / 'viewer' / 'ui.js').as_uri())
+        script += "const HARNESS = {}, effModel = () => ({label: 'opus'}), needWhy = () => null, ago = String;\n"
+        script += cut(dash.PAGE, 'function agentStatus(a){', 'function needCard(')
+        script += cut(dash.MODULE_JS, 'function agentSummary(name){', 'function viewerContext(')
+        script += """
+const row = {ledger_source: 'now', ledger: 'Shipping.', alive: false};
+const lastState = {fleet: {agents: [{...row, name: 'moved', stood_down: true}, {...row, name: 'here', alive: true}]}};
+const show = (name, status) => { const d = describe({name, status}, agentSummary(name)); return [d.state, d.label, d.doing, d.model]; };
+console.log(JSON.stringify([show('moved', 'busy'), show('moved', 'idle'), show('moved', 'grey'), show('here', 'busy')]));
+"""
+        out = subprocess.run([node, '--input-type=module', '-e', script], capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0, out.stderr
+        rows = json.loads(out.stdout)
+        assert [r[1] for r in rows] == ['Working', 'Idle', 'Offline', 'Online'], rows
+        assert all(r[2:] == ['Shipping.', 'opus'] for r in rows), rows
+
+    def test_model_names_match_the_dashboard(self):
+        import dash
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node unavailable')
+        ids = ['claude-opus-5-5', 'claude-sonnet-5', 'claude-haiku-4-5-20251001', 'OPUS-4-1', 'local-vllm', 'my-vllm-box',
+               'deepseek-v3', 'gpt-5-codex', 'a-model-with-a-very-long-name-indeed', ' ', None, 7]
+        script = 'import {shortModel} from %s;\nconsole.log(JSON.stringify(%s.map(shortModel)));' % (
+            json.dumps((Path(__file__).parent.parent / 'viewer' / 'ui.js').as_uri()), json.dumps(ids))
+        out = subprocess.run([node, '--input-type=module', '-e', script], capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0, out.stderr
+        assert json.loads(out.stdout) == [dash.model_label(i) or '' for i in ids]
+
     def test_quick_replies_setting(self):
         from viewer import server
         assert server.quick_replies('') == server.QUICK_REPLIES and len(server.QUICK_REPLIES) == 3
@@ -927,6 +1042,11 @@ console.log('ok');
         assert directory.snapshot()[0]['name'] == 'demo'
         assert request(directory, '/v1/register', serialized, True, 'POST', body)[0] == 401
         assert request(directory, '/v1/enroll', 'Content-Length: 20000\r\n', True, 'POST')[0] == 413
+        ids = ['%032x' % n for n in range(1500)]  # an old client that never dropped an expired message
+        body, headers = signed(credentials, '/v1/beat', dict(steer_queued=ids), ts='101')
+        serialized = ''.join('%s: %s\r\n' % item for item in headers.items())
+        assert request(directory, '/v1/beat', serialized + 'Content-Length: %d\r\n' % len(body), True, 'POST',
+                       body)[0] == 200
 
     def test_standalone_trusts_only_configured_proxy_or_basic(self):
         auth = UIAuth(socket_peer=False, proxies='192.0.2.0/24', basic=b'demo:password')

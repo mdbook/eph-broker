@@ -35,7 +35,12 @@ one-time token, not the key. Enroll also accepts `--token`, but stdin avoids she
 process-list exposure. The client stores the returned kid and key in the given 0600 state file.
 Stop beats with Ctrl-C to deregister and revoke the kid. Abrupt termination instead greys the
 entry after 30 seconds and removes it after 90. `beat --while-pid PID` or `--while-tmux SESSION`
-exits and deregisters when the owner disappears. `status idle` sends a signed beat;
+exits and deregisters when the owner disappears. With `FLEETCTL_REGISTRY_PATH` set, `--while-tmux` looks up
+the session as a local fleetctl registry name (`BROKER_HOST` is also required) and probes its row's
+`tmux_socket` / `tmux_cmd`, falling back to the configured runtime only for a row without those fields.
+Unknown names or a bad registry are errors, never probes on another server. Without a fleetctl registry,
+the client keeps its local tmux behavior, including `$TMUX` when run inside a pane.
+`status idle` sends a signed beat;
 `deregister` explicitly removes the entry and revokes the kid. A signed
 `POST /v1/deregister {"revoke": false}` removes the entry but keeps the kid, for agents that
 restart with the same stored key (the Hermes plugin does this on shutdown). Re-enrollment needs a fresh token.
@@ -61,7 +66,8 @@ AGENTDIR_STATE_DIR=/var/lib/eph-broker/agentdir
 The key file must be a 0600 file holding at least 32 random bytes, readable by the broker's
 user. The tab appears for SSO users in `viewers`. Agents enroll and beat against
 `127.0.0.1:8790` exactly as in the standalone steps below. `/fleet-index` lists every
-registered name, so a Fleet row with the same name gets a Quick view. Upgrading the
+registered name, so a Fleet row with the same name gets a Quick view. A row that is stood down
+on this host shows the live status instead while the agent reports from another host. Upgrading the
 `eph-broker-viewer` package changes `viewer/VERSION`, which restarts only the module.
 Without `AGENTDIR_STATE_DIR`, state lives in `<name>-state` beside the module socket.
 
@@ -76,8 +82,12 @@ and tokens, files and search icons, **Show steps**, and a `⋯` menu (**Copy lin
 live state shows what the agent says it is doing now. On a phone or in the quick view the header
 is one compact row (back, name, status dot, `⋯`) over one line with harness, session and live
 state; the header tools and the session list move into `⋯`.
-Status, the doing-now line, model and context come from the Fleet view when it lists the agent
-(see `agentSummary` in [modules](modules.md)); otherwise the header shows directory presence only.
+Status and the doing-now line come from the Fleet view when it lists the agent (see `agentSummary` in
+[modules](modules.md)); otherwise the header shows directory presence only. Model and context size come
+from the transcript of a tailing Claude Code or Codex agent, on whatever host it runs, and from the Fleet
+view for the others. The size is what the last model request held, its answer included; the menu says how
+old that is. After a clear or a compaction it stays blank until the next answer. A limit shows when the
+Fleet view has a ceiling or window for the agent, or when Codex wrote its window down.
 The page follows the dashboard theme and type scale; the design reference is
 [docs/mockups/agent-view.html](mockups/agent-view.html), and for the shared transcript rows
 [docs/mockups/unified-transcript.html](mockups/unified-transcript.html). In the dashboard the tab fills the
@@ -130,6 +140,9 @@ python3 -m viewer.clients.agentdir --state agentdir-state/demo.json beat --every
 
 The CLI advertises `steer-pull` only when it has a configured steer directory and consumes
 messages on beats. The existing `steer` cap is for sidecar actions, not pull delivery.
+To turn messages off, run `register` again without `--steer-dir`: messages the hook has not taken are removed from the
+inbox and later show **Not delivered: expired**. A running `beat` or `tail` follows at its next call. Every `register`
+needs the flag for as long as you want messages.
 Hermes plugin registrations with only `view,steer` get no next-tool-call composer and
 cannot queue pull messages. Sidecar controls are unchanged.
 
@@ -158,8 +171,8 @@ state file or steer directory between agents or runs.
 In the Agents tab, pick the registered agent and use the message box or a quick reply.
 The composer accepts up to 4000 characters. Busy agents show **Queued**, then **Delivered**
 after the hook's log record reaches the directory on a beat. Idle agents use their configured
-wake channel instead, as described below; without one the UI says
-**Not delivered: agent idle, no wake channel**. There is no Stop-hook injection.
+wake channel instead, as described below; without one (and without a [DM fallback](#dm-fallback))
+the UI says **Not delivered: agent idle, no wake channel**. There is no Stop-hook injection.
 The hook labels each message as operator feedback sent via the Agents tab, with the sender
 and UTC queue time, separately from the tool's output. Existing permissions and constraints
 still apply. Message delimiters are neutralised in the body, and sender metadata is kept
@@ -185,10 +198,10 @@ Protocol and recovery:
   request body. There are at most 32 outstanding messages and 32 recent status records
   per registration; a full queue returns 409. Queue entries are bound to the enrolled kid,
   so a replacement agent with the same name does not receive the old agent's messages.
-* For the tool-call path, signed beat responses include `steer: [{id, ns, text, doer}]` until acknowledged. The
+* For the tool-call path, signed beat responses include `steer: [{id, ns, text, doer, expires_in?}]` until acknowledged. The
   client first saves the pending messages in its 0600 state file, then writes
-  `<steer dir>/inbox/<ns>-<id>.msg` as JSON `{id, doer, text}`, byte-compatible with
-  `steer.enqueue`: dotfile, fsync, atomic rename, 0700 directories and 0600 files.
+  `<steer dir>/inbox/<ns>-<id>.msg` as JSON `{id, doer, text, expires?}`, which the hook reads
+  like a file from `steer.enqueue`: dotfile, fsync, atomic rename, 0700 directories and 0600 files.
   All steer-path components refuse symlinks. The next beat includes `steer_queued: [id]`.
 * The client tails `log.jsonl` and reports `steer_delivered: [id]` on the beat. List
   snapshots expose `steer_messages: [{id, state, via?, reason?}]`, not message text or sender names.
@@ -200,6 +213,12 @@ Protocol and recovery:
   an output-confirmed record are recreated. Legacy delivered records without output
   confirmation are not sufficient to acknowledge a message. No message is acknowledged
   before hook output. Partial inbox writes are retried as well.
+* A message the hook has not taken within an hour (`AGENTDIR_MESSAGE_MAX_AGE_S`, `0` for never) shows **Not delivered:
+  expired** and frees its place in the queue, so an instruction does not reach the agent long after it was meant.
+  The beat response carries the remaining time as `expires_in`; the client then takes the file out of the inbox, and
+  the hook drops one that outlived its client. A hook that was already reading it wins: its receipt still shows
+  **Delivered**. Clients from before this setting do not take the file out. Messages sent to an idle agent's wake
+  channel do not expire.
 * Pending local state and the server's private `steering.json` survive restarts. Reaping
   presence hides the agent but retains its queue for re-registration with the same kid.
   Explicit deregistration clears that registration's server queue; finish outstanding
@@ -254,14 +273,37 @@ python3 -m viewer.clients.agentdir --state agentdir-state/demo.json ack-wake MES
 This sends a signed `steer_delivered` beat, is idempotent, and does not require a tool call.
 Do not acknowledge merely because the transport accepted the DM or the agent became busy.
 The UI refreshes delivery on its next presence poll. A failed transport shows
-**Not delivered: wake channel failed** and never silently falls back to an idle tool inbox.
+**Not delivered: wake channel failed** unless the [DM fallback](#dm-fallback) sends it, and
+never silently falls back to an idle tool inbox.
 A later consumption receipt overrides a transport failure, since a timeout can mean an
-ambiguous send. There are no automatic DM retries. After a directory
+ambiguous send. A failed DM is never retried, and the [DM fallback](#dm-fallback) sends at
+most one DM per message. After a directory
 crash during sending, the persisted `waking` state also awaits a consumption receipt rather
 than resending. Inspect the target before retrying such messages to avoid duplicates.
 Not-delivered records count as completed history, so they do not fill the outstanding queue.
 
-## Claude Code and Codex transcript tail
+#### DM fallback
+
+When an idle agent's wake cannot be sent, because it has no wake channel or the transport
+failed, the directory sends the same text once as a DM to the agent's bot and the UI
+shows **Sent as DM**. The first line names the sender (`AGENTDIR_DM_PREFIX`, default
+`From {doer} via broker view:`, with the name cut to letters, digits, spaces and `._@+:-`).
+The rest is the same untrusted frame a wake sends: Unicode-normalised, delimiters neutralised,
+capped at 4000 characters and wrapped as an untrusted comment. The recipient is the agent's
+entry in `AGENTDIR_DM_CHANNELS`, else its wake channel's handle; with neither, the message
+stays **Not delivered**. It uses the same `AGENTDIR_WAKE_ZBUS` transport and sender identity,
+so a failed DM also stays **Not delivered**.
+
+```sh
+AGENTDIR_DM_CHANNELS='{"demo":{"kind":"zulip-dm","handle":"demo-bot@chat.example.com"}}'
+```
+
+A wake transport timeout can be an ambiguous send, so a message whose wake did arrive can also
+be sent as a DM. A consumption receipt that lands before the fallback stops the DM, and one that
+lands after still marks the message **Delivered**. Sent-as-DM records are history, like
+not-delivered ones.
+
+## Transcript tail (Claude Code, Codex and other harnesses)
 
 Complete the standalone setup above, or enroll against the broker module's agent listener.
 RPM users need both `eph-broker` and `eph-broker-viewer` for transcript tailing: the core
@@ -288,12 +330,45 @@ printf '%s\n' '{"type":"assistant","message":{"content":"A live update."}}' >> d
 For Claude Code, use the `transcript_path` from the SessionStart hook's JSON input as the
 `--transcript` argument. Run the tail as a supervised background process owned by that session;
 `--while-pid PID` or `--while-tmux SESSION` stops following when its owner disappears.
-For Codex, register `--kind codex --caps tail` and supply the session rollout JSONL under
-`$CODEX_HOME/sessions/` (or a Codex `--json` event file). There is no implicit session discovery.
+To follow an agent without touching its launcher or hooks, pass `--transcript-dir DIR` instead: the
+tail follows the newest `*.jsonl` directly in that directory (for Claude Code,
+`~/.claude/projects/<working directory with / as ->`) and moves to a new session's file once it is
+five seconds newer. Files in subdirectories and symlinks are ignored. Give each agent its own directory.
+For Codex, register `--kind codex --caps tail` and pass `--transcript-dir "$CODEX_HOME/sessions"` (normally
+`~/.codex/sessions`): the tail finds the newest session in the dated folders below it, skips subagent sessions and
+nested `codex exec` runs (`--skip-sources`, a comma list of recorded session sources, default `exec`; pass `""` when
+the agent itself runs through `codex exec`), and
+looks for a newer one every five seconds. When several agents share one `CODEX_HOME`, add `--cwd DIR` so each follows
+only the sessions started in its own working directory. `--transcript` still takes one rollout file or a Codex
+`--json` event file.
+A tail also fetches [mid-turn messages](#mid-turn-steering-posttooluse) every five seconds (`--pull-every SECONDS`): add `--steer-dir DIR` to
+`register`, install the hook, and no separate `beat` process is needed.
 Run one tail process per credential file. Other CLI calls on that file (`status`, a steer
 `beat`) may run beside it: every call takes `<state>.sign.lock` and adopts a file another
 process replaced, so timestamps stay in order and steer state is never overwritten.
 Ctrl-C stops tailing without revoking enrollment. Presence expires normally, or use `deregister`.
+
+### Any other harness
+
+A harness without a kind of its own registers `--kind generic --caps tail` and appends one JSON object per line to a
+file. Every line has a `role`; `time` (ISO 8601) is optional:
+
+```json
+{"role":"user","text":"Why is the build red?","time":"2026-01-05T14:00:00Z"}
+{"role":"thinking","text":"Check the last run first."}
+{"role":"tool","id":"1","name":"Bash","input":{"command":"make test"}}
+{"role":"tool","id":"1","output":"1 failed","exit_code":1}
+{"role":"assistant","text":"One test fails."}
+{"role":"system","text":"Session resumed"}
+```
+
+A `tool` line with `output` is the result of the earlier line with the same `id`; `exit_code` or `"error":true` marks
+a failure. `input` keys the page knows are drawn as such: `command`, `description`, `file_path`, `pattern`, `url`,
+`query`, and `old_string`/`new_string` as a diff. Text is capped at 16000 characters, input values at 4000, and
+output at its last 3000. Unlike Codex, everything in `input` and `output` is shown (after redaction), so leave
+out what readers should not see. Lines in Claude Code's own message shape are accepted too.
+To support a harness's native file instead, add its projection to `FORMATS` in `viewer/transcripts.py` and its kind
+to `viewer.adapters.KINDS`.
 
 The client follows appends, partial lines, rename/create rotation and truncation. It initially
 reads at most the last 8 MiB, discards incomplete/oversized source records and keeps the last
@@ -310,10 +385,12 @@ The body is `{epoch, source, start, lines}`: a source identifier, zero-based sta
 and up to 100 JSONL strings. An absent/stale epoch returns `{ok:true, epoch, replay:true}`
 without ingesting; resend the bounded local ring with that epoch and a fresh source identifier.
 Accepted batches return `replay:false`; source/sequence suppress ambiguous retries. Gaps request
-replay. Only registered `claude-code`/`codex` agents with `tail` may push. Bodies above 64 KiB
+replay. Only registered `claude-code`, `codex` and `generic` agents with `tail` may push. Bodies above 64 KiB
 are refused (413); projected lines are limited to 24 KiB. The server allows four batches/second
 per agent with a burst of eight, then returns 429. Clients send at most two/second and retry
-transient errors without discarding unacknowledged lines or credentials. Events refresh presence.
+transient errors without discarding unacknowledged lines or credentials. Events refresh presence, so
+an idle client sends one empty batch every third of its `--ttl` and nothing in between. That is also how
+long it can take to re-push its ring after a viewer reload.
 
 Both client and server apply the broker's shared secret-shaped redaction. Codex messages,
 reasoning summaries, command lines/output tails, file paths, plans and tool names use the
@@ -321,7 +398,9 @@ broker's projection; MCP arguments/results, encrypted reasoning and unknown roll
 are not forwarded. Claude JSONL keeps its existing record shape. Oversized projected records
 become size-limit notices. Redaction is best effort, not a substitute for access control.
 Codex rollout command completions with a tracked function-call ID reuse that call's tool card
-instead of adding a duplicate command card.
+instead of adding a duplicate command card. Newer Codex versions record each finished command, edit, MCP call and
+web search as an `item_completed` event; those are drawn, and the code-mode `exec` call around them is not. Edits
+show their diffs, up to about 12 KB per edit.
 Canonical Codex user text parts remain excluded from the display projection. Forwarded wake
 headers carry only their message IDs in `wake_receipts` across client and server projection,
 so consumption can mark a wake Delivered without forwarding the discarded text.
@@ -366,6 +445,134 @@ sends `deregister {"revoke": false}`, so the entry leaves the list and the key s
 Network errors never reach the gateway: it retries with backoff and logs once per change. A refused
 key (revoked, wrong directory) logs one error and stops; remove the key file and give it a new token.
 Check it without Hermes: `python3 viewer/clients/hermes-plugin/test_agentdir_plugin.py`.
+
+## Live panes
+
+`python3 -m viewer.panes --config FILE` serves an agent's real terminal to a browser and takes keys back from a
+signed-in person. Run one on each box that holds panes. It needs Linux, `setsid` (util-linux) and whatever command
+attaches to your panes, for example tmux. It is a separate server, not a broker module, because panes live on the
+box and under the accounts that own them.
+
+> Typing into a pane is a shell as that agent. Give the group below to the people you would give that shell to,
+> and nobody else.
+
+```json
+{
+  "listen": {"host": "192.0.2.20", "port": 8792, "allow": ["192.0.2.10"]},
+  "auth": {
+    "user_header": "X-Forwarded-User",
+    "groups_header": "X-Forwarded-Groups",
+    "separator": ",",
+    "group": "operators",
+    "secret_header": "X-Broker-Proxy-Secret",
+    "secret_file": "/etc/agent-panes/proxy-secret"
+  },
+  "targets": [
+    {
+      "match": "[a-z][a-z0-9-]*",
+      "attach": ["tmux", "attach-session", "-t", "={name}"],
+      "size": ["tmux", "display-message", "-p", "-t", "={name}:", "#{window_width} #{window_height} #{status}"]
+    }
+  ]
+}
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `listen` | required | `{"socket": PATH}` for a 0600 unix socket (add `"mode": "0660"` to share it with a local proxy in this server's group), or `host`, `port` and `allow`, the source networks that may connect. `X-Forwarded-For` is ignored. The port speaks plain HTTP, so keep it on a trusted network or put TLS in front. |
+| `auth` | required | Header names the proxy sets, the group that gets in, and a file with a shared secret of 32 or more characters that only this server's account can read. |
+| `targets` | required | Rules tried in order. `match` must match the whole agent name. `{name}` is filled into `attach` and `size`, which run without a shell. |
+| `targets[].size` | unset | Prints `cols rows`, and optionally tmux's `status` value. Without it, `cols` and `rows` are used (120 by 40). |
+| `max_panes` | `16` | Open panes at once, 1 to 256. |
+| `message` | off | See [Messages to an idle agent](#messages-to-an-idle-agent). |
+
+Each open page gets its own attach on its own PTY, at the pane's own size. The browser never picks the size, so
+opening a phone does not shrink the agent's window. Closing the page hangs up that attach and nothing else. An
+attach command that lets the user switch sessions, as tmux does, reaches every session on that socket, whatever
+`match` says.
+
+### In the Agents tab
+
+Tell the directory which path leads to which agent's pane server, and those agents get a **Transcript | Pane** switch:
+
+```sh
+AGENTDIR_PANE_HOSTS='[{"match": "[a-z][a-z0-9-]*", "url": "/pane/box-a"}]'
+```
+
+An agent always opens on its transcript. In the pane, click to type and click anywhere else to stop; Shift+Esc also
+stops. Without a mouse, Tab to the pane and press Enter. If a key gets lost on the way or the connection drops,
+typing stops until you click again, so a command never goes out with a hole in it. Control characters are removed
+from pasted text. Questions a program asks the terminal (cursor position, colours, version) get no answer from the
+page.
+
+A computer with a mouse or trackpad types straight into the pane, and **Send a key** has the shortcuts the browser
+keeps for itself. A touch device gets a text box and a row of keys. The switch shows only for people with the
+broker's actions permission, and the pane server makes its own check on top.
+
+### In front of it
+
+Put it behind the same sign-in as the dashboard, on the same hostname, under a path that the proxy strips:
+`/pane/box-a/NAME/stream` in the browser is `/NAME/stream` here. The proxy must:
+
+- replace the user, group and secret headers, never append to them (a repeated header is refused);
+- not buffer the stream, and let it stay open for an hour;
+- serve nothing you do not trust on that hostname, because any page there can type into a pane;
+- drop its own idle connections to this server in under 60 seconds, when this server closes them. Otherwise a key
+  can now and then be sent into a connection that is just closing.
+
+A connection from an address that is not allowed is cut off without an answer. A request is refused unless it
+carries the secret, names a user in the group, and was sent by a page on the same origin (`Sec-Fetch-Site`, which
+browsers only send over HTTPS or to localhost). The browser gets a plain 403 and the reason goes to the log.
+
+After a crash or `kill -9` the unix socket file is left behind and the next start fails until it is removed. With
+systemd, put the socket in a `RuntimeDirectory`, which is emptied between runs.
+
+| Request | What it does |
+|---|---|
+| `GET /NAME/stream` | Server-sent events: `open` `{id, cols, rows}`, `out` (base64 terminal output), `size` `{cols, rows}`, `ping` every 10 seconds, `end` `{reason}`. `ended` means the attach command left. `renew` comes after an hour: connect again, which checks the sign-in again. |
+| `POST /NAME/input` | `{"id", "data"}`. The id comes from `open` and only works for the user who opened it. Send one request at a time to keep keys in order. |
+| `POST /NAME/message` | `{"text"}`, up to 4000 characters. |
+| `GET /healthz` | Answers without a sign-in. |
+
+POSTs need `Content-Type: application/json` and `X-Broker-Action: 1`. The log says who opened and closed which
+pane, and never what was typed or shown.
+
+### Messages to an idle agent
+
+An idle agent runs no hook, so a message queued for it waits. With `message` set, the server hands the text to a
+command of yours instead, on stdin:
+
+```json
+"message": {
+  "command": ["/usr/local/bin/send-dm", "{to}"],
+  "to": {"demo": "demo-bot@example.com"},
+  "users": ["kim"],
+  "prefix": "Kim, from the Agents tab:"
+}
+```
+
+Only the listed users can send, even if others are in the group. The prefix goes on its own first line, and the
+rest is exactly what they typed.
+
+Then add `"messages": true` to that server's entry in `AGENTDIR_PANE_HOSTS`. The message box in the Agents tab sends
+through it whenever the agent is idle, instead of the directory's own [wake channel](#idle-agent-delivery), and shows
+"Sent as DM". While the agent works, messages still arrive at its next tool call. The agent needs `steer-pull` to
+have a message box at all. List every agent the entry matches in `to`: the others get an error when you send.
+
+The agent gets your message as a direct message, so it comes back in the transcript. Tell the page what it looks like,
+and it shows once, as yours, without the prefix:
+
+```
+AGENTDIR_PANE_HOSTS='[{"match": "demo", "url": "/pane/box-a", "messages": true, "sender": "pane-bot@example.com", "prefix": "Kim, from the Agents tab:"}]'
+```
+
+`sender` is the address the agent sees on that message, `prefix` is the same text as above. Without them the page shows
+your message and the direct message as two rows.
+
+The command can reach agents on any box, so one server can take messages for agents whose panes it does not have. Add
+`"pane": false` to an entry for those, or to offer messages without panes at all, and the page leaves out the
+**Transcript | Pane** switch. That only hides the switch. To really keep panes shut, let your proxy pass nothing but
+`POST /NAME/message`.
 
 ## Listeners and authentication
 

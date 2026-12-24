@@ -50,6 +50,7 @@ FLEET_MD_DEFAULT = ""
 # stuck dialogs), rewritten every sweep (~30s). Optional: if it's missing, no flags are shown.
 SUPERVISOR_STATUS_DEFAULT = ""   # SUPERVISOR_STATUS_PATH (site.conf); unset means no flags
 SUPERVISOR_STALE_S = 180
+PANE_NEEDS = "Needs you at the pane"   # supervisor saw a dialog or unsent prompt text (ticket 4590)
 SILENT_S = 3 * 3600   # Tower: busy this long with no STATE.md/TASKS.md edit = "silent while busy"
 FLEET_STALE_S = 300
 FLEET_CACHE_S = 15
@@ -531,8 +532,13 @@ def supervisor_flags(path, now):
             flags.append({"t": "supervisor gave up resurrecting", "sev": "bad"})
         elif st.get("alive") is False and isinstance(n, int) and not isinstance(n, bool) and n > 0:
             flags.append({"t": "resurrecting, attempt %d" % n, "sev": "warn"})
-        if st.get("prompt_dialog") is True:
-            flags.append({"t": "stuck on a dialog", "sev": "bad"})
+        # A person has to act in the pane: a harness dialog (permission prompt, menu) or text typed into the prompt
+        # and never sent. pane_state uses the pane classifier's names (fleetctl/panes.py); prompt_dialog is the older
+        # dialog-only field. A dead pane's last reading is not a reason to go to it (ticket 4590).
+        pane = st.get("pane_state")
+        pane = "dialog" if st.get("prompt_dialog") is True or pane == "dialog" else "unsent" if pane == "unsent" else None
+        if pane and st.get("alive") is not False:
+            flags.append({"t": PANE_NEEDS, "sev": "warn", "pane": pane})
         if st.get("probe_failed") is True:
             flags.append({"t": "health probe unanswered", "sev": "warn"})
         since = _ts(st.get("automode_stop_since"))
@@ -1650,6 +1656,10 @@ function needWhy(a){
   if(a.alive === false) return {sev: 'bad', head: 'Down', why: bad.length ? bad.map(x => x.t).join('; ')
     : 'Pane gone and the supervisor has not brought it back.'};
   if(bad.length) return {sev: 'bad', head: bad[0].t, why: bad.slice(1).map(x => x.t).join('; ')};
+  // Wins over busy: an agent on a dialog or holding unsent text is waiting on a person, not working.
+  const pane = (a.flags || []).find(x => x.pane);
+  if(pane) return {sev: 'warn', head: pane.t, why: pane.pane === 'unsent'
+    ? 'Text typed into its prompt was never sent.' : 'A permission prompt or menu is waiting for an answer.'};
   if(a.context_state === 'ok' && a.ctx_tokens != null && ceil != null && a.ctx_tokens >= ceil)
     return {sev: 'bad', head: 'Over the ceiling at ' + kTok(a.ctx_tokens),
     why: kTok(a.ctx_tokens - ceil) + ' past the ' + kTok(ceil) + ' ceiling. Must clear at its next clean seam.'};
@@ -1675,7 +1685,7 @@ function needCard(a, n){
     + (n.why ? '<div class="s">' + esc(n.why) + '</div>' : '') + '</div>'
     + '<span class="when" title="STATE.md/TASKS.md last edited">' + esc(a.ledger_age == null ? '' : 'ledger ' + ago(a.ledger_age)) + '</span>'
     + '<span class="acts">' + (a.runtime_kind !== 'container' && (a.busy === true || a.busy === false) && /^[A-Za-z0-9_.-]+$/.test(name)   // pane verdict + shell-safe name
-      ? '<code class="cmd" tabindex="0" title="click to copy">' + esc('tmux attach -t ' + name) + '</code>' : '') + '</span></div>';
+      ? '<code class="cmd" tabindex="0" title="click to copy">' + esc('fleetctl attach ' + name) + '</code>' : '') + '</span></div>';
 }
 function agentRow(a){
   const name = String(a.name ?? '?'), open = fleetOpen.has(name), [k, word] = agentStatus(a), la = a.ledger_age;
@@ -1708,10 +1718,12 @@ function fleetGroups(shown){
       + ' and ' + (xs.length - 3) + ' more') + '</td><td class="m-end">Show</td></tr>')).join('');
 }
 function fleetSort(a){ return a.stood_down ? 4 : rank(a) === 0 ? 0 : needWhy(a) ? 1 : a.busy === true ? 2 : 3; }
+// Hook for modules: may replace a row with what they know about the agent.
+let liveRow = a => a;
 function paintFleet(f){
   f = f || {error: 'no fleet data in /state'};
   $('f-mode').textContent = 'Mode: ' + (f.mode || f.mode_error || 'unknown');
-  const rows = Array.isArray(f.agents) ? f.agents : [];
+  const rows = (Array.isArray(f.agents) ? f.agents : []).map(a => liveRow(a));
   const act = rows.filter(a => !a.stood_down), bench = rows.filter(a => a.stood_down);
   const needs = act.map(a => [a, needWhy(a)]).filter(p => p[1]);
   const working = act.filter(a => a.busy === true && a.alive !== false);
@@ -1743,7 +1755,8 @@ function paintFleet(f){
     + (off ? '<tr class="more"><td colspan="6"><button class="lnk" id="f-bench">' + esc(fleetBench ? 'Hide stood-down agents'
       : 'Show ' + off + ' stood-down ' + (off === 1 ? 'agent' : 'agents')) + '</button></td></tr>' : '');
 }
-// Tower: click a `tmux attach` chip to copy it (user-select:all is the no-clipboard fallback)
+// Tower: click a `fleetctl attach` chip to copy it (user-select:all is the no-clipboard fallback). fleetctl finds
+// the agent's own tmux server and command, which a bare `tmux attach` would miss (ticket 4590).
 $('f-needs').addEventListener('click', e => {
   const c = e.target.closest('.cmd');
   if(!c || !navigator.clipboard) return;
@@ -2581,13 +2594,23 @@ for(const m of viewerModules){
     }
     a.href = '#module/' + m.name; a.dataset.view = key; nav.appendChild(a);
   }
-  viewerRuntime.set(m.name, {section, index: new Set(), cleanup: null, abort: null, token: null, js: null});
+  viewerRuntime.set(m.name, {section, index: new Set(), live: new Map(), cleanup: null, abort: null, token: null, js: null});
 }
+// A stood-down row whose agent reports live to a module runs on another host. Its status is the reported one; what this
+// host last saw of it (flags, context, running model) is about a session that is gone.
+liveRow = a => {
+  if(!a.stood_down) return a;
+  const s = [...viewerRuntime.values()].map(r => r.live.get(String(a.name))).find(Boolean);
+  return s ? {...a, stood_down: false, alive: true, busy: s === 'busy' ? true : s === 'idle' ? false : null, busy_age: null,
+    silent: false, flags: [], ctx_tokens: null, context_pct: null, context_state: 'unknown', runtime_model: null,
+    runtime_model_label: null, runtime_model_age: null, model_state: a.model ? 'configured' : 'unknown'} : a;
+};
 // What Fleet knows about an agent, for module views: status, its NOW line, model and context.
 function agentSummary(name){
   const a = ((lastState && lastState.fleet && lastState.fleet.agents) || []).find(x => String(x.name) === name);
   if(!a) return null;
-  const [state, label] = agentStatus(a), m = effModel(a);
+  // Stood down only says that this host must not start it; it may run on another one. The module's own live status decides.
+  const [state, label] = a.stood_down ? ['', ''] : agentStatus(a), m = effModel(a);
   return {state, label, doing: a.ledger_source === 'now' && a.ledger ? String(a.ledger) : '', model: m.label || '',
     context_tokens: a.context_state === 'ok' && a.ctx_tokens != null ? a.ctx_tokens : null,
     context_limit: a.context_ceiling || a.context_window || null,
@@ -2717,13 +2740,19 @@ async function pollViewers(){
     const runtime = viewerRuntime.get(m.name), s = viewerStatus[m.name] || {};
     runtime.index.clear();
     renderViewer(m);
+    let live = new Map();
     if(s.state === 'up'){
       try{
         const r = await fetch('/viewer/' + m.name + '/fleet-index', {cache: 'no-store', signal: AbortSignal.timeout(5000)});
         const names = r.ok ? await r.json() : [];
-        if(Array.isArray(names)) runtime.index = new Set(names.filter(n => typeof n === 'string'));
+        if(Array.isArray(names)){
+          runtime.index = new Set(names.filter(n => typeof n === 'string'));
+          live = new Map(names.filter(n => n && typeof n.name === 'string' && ['busy', 'idle', 'live'].includes(n.status))
+            .map(n => [n.name, n.status]));
+        }
       }catch(e){}
     }
+    runtime.live = live;   // swapped after the fetch, so a repaint in between keeps the last answer
   }));
   if(lastState) paintFleet(lastState.fleet);
   viewerBusy = false;

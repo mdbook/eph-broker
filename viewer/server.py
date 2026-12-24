@@ -21,6 +21,10 @@ log = logging.getLogger('eph-broker.viewer')
 # logo.svg is the stylesheet's own mark: operator-installed like the rest, never anything an agent sends.
 VIEW_UI = {'/hermes-ui/view.js': 'text/javascript; charset=utf-8', '/hermes-ui/app.css': 'text/css; charset=utf-8',
            '/hermes-ui/logo.svg': 'image/svg+xml'}
+# The Agents tab's own files. ui.js loads pane.js and the terminal (vendor/README.md) only when a pane is opened; a
+# vendor file name carries its version, so browsers may keep it.
+SCRIPTS = {'/ui.js': 'text/javascript; charset=utf-8', '/pane.js': 'text/javascript; charset=utf-8'}
+VENDOR = {'/vendor/xterm-6.0.0.mjs': 'text/javascript; charset=utf-8', '/vendor/xterm-6.0.0.css': 'text/css; charset=utf-8'}
 PAGE = b'''<!doctype html><meta charset="utf-8"><title>Agents</title>
 <style>:root{color-scheme:light dark}body{font:16px system-ui;margin:2rem}
 td,th{text-align:left;padding:.5rem}table{border-collapse:collapse}</style>
@@ -239,7 +243,7 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
                 self.close_connection = True
                 return self.send(404, {'error': 'not found'})
             try:
-                limit = transcripts.BATCH_BYTES if self.path == '/v1/events' else 16384
+                limit = transcripts.BATCH_BYTES if self.path in ('/v1/events', '/v1/beat') else 16384
                 length = int(self.headers.get('Content-Length', '-1'))
                 if (self.headers.get('Transfer-Encoding') or
                         len(self.headers.get_all('Content-Length', [])) != 1 or not 0 <= length <= limit):
@@ -267,8 +271,9 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
                 return None
             if path.startswith('/api/a/'):
                 return self.agent_view('GET')
-            if path == '/ui.js':
-                return self.send(200, (ASSETS / 'ui.js').read_bytes(), 'text/javascript; charset=utf-8')
+            if path in SCRIPTS or path in VENDOR:
+                kind, keep = SCRIPTS.get(path) or VENDOR[path], 'private, max-age=31536000, immutable'
+                return self.send(200, (ASSETS / path[1:]).read_bytes(), kind, {'Cache-Control': keep} if path in VENDOR else None)
             if path == '/transcript.js':
                 try:
                     script = assets.transcript_module().encode()
@@ -289,7 +294,10 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
                 return self.send(200, {'agents': directory.snapshot(), 'quick_replies': quick_replies()})
             if path == '/fleet-index':
                 # Module host contract: names this viewer can show in a Fleet quick view.
-                return self.send(200, [e['name'] for e in directory.snapshot()])
+                # The objects say which of them are alive; a host that only knows names skips them.
+                entries = directory.snapshot()
+                return self.send(200, [e['name'] for e in entries] +
+                                 [{'name': e['name'], 'status': e['status']} for e in entries if e['status'] != 'grey'])
             parts = path.split('/')
             if len(parts) == 5 and parts[:3] == ['', 'api', 'agents']:
                 name, action = unquote(parts[3]), parts[4]
@@ -336,7 +344,7 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
                     with directory.lock:
                         directory.reap()
                         entry = directory.entries.get(name)
-                        available = entry and 'tail' in entry['caps'] and entry['kind'] in ('claude-code', 'codex')
+                        available = entry and transcripts.can_tail(entry)
                         tail = directory.tails.get(name)
                         reset, frames, next_cursor = tail.replay(cursor) if tail else (False, [], '')
                     if not available:

@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -283,6 +284,96 @@ class CodexSourceTests(unittest.TestCase):
             self.assertEqual(pager.pages, [])
 
 
+class HermesSourceTests(unittest.TestCase):
+    STARTED = 1000
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.home = Path(directory.name)
+        (self.home / "state").mkdir()
+        self.pid = self.home / "gateway.pid"
+        self.pid.write_text("4242")
+        os.utime(self.pid, (self.STARTED, self.STARTED))
+        self.row = row("agent-a", harness="hermes", hermes_home=str(self.home), hermes_context_window=200000,
+                       hermes_health_url="http://127.0.0.1:9/health")
+        self.queue = {"type": "queue", "busy": False, "session_id": "main"}
+
+    def write(self, raw=None, **record):
+        doc = {"sessions": {"main": dict({"prompt_tokens": 12345, "ts": 1000}, **record),
+                            "side": {"prompt_tokens": 190000, "ts": 2000}}}
+        (self.home / "state" / "context.json").write_text(json.dumps(doc) if raw is None else raw)
+
+    def read(self):
+        with TC.CodexSocket([[self.queue]]) as server:
+            self.row["hermes_socket"] = server.path
+            return X.HermesContextSource(TC.FakeLoader([self.row])).read("agent-a")
+
+    def test_good_record_of_the_main_session(self):
+        self.write()
+        self.assertEqual(self.read(), X.ContextReading(12345, 200000))
+        self.write(prompt_tokens=0, ts=1000.5)
+        self.assertEqual(self.read(), X.ContextReading(0, 200000))
+
+    def test_home_defaults_to_the_sockets_folder(self):
+        del self.row["hermes_home"]
+        with TC.CodexSocket([[self.queue]]) as server:
+            self.home = Path(server.directory.name)
+            (self.home / "state").mkdir()
+            (self.home / "gateway.pid").write_text("4242")
+            self.write(ts=int(time.time()) + 5)
+            self.row["hermes_socket"] = server.path
+            self.assertEqual(X.HermesContextSource(TC.FakeLoader([self.row])).read("agent-a").tokens, 12345)
+
+    def test_bad_missing_or_stale_records_give_no_reading(self):
+        for fields in ({"ts": 999}, {"ts": None}, {"ts": True}, {"ts": "1000"}, {"ts": float("nan")},
+                       {"ts": float("inf")}, {"prompt_tokens": None}, {"prompt_tokens": -1},
+                       {"prompt_tokens": True}, {"prompt_tokens": 1.5}, {"prompt_tokens": "12345"}):
+            with self.subTest(fields=fields):
+                self.write(**fields)
+                self.assertIsNone(self.read())
+        for raw in ("{bad json", "[]", "{}", '{"sessions": []}', '{"sessions": {"main": 5}}',
+                    " " * (X.hermes.MAX_BYTES + 1)):
+            self.write(raw)
+            self.assertIsNone(self.read())
+        (self.home / "state" / "context.json").unlink()
+        self.assertIsNone(self.read())
+
+    def test_session_pid_and_window_are_required(self):
+        self.write()
+        for queue in ({"session_id": "other"}, {"session_id": None}, {"session_id": ["main"]}, {"busy": None}):
+            with self.subTest(queue=queue):
+                good, self.queue = self.queue, dict(self.queue, **queue)
+                self.assertIsNone(self.read())
+                self.queue = good
+        self.assertIsNotNone(self.read())
+        os.utime(self.pid, (1001, 1001))            # the gateway restarted since the record was written
+        self.assertIsNone(self.read())
+        self.pid.unlink()
+        self.assertIsNone(self.read())
+        del self.row["hermes_context_window"]
+        self.row["hermes_socket"] = "/nonexistent/control.sock"
+        self.assertIsNone(X.HermesContextSource(TC.FakeLoader([self.row])).read("agent-a"))
+
+    def test_from_env_reads_and_force_clears_a_hermes_row(self):
+        self.write(prompt_tokens=170000)
+        registry = self.home / "registry.json"
+        fields = {"FLEETCTL_CONTEXT": "1", "BROKER_HOST": HOST, "FLEETCTL_REGISTRY_PATH": str(registry)}
+        queue = [self.queue]
+        with TC.CodexSocket([queue, queue, queue, TC.HermesTests.held, TC.HermesTests.accepted]) as server:
+            self.row["hermes_socket"] = server.path
+            registry.write_text(json.dumps([self.row]))
+            drv, _, pager, _ = TC.driver(TC.FakePane(), rows=[self.row])
+            with patch.dict(os.environ, fields):
+                w = X.from_env(clear_driver=drv, bus_factory=lambda names: FakeBus())
+                w.floors = FakeFloors({"*": X.Floors(100000, 200000)})
+                w.idle_s = 0
+                w.tree_clean = lambda r: True
+                self.assertEqual(w.sweep(now=1000)["agents"]["agent-a"]["state"], "force_cleared")
+            self.assertTrue(drv.results["agent-a"].ok)
+            self.assertEqual(pager.pages, [])
+
+
 class WatcherTests(unittest.TestCase):
     def test_below_floor_does_nothing(self):
         w, bus, clear = watcher({"agent-a": 90000})
@@ -534,6 +625,175 @@ class GitTreeCleanTests(unittest.TestCase):
             shutil.rmtree(d)
 
 
+@unittest.skipUnless(shutil.which("git"), "git not installed")
+class UntrackedAgeTests(unittest.TestCase):
+    """git_tree_clean with an untracked window. Files are made now; `clock` moves the check into the future."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.git("init", "-q")
+        self.write("tracked.txt", "one\n")
+        self.git("add", "tracked.txt")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "first")
+
+    def git(self, *args, cwd=None):
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        subprocess.run(["git", "-C", cwd or self.dir] + list(args), check=True, env=env)
+
+    def write(self, rel, text="text\n"):
+        path = os.path.join(self.dir, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+        return path
+
+    def clean(self, untracked_s=3600, later=7200, cwd=None, **kw):
+        return X.git_tree_clean(cwd or self.dir, untracked_s=untracked_s, clock=lambda: time.time() + later, **kw)
+
+    def test_old_untracked_passes_only_with_the_setting(self):
+        self.write("old notes\nü.txt")                  # -z: such names are not quoted
+        self.assertTrue(self.clean())
+        self.assertFalse(self.clean(untracked_s=0))
+        self.assertFalse(X.git_tree_clean(self.dir, clock=lambda: time.time() + 7200))
+
+    def test_fresh_untracked_blocks(self):
+        path = self.write("notes.txt")
+        self.assertFalse(self.clean(later=0))
+        os.utime(path, (1, 1))                          # an old date on a file that only just appeared
+        self.assertFalse(self.clean(later=0))
+        os.utime(path, (time.time() + 7000,) * 2)       # one fresh file among old ones
+        self.write("old.txt")
+        self.assertFalse(self.clean())
+
+    def test_tracked_and_staged_changes_always_block(self):
+        self.write("old.txt")
+        self.write("tracked.txt", "two\n")
+        self.assertFalse(self.clean())
+        self.git("add", "tracked.txt")
+        self.assertFalse(self.clean())
+
+    def test_staged_new_file_and_rename_block(self):
+        self.write("new.txt")
+        self.git("add", "new.txt")
+        self.assertFalse(self.clean())
+        self.git("rm", "-q", "--cached", "new.txt")
+        self.assertTrue(self.clean())
+        self.git("mv", "tracked.txt", "moved.txt")
+        self.assertFalse(self.clean())
+
+    def test_paths_resolve_from_a_subdirectory(self):
+        self.write("sub/old.txt")
+        self.write("other/old.txt")
+        self.assertTrue(self.clean(cwd=os.path.join(self.dir, "sub")))
+
+    def test_unreadable_file_blocks(self):
+        self.write("notes.txt")
+        # Patched, not chmod: root (a CI container) can read any mode.
+        with patch.object(X.os, "access", return_value=False):
+            self.assertFalse(self.clean())
+        with patch.object(X.os, "lstat", side_effect=PermissionError("no")):
+            self.assertFalse(self.clean())
+
+    def test_nested_repo_blocks_and_a_dangling_symlink_is_judged_as_itself(self):
+        os.symlink("/nonexistent/target", os.path.join(self.dir, "link"))
+        self.assertTrue(self.clean())
+        self.write("nested/file.txt")
+        nested = os.path.join(self.dir, "nested")
+        self.git("init", "-q", cwd=nested)
+        self.git("add", "file.txt", cwd=nested)
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "n", cwd=nested)
+        self.assertFalse(self.clean())
+
+    def test_one_time_limit_covers_the_whole_check(self):
+        self.write("old.txt")
+        with self.assertLogs("eph-broker.fleetctl.context", "WARNING"):
+            self.assertFalse(self.clean(timeout_s=0))
+        # git answers in time, then the clock runs out before the files are checked.
+        real, ticks = X.subprocess.run, [0.0]
+
+        def slow(argv, **kw):
+            self.assertLessEqual(kw["timeout"], 10.0 - ticks[0])
+            r = real(argv, **dict(kw, timeout=30))
+            ticks[0] += 5.0
+            return r
+
+        with patch.object(X.subprocess, "run", slow), patch.object(X.time, "monotonic", lambda: ticks[0]):
+            with self.assertLogs("eph-broker.fleetctl.context", "WARNING"):
+                self.assertFalse(self.clean(timeout_s=10.0))
+
+
+class UnreadableLogTests(unittest.TestCase):
+    LOGGER = "eph-broker.fleetctl.context"
+
+    def setUp(self):
+        self.tokens = {"agent-a": None}
+        self.alive = True
+        self.w, self.bus, self.clear = watcher(self.tokens, alive=lambda r, now: self.alive)
+
+    def logged(self, *times):
+        """The watcher's log lines over sweeps at `times`."""
+        with self.assertLogs(self.LOGGER, "INFO") as cm:
+            X.log.info("sentinel")                      # assertLogs fails on no output (assertNoLogs is 3.10+)
+            for t in times:
+                self.w.sweep(now=t)
+        return [r.getMessage() for r in cm.records[1:]]
+
+    def test_logs_once_at_30_minutes_and_once_on_recovery(self):
+        self.assertEqual(self.logged(*range(0, 1800, 60)), [])
+        self.assertEqual(self.logged(*range(1800, 7200, 60)),
+                         ["fleetctl context: agent-a has been unreadable for 30 min while its session is alive"])
+        self.tokens["agent-a"] = 50000
+        self.assertEqual(self.logged(7200, 7260), ["fleetctl context: agent-a is readable again after 120 min"])
+        self.assertEqual((self.bus.dms, self.clear.calls), ([], []))
+        self.tokens["agent-a"] = None                   # a new stretch gets its own 30 minutes
+        self.assertEqual(self.logged(7320, 9060), [])
+        self.assertEqual(len(self.logged(9120)), 1)
+
+    def test_short_gap_logs_nothing(self):
+        self.assertEqual(self.logged(0, 1740), [])
+        self.tokens["agent-a"] = 50000
+        self.assertEqual(self.logged(1800), [])
+
+    def test_dead_session_logs_nothing_and_restarts_the_time(self):
+        self.alive = False
+        self.assertEqual(self.logged(*range(0, 7200, 60)), [])
+        self.alive = True
+        self.assertEqual(self.logged(7200, 8940), [])
+        self.assertEqual(len(self.logged(9000)), 1)
+
+    def test_unknown_liveness_keeps_the_time_but_is_not_logged(self):
+        self.alive = None
+        self.assertEqual(self.logged(0, 1800, 3600), [])
+        self.alive = True
+        self.assertEqual(self.logged(3660),
+                         ["fleetctl context: agent-a has been unreadable for 61 min while its session is alive"])
+
+    def test_failing_liveness_check_is_unknown(self):
+        def boom(r, now):
+            raise OSError("secret detail")
+        self.w.alive = boom
+        lines = self.logged(0, 1800)
+        self.assertEqual(lines, ["fleetctl context: checking whether agent-a is alive failed (OSError)"] * 2)
+        self.assertEqual(self.w.status()["agents"]["agent-a"]["state"], "unknown")
+
+    def test_liveness_uses_the_supervisors_checks(self):
+        class Runtime:
+            def session_state(self, name):
+                return name == "agent-a"
+        self.assertIs(X.session_alive(Runtime(), row("agent-a"), 5), True)
+        self.assertIs(X.session_alive(Runtime(), row("agent-b", harness="codex"), 5), False)
+        with patch.object(X.codex, "alive", return_value=None) as alive:
+            r = row("agent-a", harness="codex", run_as="helper")
+            self.assertIsNone(X.session_alive(Runtime(), r, 5))
+        alive.assert_called_once_with(r, 5)
+        for fields in ({}, {"run_as": "helper"}):               # hermes: never the runtime, run_as or not
+            r = row("agent-a", harness="hermes", **fields)
+            with patch.object(X.hermes, "alive", return_value=False) as alive:
+                self.assertIs(X.session_alive(None, r, 5), False)
+            alive.assert_called_once_with(r)
+
+
 class ConfigTests(unittest.TestCase):
     def env(self, **kw):
         base = {k: v for k, v in os.environ.items() if not k.startswith("FLEETCTL_")}
@@ -569,6 +829,15 @@ class ConfigTests(unittest.TestCase):
                 w = X.from_env(runtime=StatusRuntime({}), bus_factory=lambda names: FakeBus())
         self.assertEqual(w.idle_s, X.DEFAULT_IDLE_S)
         self.assertIsNone(w.clear)                      # no clear driver: nudges only
+
+    def test_untracked_window_is_off_by_default_and_reaches_the_tree_check(self):
+        for raw, want in ((None, 0.0), ("3600", 3600.0), ("-1", 0.0)):
+            with self.env(FLEETCTL_CONTEXT="1", **({} if raw is None else {"FLEETCTL_CONTEXT_UNTRACKED_S": raw})):
+                w = X.from_env(runtime=StatusRuntime({}), bus_factory=lambda names: FakeBus())
+            self.assertIsNotNone(w.alive)
+            with patch.object(X, "git_tree_clean") as check:
+                w.tree_clean(row("agent-a", cwd="/srv/a"))
+            check.assert_called_once_with("/srv/a", untracked_s=want)
 
 
 if __name__ == "__main__":

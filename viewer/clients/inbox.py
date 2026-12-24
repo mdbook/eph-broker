@@ -47,10 +47,11 @@ def read_log(fd):
         source = os.open('log.jsonl', os.O_RDONLY | os.O_NONBLOCK | FLAGS, dir_fd=fd)
     except FileNotFoundError:
         return set()
+    info = os.fstat(source)
+    if not stat.S_ISREG(info.st_mode):
+        os.close(source)  # fdopen refuses a directory without closing it, and the tail retries for ever
+        raise ValueError('steer log must be a regular file')
     with os.fdopen(source, 'rb') as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError('steer log must be a regular file')
         offset = max(0, info.st_size - steer.LOG_MAX_BYTES)
         stream.seek(offset)
         if offset:
@@ -90,7 +91,7 @@ def sync(path, messages):
             pass
         inbox = os.open('inbox', os.O_RDONLY | os.O_DIRECTORY | FLAGS, dir_fd=root)
         os.fchmod(inbox, 0o700)
-        for message in messages.values():
+        for message in list(messages.values()):
             mid, ns = message['id'], message['ns']
             if not re.fullmatch(r'[a-f0-9]{16}', mid) or not re.fullmatch(r'[0-9]{1,24}', ns):
                 raise ValueError('invalid steering message id')
@@ -99,8 +100,22 @@ def sync(path, messages):
             name = ns + '-' + mid + '.msg'
             claim = name[:-4] + '.delivered'
             queued, claimed = info_at(inbox, name), info_at(inbox, claim)
+            stale = claimed and time.time() - message.setdefault('claim_seen', time.time()) >= CLAIM_GRACE
+            if time.time() >= message.get('expires', float('inf')) and (stale or not claimed):
+                # Too old to act on. Whoever renames the file first owns it, so a hook reading it now still wins.
+                if mid in read_log(root):
+                    message['state'] = 'delivered'
+                    continue
+                if claimed or queued:
+                    try:
+                        os.rename(claim if claimed else name, '.' + name, src_dir_fd=inbox, dst_dir_fd=inbox)
+                    except FileNotFoundError:
+                        continue
+                    os.unlink('.' + name, dir_fd=inbox)
+                del messages[mid]  # The directory reports it as expired by its own clock.
+                continue
             if claimed:
-                if time.time() - message.setdefault('claim_seen', time.time()) >= CLAIM_GRACE:
+                if stale:
                     os.rename(claim, name, src_dir_fd=inbox, dst_dir_fd=inbox)
                     os.fsync(inbox)
                     message.pop('claim_seen', None)
@@ -117,8 +132,11 @@ def sync(path, messages):
                 try:
                     os.fchmod(target, 0o600)
                     with os.fdopen(target, 'w', encoding='utf-8') as stream:
-                        json.dump({'id': mid, 'doer': str(message.get('doer') or '')[:64],
-                                   'text': str(message['text'])}, stream)
+                        record = {'id': mid, 'doer': str(message.get('doer') or '')[:64],
+                                  'text': str(message['text'])}
+                        if 'expires' in message:
+                            record['expires'] = message['expires']
+                        json.dump(record, stream)
                         stream.flush()
                         os.fsync(stream.fileno())
                     os.rename(tmp, name, src_dir_fd=inbox, dst_dir_fd=inbox)

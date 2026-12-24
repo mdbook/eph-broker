@@ -7,7 +7,7 @@ ansible`, NOT hard-coded, so a fleet-mode change moves the worker's model too.
 
 Value-free: no secrets. ZBUS_ENV / repo path are references, not credentials.
 """
-import fnmatch, os, re, html, json, subprocess, logging, math
+import fnmatch, hashlib, os, re, html, json, subprocess, logging, math
 from dataclasses import dataclass, field, replace
 from typing import Optional
 
@@ -15,6 +15,7 @@ import provenance
 import site_env  # noqa: F401  load the site overlay before the env reads below
 import config_paths
 import inbox_accounts
+import tickets
 import cd   # reused by the tiered MR review below for cd._patterns(tier_cfg, repo) - its Full-path glob
             # CATEGORIES, keyed fresh per call to the MR's own repo/site-config (never its
             # classify_paths()/DEFAULT_FULL_REPOS logic, a stricter deploy-MERGE-gate axis); no circular
@@ -225,7 +226,35 @@ def _gate_file(gate, name):
         return None
 
 
-def code_portcullis():
+# Portcullis 0.3 (opt-in, CODE_PORTCULLIS_ADDRESS): the hook asks a server. There is no gate dir and no mode/full
+# file (modes live on the server, per agent name), and the two 0.2 settings above are not read. A bad 0.3 setting
+# raises, so the spawn is refused. It never falls back to 0.2 or to the legacy allow-list grant.
+def code_portcullis_03():
+    """(bin, address) when CODE_PORTCULLIS_ADDRESS is set, None when it is not. ValueError on a bad setting."""
+    from adapters.hermes_gate.providers import portcullis03
+    try:
+        return portcullis03.settings(os.environ, "CODE_PORTCULLIS_ADDRESS", "CODE_PORTCULLIS_BIN")
+    except ValueError as e:
+        raise ValueError(f"refusing to spawn: {e} (fail-closed)") from e
+
+
+def portcullis_agent(route, key):
+    """A worker's Portcullis 0.3 name, eph-<code|infra|general>-<ticket id>: from the row and the broker's own
+    subject key, never from ticket text. A subject with no tracker ticket id (a forge issue, an MR note, a canary)
+    gets `x` + a hash of its key instead, so it can't collide with a ticket id."""
+    lane = "general" if route.capability == "general" else "infra" if route.domain == "infra" else "code"
+    tid = tickets.vikunja_id(key)
+    return f"eph-{lane}-{tid}" if tid is not None else \
+        f"eph-{lane}-x{hashlib.sha256(str(key).encode()).hexdigest()[:12]}"
+
+
+def code_portcullis(agent=None):
+    """The code lane's hook as (command, gate_dir), or None for the legacy grant. With 0.3 configured the command is
+    complete, gate_dir is None, and `agent` (portcullis_agent) is required."""
+    v03 = code_portcullis_03()
+    if v03:
+        from adapters.hermes_gate.providers import portcullis03
+        return portcullis03.command(*v03, agent), None
     cmd = os.getenv("CODE_PORTCULLIS_HOOK", "").strip()
     gate = os.path.expanduser(os.getenv("CODE_PORTCULLIS_GATE_DIR", "").strip())
     if not cmd and not gate:

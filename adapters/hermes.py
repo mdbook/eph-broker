@@ -165,8 +165,8 @@ GATED_CAPABILITIES = frozenset({"mr-review", "write", "code", "general"})
 # hermes' web backend is keyless firecrawl and 403s (checked 2026-10-16), so web_* stay unmapped-tool denies and a
 # worker fetches with curl under the gate's own egress rules. WHICH gate judges is config, not code:
 # EXEC_GATE (+ its EXEC_GATE_* keys) picks a provider in hermes_gate/providers/ (deny when unset, none, exec,
-# portcullis); gate_policy writes its config into the per-turn policy and refuses the turn on a misconfig. The
-# gate's own floors (policy files, state-dir names) ride in policy["floor"] for every capability.
+# portcullis, portcullis03); gate_policy writes its config into the per-turn policy and refuses the turn on a
+# misconfig. The gate's own floors (policy files, state-dir names) ride in policy["floor"] for every capability.
 GATE_PLUGIN = "eph-gate"
 _GATE_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hermes_gate")
 PROBE_TIMEOUT_S = 90
@@ -411,8 +411,9 @@ def _nonsecret_paths(root):
 
 
 def gate_policy(capability, cwd, test_runner=None, test_repo=None, nonce=None, bus_enabled=None, companions=(),
-                write_grant=False, terminal_output_root=None):
-    """The CC grant for the SAME capability, plus read extensions requiring eph-gate's parsed path checks."""
+                write_grant=False, terminal_output_root=None, agent=None):
+    """The CC grant for the SAME capability, plus read extensions requiring eph-gate's parsed path checks.
+    `agent` = the worker's name for an exec gate that knows its callers by name (routing.portcullis_agent)."""
     if bus_enabled is None:
         bus_enabled = capability in _cc._LEGACY_BUS_CAPABILITIES
     # Reuse CC's code-only wrapper grant and floor filtering; independent/absolute denies stay intact.
@@ -474,7 +475,7 @@ def gate_policy(capability, cwd, test_runner=None, test_repo=None, nonce=None, b
             pol["test_env_allow"] = sorted(_gate.test_env_names(extra))
             pol["test_env_bindings"] = _cc.repo_companions.test_environment(companions)
         pol["floor"] = _providers.floor()
-        judge = _providers.judge_config() if general else None
+        judge = _providers.judge_config(agent=agent) if general else None
     except ValueError as e:
         raise HermesRefused(f"hermes adapter: gate misconfigured ({e}), refusing the turn (fail-closed)")
     if general:
@@ -918,6 +919,7 @@ class HermesHarness:
             nonce = self._install_gate(home, gate_policy(capability, cwd, test_runner, test_repo,
                                        bus_enabled=bool(getattr(route, "env", {}).get("ZBUS_ENV")),
                                        companions=getattr(worker, "companions", []),
+                                       agent=_cc.routing.portcullis_agent(route, worker.key),
                                        terminal_output_root=os.path.join(os.path.realpath(home), "cache", "terminal-output"),
                                        write_grant=capability == "code" and bool(
                                            getattr(worker, "write_grant_path", None))), env, cwd, argv)

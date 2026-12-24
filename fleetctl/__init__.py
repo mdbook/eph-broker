@@ -23,8 +23,9 @@ The pieces are pluggable behind small interfaces. This file picks the session ru
 - `FLEETCTL_SCOPE_CMD` (default systemd-run, see runtime.DEFAULT_SCOPE_CMD): the slice wrapper, `{slice}` filled in.
 
 Only the supervise loop (supervise.py), the clear driver (clear.py) and the context watcher (context.py) call
-session_runtime_from_env, and only when FLEETCTL_SUPERVISE, FLEETCTL_CLEAR or FLEETCTL_CONTEXT is on, so these
-settings change nothing on their own.
+session_runtime_from_env in the control plane, and only when FLEETCTL_SUPERVISE, FLEETCTL_CLEAR or
+FLEETCTL_CONTEXT is on. Operator attach and the viewer client's registry-backed --while-tmux probe also build
+a runtime on demand. These settings start nothing on their own.
 """
 import logging
 import math

@@ -6346,7 +6346,7 @@ def test_code_portcullis_config_read_once_per_spawn():
     calls = []
     real = _routing.code_portcullis
 
-    def flaky():
+    def flaky(agent=None):
         calls.append(1)
         return ("python3 /opt/gate/gate-hook.py", "/tmp/gd") if len(calls) == 1 else None
     _routing.code_portcullis = flaky
@@ -6359,6 +6359,115 @@ def test_code_portcullis_config_read_once_per_spawn():
     cmds = [e["hooks"][0]["command"] for e in json.loads(argv[argv.index("--settings") + 1])["hooks"]["PreToolUse"]]
     assert any("code_floor_guard.py" in c for c in cmds) and any("PORTCULLIS_GATE_DIR=/tmp/gd" in c for c in cmds), cmds
     ok("portcullis config read once per spawn; grant and hooks agree")
+
+
+class _Portcullis03Env:
+    """CODE_PORTCULLIS_ADDRESS / _BIN for a block, with a real executable as the default bin."""
+    def __init__(self, address="unix:/run/portcullis/sock", binary=None):
+        self.tmp = tempfile.mkdtemp(prefix="pc03 ")          # a space: the command must be shell-quoted
+        self.bin = os.path.join(self.tmp, "portcullis")
+        pathlib.Path(self.bin).write_text("#!/bin/sh\n")
+        os.chmod(self.bin, 0o755)
+        self.vals = {"CODE_PORTCULLIS_ADDRESS": address, "CODE_PORTCULLIS_BIN": binary or self.bin}
+
+    def __enter__(self):
+        self.old = {k: os.environ.get(k) for k in self.vals}
+        os.environ.update(self.vals)
+        return self
+
+    def __exit__(self, *exc):
+        for k, v in self.old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+def test_code_portcullis_03_agent_name_per_row():
+    import routing as _routing
+    for row, want in ((_routing._CODE_ROW, "eph-code-9686"), (_routing._CODE_UI_ROW, "eph-code-9686"),
+                      (_routing._INFRA_ROW, "eph-infra-9686"), (_routing._INFRA_GENERAL_ROW, "eph-infra-9686"),
+                      (_routing._GENERAL_ROW, "eph-general-9686")):
+        assert _routing.portcullis_agent(row, "vikunja:task:9686") == want, want
+    # no tracker ticket id: a hash of the broker's key, never its text, and never a bare number
+    names = {_routing.portcullis_agent(_routing._ISSUE_CODE_ROW, k)
+             for k in ("gitlab:group/app#7", "gitlab:other/app#7", "mr:note:group/app!7", "canary:; rm -rf $HOME")}
+    assert len(names) == 4 and all(re.fullmatch(r"eph-code-x[0-9a-f]{12}", n) for n in names), names
+    ok("portcullis 0.3 names: eph-<code|infra|general>-<ticket id> per row; a key with no ticket id is hashed")
+
+
+def test_code_portcullis_03_hook_command_and_unset_argv():
+    import shlex
+    a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=None, max_turns=15)
+
+    def hooks(argv):
+        return [e["hooks"][0] for e in json.loads(argv[argv.index("--settings") + 1])["hooks"]["PreToolUse"]]
+    with _PortcullisEnv() as old:
+        base = a.build_argv("P", "m", "SYS", capability="code")
+        assert a.build_argv("P", "m", "SYS", capability="code", portcullis_agent="eph-code-9686") == base
+        with _Portcullis03Env() as new:                      # 0.3 wins; the 0.2 pair is not read
+            argv = a.build_argv("P", "m", "SYS", capability="code", portcullis_agent="eph-code-9686")
+            assert argv[argv.index("--permission-mode") + 1] == "auto" and old.gate not in " ".join(argv)
+            hook = hooks(argv)[-1]
+            assert shlex.split(hook["command"]) == [
+                new.bin, "hook", "--harness", "claude-code", "--agent", "eph-code-9686", "--address",
+                "unix:/run/portcullis/sock", "||", "exit", "2"], hook
+            assert hook["timeout"] >= 28.5, hook
+            assert hook["onFailure"] == "block", "a crashed or timed out hook must not let the call run"
+            assert hooks(argv)[:-1] == hooks(base)[:-1], "the floor guards are the same as on 0.2"
+        assert a.build_argv("P", "m", "SYS", capability="code") == base
+    ok("portcullis 0.3: exact quoted command with the agent name; floors unchanged; unset gives the same argv")
+
+
+def test_code_portcullis_03_bad_setting_refuses_the_spawn():
+    a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=EnvelopeParser(), max_turns=15)
+
+    def refused(call):
+        try:
+            call()
+        except ValueError as e:
+            return str(e)
+        raise AssertionError("a bad 0.3 setting must refuse")
+    bad = [{"address": x} for x in ("/run/portcullis/sock", "unix:relative", "unix:/a b", "tcp:127.0.0.1:1", "on")]
+    bad += [{"binary": x} for x in ("portcullis", "/nonexistent/portcullis", os.path.dirname(cc.__file__))]
+    with tempfile.TemporaryDirectory() as d, _PortcullisEnv():       # a healthy 0.2 gate must not be used instead
+        for kw in bad:
+            with _Portcullis03Env(**kw):
+                assert "CODE_PORTCULLIS_" in refused(lambda: a.build_argv(
+                    "P", "m", "SYS", capability="code", portcullis_agent="eph-code-9686")), kw
+                # the real turn refuses on every harness, before anything starts
+                for harness in ("cc", "hermes", "codex"):
+                    r = Route(domain="code", repo=d, prompt_class="change-proposer", agent="code-worker",
+                              read_only=False, capability="code", model="m", adapter=harness)
+                    w = Worker("vikunja:task:9686", "run-pc03", d)
+                    assert "CODE_PORTCULLIS_" in refused(
+                        lambda: a._one_turn(w, r, "SYS", "P", resume=False)), (kw, harness)
+                    assert not w.process_started
+        with _Portcullis03Env():
+            for name in (None, "", "Eph-Code-1", "-x", "eph code", "a;b", "a\n"):
+                assert "agent name" in refused(lambda: a.build_argv(
+                    "P", "m", "SYS", capability="code", portcullis_agent=name)), name
+    ok("portcullis 0.3: a bad address, bin or agent name refuses on every harness, never 0.2 or the legacy grant")
+
+
+def test_code_portcullis_03_turn_passes_the_row_name():
+    from dataclasses import replace
+    import routing as _routing
+    with tempfile.TemporaryDirectory() as d, _Portcullis03Env():
+        a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=EnvelopeParser(),
+                      claude_bin=_write_fake_claude(d))
+        real, seen = a.build_argv, []
+
+        def cap(*args, **kw):
+            seen.append(real(*args, **kw))
+            return seen[-1]
+        a.build_argv = cap
+        for row, name in ((_routing._CODE_ROW, "eph-code-9686"), (_routing._INFRA_ROW, "eph-infra-9686")):
+            w = Worker("vikunja:task:9686", "run-pc03", d)
+            a._one_turn(w, replace(row, model="m"), "SYS", "P", resume=False)
+            assert "--agent %s " % name in " ".join(seen[-1]), name
+    ok("portcullis 0.3: a real Claude turn names the worker from its row and ticket id")
 
 
 def test_code_judged_mode_test_shaped_commands_stay_deterministic():
@@ -14326,7 +14435,7 @@ def test_fleet_runtime_badges_rendering():
     if not node:
         SKIPPED.append("Fleet runtime badges: node unavailable")
         return
-    js = dash.PAGE[dash.PAGE.index("function kTok("):dash.PAGE.index("// Tower: click a `tmux attach`")]
+    js = dash.PAGE[dash.PAGE.index("function kTok("):dash.PAGE.index("// Tower: click a `fleetctl attach`")]
     harness = r'''
 const assert = require('node:assert/strict');
 const esc = v => String(v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -14340,11 +14449,45 @@ assert(rendered.includes('class="tag">container</span>'));
 assert(rendered.includes('Temporary · Hermes · pool-&lt;b&gt; · age 1h'));
 assert(rendered.includes('Checking &lt;ticket&gt;') && rendered.includes('NOW.md last edited'));
 assert(rendered.includes('example-model') && !rendered.includes('pool-<b>'));
-assert(!needCard({...container, busy:true}, {sev:'warn', head:'Check'}).includes('tmux attach'));
+assert(!needCard({...container, busy:true}, {sev:'warn', head:'Check'}).includes('attach'));
+// The copy chip names fleetctl, which reaches the agent's own tmux server (ticket 4590).
+const card = needCard({name:'ops', busy:true}, {sev:'warn', head:'Check'});
+assert(card.includes('>fleetctl attach ops</code>') && !card.includes('tmux attach'));
+assert(!needCard({name:'a;b', busy:true}, {sev:'warn', head:'Check'}).includes('attach'));   // not shell-safe: no chip
 '''
     result = subprocess.run([node, "-e", js + harness], capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
-    ok("Fleet renders tmux/container badges, escaped pool/model/NOW.md and age; containers have no tmux attach")
+    ok("Fleet renders tmux/container badges, escaped pool/model/NOW.md and age; attach chip copies fleetctl attach")
+
+
+def test_fleet_needs_you_at_the_pane():
+    """A dialog or unsent prompt text reads "Needs you at the pane", never "Working" (ticket 4590)."""
+    node = shutil.which("node")
+    if not node:
+        SKIPPED.append("Fleet needs-you-at-the-pane: node unavailable")
+        return
+    js = dash.PAGE[dash.PAGE.index("function kTok("):dash.PAGE.index("// Tower: click a `fleetctl attach`")]
+    harness = r'''
+const assert = require('node:assert/strict');
+const esc = v => String(v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fleetOpen = new Set(), HARNESS = {};
+const busy = {name:'ops', alive:true, busy:true, busy_age:30, flags:[]};
+assert.deepEqual(agentStatus(busy), ['run', 'Working']);
+for (const [pane, why] of [['dialog', 'permission prompt'], ['unsent', 'never sent']]) {
+  const a = {...busy, flags:[{t:'Needs you at the pane', sev:'warn', pane}]};
+  assert.deepEqual(agentStatus(a), ['wait', 'Needs you at the pane']);
+  assert(needWhy(a).why.includes(why));
+  assert(agentRow(a).includes('Needs you at the pane') && !agentRow(a).includes('Working'));
+}
+// A down agent or a bad supervisor flag still outranks the pane reading.
+const pane = {t:'Needs you at the pane', sev:'warn', pane:'dialog'};
+assert.equal(agentStatus({...busy, alive:false, flags:[pane]})[1], 'Down');
+assert.equal(agentStatus({...busy, flags:[{t:'supervisor gave up resurrecting', sev:'bad'}, pane]})[1],
+  'supervisor gave up resurrecting');
+'''
+    result = subprocess.run([node, "-e", js + harness], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    ok("Fleet shows Needs you at the pane for a dialog or unsent prompt text, ahead of Working")
 
 
 def test_fleet_mode_parse():
@@ -14958,7 +15101,7 @@ def test_dash_fleet_tab_ui():
     for needle in ('id="tab-fleet"', 'id="fleet-view"', 'id="f-rows"', 'id="f-mode"', "function paintFleet(f)",
                    "paintFleet(d.fleet)", "esc(a.name", "modelChip(a)", "esc(a.context", "f.stale",
                    # needs-attention rows (down / bad flag / over ceiling / silent), summary strip, agent filter
-                   'id="f-needs"', "function needWhy(a)", "a.silent", "'tmux attach -t ' + name", "/^[A-Za-z0-9_.-]+$/.test(name)",
+                   'id="f-needs"', "function needWhy(a)", "a.silent", "'fleetctl attach ' + name", "/^[A-Za-z0-9_.-]+$/.test(name)",
                    'id="f-strip"', 'id="f-seg"', "function agentStatus(a)", 'id="f-bench"'):
         assert needle in page, needle
     body = page[page.index("function ctxMeter("):page.index("function showTab(")]   # plus row/meter renderers
@@ -15379,13 +15522,54 @@ def test_codex_context_contract():
     ok("Codex context contract: absolute tokens, mixed windows, zero, malformed, stale and legacy readings")
 
 
+def test_fleet_row_of_an_agent_on_another_host():
+    """Ticket 4761: a live module entry beats this host's stood-down flag; without one the row stays stood down."""
+    node = shutil.which("node")
+    if not node:
+        SKIPPED.append("Fleet row of a moved agent: node unavailable")
+        return
+    page, mod = dash.PAGE, dash.MODULE_JS
+    js = page[page.index("function needWhy(a)"):page.index("function needCard(")]
+    js += "let liveRow = a => a, lastState = null;\n" + mod[mod.index("liveRow = a => {"):mod.index("// What Fleet knows about")]
+    js += mod[mod.index("async function pollViewers(){"):mod.index("function paintModuleSettings(){")]
+    script = r"""
+const assert = require('node:assert/strict');
+const ago = String, kTok = String, paintModuleSettings = () => {}, renderViewer = () => {}, paintFleet = () => {};
+const viewerModules = [{name: 'agents'}], runtime = {index: new Set(), live: new Map()}, viewerRuntime = new Map([['agents', runtime]]);
+let viewerStatus = {}, viewerBusy = false, quickName = null, quickStatus = null, up = true;
+const index = ['moved', 'gone', 'odd', {name: 'moved', status: 'busy'}, {name: 'odd', status: 'evil'}, null, 7];
+global.fetch = async url => ({ok: up, json: async () => url === '/viewer-status' ? {agents: {state: 'up'}} : index});
+""" + js + r"""
+const row = {stood_down: true, alive: false, flags: [{sev: 'bad', t: 'Escalated'}], ctx_tokens: 9, context_state: 'ok', context_ceiling: 5};
+const word = name => agentStatus(liveRow({...row, name}))[1];
+(async () => {
+  assert.equal(word('moved'), 'Stood down');
+  await pollViewers();
+  assert.equal(word('moved'), 'Working');
+  assert.equal(liveRow({...row, name: 'moved'}).ctx_tokens, null);
+  assert.equal(word('gone'), 'Stood down');
+  assert.equal(word('odd'), 'Stood down');
+  assert.deepEqual([...runtime.index], ['moved', 'gone', 'odd']);
+  const here = {...row, name: 'moved', stood_down: false};
+  assert.equal(liveRow(here), here);
+  index[3].status = 'idle'; await pollViewers();
+  assert.equal(word('moved'), 'Idle');
+  up = false; await pollViewers();
+  assert.equal(word('moved'), 'Stood down');
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+    r = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    ok("Fleet: a stood-down row with a live module entry shows its status, one without stays stood down")
+
+
 def test_codex_context_rendering():
     node = shutil.which("node")
     if not node:
         SKIPPED.append("Codex context rendering: node unavailable")
         return
     # Execute the shipped renderers against an in-memory DOM; no browser or network.
-    js = dash.PAGE[dash.PAGE.index("function kTok("):dash.PAGE.index("// Tower: click a `tmux attach`")]
+    js = dash.PAGE[dash.PAGE.index("function kTok("):dash.PAGE.index("// Tower: click a `fleetctl attach`")]
     harness = r'''
 const assert = require('node:assert/strict');
 const esc = v => String(v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -15529,16 +15713,23 @@ def test_supervisor_flags():
                 "agent-b": {"alive": None, "attempts": 0, "escalated": False, "probe_failed": True},
                 "agent-a": {"alive": False, "attempts": 4, "escalated": True, "prompt_dialog": True},
                 "agent-c": {"alive": False, "attempts": 3, "escalated": True, "stood_down": True},
+                "agent-d": {"alive": True, "busy": True, "prompt_dialog": True},
+                "agent-e": {"alive": True, "busy": True, "pane_state": "unsent"},
+                "agent-f": {"alive": True, "busy": True, "pane_state": "busy"},
                 "junk": "x"}
         json.dump({"v": 1, "generated_at": now - 30, "tmux_server_up": True, "sessions": sess}, open(p, "w"))
         flags, meta, live = F(p, now)
         assert meta == {"age": 30, "stale": False, "tmux_server_up": True}, meta
-        assert live == {"ops": (True, now - 90), "ansible": (False, None)}, live   # null verdicts and older rows: absent
-        assert set(flags) == {"cards", "agent-a", "agent-b"}, flags            # healthy, stood-down and junk rows carry none
+        assert live == {"ops": (True, now - 90), "ansible": (False, None), "agent-d": (True, None),
+                        "agent-e": (True, None), "agent-f": (True, None)}, live   # null verdicts and older rows: absent
+        # healthy, stood-down, plain busy and junk rows carry none
+        assert set(flags) == {"cards", "agent-a", "agent-b", "agent-d", "agent-e"}, flags
         assert [f["t"] for f in flags["cards"]] == ["resurrecting, attempt 2", "auto-mode stopped 10m ago",
                                                   "heartbeat stale"]
-        assert [(f["t"], f["sev"]) for f in flags["agent-a"]] == [("supervisor gave up resurrecting", "bad"),
-                                                              ("stuck on a dialog", "bad")]
+        # A dead pane's last dialog reading is not a reason to go to it (ticket 4590)
+        assert [(f["t"], f["sev"]) for f in flags["agent-a"]] == [("supervisor gave up resurrecting", "bad")]
+        assert flags["agent-d"] == [{"t": "Needs you at the pane", "sev": "warn", "pane": "dialog"}]
+        assert flags["agent-e"] == [{"t": "Needs you at the pane", "sev": "warn", "pane": "unsent"}]
         assert flags["agent-b"] == [{"t": "health probe unanswered", "sev": "warn"}]   # alive null: no "resurrecting"
         json.dump({"generated_at": now - 999, "sessions": sess}, open(p, "w"))
         flags, meta, live = F(p, now)
@@ -18640,6 +18831,131 @@ def test_catalog_listing_cache_creds_clone():
             RC.log.removeHandler(h)
     ok("repo_catalog - paginated owner/* non-archived listing, TTL cache + stale fallback, token never "
        "cached/logged, unavailable -> fail-closed, path-scoped push-cred check, clone-then-fetch cache")
+
+
+def test_catalog_groups_setting():
+    """REPO_CATALOG_NS is a comma list: spaces, empty items and repeats dropped, order kept, empty = none."""
+    probe = "import json, repo_catalog as RC; print(json.dumps([RC.CATALOG_NS, RC.catalog_groups()]))"
+    keep = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "TMPDIR")}
+    for raw, want in (("owner", ["owner"]), (" team , ,owner,, team,", ["team", "owner"]), ("", []), (" , ", [])):
+        out = subprocess.run([sys.executable, "-c", probe], cwd=ROOT, capture_output=True, text=True, timeout=60,
+                             env={**keep, "BROKER_SITE_ENV": os.devnull, "PYTHONPATH": ROOT, **_FIXTURE_ROSTERS,
+                                  "REPO_CATALOG_NS": raw})
+        assert out.returncode == 0, out.stderr[-2000:]
+        assert json.loads(out.stdout.strip().splitlines()[-1]) == [",".join(want), want], (raw, out.stdout)
+    ok("REPO_CATALOG_NS parses as an ordered comma list; empty means no catalog")
+
+
+def test_catalog_groups_listing_and_cache():
+    """Whole group names only, for one group and for two; a cache written for another list is never served."""
+    import repo_catalog as RC
+    rows = [{"path_with_namespace": p} for p in ("owner/app", "team/app", "team/sub/x", "team-other/x", "else/y")]
+
+    class Resp:
+        headers = {"X-Next-Page": ""}
+        def read(self): return json.dumps(rows).encode()
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+
+    calls, logs = [], []
+    def fake_urlopen(req, timeout=None):
+        calls.append(req.full_url)
+        return Resp()
+    def get(ns):
+        RC._MEM.update(cat=None, at=0.0, stale=False)
+        with patch.object(RC, "CATALOG_NS", ns):
+            return [r.path for r in RC.get_catalog().all]
+    try:
+        with tempfile.TemporaryDirectory() as d, _Env(GITLAB_MR_TOKEN="x"), \
+                patch.object(RC, "CACHE_FILE", os.path.join(d, "cat.json")), \
+                patch.object(RC, "_scan_local", lambda: {}), \
+                patch.object(RC.log, "info", lambda m, *a: logs.append(m % a)), \
+                patch.object(RC.urllib.request, "urlopen", fake_urlopen):
+            assert get("owner") == ["owner/app"] and logs[-1].endswith("1 repos under owner/*"), logs
+            assert get("owner") == ["owner/app"] and len(calls) == 1, "same list: cache reused"
+            assert get("owner,team") == ["owner/app", "team/app", "team/sub/x"] and len(calls) == 2
+            assert logs[-1].endswith("3 repos under owner/*, team/*"), logs
+            get("team,owner")
+            assert len(calls) == 3, "a reordered list is another list"
+            RC.urllib.request.urlopen = lambda *a, **k: (_ for _ in ()).throw(OSError("down"))
+            try:
+                get("owner"); raise AssertionError("the old list's cache must not be served as a fallback")
+            except RC.CatalogUnavailable:
+                pass
+    finally:
+        RC._MEM.update(cat=None, at=0.0, stale=False)
+    ok("catalog listing admits exactly the listed groups; the cache is keyed by the whole list")
+
+
+def test_catalog_groups_names_and_rules():
+    """Two groups with the same short name: bare name = first group, full path = exact repo, matchers see the
+    later one by full path, and deny / tier B / push-cred rules hold in both groups."""
+    import repo_catalog as RC, repo_infer as RI
+    paths = ["owner/app", "owner/ops-box", "owner/team/deep", "team/app", "team/hidden", "team/ops-box", "team/solo"]
+
+    def cat(ns, paths=paths, deny=("hidden",)):
+        with patch.object(RC, "CATALOG_NS", ns):
+            return RC.build([{"path": p} for p in paths], aliases={"app": {"card": "main app"}},
+                            tier_b=["ops-box"], deny=list(deny))
+
+    def path(repo):
+        return getattr(repo, "path", None)
+    c = cat("owner,team")
+    for ref, want in (("app", "owner/app"), ("team/app", "team/app"), ("owner/app", "owner/app"),
+                      ("solo", "team/solo"), ("team/app.git", "team/app"), ("owner/solo", None),
+                      ("team/deep", None), ("owner/team/deep", "owner/team/deep"), ("other/app", None),
+                      ("team-other/app", None), ("hidden", None), ("team/hidden", None)):
+        assert path(c.resolve_ref(ref)) == want, (ref, c.resolve_ref(ref))
+    assert path(cat("team,owner").resolve_ref("app")) == "team/app", "list order decides"
+    assert {r.path: r.name for r in c.repos} == {
+        "owner/app": "app", "owner/ops-box": "ops-box", "owner/team/deep": "owner/team/deep",
+        "team/app": "team/app", "team/ops-box": "team/ops-box", "team/solo": "solo"}
+    assert c.by_path["owner/app"].card == "main app" and c.by_path["team/app"].card == ""
+    # a short-name glob reaches the later group's repo too, although its name is the full path
+    assert c.is_tier_b(c.by_path["team/ops-box"]) and c.is_tier_b(c.by_path["owner/ops-box"])
+    assert not cat("owner,team", deny=["app"]).resolve_ref("team/app")
+    # the first group's repo is denied: the bare name parks, never slides to the other group
+    c2 = cat("owner,team", deny=["owner/app"])
+    assert c2.resolve_ref("app") is None and c2.names_listed("app") and path(c2.resolve_ref("team/app")) == "team/app"
+    # one group: names and refs as before
+    one = cat("owner", paths=["owner/app", "owner/team/deep"])
+    assert [r.name for r in one.repos] == ["app", "team/deep"]
+    assert path(one.resolve_ref("team/deep")) == "owner/team/deep" and one.resolve_ref("team/app") is None
+
+    def infer(text, cat=c, laya=_laya_down):
+        return path(RI.infer(text, cat, laya=laya, qwen=_qwen_never).repo)
+    assert infer("app: fix login") == "owner/app" and infer("team/app: fix login") == "team/app"
+    assert infer("fix login in team/app") == "team/app" and infer("fix login in owner/app") == "owner/app"
+    assert infer("fix login\nsync owner/app with team/app") is None, "both spelled out: ambiguous"
+    assert infer("fix login in team/app", cat("owner,team", paths=["owner/app", "team/solo"])) is None, \
+        "a path that is not listed must not fall back to the other group's repo"
+    laya = _laya_fixed({"team/app": 0.9, "app": 0.05})
+    assert infer("make sign-in faster", laya=laya) == "team/app"
+    assert {"app", "team/app"} <= set(laya.seen[0]), laya.seen
+    assert RI.unlisted_refs("new-thing: x", c)[:2] == ["owner/new-thing", "team/new-thing"]
+
+    with tempfile.TemporaryDirectory() as d:
+        cf = os.path.join(d, "creds")
+        with open(cf, "w") as f:
+            f.write("https://u:x@gitlab.example.test/owner/app.git\n")
+        assert RC.has_push_cred(c.by_path["owner/app"], cred_file=cf)
+        assert not RC.has_push_cred(c.by_path["team/app"], cred_file=cf), "a credential is per full path"
+    ok("two catalog groups: bare name = first group, full path exact, later duplicate shown by full path, "
+       "deny/tier-B/push-cred hold in every group")
+
+
+def test_catalog_groups_park_hint_names_first_group():
+    import repo_catalog as RC
+    from adapters.cc import CCAdapter
+    for ns, want in (("owner", "repo:owner/&lt;name&gt;"), ("team,owner", "repo:team/&lt;name&gt;"),
+                     ("", "repo:&lt;namespace&gt;/&lt;name&gt;")):
+        notes = []
+        a = CCAdapter.__new__(CCAdapter)
+        a._post_ticket_note = lambda key, body, *r, **k: notes.append(body)
+        with patch.object(RC, "CATALOG_NS", ns):
+            a._code_repo_park("vikunja:task:9698", "r1", "headline", "", "alert", quiet=True)
+        assert want in notes[0], (ns, notes)
+    ok("the parked-ticket hint names the first catalog group")
 
 
 def test_catalog_force_refresh():
@@ -22347,7 +22663,8 @@ def _env(**kw):
     """Set ZULIP_* env for a test; returns a restore() callable."""
     keys = ("ZULIP_WAKE_ENABLED", "ZULIP_AUTOREPLY_ENABLED", "ZULIP_WAKE_SENDERS", "ZULIP_WAKE_BOT_SENDERS",
             "ZULIP_MAX_AGE_S",
-            "ZULIP_AUTOREPLY_WINDOW_S", "ZULIP_AUTOREPLY_EXCLUDE", "ZULIP_REGISTRY_TTL_S", "BROKER_HOST")
+            "ZULIP_AUTOREPLY_WINDOW_S", "ZULIP_AUTOREPLY_EXCLUDE", "ZULIP_REGISTRY_TTL_S", "BROKER_HOST",
+            "ZULIP_LIVE_REGISTRY_PATH", "FLEETCTL_REGISTRY_PATH")
     old = {k: os.environ.get(k) for k in keys}
     for k in keys:
         os.environ.pop(k, None)
@@ -22778,6 +23095,64 @@ def test_moved_bot_rechecked_in_handler_before_reconcile():
         restore()
     ok("handler rechecks the current host-filtered registry: a bot moved to a live row elsewhere is neither woken "
        "nor auto-replied (no DM, no rate-limit slot) through a listener that predates the reconcile")
+
+
+def test_live_registry_row_drops_retired_bot():
+    """Ticket 4545: a moved agent keeps a stood-down row in the chat registry while its live row is only in the
+    fleetctl registry. It gets no listener, whichever way the live row names it."""
+    import zulip_wake as ZW
+    d = tempfile.mkdtemp()
+    restore = _env(ZULIP_AUTOREPLY_ENABLED=1, ZULIP_REGISTRY_TTL_S=60)
+    try:
+        def env(n):
+            return f"/etc/site/bots/.{n}-bot-env"
+        reg = _wake_registry(d, stood=("by-env", "by-name", "renamed", "helper"), live=())
+        with open(reg) as f:
+            rows = json.load(f)["sessions"]
+        rows.append({"name": "seat", "stood_down": True, "bot_env": env("other")})   # name differs from handle
+        with open(reg, "w") as f:
+            json.dump({"sessions": rows}, f)
+        live = os.path.join(d, "live.json")
+
+        def write(data):
+            with open(live, "w") as f:
+                f.write(data if isinstance(data, str) else json.dumps(data))
+        moved = [{"name": "x", "host": "box-b", "bot_env": env("by-env")},
+                 {"name": "by-name", "host": "box-b"},
+                 {"name": "renamed-bot", "bot_env": env("unrelated")},
+                 {"name": "seat", "host": "box-b", "stood_down": False},
+                 {"name": "helper", "host": "box-b", "stood_down": True}]
+        write({"sessions": moved})
+        every = {"by-env-bot", "by-name-bot", "renamed-bot", "helper-bot", "other-bot"}
+        assert set(ZW.RegistryCache(reg, clock=_Clock()).retired()) == every   # no live registry configured
+        for knob in ("FLEETCTL_REGISTRY_PATH", "ZULIP_LIVE_REGISTRY_PATH"):
+            os.environ[knob] = live
+            assert set(ZW.RegistryCache(reg, clock=_Clock()).retired()) == {"helper-bot"}, knob
+            os.environ.pop(knob)
+        # a live row on THIS host counts too (the cross-host guard alone would not claim it)
+        here = os.path.join(d, "here.json")
+        with open(here, "w") as f:
+            json.dump([dict(r, host="box-b") for r in rows], f)
+        os.environ["BROKER_HOST"] = "box-b"
+        assert set(ZW.RegistryCache(here, clock=_Clock()).retired()) == every
+        os.environ["FLEETCTL_REGISTRY_PATH"] = live
+        assert set(ZW.RegistryCache(here, clock=_Clock()).retired()) == {"helper-bot"}
+        os.environ.pop("BROKER_HOST")
+        # the explicit knob wins over the fleetctl default
+        os.environ["FLEETCTL_REGISTRY_PATH"] = os.path.join(d, "missing.json")
+        os.environ["ZULIP_LIVE_REGISTRY_PATH"] = live
+        zw, calls, clock = _zw(d, registry_path=reg)
+        assert set(zw.desired()) == {"helper-bot"}
+        # a bad live file keeps the last good set; on a first read it yields nothing
+        for bad in ("{not json", {"rows": []}):
+            write(bad)
+            clock.t += 61
+            assert set(zw.desired()) == {"helper-bot"}, bad
+            assert ZW.RegistryCache(reg, clock=_Clock()).retired() == {}, bad
+    finally:
+        restore()
+    ok("a live row in the live (fleetctl) registry, matched by bot_env or name, drops the stood-down bot; "
+       "stood-down rows there do not; unreadable = last good set")
 
 
 def test_flags_off_no_listener_started():

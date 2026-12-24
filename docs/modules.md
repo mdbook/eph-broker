@@ -97,6 +97,9 @@ serve HTTP/1.0 or HTTP/1.1 and support:
 - `GET /ui.js`: JavaScript ES module, `Content-Type: text/javascript`.
 - `GET /fleet-index`: JSON array of agent names **this viewer may see**. Empty
   array is valid. It is polled every five seconds; a failed poll clears hooks.
+  Optional extra entries `{"name": ..., "status": "busy" | "idle" | "live"}` say an
+  agent is alive: Fleet then shows that status for a row this host has stood down,
+  because the agent runs on another host.
 - Your own GET and POST endpoints under this root. The broker strips its prefix,
   preserves the query and adds an external upstream's configured base path.
 

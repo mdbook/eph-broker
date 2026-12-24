@@ -110,6 +110,8 @@ Requests from other processes under the same uid remain possible, as with the ot
 no execution authority. Missing, malformed, timed-out or non-allow replies fail closed, with no local fallback.
 The worker still cannot read grants or reach the journal/service-manager sockets. The current-time clock tool
 (`clockcurr_time`, also `clock__curr_time`) is mapped read-only; sleep and other unmapped tools stay denied.
+With Portcullis 0.3 the relay also sets the hook's `CLAUDE_PROJECT_DIR` to the pinned worktree, and the agent name in
+the hook command comes from the broker's row and ticket id. Neither can come from the caller.
 
 Limits:
 

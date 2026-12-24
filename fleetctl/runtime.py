@@ -73,6 +73,12 @@ class SessionRuntime(abc.ABC):
         """True if the session exists. A runtime that cannot answer in time must say True (assume alive), so a
         slow multiplexer never causes a duplicate spawn."""
 
+    def session_state(self, name):
+        """has_session with a third answer, for a caller that starts the session without the runtime's own
+        duplicate guard: True alive, False clearly absent, None could not tell. None must never cause a start.
+        The default suits a runtime whose has_session never fails."""
+        return self.has_session(name)
+
     @abc.abstractmethod
     def spawn(self, name, command, cwd=None, env=None, scope=None, start_server=True):
         """Start a detached session running `command` (an argv list, or a shell string). `env` adds variables
@@ -88,6 +94,13 @@ class SessionRuntime(abc.ABC):
     @abc.abstractmethod
     def capture_pane(self, name, lines=None):
         """The pane's visible text (plus `lines` of scrollback when given), or None if it cannot be read."""
+
+    def capture_styled(self, name):
+        """The pane's visible text with its attributes as escape sequences (style codes, OSC 8 links, SO/SI), or
+        None if it cannot be read that way. The pane classifier reads this, to tell typed text from a dim
+        suggestion. The default is None, so a runtime that cannot report attributes is refused by the pane gate:
+        its plain text would let a suggestion pass for typed text."""
+        return None
 
     @abc.abstractmethod
     def send_keys(self, name, *keys):
@@ -108,6 +121,12 @@ class SessionRuntime(abc.ABC):
         from the broker's own context. The default suits a runtime with no server process."""
         return True
 
+    def session_count(self):
+        """How many sessions the runtime's server holds, or None when it could not tell. A server may exit with its
+        last session, so the supervise loop asks before it ends a live one on a server it must not start. The
+        default is None, which refuses that restart."""
+        return None
+
     def hosts_current_process(self):
         """True when this very process runs inside the runtime's server (for tmux: a pane of the same server).
         The supervise loop refuses to start then: a control plane must never run inside what it supervises. The
@@ -124,6 +143,11 @@ class SessionRuntime(abc.ABC):
         """Leave any scrollback or copy mode the pane is in, so typed keys reach the program. True when the pane
         is (now) in no such mode. Runtimes without one keep this default."""
         return True
+
+    def attach(self, name):
+        """Replace the operator's process with an interactive client, inheriting its terminal. Not called by
+        the control plane. Runtimes without an interactive client refuse."""
+        raise SessionError("attach: this session runtime has no interactive client")
 
     # Shared spawn helpers.
 
@@ -225,6 +249,9 @@ class RowRoutedRuntime(SessionRuntime):
     def has_session(self, name):
         return self.runtime(name).has_session(name)
 
+    def session_state(self, name):
+        return self.runtime(name).session_state(name)
+
     def spawn(self, name, command, cwd=None, env=None, scope=None, start_server=True):
         return self.runtime(name).spawn(name, command, cwd=cwd, env=env, scope=scope, start_server=start_server)
 
@@ -234,6 +261,9 @@ class RowRoutedRuntime(SessionRuntime):
     def capture_pane(self, name, lines=None):
         rt = self.runtime(name)
         return rt.capture_pane(name) if lines is None else rt.capture_pane(name, lines)
+
+    def capture_styled(self, name):
+        return self.runtime(name).capture_styled(name)
 
     def send_keys(self, name, *keys):
         return self.runtime(name).send_keys(name, *keys)
@@ -248,8 +278,14 @@ class RowRoutedRuntime(SessionRuntime):
     def exit_copy_mode(self, name):
         return self.runtime(name).exit_copy_mode(name)
 
+    def attach(self, name):
+        return self.runtime(name).attach(name)
+
     def server_running(self):
         return self.base.server_running()
+
+    def session_count(self):
+        return self.base.session_count()
 
     def hosts_current_process(self):
         return self.base.hosts_current_process()

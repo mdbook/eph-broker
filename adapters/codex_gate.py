@@ -100,13 +100,14 @@ whether the sandbox Codex runs that JS in has any ambient reach to the filesyste
 outside `tools.*`. That can only be checked against the real binary (tests/test_codex_canary.py); if it ever shows
 such a reach, adapters/codex.py must go back to refusing code_mode_host, not trust this file to catch it.
 """
-import json, os, re, shlex, signal, socket, struct, subprocess, sys, threading, types, uuid
+import collections, json, os, re, shlex, signal, socket, struct, subprocess, sys, threading, time, types, uuid
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 if _ROOT not in sys.path:                     # run as `python -I <file>`: the broker dir, never the worktree cwd
     sys.path.insert(0, _ROOT)
 
 from adapters.hermes_gate import gate as _gate, record_denial  # noqa: E402
+from adapters.hermes_gate.providers import portcullis03 as _portcullis03  # noqa: E402
 
 READ_COMMANDS = {"cat": "Read", "head": "Read", "tail": "Read", "wc": "Read", "nl": "Read", "ls": "Glob",
                  "grep": "Grep", "rg": "Grep", "sed": "Read"}
@@ -119,6 +120,20 @@ RG_DENY_SHORT = set("z")
 # so the hook denies itself DEADLINE_S into the call, before Codex would give up on it.
 HOOK_TIMEOUT_S = 30
 DEADLINE_S = HOOK_TIMEOUT_S - 5
+# Every limit around one decision, outermost first: Codex's own for the hook entry, the hook's alarm, its wait for the
+# broker-side relay, and the Portcullis process. A Portcullis 0.3 server may take 27.5 s, so all are longer there.
+Timeouts = collections.namedtuple("Timeouts", "hook deadline relay portcullis")
+_TIMEOUTS = Timeouts(HOOK_TIMEOUT_S, DEADLINE_S, DEADLINE_S - 1, DEADLINE_S - 1)
+_TIMEOUTS_03 = Timeouts(*(_portcullis03.TIMEOUT_S + extra for extra in (15, 10, 5, 0)))
+
+
+def timeouts(code_portcullis=None, judge=None):
+    """The limits for one turn, from its policy. 0.3 is a code hook with no gate dir (routing.code_portcullis) or, on
+    a general turn, the portcullis03 exec gate."""
+    v03 = (code_portcullis and code_portcullis[1] is None) or (judge or {}).get("provider") == _portcullis03.NAME
+    return _TIMEOUTS_03 if v03 else _TIMEOUTS
+
+
 # `Bash` is the classic tool-calling shape; `exec_command` is the nested name a code_mode_only model's JS uses
 # (tools.exec_command(), the code-mode gating fix). Both are gated by _decide_exec, so EXEC_KEYS covers both
 # shapes' argument names (command/cmd, workdir/cwd); EXEC_KEYS was named BASH_KEYS before the code-mode gating
@@ -677,7 +692,7 @@ class PortcullisRelay:
         if self._socket:
             self._socket.close()
         if self._thread and self._thread.is_alive():
-            self._thread.join(DEADLINE_S)
+            self._thread.join(timeouts(self.policy.code_portcullis).deadline)
 
 
 def _code_portcullis(policy, args, session_id, environ=None):
@@ -685,7 +700,7 @@ def _code_portcullis(policy, args, session_id, environ=None):
     if policy.code_portcullis_relay:
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-                conn.settimeout(DEADLINE_S - 1)
+                conn.settimeout(timeouts(policy.code_portcullis).relay)
                 conn.connect("\0" + policy.code_portcullis_relay)
                 conn.sendall(json.dumps({"args": args, "session_id": session_id}).encode())
                 conn.shutdown(socket.SHUT_WR)
@@ -705,12 +720,17 @@ def _code_portcullis(policy, args, session_id, environ=None):
         if not rest.strip():
             return _gate._deny("nothing after the required cd prefix")
         args = dict(args, command=rest)                       # a copy: what Codex runs is unchanged
-    env = dict(_portcullis_env(os.environ if environ is None else environ), PORTCULLIS_GATE_DIR=gate_dir)
+    env = _portcullis_env(os.environ if environ is None else environ)
+    if gate_dir is None:                                      # 0.3: the worktree root, from the broker's policy
+        env["CLAUDE_PROJECT_DIR"] = policy.cwd
+    else:
+        env["PORTCULLIS_GATE_DIR"] = gate_dir
     event = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": args,
              "cwd": policy.cwd, "session_id": session_id}
     try:
         result = subprocess.run(command, shell=True, cwd=policy.cwd, env=env, input=json.dumps(event),
-                                capture_output=True, text=True, timeout=DEADLINE_S - 1)
+                                capture_output=True, text=True,
+                                timeout=timeouts(policy.code_portcullis).portcullis)
         output = json.loads(result.stdout) if result.returncode == 0 else {}
         decision = output.get("hookSpecificOutput", {})
         if decision.get("permissionDecision") == "allow":
@@ -738,11 +758,17 @@ def load_policy(path):
         return None
 
 
-def _deadline(_signum, _frame):
+def _arm(seconds, total):
+    """Deny the call in `seconds`; `total` is the whole deadline, for the message."""
+    signal.signal(signal.SIGALRM, lambda _signum, _frame: _deadline(total))
+    signal.alarm(seconds)
+
+
+def _deadline(total):
     """SIGALRM: the call took too long to decide -> deny and exit NOW (os._exit: no handler, cleanup or a blocked
     call in the main flow can turn it into an allow)."""
     try:
-        sys.stderr.write("eph-gate: DENIED - codex hook deadline (%ss) exceeded (fail-closed)\n" % DEADLINE_S)
+        sys.stderr.write("eph-gate: DENIED - codex hook deadline (%ss) exceeded (fail-closed)\n" % total)
         sys.stderr.flush()
     finally:
         os._exit(2)
@@ -750,9 +776,10 @@ def _deadline(_signum, _frame):
 
 def main(argv, stdin, deadline_s=DEADLINE_S):
     """The hook entry point -> exit code (0 allow, 2 deny). Deny reasons go to stderr."""
-    if deadline_s and hasattr(signal, "SIGALRM"):
-        signal.signal(signal.SIGALRM, _deadline)
-        signal.alarm(deadline_s)
+    started = time.monotonic()
+    armed = bool(deadline_s) and hasattr(signal, "SIGALRM")
+    if armed:
+        _arm(deadline_s, deadline_s)
     try:
         # Codex runs no post-write linter (that table is hermes-only): an empty table keeps gate._shell_linted from
         # denying .js/.ts/.go/.rs edits here. Only in this hook process, never in the broker's own.
@@ -761,6 +788,9 @@ def main(argv, stdin, deadline_s=DEADLINE_S):
         sys.modules[_gate.LINT_MODULE] = stub
         policy_path = argv[1] if len(argv) > 1 else ""
         policy = load_policy(policy_path) if policy_path else None
+        total = timeouts(policy.code_portcullis, policy.judge).deadline if policy is not None else 0
+        if armed and total > DEADLINE_S:                      # only the policy says that this is a 0.3 turn
+            _arm(max(1, int(total - (time.monotonic() - started))), total)
         try:
             event = json.loads(stdin.read() or "null")
         except ValueError:

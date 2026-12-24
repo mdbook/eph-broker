@@ -252,7 +252,7 @@ function webMsg(o){
   }else if(o.state === 'delivered' && m.state !== 'reply'){
     m.state = 'delivered';
     m.chip.className = 'pill ok';
-    m.chip.textContent = o.via === 'wake' ? 'Delivered' : o.via === 'tool' ? 'Read mid-turn' : 'Read at the start of its next turn';
+    m.chip.textContent = o.via === 'wake' ? 'Delivered' : o.via === 'tool' ? 'Read mid-turn' : 'Read at the start of the next turn';
     m.time.replaceWith(m.time = timeEl(o));
     m.ev.classList.remove('pending');
     webPending.delete(m.ev);
@@ -269,7 +269,7 @@ function webMsg(o){
     m.state = 'queued';
     m.chip.className = 'pill pend';
     m.chip.textContent = o.via === 'wake' ? 'Sent, awaiting consumption'
-                      : o.via === 'tool' ? 'Queued: it reads this after its next tool call'
+                      : o.via === 'tool' ? 'Queued: it reads this after the next tool call'
                                           : 'Queued: it reads this when its current turn ends';
     m.ev.classList.add('pending');
     webPending.add(m.ev);

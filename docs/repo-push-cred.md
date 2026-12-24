@@ -27,7 +27,8 @@ One token can do both if it has the `api` scope, but it still has to be written 
 
 Without inference, a tracker code ticket must name its repo with a `repo:/absolute/path` line. With
 `REPO_INFER_ENABLED=1`, the code row can also pick the repo itself. The catalog is the list of repos in the
-GitLab namespace `REPO_CATALOG_NS`, read with `GITLAB_MR_TOKEN`. A picked repo uses an existing checkout found
+GitLab groups in `REPO_CATALOG_NS` ([one or several](configuration.md#repo-catalog-groups)), read with
+`GITLAB_MR_TOKEN`. A picked repo uses an existing checkout found
 under `REPO_LOCAL_ROOTS` or `REPO_LOCAL_DIRS`, or is cloned into `REPO_CLONE_ROOT`. The pick walks a ladder of
 steps:
 

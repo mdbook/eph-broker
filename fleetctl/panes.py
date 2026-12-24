@@ -37,11 +37,13 @@ STATES = (IDLE, BUSY, DIALOG, UNSENT, UNKNOWN)
 # Not a classifier state: what PaneGate.wait_idle() answers when no two reads in a row agreed before its deadline.
 TIMEOUT = "timeout"
 
-# state is one of STATES (or TIMEOUT from wait_idle); composer is the unsent prompt text with its spaces and line
-# breaks kept (empty when IDLE, None when no prompt was found); detail is a short reason, safe to log or page (it
-# never holds pane text); exact is False when the screen cannot show the composer's exact contents (for example
-# spaces hidden in a box's padding), so a caller must not treat the composer as a byte-exact read.
-Classification = collections.namedtuple("Classification", "state composer detail exact", defaults=(True,))
+# state is one of STATES (or TIMEOUT from wait_idle); composer is the unsent prompt text with its leading and inner
+# spaces and line breaks kept (empty when IDLE, None when no prompt was found); detail is a short reason, safe to log
+# or page (it never holds pane text); exact is False when the screen cannot show the composer's exact contents (for
+# example a boxed prompt), so a caller must not treat the composer as an exact read. Plain spaces at the end of a
+# prompt line are never in the composer and do not make it inexact: they cannot be told from the UI's padding. dim is
+# True when part of the composer is drawn dim, so the UI and not the typist may have put it there.
+Classification = collections.namedtuple("Classification", "state composer detail exact dim", defaults=(True, False))
 
 # ok is True only when the action happened; state is the last classification's state (or None when the pane
 # could not be read at all); reason says why it was refused.
@@ -69,7 +71,72 @@ class PaneClassifier(abc.ABC):
 
     @abc.abstractmethod
     def classify(self, text):
-        """A Classification for captured pane text (None or empty text is UNKNOWN). Must not raise."""
+        """A Classification for captured pane text (None or empty text is UNKNOWN). The text comes from
+        SessionRuntime.capture_styled, so it may hold escape sequences (see read_styles). Must not raise."""
+
+    def above_prompt(self, text):
+        """The last lines above the prompt in captured pane text, without styles, or None when they cannot be told
+        from the rest of the screen. The supervise loop compares a digest of them between sweeps to see whether the
+        agent did anything. It is pane text: never log, store or send it. Must not raise. The default is None, so
+        an agent on a harness without this is never judged stalled."""
+        return None
+
+
+# Styled captures ---------------------------------------------------------------------------------------------
+
+# What a styled tmux capture may hold besides text: style codes (SGR), OSC 8 links, and the SO/SI charset shifts.
+_SEQUENCE = re.compile(r"\x1b\[([0-9;:]*)m"
+                       r"|\x1b\]8;[^;\x00-\x1f\x7f-\x9f]*;[^\x00-\x1f\x7f-\x9f]*(?:\x1b\\|\x07)"
+                       r"|[\x0e\x0f]")
+_LEFTOVER = re.compile(r"[\x1b\x80-\x9f]")                      # any other or broken sequence, 8-bit forms included
+_COLOR_ARGS = {"5": 1, "2": 3}                                  # 38;5;N and 38;2;R;G;B
+
+
+def _dim_after(params, dim):
+    """Whether text is dim after the style code `ESC[<params>m`, given whether it was before. None when the code is
+    not understood. The numbers of an extended color are skipped, so its 2 is never read as dim."""
+    codes = params.split(";")
+    i = 0
+    while i < len(codes):
+        code, colon, sub = codes[i].partition(":")
+        i += 1
+        if colon:                                   # `4:3` (an underline style) or `38:2::R:G:B`: self-contained
+            if code not in ("4", "38", "48", "58") or not sub[:1].isdigit():
+                return None
+        elif code in ("38", "48", "58"):
+            count = _COLOR_ARGS.get(codes[i]) if i < len(codes) else None
+            args = codes[i + 1:i + 1 + (count or 0)]
+            if count is None or len(args) != count or not all(a.isdigit() for a in args):
+                return None
+            i += 1 + count
+        elif len(code) > 3:
+            return None
+        else:
+            number = int(code or 0)
+            if number == 2:
+                dim = True
+            elif number in (0, 22):
+                dim = False
+    return dim
+
+
+def read_styles(text):
+    """(plain text, dim mask) for a styled capture, or None when it holds a sequence that is not understood. The
+    mask has one character per character of the plain text: "1" where it is drawn dim, "0" elsewhere. A style
+    carries across line ends, as tmux writes it. Text without sequences comes back unchanged."""
+    plain, mask, dim, at = [], [], False, 0
+    for m in _SEQUENCE.finditer(text):
+        plain.append(text[at:m.start()])
+        mask.append(("1" if dim else "0") * (m.start() - at))
+        at = m.end()
+        if m.group(1) is not None:
+            dim = _dim_after(m.group(1), dim)
+            if dim is None:
+                return None
+    plain.append(text[at:])
+    mask.append(("1" if dim else "0") * (len(text) - at))
+    plain = "".join(plain)
+    return None if _LEFTOVER.search(plain) else (plain, "".join(mask))
 
 
 # Claude Code ------------------------------------------------------------------------------------------------
@@ -80,20 +147,25 @@ _RULE = re.compile(r"^─{8,}\s*$")                             # the line above
 _BOX_TOP = re.compile(r"^╭─+╮\s*$")
 _BOX_BOTTOM = re.compile(r"^╰─+╯\s*$")
 _BOX_LINE = re.compile(r"^│(.*)│\s*$")
-# The prompt marker, one separator space, then what was typed (kept as is, spaces included). In the ruled prompt
-# the marker sits at column 0; inside a box it follows the box's one-space left pad.
-_RULED_PROMPT = re.compile(r"^()[>❯](?: (.*))?$", re.DOTALL)
-_BOXED_PROMPT = re.compile(r"^( ?)[>❯](?: (.*))?$", re.DOTALL)
+# The prompt marker, one separator (a space, or the non-breaking space newer builds draw), then what was typed
+# (kept as is, spaces of either kind included). In the ruled prompt the marker sits at column 0; inside a box it
+# follows the box's one-space left pad.
+_RULED_PROMPT = re.compile(r"^()[>❯](?:[ \u00a0](.*))?$", re.DOTALL)
+_BOXED_PROMPT = re.compile(r"^( ?)[>❯](?:[ \u00a0](.*))?$", re.DOTALL)
 # Composer text that looks like prompt chrome (a rule or a box corner). Such a read is never trusted as exact.
 _CHROME_LIKE = re.compile(r"─{3,}|[╭╮╰╯]")
-_BUSY_HINT = re.compile(r"\besc to interrupt\b", re.IGNORECASE)
-# The working spinner: a glyph, a verb ending in an ellipsis ("✻ Pondering…"). The done line ("✻ Worked for 3s")
-# has no ellipsis.
-_SPINNER = re.compile(r"^\s*[·✢✳✶✻✽*]\s+\S[^…]{0,40}…")
+# The working spinner above the prompt: a glyph, then a verb ending in an ellipsis ("✻ Pondering…") or a line with
+# the interrupt hint. The done line ("✻ Worked for 3s") has neither. The hint without the glyph is transcript text.
+_SPINNER = re.compile(r"^\s*[·✢✳✶✻✽*]\s+\S(?:[^…]{0,40}…|.*\besc to interrupt\b)", re.IGNORECASE)
+# The footer below the prompt, matched as one text so a hint wrapped on a narrow pane still counts.
+_FOOTER_BUSY = re.compile(r"\besc\s+to\s+interrupt\b", re.IGNORECASE)
+# Background tasks in the footer: a "·"-separated count ("1 shell", "2 local agents") or the hint to manage them.
+_FOOTER_TASKS = re.compile(r"(?:^|·)\s*[1-9]\d*\s+(?:[\w-]+\s+){0,2}(?:shell|monitor|agent|task|teammate|workflow)s?"
+                           r"\s*(?:·|$)|↓\s+to\s+manage\b", re.IGNORECASE | re.MULTILINE)
 # A highlighted menu option ("❯ 1. Yes") and the menu footers Claude Code draws under a dialog.
 _OPTION_CURSOR = re.compile(r"^\s*[│\s]*[❯>]\s*\d+\.\s+\S")
 _DIALOG_FOOTER = re.compile(r"\b(esc to cancel|enter to (confirm|select)|esc to exit)\b", re.IGNORECASE)
-# The fresh-session hint drawn dim inside an empty prompt. capture-pane drops the dim attribute, so match it.
+# The fresh-session hint inside an empty prompt, matched by its words so it counts even when it is not drawn dim.
 _PLACEHOLDER = re.compile(r'^Try "[^"\n]*"$')
 _AMBIGUOUS = "ambiguous"                                        # _find_prompt's answer for an untrustworthy screen
 
@@ -102,21 +174,27 @@ class ClaudeCodeClassifier(PaneClassifier):
     """Claude Code's terminal UI. Handles the boxed prompt (`╭─╮ │ > │ ╰─╯`) and the 2.x ruled prompt (a `❯` line
     between two `─` rules).
 
+    Escape sequences are read for the dim attribute and stripped first (read_styles), so every rule matches plain
+    text. A sequence that is not understood makes the screen UNKNOWN.
+
     Rules, checked in this order on the bottom `tail` lines of the pane:
 
     1. No prompt found: DIALOG if a highlighted numbered option or a dialog footer is showing, else UNKNOWN.
        Claude Code hides the prompt while a dialog is up, so numbered prose in the transcript above a visible
        prompt is never read as a dialog.
-    2. A working hint ("esc to interrupt", or a spinner line ending in an ellipsis) between the last transcript
-       line and the prompt: BUSY, even with text queued in the prompt.
-    3. Text in the prompt: UNSENT. Spaces and blank lines count as text: only the UI's own padding (the marker
-       and its separator space, the continuation indent, the box border and the box's right fill) is removed.
-    4. Otherwise IDLE.
+    2. A spinner line just above the prompt, or "esc to interrupt" in the footer below it: BUSY, even with text
+       queued in the prompt. The hint as transcript text or typed into the prompt does not count.
+    3. A background task in the footer ("1 shell"): BUSY too, since clearing could orphan or lose that work.
+    4. Text in the prompt: UNSENT. Leading and inner spaces, non-breaking spaces and blank lines count as text: only
+       the UI's own padding (the marker and its separator, the continuation indent, the box border, and plain spaces
+       at the end of a line) is removed. Text that is dim from end to end is Claude Code's suggestion for the next
+       prompt, not typed text, and counts as an empty prompt. One character that is not dim makes it UNSENT.
+    5. Otherwise IDLE.
 
-    The composer is exact in the ruled prompt, which draws nothing after the text. The boxed prompt pads every line
-    out to its right border, so typed trailing spaces cannot be told from the padding: its classifications carry
-    exact=False. A continuation line that does not start with the prompt's indent is not exact either, and neither
-    is a composer holding text that looks like prompt chrome (a rule or a box corner).
+    The composer is exact in the ruled prompt. Claude Code may pad its lines with plain spaces, so typed trailing
+    spaces are not seen there; they are harmless, since a command runs the same with spaces after it. The boxed
+    prompt's classifications carry exact=False. A continuation line that does not start with the prompt's indent is
+    not exact either, and neither is a composer holding text that looks like prompt chrome (a rule or a box corner).
 
     Composer text must never be able to pose as a prompt. Rules, box borders and the ruled prompt's marker only
     count at column 0, where typed text never lands, and a screen showing a second rule-plus-marker pair above the
@@ -143,15 +221,41 @@ class ClaudeCodeClassifier(PaneClassifier):
             log.exception("claude-code classifier failed")
             return Classification(UNKNOWN, None, "classifier error: %s" % type(e).__name__)
 
-    def _classify(self, text):
-        if not text or not text.strip():
-            return Classification(UNKNOWN, None, "empty pane")
-        raw = text.splitlines()
+    def above_prompt(self, text):
+        try:
+            styled = read_styles(text or "")
+            if styled is None:
+                return None
+            raw, dims, lines = self._split(*styled)
+            found = self._find_prompt(lines, raw, dims, max(0, len(lines) - self.tail))
+            if found is None or found == _AMBIGUOUS:
+                return None
+            return "\n".join(lines[max(0, found[0] - self.tail):found[0]])
+        except Exception as e:                      # as in classify(); the exception may quote the pane: type only
+            log.error("claude-code classifier failed to read above the prompt: %s", type(e).__name__)
+            return None
+
+    @staticmethod
+    def _split(text, mask):
+        """(raw lines, their dim masks, the lines without trailing space) of a pane, trailing blank lines dropped."""
+        raw, dims, at = text.splitlines(), [], 0
+        for ln, full in zip(raw, text.splitlines(True)):
+            dims.append(mask[at:at + len(ln)])      # dims[i] is the dim mask of raw[i]
+            at += len(full)
         while raw and not raw[-1].strip():
             raw.pop()
-        lines = [ln.rstrip() for ln in raw]         # for matching UI chrome; composer text comes from `raw`
+        return raw, dims, [ln.rstrip() for ln in raw]
+
+    def _classify(self, text):
+        styled = read_styles(text or "")
+        if styled is None:
+            return Classification(UNKNOWN, None, "an escape sequence on screen is not understood", False)
+        text, mask = styled
+        if not text.strip():
+            return Classification(UNKNOWN, None, "empty pane")
+        raw, dims, lines = self._split(text, mask)  # `lines` is for matching UI chrome; composer text is from `raw`
         # The prompt is looked for in the bottom `tail` lines; the ambiguity check sees the whole capture.
-        found = self._find_prompt(lines, raw, max(0, len(lines) - self.tail))
+        found = self._find_prompt(lines, raw, dims, max(0, len(lines) - self.tail))
         if found == _AMBIGUOUS:
             return Classification(UNKNOWN, None, "more than one prompt boundary on screen", False)
         if found is None:
@@ -160,74 +264,80 @@ class ClaudeCodeClassifier(PaneClassifier):
             if any(_DIALOG_FOOTER.search(ln) for ln in lines[-6:]):
                 return Classification(DIALOG, None, "dialog footer, no prompt")
             return Classification(UNKNOWN, None, "no prompt found")
-        start, composer, exact = found
-        # The spinner sits just above the prompt; only the few lines there count, so transcript text that
-        # happens to say "esc to interrupt" further up does not make the pane look busy.
-        for ln in lines[max(0, start - 4):start]:
-            if _BUSY_HINT.search(ln) or _SPINNER.match(ln):
-                return Classification(BUSY, composer, "working indicator above the prompt", exact)
+        start, bottom, composer, exact, dim = found
+        # The spinner sits just above the prompt, so only the few lines there count.
+        if any(_SPINNER.match(ln) for ln in lines[max(0, start - 4):start]):
+            return Classification(BUSY, composer, "working indicator above the prompt", exact, dim)
+        footer = "\n".join(lines[bottom + 1:])
+        if _FOOTER_BUSY.search(footer):
+            return Classification(BUSY, composer, "working indicator below the prompt", exact, dim)
+        if _FOOTER_TASKS.search(footer):
+            return Classification(BUSY, composer, "a background task is running", exact, dim)
         if composer:
-            return Classification(UNSENT, composer, "unsent text in the prompt", exact)
+            return Classification(UNSENT, composer, "unsent text in the prompt", exact, dim)
         return Classification(IDLE, "", "empty prompt", exact)
 
-    def _find_prompt(self, lines, raw, lo):
-        """(index of the prompt's top line, prompt text, exact) for the lowest prompt in lines[lo:], None when there
-        is none, or _AMBIGUOUS when the screen does not show a single trusted prompt boundary."""
+    def _find_prompt(self, lines, raw, dims, lo):
+        """(index of the prompt's top line, index of its bottom line, prompt text, exact, dim) for the lowest prompt
+        in lines[lo:], None when there is none, or _AMBIGUOUS when the screen does not show a single trusted prompt
+        boundary."""
         for i in range(len(lines) - 1, lo - 1, -1):
             if _BOX_BOTTOM.match(lines[i]):
-                return self._boxed(lines, i, lo)
+                return self._boxed(lines, dims, i, lo)
             if _RULE.match(lines[i]):
-                return self._ruled(lines, raw, i, lo)
+                return self._ruled(lines, raw, dims, i, lo)
         return None
 
     @staticmethod
-    def _composer(body, padded, marker):
-        """(prompt text, exact) from the prompt's lines, or None when the first line is not a prompt. Removes only
-        the UI's padding: the marker and its separator, the continuation indent, and with `padded` (a box) the
-        right fill. Everything else, leading and trailing spaces and blank lines, is kept."""
-        m = marker.match(body[0])
+    def _composer(body, boxed, marker):
+        """(prompt text, exact, dim) from the prompt's lines, each a (text, dim mask) pair, or None when the first
+        line is not a prompt. Removes only the UI's padding: the marker and its separator, the continuation indent,
+        and plain spaces at the end of each line (a typed U+00A0 is text). Leading and inner spaces and blank lines
+        are kept. A prompt that is dim from end to end is a suggestion and reads as empty."""
+        m = marker.match(body[0][0])
         if not m:
             return None
         indent = len(m.group(1)) + 2                # continuation lines line up under the first typed character
-        parts = [m.group(2) or ""]
-        exact = not padded
-        for ln in body[1:]:
+        parts = [(m.group(2) or "", body[0][1][indent:])]    # only the mask after the marker, which may be dim itself
+        exact = not boxed
+        for ln, mask in body[1:]:
+            cut = indent
             if ln[:indent].strip():                 # text where the indent should be: the layout is not understood
                 exact = False
-                parts.append(ln.strip())
-            else:
-                parts.append(ln[indent:])
-        if padded:
-            parts = [p.rstrip() for p in parts]
-        text = "\n".join(parts)
+                cut = len(ln) - len(ln.lstrip())
+            parts.append((ln[cut:], mask[cut:]))
+        parts = [(ln.rstrip(" "), mask) for ln, mask in parts]
+        masks = [mask[:len(ln)] for ln, mask in parts]
+        text = "\n".join(ln for ln, _ in parts)
         if _CHROME_LIKE.search(text):               # typed text that mimics the prompt's own borders
             exact = False
-        if _PLACEHOLDER.fullmatch(text):
-            return "", exact
-        return text, exact
+        # A blank line has nothing to be dim, so a prompt holding one is not taken for a suggestion.
+        if _PLACEHOLDER.fullmatch(text) or all(mask and "0" not in mask for mask in masks):
+            return "", exact, False
+        return text, exact, any("1" in mask for mask in masks)
 
-    def _boxed(self, lines, bottom, lo):
+    def _boxed(self, lines, dims, bottom, lo):
         body = []
         for j in range(bottom - 1, lo - 1, -1):
             if _BOX_TOP.match(lines[j]):
                 if not body:
                     return None
                 body.reverse()
-                found = self._composer(body, padded=True, marker=_BOXED_PROMPT)
-                return None if found is None else (j,) + found
+                found = self._composer(body, boxed=True, marker=_BOXED_PROMPT)
+                return None if found is None else (j, bottom) + found
             m = _BOX_LINE.match(lines[j])
             if not m:
                 return None
-            body.append(m.group(1))
+            body.append((m.group(1), dims[j][m.start(1):m.end(1)]))
         return None
 
-    def _ruled(self, lines, raw, bottom, lo):
+    def _ruled(self, lines, raw, dims, bottom, lo):
         for j in range(bottom - 1, lo - 1, -1):
             if _RULE.match(lines[j]):
-                body = raw[j + 1:bottom]
+                body = list(zip(raw[j + 1:bottom], dims[j + 1:bottom]))
                 if not body:
                     return None
-                found = self._composer(body, padded=False, marker=_RULED_PROMPT)
+                found = self._composer(body, boxed=False, marker=_RULED_PROMPT)
                 if found is None:
                     return None
                 # A second rule-plus-marker pair higher up means the pair just found may be typed text, or the real
@@ -235,7 +345,7 @@ class ClaudeCodeClassifier(PaneClassifier):
                 for k in range(j - 1, -1, -1):
                     if _RULE.match(lines[k]) and _RULED_PROMPT.match(raw[k + 1]):
                         return _AMBIGUOUS
-                return (j,) + found
+                return (j, bottom) + found
         return None
 
 
@@ -286,7 +396,7 @@ class PaneGate:
         if not self.classifier.is_harness(facts.command):
             return Classification(UNKNOWN, None, "foreground process %r is not %s"
                                   % (facts.command, self.classifier.harness))
-        text = self.runtime.capture_pane(name)
+        text = self.runtime.capture_styled(name)
         if text is None:
             return Classification(UNKNOWN, None, "pane could not be read")
         return self.classifier.classify(text)
@@ -331,8 +441,8 @@ class PaneGate:
         """Type one fixed command into the pane and submit it, behind every gate:
 
         refuse unless `text` is in `allowed`; leave copy mode; wait for idle; clear unsent text; type the text;
-        check the prompt holds exactly that text, spaces and line breaks included, on a screen that shows them;
-        press Enter. Any other outcome, including a wait that timed out, refuses and pages."""
+        check the prompt holds exactly that text, leading spaces and line breaks included, with no part of it drawn
+        dim (a suggestion completing a half-typed command); press Enter. Any other outcome, including a wait that timed out, refuses and pages."""
         if text not in self.allowed:
             # Never echo the refused text: it may come from untrusted input.
             return self._refuse(name, None, "refused to type text that is not one of the fixed commands")
@@ -351,7 +461,7 @@ class PaneGate:
             return self._refuse(name, IDLE, "typing the command failed")
         self.sleep(min(self.poll_s, 0.2))       # let the harness redraw the prompt before reading it back
         typed = self.observe(name)
-        if typed.state != UNSENT or not typed.exact or typed.composer != text:
+        if typed.state != UNSENT or not typed.exact or typed.dim or typed.composer != text:
             reason = ("the prompt did not hold exactly the command after typing it (%s), did not submit"
                       % typed.state)
             cleared = self.force_clear(name)

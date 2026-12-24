@@ -5,7 +5,8 @@ Two pieces:
 - A `ContextSource` answers "how many tokens is this agent's context holding?" for a registry name.
   `RegistryContextSource` selects per-row sources. `PaneRegexContextSource` reads the Claude Code pane and matches a
   configurable regex against the bottom lines, by default the claude-hud status line (`Context 45% (90k/200k)`).
-  Codex uses fresh status.json tokens/window, not cumulative rollout usage. Another harness is a new subclass.
+  Codex uses fresh status.json tokens/window, not cumulative rollout usage. Hermes uses the main session's record in
+  the gateway's state file. Another harness is a new subclass.
 - A `ContextWatcher` sweeps this host's registry rows on a timer. Each agent's limits come from a floors file
   (`load_floors`): a FLOOR, below which nothing happens, and a CEILING.
 
@@ -16,13 +17,17 @@ V1 rules, per agent and sweep:
 2. Above the floor, the pane idle for at least idle_s with the same token count, and the agent's working tree
    clean: one force-clear through the clear driver's path (fleetctl/clear.py, the same gates, cooldown and pages
    as a `clear-request`). A busy pane, a dialog, a tree with uncommitted work or one that cannot be checked is
-   left alone.
+   left alone. Untracked files count as uncommitted work: all of them, or only the recently changed ones when
+   FLEETCTL_CONTEXT_UNTRACKED_S is set (git_tree_clean).
 3. At or above the ceiling: one nudge DM to the agent over the fleetctl bus, asking it to save its state and send
    `clear-request`.
 
 Each of the two actions happens at most once per climb above the floor; a force-clear that the clear driver
 refuses is paged by the driver and not retried. An agent with no floors row, or a reading that cannot be had, is
 left alone, and a sweep that cannot read or observe an agent restarts its idle clock (it may have worked unseen). Nothing read from a pane is typed anywhere: the force-clear types only the clear driver's fixed text.
+
+An agent that stays unreadable for UNREADABLE_LOG_S while its session is alive is logged once, and once more when it
+reads again: its name and how long, never pane text.
 
 Off by default: from_env() returns None unless FLEETCTL_CONTEXT is on. Settings are in docs/fleetctl.md.
 """
@@ -32,6 +37,7 @@ import logging
 import math
 import os
 import re
+import stat
 import subprocess
 import threading
 import time
@@ -39,7 +45,7 @@ import time
 from fleetctl.panes import IDLE
 from fleetctl.registry import RegistryLoader
 from fleetctl.runtime import RowRoutedRuntime, runtime_for
-from fleetctl import codex
+from fleetctl import codex, hermes
 
 log = logging.getLogger("eph-broker.fleetctl.context")
 
@@ -50,6 +56,8 @@ DEFAULT_TAIL = 8
 DEFAULT_PERIOD_S = 60.0
 DEFAULT_IDLE_S = 600.0
 DEFAULT_GIT_TIMEOUT_S = 10.0
+DEFAULT_UNTRACKED_S = 0.0       # 0: every untracked file blocks a force-clear, however old
+UNREADABLE_LOG_S = 1800.0       # an alive agent unreadable for this long is logged
 DEFAULT_FLOORS_NAME = "context-floors.conf"
 DEFAULT_NUDGE = ("Your context is at {tokens} tokens, past your ceiling of {ceiling}. Reach a clean stopping point, "
                  "save your state, then send clear-request.")
@@ -154,6 +162,26 @@ class CodexContextSource(ContextSource):
         return None
 
 
+class HermesContextSource(ContextSource):
+    """The main session's prompt tokens from the gateway's state file, against the row's hermes_context_window.
+    No window, no reading: there is nothing to measure the count against."""
+
+    def __init__(self, loader):
+        self.loader = loader
+
+    def read(self, name):
+        try:
+            row = next((r for r in self.loader.load() if r.get("name") == name), None)
+            window = (row or {}).get("hermes_context_window")
+            if type(window) is not int or window <= 0:
+                return None
+            tokens = hermes.context_tokens(row)
+            return None if tokens is None else ContextReading(tokens, window)
+        except Exception as e:                  # the text may quote the state file: type only
+            log.warning("fleetctl context: hermes reading %s failed (%s)", name, type(e).__name__)
+        return None
+
+
 class RegistryContextSource(ContextSource):
     """Route by per-row harness. Extend sources with another ContextSource, without changing the watcher."""
 
@@ -222,20 +250,69 @@ class FloorsLoader:
 
 
 # ---- clean tree ----
-def git_tree_clean(cwd, timeout_s=DEFAULT_GIT_TIMEOUT_S):
-    """True only when `cwd` is a git work tree with nothing uncommitted (untracked files count, whatever the repo's
-    status.showUntrackedFiles says). Anything else, a directory that is not a repo included, is False: a clear must
-    never cost an agent work it has not saved."""
+def git_tree_clean(cwd, timeout_s=DEFAULT_GIT_TIMEOUT_S, untracked_s=DEFAULT_UNTRACKED_S, clock=time.time):
+    """True only when `cwd` is a git work tree with no unsaved work. A change to a tracked file, staged or not,
+    always counts. An untracked file counts too (whatever the repo's status.showUntrackedFiles says), unless
+    `untracked_s` is above 0 and the file last changed longer ago than that: a clear does not touch files on disk,
+    so only a file still being worked on is at risk.
+
+    Anything that cannot be told is False: a directory that is not a repo, a failed git, an untracked file that
+    cannot be read, an untracked nested repo, or a check that takes longer than `timeout_s` in all."""
     if not cwd:
         return False
+    deadline = time.monotonic() + timeout_s
+
+    def git(*args):
+        r = subprocess.run(["git", "-C", cwd] + list(args), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=max(0.0, deadline - time.monotonic()), check=False)
+        return r.stdout if r.returncode == 0 else None
+
     try:
         # --untracked-files=all overrides status.showUntrackedFiles=no, which would otherwise hide untracked work.
-        r = subprocess.run(["git", "-C", cwd, "status", "--porcelain", "--untracked-files=all"],
-                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout_s, check=False)
+        out = git("status", "--porcelain", "-z", "--untracked-files=all")
+        if not out:
+            return out is not None
+        entries = out.rstrip(b"\0").split(b"\0")
+        if untracked_s <= 0 or not all(e.startswith(b"?? ") for e in entries):
+            return False
+        top = git("rev-parse", "--show-toplevel")       # the paths are relative to it, not to cwd
     except (OSError, subprocess.SubprocessError) as e:
-        log.warning("fleetctl context: git status in %s failed: %s", cwd, e)
+        log.warning("fleetctl context: git check in %s failed: %s", cwd, e)
         return False
-    return r.returncode == 0 and not r.stdout.strip()
+    if not top:
+        return False
+    top = top[:-1] if top.endswith(b"\n") else top
+    now = clock()
+    for entry in entries:
+        if time.monotonic() >= deadline:
+            log.warning("fleetctl context: checking untracked files in %s took over %ss", cwd, timeout_s)
+            return False
+        if not _old_file(os.path.join(top, entry[3:]), now, untracked_s):
+            return False
+    return True
+
+
+def _old_file(path, now, age_s):
+    """True when `path` is a readable file (or a symlink, judged as itself) last changed more than age_s ago. The
+    inode change time counts as well as the modification time, so a new file carrying an old date (`cp -p`, an
+    unpacked archive) is not old. A directory, which is how git lists an untracked nested repo, is never old."""
+    try:
+        st = os.lstat(path)
+        if stat.S_ISDIR(st.st_mode) or not (stat.S_ISLNK(st.st_mode) or os.access(path, os.R_OK)):
+            return False
+    except OSError:
+        return False
+    return now - max(st.st_mtime, st.st_ctime) > age_s
+
+
+# ---- liveness ----
+def session_alive(runtime, row, now):
+    """The supervisor's own liveness check for one row: True alive, False clearly absent, None could not tell."""
+    if row.get("harness") == "hermes":
+        return hermes.alive(row)                        # a gateway service: it has no tmux session
+    if row.get("run_as") and row.get("harness") == "codex":
+        return codex.alive(row, now)                    # this account's tmux is deliberately inaccessible
+    return runtime_for(runtime, row).session_state(row["name"])
 
 
 # ---- the watcher ----
@@ -245,23 +322,29 @@ class ContextWatcher:
 
     `bus` (a fleetctl Bus, send only) carries the ceiling nudge; None means no nudges. `clear(name)` starts one
     force-clear (the clear driver's path) and `observe(name)` returns the pane's Classification; with either None
-    there are no force-clears. `tree_clean(row)` says whether the agent's work is all committed."""
+    there are no force-clears. `tree_clean(row)` says whether the agent's work is all saved; the default is
+    git_tree_clean on the row's cwd with `untracked_s`. `alive(row, now)` is True, False or None (cannot tell) for
+    the agent's session; without it an unreadable agent is never logged."""
 
     def __init__(self, loader, source, floors, bus=None, clear=None, observe=None, tree_clean=None,
-                 nudge=DEFAULT_NUDGE, idle_s=DEFAULT_IDLE_S, period=DEFAULT_PERIOD_S, host="", clock=time.time):
+                 nudge=DEFAULT_NUDGE, idle_s=DEFAULT_IDLE_S, period=DEFAULT_PERIOD_S, host="", clock=time.time,
+                 untracked_s=DEFAULT_UNTRACKED_S, alive=None):
         self.loader = loader
         self.source = source
         self.floors = floors
         self.bus = bus
         self.clear = clear
         self.observe = observe
-        self.tree_clean = tree_clean or (lambda row: git_tree_clean(row.get("cwd")))
+        self.untracked_s = float(untracked_s)
+        self.tree_clean = tree_clean or (lambda row: git_tree_clean(row.get("cwd"), untracked_s=self.untracked_s))
+        self.alive = alive
         self.nudge = nudge
         self.idle_s = float(idle_s)
         self.period = float(period)
         self.host = host
         self.clock = clock
         self._state = {}            # name -> {"nudged", "cleared", "idle_since", "tokens"}
+        self._unread = {}           # name -> {"since", "logged"} while the agent cannot be read
         self._status = {}
         self._stop = threading.Event()
         self._thread = None
@@ -304,6 +387,8 @@ class ContextWatcher:
                 agents[name] = {"state": "error", "error": str(e)}
         for gone in set(self._state) - names:
             self._state.pop(gone, None)
+        for gone in set(self._unread) - names:
+            self._unread.pop(gone, None)
         self._status = {"updated_at": now, "host": self.host, "agents": agents}
         return self._status
 
@@ -311,15 +396,19 @@ class ContextWatcher:
         name = row["name"]
         if row.get("stood_down") is True:
             self._state.pop(name, None)
+            self._unread.pop(name, None)
             return {"state": "stood_down"}
         limits = self.floors.for_name(name, table)
         if limits is None:
             self._state.pop(name, None)
+            self._unread.pop(name, None)
             return {"state": "unmanaged"}
         reading = self.source.read(name)
         if reading is None:
             self._forget_idle(name)     # it may have worked unseen; a later idle reading starts a fresh interval
+            self._note_unreadable(name, row, now)
             return {"state": "unknown", "floor": limits.floor, "ceiling": limits.ceiling}
+        self._note_readable(name, now)
         out = {"tokens": reading.tokens, "floor": limits.floor, "ceiling": limits.ceiling}
         st = self._state.setdefault(name, {"nudged": False, "cleared": False, "idle_since": None, "tokens": None})
         changed = st["tokens"] != reading.tokens
@@ -334,6 +423,30 @@ class ContextWatcher:
             if st["nudged"]:
                 return dict(out, state="nudged")
         return dict(out, state="above_ceiling" if reading.tokens >= limits.ceiling else "above_floor")
+
+    def _note_unreadable(self, name, row, now):
+        """Log once when an alive agent has been unreadable for UNREADABLE_LOG_S. A dead session restarts the time;
+        one whose liveness cannot be told keeps it running but is not logged. Once logged, nothing more is checked
+        or said until the agent reads again."""
+        entry = self._unread.setdefault(name, {"since": now, "logged": False})
+        if entry["logged"] or self.alive is None:
+            return
+        try:
+            alive = self.alive(row, now)
+        except Exception as e:                          # the check is only for the log: treat it as cannot tell
+            log.warning("fleetctl context: checking whether %s is alive failed (%s)", name, type(e).__name__)
+            alive = None
+        if alive is False:
+            self._unread.pop(name, None)
+        elif alive and now - entry["since"] >= UNREADABLE_LOG_S:
+            entry["logged"] = True
+            log.warning("fleetctl context: %s has been unreadable for %d min while its session is alive",
+                        name, (now - entry["since"]) // 60)
+
+    def _note_readable(self, name, now):
+        entry = self._unread.pop(name, None)
+        if entry is not None and entry["logged"]:
+            log.info("fleetctl context: %s is readable again after %d min", name, (now - entry["since"]) // 60)
 
     def _forget_idle(self, name):
         """Restart the agent's idle clock after a sweep that could not see it. The one-shot nudged/cleared flags
@@ -419,7 +532,8 @@ def from_env(clear_driver=None, runtime=None, bus_factory=None):
         pane_source = PaneRegexContextSource(RowRoutedRuntime(runtime, loader.load), os.environ.get("FLEETCTL_CONTEXT_PANE_REGEX", "").strip()
                                              or DEFAULT_PANE_REGEX)
         source = RegistryContextSource(loader, {"claude-code": pane_source,
-                                                "codex": CodexContextSource(loader, runtime)})
+                                                "codex": CodexContextSource(loader, runtime),
+                                                "hermes": HermesContextSource(loader)})
     except (ValueError, re.error) as e:
         log.error("fleetctl config: %s, context watcher disabled", e)
         return None
@@ -441,7 +555,9 @@ def from_env(clear_driver=None, runtime=None, bus_factory=None):
                           observe=observe, nudge=nudge,
                           idle_s=_num("FLEETCTL_CONTEXT_IDLE_S", DEFAULT_IDLE_S, 0),
                           period=_num("FLEETCTL_CONTEXT_PERIOD_S", DEFAULT_PERIOD_S, 1),
-                          host=os.environ.get("BROKER_HOST", "").strip())
+                          host=os.environ.get("BROKER_HOST", "").strip(),
+                          untracked_s=_num("FLEETCTL_CONTEXT_UNTRACKED_S", DEFAULT_UNTRACKED_S, 0),
+                          alive=lambda row, now: session_alive(runtime, row, now))
 
 
 def start_from_env(clear_driver=None):

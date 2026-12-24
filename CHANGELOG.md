@@ -2,6 +2,103 @@
 
 ## Unreleased
 
+- The Agents tab shows model and context size for every Claude Code and Codex agent with a live transcript, on any host
+  (ticket 4762). Before, only agents this host's fleet file measured had them. Codex agents need the new
+  `agentdir tail` too; update the viewer first.
+- The Agents tab and the Fleet tab show the live status of an agent that runs on another host (ticket 4761). Before, they
+  said "Stood down" when this host's fleet file had the agent stood down. The Fleet tab needs the new viewer too.
+- fleetctl supports agents on a Hermes gateway (ticket 4714): a registry row with `harness: "hermes"` is checked through
+  its health URL, started with its `launch_cmd` when the connection is refused, cleared with `/new` over its command
+  socket, and its context is read from the gateway's state file. No tmux call is made for it. Such a row now needs
+  `hermes_health_url` and `hermes_socket`: **a registry that already has a `hermes` row without them is refused**, on
+  every host that reads it. See [docs/fleetctl.md](docs/fleetctl.md#hermes).
+- Any harness can show a live transcript in the Agents tab (ticket 4664): register `--kind generic --caps tail` and
+  write the small JSON line format in
+  [docs/agent-directory.md](docs/agent-directory.md#any-other-harness). Claude Code and Codex work as before.
+  Codex transcripts now show what current Codex versions record: commands run in code mode, edits with their diffs,
+  plans, web searches and failures. Before, those were empty cards.
+  `agentdir tail --transcript-dir ~/.codex/sessions` finds the current Codex session by itself, and `--cwd DIR` tells
+  agents apart that share one Codex home.
+  Tool output that is itself JSON no longer shows as empty, for every kind of agent.
+  `agentdir tail` also fetches messages sent from the Agents tab when the agent registered `--steer-dir`, so it needs
+  no second `beat` process.
+- New server `python3 -m viewer.panes` (ticket 4664): an agent's live terminal over HTTP, for typing into it from the
+  browser. Nothing starts it by default. With `AGENTDIR_PANE_HOSTS` set, the Agents tab gets a Transcript | Pane switch
+  for the agents it covers, and with `"messages": true` messages to an idle agent go through that server. Read who can
+  get in before you run it: [docs/agent-directory.md](docs/agent-directory.md#live-panes).
+  After lost keys the key buttons also wait for a click in the pane, a quick return to the pane keeps the key order,
+  and the warning about the last keys shows in the agent list too.
+  `"pane": false` in an `AGENTDIR_PANE_HOSTS` entry offers messages without the switch.
+- Messages from the Agents tab no longer wait for ever (ticket 4664): one the agent has not taken within an hour shows
+  "Not delivered: expired" and is withdrawn. `AGENTDIR_MESSAGE_MAX_AGE_S` sets the time, `0` turns it off. Update the
+  viewer before the clients. A message with a broken character no longer hangs on "Sent, awaiting consumption".
+- `agentdir tail` keeps going (ticket 4664) when one session file is unreadable or its message inbox is broken, still
+  fetches messages while transcript pushes fail, and writes its state file once per call instead of up to four times.
+  `--pull-every` sets how often it looks for messages. For Codex it ignores `codex exec` runs started by the agent;
+  if your agent itself runs through `codex exec`, pass `--skip-sources ""`.
+- `agentdir tail` retries when the viewer answers 408, 429 or 5xx, for example during a broker restart (ticket 4750).
+  Before, it exited with status 2.
+- `agentdir register` without `--steer-dir` turns messages off (ticket 4719): undelivered ones are withdrawn. Before, the
+  old directory stayed in use. **If you register again by hand or from a script, pass `--steer-dir` every time.**
+- The repo catalog can cover several GitLab groups (ticket 4698): `REPO_CATALOG_NS` takes a comma list, main group
+  first. A bare repo name means the first group that has it, a full path always means that exact repo, and the deny,
+  control-plane and push credential rules apply to every group. One value works as before. See
+  [docs/configuration.md](docs/configuration.md#repo-catalog-groups).
+- Workers can ask a Portcullis 0.3 server (ticket 4686), off by default. `CODE_PORTCULLIS_ADDRESS` turns it on for code
+  and infra workers on Claude Code and Codex, and the new exec gate `EXEC_GATE=portcullis03` for general workers on
+  hermes and Codex. Each worker gets its own name, such as `eph-code-<ticket id>`. A bad 0.3 setting refuses the spawn.
+  With the settings unset nothing changes. See [docs/configuration.md](docs/configuration.md#portcullis-03).
+  A stopped server, a crashed hook or a hook timeout blocks the call on Claude Code too (ticket 4687).
+- fleetctl supervise can page about an agent that is alive and idle but no longer reacts to its messages, and restart
+  it once (ticket 4680). Off by default: `FLEETCTL_SUPERVISE_STALL_S` sets how long a direct message may wait, and
+  `FLEETCTL_SUPERVISE_STALL_RESTART` allows the restart. It needs a bus and a `bot_env` in the agent's registry row,
+  and runs a second listener on that agent's bot, so test it on one agent first. See
+  [docs/fleetctl.md](docs/fleetctl.md#stalled-sessions).
+- An idle `agentdir tail` sends one empty batch every third of its `--ttl` instead of two a second (ticket 4664), so
+  many quiet agents no longer fill the proxy's access log. New lines are still sent within half a second.
+- `agentdir tail --transcript-dir DIR` (ticket 4664) follows the newest session file in a directory, so a service can
+  show a running agent in the Agents tab without a change to its launcher or hooks. See
+  [docs/agent-directory.md](docs/agent-directory.md#transcript-tail-claude-code-codex-and-other-harnesses).
+- The fleetctl context watcher logs an agent it cannot read (ticket 4644): one warning after 30 minutes unreadable
+  with its session alive, and one line when it reads again. Name and duration only, no page. New setting
+  `FLEETCTL_CONTEXT_UNTRACKED_S` (default `0`, no change): an untracked file blocks a force-clear only if it changed
+  within that many seconds, so old untracked files no longer keep an idle agent from being cleared. Changes to
+  tracked files always block. See [docs/fleetctl.md](docs/fleetctl.md#the-context-watcher).
+- fleetctl supervise pages once when an agent sits on a dialog or permission prompt (ticket 4642):
+  `PROMPT stuck: <agent> (<minutes> min)`, never any pane text. On by default with the supervise loop, after 180
+  seconds; `FLEETCTL_SUPERVISE_DIALOG_PAGE_S` changes that and `0` turns it off. Claude Code rows with `run_as` now
+  get `pane_state` too, so the dashboard shows their state. Panes are read on their own threads, so a slow one
+  no longer holds up the sweep, and without a status file when the page is on. See
+  [docs/fleetctl.md](docs/fleetctl.md#stuck-dialogs).
+- fleetctl reads an empty Claude Code prompt as empty again, so idle agents can be cleared (ticket 4640). Plain
+  spaces at the end of a prompt line are padding, and prompt text that is dim from end to end is Claude Code's
+  suggestion, not typed text. A command that is partly dim after typing is never submitted. The pane classifier now
+  captures with attributes: **a `tmux_cmd` wrapper that checks its arguments must allow `capture-pane -p -e -J`**, or
+  every clear for that agent is refused. The context watcher's capture is unchanged. A custom session runtime must
+  implement `capture_styled`. See [docs/fleetctl.md](docs/fleetctl.md#the-wrapper-contract).
+- fleetctl reads the current Claude Code screen again (ticket 4635): the prompt marker may be followed by a
+  non-breaking space, and `esc to interrupt` in the footer below the prompt means busy. A background task in the
+  footer (`1 shell`) also counts as busy, so that agent is not cleared until the task ends. An agent whose
+  `clear-request` is refused now gets a DM with the reason.
+- Agent view (ticket 4590): the copy-to-attach chip copies `fleetctl attach <agent>` instead of a bare
+  `tmux attach`. An agent on a harness dialog or with unsent prompt text shows **Needs you at the pane**
+  instead of Working, in the Fleet table and the Agents tab list and header, from the supervisor status
+  (`pane_state`, or the older `prompt_dialog`). The fleetctl supervise sweep now writes `pane_state` from one
+  pane-classifier read per sweep, with no new polling. The old "stuck on a dialog" Fleet flag becomes this
+  state and is now a warning, not an error. When a message cannot wake an idle agent, the directory sends it
+  once as a DM to the agent's bot, in the same untrusted frame as a wake under a `From ... via broker view:`
+  line, and shows **Sent as DM** (new `AGENTDIR_DM_CHANNELS` and `AGENTDIR_DM_PREFIX`, see
+  [docs/agent-directory.md](docs/agent-directory.md#dm-fallback)).
+- Chat wake no longer answers "no longer in use" for an agent that moved and whose live row is only in the
+  fleetctl registry. It also reads `ZULIP_LIVE_REGISTRY_PATH` (default `FLEETCTL_REGISTRY_PATH`) and skips any
+  bot with a row there that is not stood down.
+- fleetctl supervise starts a `run_as` launcher from `/` instead of the row's `cwd`, so a directory private to
+  the agent no longer makes the launch fail. A launcher that relied on inheriting the directory must now set it
+  itself.
+- fleetctl `run_as` rows may use `harness: claude-code` as well as `codex`. The row also needs `tmux_cmd` and
+  `tmux_socket`; it is launched through the same sudo argv and checked with `has-session` on its own server, and
+  an answer that does not clearly say the session is absent never launches it. See
+  [docs/fleetctl.md](docs/fleetctl.md#claude-code-under-a-separate-account).
 - fleetctl registry rows can name their own tmux server (`tmux_socket`) and a command run in place of `tmux`
   (`tmux_cmd`, a narrow sudo wrapper into the agent's account), so agents under separate accounts each keep
   their own server. Resurrect, the pane classifier, `/clear`, the boot nudge and the context watcher all reach

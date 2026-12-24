@@ -1,6 +1,7 @@
 """fleetctl/tmux.py: the tmux SessionRuntime, on a configurable server socket.
 
-Every call is one `tmux` subprocess with a timeout. The socket is either a name (`-L name`, under tmux's own
+Control-plane calls use one `tmux` subprocess with a timeout. Operator attach instead execs an interactive
+client with inherited terminal streams and no timeout. The socket is either a name (`-L name`, under tmux's own
 socket directory) or a path (`-S /path`); empty means the server a bare `tmux` would pick (the one named by
 `$TMUX` inside a pane, else the default), always passed to tmux as an explicit `-S` path. Session names are limited to
 letters, digits, `_` and `-`, and targets use tmux's `=` exact-match prefix, so `agent` never matches
@@ -113,6 +114,10 @@ class TmuxRuntime(SessionRuntime):
     def _pane(self, name):
         return self._session(name) + ":"
 
+    def attach(self, name):
+        argv = self._base() + ["attach-session", "-t", self._session(name)]
+        os.execvp(argv[0], argv)
+
     def has_session(self, name):
         target = self._session(name)
         try:
@@ -125,6 +130,31 @@ class TmuxRuntime(SessionRuntime):
             return False
         return r.returncode == 0
 
+    def session_state(self, name):
+        """True when has-session succeeds. False only when tmux itself says the session or the server on this
+        socket is not there. Anything else (a timeout, sudo or a wrapper refusing, a permission error) is None:
+        the exit status alone cannot tell those from a missing session."""
+        target = self._session(name)
+        try:
+            r = self._run(["has-session", "-t", target])
+        except subprocess.TimeoutExpired:
+            log.warning("tmux has-session %s: timed out after %ss, state unknown", name, self.timeout_s)
+            return None
+        except OSError as e:
+            log.warning("tmux has-session %s: %s", name, e)
+            return None
+        if r.returncode == 0:
+            return True
+        path = self.socket_path()
+        for line in r.stderr.decode("utf-8", "replace").splitlines():
+            if (line.startswith("can't find session:") or line == "no sessions"
+                    or line == "no server running on %s" % path
+                    or line == "error connecting to %s (No such file or directory)" % path):
+                return False
+        log.warning("tmux has-session %s: exited %s without saying the session is absent, state unknown",
+                    name, r.returncode)
+        return None
+
     def server_running(self):
         # list-sessions never starts a server (new-session would). A timeout is "can't tell", not "down".
         try:
@@ -136,6 +166,13 @@ class TmuxRuntime(SessionRuntime):
             log.warning("tmux list-sessions: %s", e)
             return False
         return r.returncode == 0
+
+    def session_count(self):
+        # The same argv as server_running(), so a tmux_cmd wrapper has nothing new to allow.
+        r = self._safe("list-sessions", ["list-sessions", "-F", "#{session_id}"])
+        if r is None or r.returncode != 0:
+            return None
+        return len(r.stdout.decode("utf-8", "replace").split())
 
     def socket_path(self, environ=None):
         """The server socket this runtime talks to, resolved the way tmux does: a path as given; with no socket
@@ -236,6 +273,13 @@ class TmuxRuntime(SessionRuntime):
         args = ["capture-pane", "-p", "-J", "-t", self._pane(name)]
         if lines:
             args += ["-S", "-%d" % int(lines)]
+        return self._capture(args)
+
+    def capture_styled(self, name):
+        # -e keeps the attributes as escape sequences. A tmux_cmd wrapper has to allow it (docs/fleetctl.md).
+        return self._capture(["capture-pane", "-p", "-e", "-J", "-t", self._pane(name)])
+
+    def _capture(self, args):
         r = self._safe("capture-pane", args)
         if r is None or r.returncode != 0:
             return None

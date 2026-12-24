@@ -5,10 +5,35 @@ multiplexer for hours or days, rather than the broker's one-ticket workers. It i
 fleetctl settings, the broker behaves exactly as it does without the package. The broker only builds a session
 runtime when the supervise loop (`FLEETCTL_SUPERVISE=1`), the clear driver (`FLEETCTL_CLEAR=1`) or the context
 watcher (`FLEETCTL_CONTEXT=1`) is turned on, so installing this code changes nothing until then.
+Operator commands also build a runtime on demand, without starting those services.
 
 Each part is a small interface with one shipped implementation, so a site can swap it out. This page covers the
 session registry and its per-host filter, the session runtime, the message bus, the supervise loop, the pane
 classifier and gates, the clear driver, and the context watcher.
+
+## Operator attach
+
+`fleetctl attach <agent>` opens an interactive tmux client for a registered session on this host. Use
+`python3 -m fleetctl` from the checkout root, or with the installation directory on `PYTHONPATH`
+(`/opt/eph-broker` for the RPM). An operator shell alias provides the short name:
+
+```sh
+alias fleetctl='python3 -m fleetctl'
+export FLEETCTL_REGISTRY_PATH=/etc/fleet/sessions.json
+export BROKER_HOST=box-a
+fleetctl attach helper
+```
+
+Run this only from the human operator's own account and terminal, never from an agent or the broker service.
+It inherits the terminal, with no capture or timeout; detach with tmux's usual `Ctrl-b d`. No session is created
+or restarted. Export the registry and runtime settings in that shell; the command does not load broker config
+or credentials. Unknown names are refused with the valid names for `BROKER_HOST`.
+
+The row's `tmux_socket` and `tmux_cmd` route attach through the same runtime as other fleetctl operations.
+Without those fields it uses `FLEETCTL_TMUX_SOCKET`, or tmux's default server (including `$TMUX` inside a pane).
+The operator already needs access to that socket or permission to run the row's wrapper. If a wrapper is used,
+allow `attach-session -t =NAME` for the operator only, not the broker or agent accounts. Interactive access gives
+full manual control of the session; this command does not grant or widen socket or sudo permissions.
 
 ## The registry
 
@@ -35,13 +60,18 @@ A bare list of rows also works. Each row:
 | `stood_down` | no | `true` or `false`. `true` means the session is retired and must not be restarted. |
 | `host` | no | Non-empty string: the host that owns the session. |
 | `env` | no | Object of string to string: extra environment for the session. |
-| `harness` | no | `claude-code` (default) or `codex`. Selects the busy gate, clear path and context source per row. An unsupported name cannot clear or supply context. |
-| `run_as` | no | Account name matching `[A-Za-z_][A-Za-z0-9_-]{0,63}[$]?`. Requires explicit `harness: codex`. Launches through non-interactive sudo into that account's own tmux, never the broker's server. |
+| `harness` | no | `claude-code` (default), `codex` or `hermes`. Selects the busy gate, clear path and context source per row. An unsupported name cannot clear or supply context. |
+| `run_as` | no | Account name matching `[A-Za-z_][A-Za-z0-9_-]{0,63}[$]?`. Requires an explicit `harness`: `codex`, `hermes`, or `claude-code` with `tmux_cmd` and `tmux_socket`. Launches through non-interactive sudo into that account's own tmux (Hermes: its service), never the broker's server. See [Codex](#codex-under-a-separate-account), [Claude Code](#claude-code-under-a-separate-account) and [Hermes](#hermes). |
 | `tmux_socket` | no | This row's own tmux server: a socket name, or an absolute path. Unset means the configured `FLEETCTL_TMUX_SOCKET` server. See [Agents on their own tmux server](#agents-on-their-own-tmux-server). |
 | `tmux_cmd` | no | Argv string run in place of `tmux` for this row, usually a sudo wrapper into the agent's account. Requires an absolute `tmux_socket`. |
+| `bot_env` | no | Absolute path of the env file of the agent's own chat bot. The [stalled-session check](#stalled-sessions) needs it to see waiting messages. |
 | `codex_state_dir` | no | Codex driver's state directory, containing `status.json` and, by default, `codex-driver.sock`. |
 | `codex_socket` | no | Override the Codex command socket path. A non-empty `<socket>.path` pointer takes precedence. |
-| `hermes_peer_uid` | no | Optional non-negative integer peer uid allowed in addition to the broker's uid for the command socket. |
+| `hermes_peer_uid` | no | Optional non-negative integer peer uid allowed in addition to the broker's uid for the command socket (Codex and Hermes). |
+| `hermes_health_url` | with `hermes` | The gateway's health URL, `http` or `https`, without credentials. |
+| `hermes_socket` | with `hermes` | Absolute path of the gateway's command socket. |
+| `hermes_home` | no | Absolute path of the gateway's home, holding `gateway.pid` and `state/context.json`. Default: the folder of `hermes_socket`. |
+| `hermes_context_window` | no | Positive integer: the model's context window in tokens. Unset means no context reading. |
 | `codex_context_window` | no | Positive integer window for the optional Codex pane-percent fallback. Unset disables the fallback. |
 | `codex_context_regex` | no | Optional fallback regex with a named `percent` group. Default: `·\s+Context\s+(?P<percent>\d+)%\s+used`. |
 
@@ -95,11 +125,14 @@ Provision these prerequisites through your deployment tooling, not fleetctl:
    lifetime independently of control-plane restarts.
 3. Set `launch_cmd` to the launcher and arguments using shell-style quoting only for argument boundaries.
    fleetctl splits it into argv and executes `sudo -n -u <run_as>`, then `--`, then the argv, with `shell=False`, a 60-second
-   timeout, and the row's `cwd`. No expansions, pipelines, redirections or shell operators are evaluated.
+   timeout. No expansions, pipelines, redirections or shell operators are evaluated.
+   The command starts in `/`, not in the row's `cwd`, so the control-plane account needs no access to the
+   agent's directory. The launcher must set the session's working directory itself (for example
+   `tmux new-session -c`), and use absolute paths.
    The row's `env` is added to sudo's input environment, but sudo's environment policy still applies. Put
    required agent settings in the launcher's config rather than granting unrestricted environment preservation.
 
-Only `run_as` rows use driver liveness. A queue reply with a boolean `busy` flag, or a status heartbeat with
+Among `run_as` rows, only Codex uses driver liveness. A queue reply with a boolean `busy` flag, or a status heartbeat with
 `updated` within 300 seconds (at most 30 seconds ahead), means **alive**, including busy agents. A missing or
 connection-refused command socket plus a missing status file or a valid heartbeat older than 300 seconds means
 **dead** and permits resurrection with the existing per-row backoff. Missing status and socket allow first boot.
@@ -108,11 +141,126 @@ another signal establishes alive. Unknown never spawns or resets backoff; it esc
 with the existing five-minute failed-delivery retry. A stale heartbeat alone never permits a restart while the
 socket is unresponsive. Check permissions and driver health when an unknown row is escalated.
 
-These rows are checked even if the broker's tmux server is down. When every row has `run_as`, the runtime server
+All `run_as` rows are checked even if the broker's tmux server is down. When every row has `run_as`, the runtime server
 is not probed and status reports `server: not_used`. Mixed registries still apply the original server guards
-to ordinary rows only. Rows without `run_as` behave as before. Clear uses the same driver queue and `/new` socket
+to ordinary rows only. Rows without `run_as` behave as before. For Codex rows, clear uses the same driver queue and `/new` socket
 operation. Context uses fresh status tokens/window; the optional pane fallback is disabled for `run_as` rows
 because the control plane cannot reach that account's tmux.
+
+### Claude Code under a separate account
+
+A Claude Code agent with its own account needs two things: a launcher that sudo runs to start it, and the tmux
+wrapper that lets fleetctl see and type into its session.
+
+```json
+{"name": "helper", "host": "box-a", "cwd": "/srv/agents/helper",
+ "harness": "claude-code", "run_as": "agent-helper",
+ "launch_cmd": "/usr/local/libexec/spawn-claude /etc/agents/helper.conf",
+ "tmux_socket": "/run/fleet-tmux/helper/tmux.sock",
+ "tmux_cmd": "sudo -n -u agent-helper /usr/local/libexec/fleetctl-tmux"}
+```
+
+`harness` must be written out, and `tmux_cmd` with an absolute `tmux_socket` is required. Provision both:
+
+- The launcher. fleetctl runs `sudo -n -u <run_as>`, then `--`, then the `launch_cmd` argv, under the same
+  rules as the Codex one above (root-owned, exact sudoers line, no shell, 60-second timeout, the row's `env`,
+  started in `/`). It starts a detached session named exactly as the row's `name` on the row's `tmux_socket`,
+  in the agent's working directory, starting that tmux server if needed, refuses duplicates, and returns.
+  `spawn-claude` is a placeholder for your own script.
+- The tmux wrapper and its sudoers line, as in [the wrapper contract](#the-wrapper-contract). It must pass
+  through tmux's exit status and error output unchanged. The supervisor never runs `new-session` for these
+  rows, so the wrapper does not need to allow it or `set-option`.
+
+The supervisor asks `has-session` on the row's own server:
+
+| Answer | State |
+|---|---|
+| Exit status 0 | **alive** |
+| tmux reports no such session, no sessions, no server on that socket, or no socket file | **dead**: the launcher runs, with the usual per-row backoff |
+| Anything else: a timeout, sudo or the wrapper refusing, a permission error | **unknown**: escalated once, never launched |
+
+As with any tmux row, alive means the session exists, whatever its pane shows. Clear, context reads, the
+supervisor's [`pane_state` reading](#status-file) and `fleetctl attach <agent>` go through `tmux_cmd` and `tmux_socket`. The context watcher's force-clear also needs
+a clean tree, which it checks by running `git status` in `cwd` as the control-plane account. If that account
+cannot read the tree, or git refuses another owner's repository, there is no force-clear; the ceiling nudge and
+the agent's own `clear-request` still work. Do not mark the tree as a git `safe.directory` to get around this:
+the agent controls that repository's config, which could then run commands as the control plane.
+
+### Hermes
+
+A Hermes agent is a gateway service, not a terminal session. Nothing changes until a row says `harness: "hermes"`:
+
+```json
+{"name": "concierge", "host": "box-a", "cwd": "/srv/agents/concierge",
+ "harness": "hermes", "run_as": "agent-concierge",
+ "launch_cmd": "/usr/local/libexec/start-gateway concierge",
+ "hermes_health_url": "http://127.0.0.1:8700/health",
+ "hermes_socket": "/srv/agents/concierge/control.sock",
+ "hermes_peer_uid": 1202, "hermes_context_window": 200000}
+```
+
+fleetctl never makes a tmux call for such a row, so it works with the tmux server down, any `tmux_socket` or
+`tmux_cmd` on it is ignored, and `fleetctl attach` refuses it. It has no `pane_state`, and the stuck-dialog and
+stalled-session checks do not cover it.
+
+**Liveness.** Each sweep sends one GET to `hermes_health_url`, with a 5-second limit for the whole request. It follows
+no redirect and uses no proxy.
+
+| Answer | State |
+|---|---|
+| 200 with a JSON object whose `status` is `ok` | **alive** |
+| Connection refused | **dead**: `launch_cmd` runs, with the usual per-row backoff and escalation |
+| Anything else: a timeout, another status, a redirect, bad JSON, a host that does not resolve | **unknown**: escalated once, never started |
+
+Use an address such as `127.0.0.1`, not `localhost`: a name with several addresses only counts as refused when the
+last address tried refuses. Put the health endpoint of each agent on its own port, since fleetctl cannot tell whose
+gateway answered.
+
+**Start.** `launch_cmd` must start a service and return within 60 seconds. It is split into argv and run without a
+shell. With `run_as` it runs through sudo from `/`, under the same rules as the
+[Codex launcher](#codex-under-a-separate-account). Without `run_as` it runs directly as the broker's account, in `cwd`,
+with the broker's environment plus the row's `env`. Have it ask a service manager to start the gateway
+(`systemctl start <unit>`). A process it leaves in the background would keep the broker's environment, secrets
+included, and would stop with the broker's unit.
+
+**Busy, clear and context** use the command socket, one JSON line per request, with the same peer uid check, connect
+limit and byte cap as Codex:
+
+- `{"op":"queue"}` must answer `type: "queue"` with a boolean `busy`, else the state is unknown and nothing is cleared.
+  Its `session_id` names the main session.
+- A clear waits up to `FLEETCTL_IDLE_WAIT_S` for idle, then sends
+  `{"op":"say","text":"/new","when":"idle","silent":true}` with a 20-second limit. `finished` or `held` without an error
+  means the reset was accepted. `held` means a turn started in between and `/new` runs when that turn ends. The boot
+  nudge then goes out as a second `say` and queues behind it.
+- An error starting with `busy:` refuses the clear and starts no cooldown. Any other answer refuses it and starts the
+  cooldown, since the reset may have run. A socket that cannot be used refuses it without a cooldown. Every refusal
+  pages once, and never with the gateway's own text.
+- Context comes from `<hermes_home>/state/context.json`, at most 1 MiB:
+
+  ```json
+  {"sessions": {"<session id>": {"prompt_tokens": 12345, "ts": 1797984002}}}
+  ```
+
+  Only the main session's record counts. There is no reading when it is missing or malformed, when its `ts` is older
+  than the modification time of `<hermes_home>/gateway.pid` (an earlier process wrote it), when that file is missing,
+  or without `hermes_context_window`.
+
+**What the site must provide**, for an agent under its own account:
+
+1. Socket access. The control-plane account (here `fleet-control`) needs write permission on `hermes_socket` and
+   traversal rights on its parent folders, for example through a shared control group. Set `hermes_peer_uid` to the
+   numeric uid the gateway runs as. Group access alone does not pass the peer check.
+2. State access. The same account needs to read `<hermes_home>/state/context.json`, and to traverse `<hermes_home>` so
+   it can see the modification time of `gateway.pid`. The gateway must replace `gateway.pid` on every start and keep
+   these permissions when it rewrites the state file. Do not open the rest of its home.
+3. A root-owned launcher that neither account can modify, and an exact sudoers line for it and its arguments:
+
+   ```sudoers
+   fleet-control ALL=(agent-concierge) NOPASSWD: /usr/local/libexec/start-gateway concierge
+   ```
+
+   No shell, no `ALL`, no wildcards. `start-gateway` is a placeholder for your own script. It must do nothing when the
+   gateway is already running.
 
 ### Agents on their own tmux server
 
@@ -126,7 +274,7 @@ command that reaches it:
  "tmux_cmd": "sudo -n -u agent-helper /usr/local/libexec/fleetctl-tmux"}
 ```
 
-Every tmux call fleetctl makes for that row (the supervise loop's liveness check and resurrect, the pane
+Every control-plane tmux call fleetctl makes for that row (the supervise loop's liveness check and resurrect, the pane
 classifier's reads, the clear driver's `/clear` and boot nudge, the context watcher's pane reads and its
 force-clear) runs as `<tmux_cmd argv> -S <tmux_socket> <subcommand ...>`, with `shell=False` and the
 `FLEETCTL_TMUX_TIMEOUT_S` timeout. Rows without these fields use the configured server, exactly as before, and
@@ -150,20 +298,28 @@ fleet-control ALL=(agent-helper) NOPASSWD: /usr/local/libexec/fleetctl-tmux -S /
 ```
 
 The `*` is unavoidable here (session commands and key text vary), which is why the wrapper, not sudoers, does
-the argument check. These are the only argv forms fleetctl sends after `-S <socket>`. `NAME` matches
+the argument check. These are the control-plane argv forms fleetctl sends after `-S <socket>`. `NAME` matches
 `[A-Za-z0-9_-]{1,64}`; other upper-case words are values:
 
 | Used by | Argv after `-S <socket>` |
 |---|---|
-| server probe | `list-sessions -F #{session_id}` |
-| liveness | `has-session -t =NAME` |
+| server probe, session count | `list-sessions -F #{session_id}` |
+| liveness (every row but Codex `run_as`) | `has-session -t =NAME` |
 | resurrect | `-N new-session -d -s NAME -x WIDTH -y HEIGHT [-c CWD] COMMAND ; set-option @fleetctl_spawn_id OWNER` |
 | resurrect cleanup | `display-message -p -t =NAME: #{session_id}<TAB>#{@fleetctl_spawn_id}`, then `kill-session -t $ID` |
-| kill | `kill-session -t =NAME` |
+| kill (restart of a [stalled session](#stalled-sessions), `run_as` rows included) | `kill-session -t =NAME` |
 | pane classifier, context | `display-message -p -t =NAME: #{pane_dead}<TAB>#{pane_pid}<TAB>#{pane_current_command}<TAB>#{pane_width}<TAB>#{pane_height}<TAB>#{pane_current_path}` |
-| pane classifier, context | `capture-pane -p -J -t =NAME:` (optionally followed by `-S -LINES`) |
+| pane classifier | `capture-pane -p -e -J -t =NAME:` |
+| context | `capture-pane -p -J -t =NAME:` (optionally followed by `-S -LINES`) |
 | copy mode | `display-message -p -t =NAME: #{pane_in_mode}`, then `send-keys -t =NAME: -X cancel` |
 | `/clear`, boot nudge, force-clear | `send-keys -t =NAME: -l` followed by the words `--` and `TEXT`; and `send-keys -t =NAME: KEY...` (`Enter`, and the classifier's clear keys: `C-e C-k DC C-u BSpace` for Claude Code) |
+
+A wrapper that checks its arguments must allow `-e` on `capture-pane`. If it refuses, the pane classifier cannot
+read that agent's pane, so every clear for it is refused with "pane could not be read", and the supervisor can
+neither show its `pane_state` nor page when it is [stuck on a dialog](#stuck-dialogs).
+
+The separate operator-only attach command uses `attach-session -t =NAME`. It inherits the terminal and has no
+timeout. Do not add interactive attach to the control-plane account's wrapper permissions.
 
 `COMMAND` is the row's `launch_cmd` (with its `env` prefix), so `new-session` runs a command as the agent
 account. That is the point of resurrect, but it means the wrapper grants exactly what that account can do:
@@ -193,6 +349,13 @@ The chat wake auto-reply ([settings.md](settings.md#chat-wake)) reads the same k
 - With `BROKER_HOST` set, only rows with that `host` count, so legacy rows are ignored.
 - With `BROKER_HOST` unset and no `host` in any row, nothing changes.
 
+An agent's live row may be in a different file from the one chat wake reads, for example after a move to a
+machine with its own registry. Chat wake therefore also reads `ZULIP_LIVE_REGISTRY_PATH`, which defaults to
+`FLEETCTL_REGISTRY_PATH`. A bot with a row there that is not stood down, on any host, is not listened for. A row
+claims a bot by its `bot_env`, or by `name`: the same name as the chat registry row, or the bot handle with or
+without `-bot`. If the file is configured but cannot be read, the last good set is kept, and if there has been
+no good read nothing listens.
+
 Chat wake does not apply the schema check above; it keeps its own looser rules for the rows it reads.
 
 ## Session runtime
@@ -205,10 +368,12 @@ Chat wake does not apply the schema check above; it keeps its own looser rules f
 | `spawn(name, command, cwd=None, env=None, scope=None, start_server=True)` | Starts a detached session. `command` is an argv list or a shell string. `env` adds variables, `scope` names a resource slice. Raises `SessionError` and creates nothing on failure. With `start_server=False` the create call itself refuses when the runtime's server is not running and raises `ServerNotRunning`, instead of starting a server. tmux does this with its `-N` flag (tmux 3.2 or later; an older tmux refuses the command, so it still fails closed). |
 | `kill(name)` | Stops the session. True if it was stopped. |
 | `capture_pane(name, lines=None)` | The pane's text, with `lines` of scrollback when given, or None. |
+| `capture_styled(name)` | The pane's visible text with its attributes as escape sequences, or None. The pane classifier reads this. A runtime that does not implement it answers None, and the pane gate refuses its sessions. |
 | `send_keys(name, *keys)` | Sends key names such as `Enter` or `C-c`. |
 | `send_literal(name, text, enter=False)` | Types `text` exactly as given, then Enter if asked. |
 | `pane_facts(name)` | A `PaneFacts(dead, pid, command, width, height, path)` for the active pane, or None. |
 | `server_running()` | True when the runtime's server is up, False when it is down, None when it could not tell. The default (for a runtime with no server) is True. tmux asks with `list-sessions`, which never starts a server. |
+| `session_count()` | How many sessions the runtime's server holds, or None (the default) when it could not tell. Asked before a [stalled session](#stalled-sessions) is ended; tmux uses the same `list-sessions` call. |
 
 The read-side calls never raise on a runtime failure; they answer False or None so a supervise loop keeps
 going. An invalid session name is a caller bug and raises `SessionError`.
@@ -267,6 +432,11 @@ A `Bus` (`fleetctl/bus.py`) does three things:
   `sender` (a registry name), `address`, `text` and `msg_id`.
 - `stop()`.
 
+Two more calls are optional and serve the [stalled-session check](#stalled-sessions). `watch_inboxes({name: bot_env})`
+names the agents whose own inboxes to watch, and `waiting_dm(name, since)` answers when the oldest DM to that agent
+after `since` arrived: `0.0` for none, None when the bus cannot tell. A bus without them answers None, so nobody is
+judged stalled.
+
 Callers only ever deal in registry names. The bus turns them into addresses and back.
 
 ### Who sent this?
@@ -294,6 +464,9 @@ sender is refused. Sends use the same mapping, so a DM can only go to a register
   to a webhook or email.
 - The broker only passes the path in `FLEETCTL_BUS_BOT_ENV` to those children as `ZBUS_ENV`. It never opens
   the file.
+- Watching inboxes runs one more listener child per watched agent, as that agent's bot (its row's `bot_env`), at the
+  `ZULIP_AUTOREPLY_POLL` rate. The broker keeps only the times messages arrived. The listener script's own debug log
+  is `zulip-channel-inbox-<bot>.log` in the temp directory.
 
 Each received event goes through these checks in order, and the first failure drops it: a 1:1 DM only (no
 streams, no group DMs), a sender that maps to a registry name, a message id not seen in the last hour, and an
@@ -329,7 +502,7 @@ owns no rows. It runs as a thread in the broker, once at startup and then every 
 Each sweep:
 
 1. Reads this host's rows from the registry (keeping the last good copy on a bad read).
-2. For ordinary rows without `run_as`, asks the session runtime whether its server is running (each row's own
+2. For ordinary rows (no `run_as`, not [Hermes](#hermes)), asks the session runtime whether its server is running (each row's own
    server when it sets `tmux_socket` or `tmux_cmd`, each server once). If the answer is no, or the runtime does
    not answer, none of that server's rows is spawned this sweep. tmux starts a new server
    when you create a session and none is running, and a
@@ -344,8 +517,11 @@ Each sweep:
 3. For each row: a `stood_down` row is skipped. A row whose session exists is fine. A row whose session is
    missing is spawned with its `launch_cmd`, `cwd` and `env`, unless it is waiting out its backoff.
 
-For ordinary rows the only check is whether the session exists. The loop does not read their pane or look for
-a heartbeat. Separate-account rows instead use the driver signals described above.
+For ordinary rows the only check is whether the session exists. The loop does not look for a heartbeat, and what
+a pane shows never causes a restart unless you turn on [restarts of stalled sessions](#stalled-sessions).
+Separate-account rows instead use the signals described above. Once every row has been checked, the sweep reads the
+panes of live Claude Code sessions for the [status file](#status-file), the [stuck-dialog page](#stuck-dialogs) and
+the [stalled-session check](#stalled-sessions).
 
 ### Backoff
 
@@ -364,7 +540,9 @@ The loop reports what it cannot fix to an escalation sink:
 - a session restarted `FLEETCTL_SUPERVISE_ESCALATE_AFTER` times without becoming stable,
 - a session server that is not running (only when this host has rows),
 - a registry that failed to read,
-- a row the runtime refuses (for example a name tmux does not allow).
+- a row the runtime refuses (for example a name tmux does not allow),
+- a session that sits on a dialog ([below](#stuck-dialogs)),
+- a session that no longer reacts to its messages, and its restart ([below](#stalled-sessions), off by default).
 
 Each one is sent once, and sent again only after it has cleared. A send that fails is retried after five
 minutes. By default escalations go to the broker log at error level. Set `FLEETCTL_SUPERVISE_ESCALATE_TO` to a
@@ -380,6 +558,122 @@ Stdout is discarded and no environment dump is recorded. Stderr is drained with 
 limit; larger output is omitted with a marker rather than redacting a cut input that could lose a secret's
 prefix. Raw stderr is never written to disk.
 
+### Stuck dialogs
+
+An agent that stops at a menu or permission prompt waits until a person answers it. When a live session's pane
+reads `dialog` for `FLEETCTL_SUPERVISE_DIALOG_PAGE_S` seconds (default 180, `0` turns this off), the loop sends
+one page to the escalation sink:
+
+```
+PROMPT stuck: helper (3 min)
+```
+
+The page holds the agent's name and the time on the dialog, nothing else. Pane text can be private, so it never
+goes into a page, a log line or the status file.
+
+- There is one page per episode. The episode ends when a sweep reads `idle`, `busy` or `unsent`, or when the
+  session is gone or stood down. The next dialog is a new episode with its own page.
+- A sweep that reads `unknown`, or cannot read the pane, neither ends the episode nor counts toward the time.
+- A page that fails to send is tried again after five minutes, like any other escalation, while the dialog is
+  still up.
+- It needs no status file. It covers rows the pane classifier can read, so Claude Code rows, with or without
+  `run_as`. Codex rows are not covered.
+
+Each pane is read on its own thread, through the row's own `tmux_cmd` and `tmux_socket`, after every row has been
+checked and restarted. A sweep waits at most two seconds for all of its reads together. A slower one is
+used by the next sweep if it has finished by then, and dropped otherwise. An agent whose read hangs gets no second
+one until the first returns, so it only loses its own `pane_state`.
+
+### Stalled sessions
+
+A session can be alive, with an idle-looking pane, and still no longer react to its messages. The loop can notice
+that, page about it, and restart the session if you allow it. Both are off by default. This example pages after an
+hour and restarts the session once:
+
+```sh
+FLEETCTL_SUPERVISE=1
+FLEETCTL_SUPERVISE_ESCALATE_TO=oncall
+FLEETCTL_SUPERVISE_STALL_S=3600
+FLEETCTL_SUPERVISE_STALL_RESTART=1
+FLEETCTL_BUS=zulip
+FLEETCTL_BUS_DOMAIN=chat.example.com
+FLEETCTL_BUS_BOT_ENV=/etc/eph-broker/bots/.control-bot-env
+ZULIP_MCP_SCRIPT=/usr/local/lib/chat-listener.py
+```
+
+Each agent to watch also needs its own bot's env file in its registry row:
+
+```json
+{"name": "helper", "host": "box-a", "cwd": "/srv/agents/helper", "launch_cmd": "run-agent helper",
+ "bot_env": "/etc/agents/bots/.helper-bot-env"}
+```
+
+A session is stalled when all of these hold:
+
+- It is alive and its pane reads `idle`. A `busy`, `dialog`, `unsent` or `unknown` pane never counts.
+- A 1:1 DM to the agent's bot, from anyone but itself, arrived more than `FLEETCTL_SUPERVISE_STALL_S` seconds ago.
+- The agent has done nothing since that DM arrived. A busy pane is activity, and so is any change in the last lines
+  above the prompt since the sweep before. Only a digest of those lines is kept, in memory.
+
+A quiet agent with no message waiting is healthy, however long it is quiet. The page holds the name and the waiting
+time, plus a fixed word or two about a restart. Message and pane text never go into a page, a log line or the status
+file:
+
+```
+STALLED: helper (61 min)
+```
+
+There is one page per episode. The episode ends when the agent does something again, and the next stall is a new one.
+
+**Set the wait longer than any delay in delivery.** A chat bridge may hold a message for a while before it gives it
+to the agent, for example to collect a burst. During that hold the message is waiting and the agent rightly does
+nothing. The wait must be longer than the longest such hold, with room to spare, or healthy agents are paged and
+restarted.
+
+**Test it on one agent first.** To learn when a message arrives, the bus runs a second listener as the agent's own
+bot, next to the one the agent runs itself. Before you turn this on everywhere, give one agent a `bot_env`, and
+check that it still gets every message once and that the chat server accepts both listeners. Rows without a
+`bot_env` are not judged, so you can add agents one by one. With chat wake in use, a row's `bot_env` also marks that
+bot as live ([Chat wake and hosts](#chat-wake-and-hosts)).
+
+When a source cannot be read, the answer is "unknown": no page and no restart. That covers a row without a
+`bot_env`, a file the broker's account cannot read (logged once per agent), a listener that is not running, and a
+pane that cannot be read. The broker passes the file's path to the listener and never opens the file itself. An
+agent under its own account usually keeps that file private, so give the broker's account read access to it or the
+agent is never judged. That lets the broker's account act as the agent's bot, so weigh it.
+
+The check prefers to miss a stall over paging a healthy agent. It does not see:
+
+- a message that arrived while the listener was down, or before the broker started,
+- a message that arrived in the same sweep period as the agent's last activity (the next message is seen),
+- a DM older than `FLEETCTL_BUS_MAX_AGE_S` when the listener hands it over,
+- Codex rows.
+
+An agent that answers within one sweep period, and leaves exactly the same lines above the prompt as before, looks
+as if it did nothing. Keep `FLEETCTL_SUPERVISE_PERIOD_S` short.
+
+#### Restarting a stalled session
+
+With `FLEETCTL_SUPERVISE_STALL_RESTART=1` the loop reads the pane and the inbox once more, right before acting. If
+the session is still stalled, it ends it (`kill-session` on the row's own server, through its `tmux_cmd` if it has
+one) and starts it again the way it starts a missing session, with the same launch command, launcher and
+[backoff](#backoff). The page then says what happened:
+
+```
+STALLED: helper (61 min), restarted
+```
+
+- There is one attempt per episode, and it is always reported. A report that fails to send is retried until it gets
+  through.
+- The restarted session does not get the old message again unless your bridge replays it.
+- A booting agent is busy too, so activity alone does not end the episode after a restart. It ends when the agent
+  reacts to a DM that arrived after the new session had settled. If a later DM is left waiting instead, one more
+  page goes out (`STALLED again after a restart: ...`) and the session is not restarted again.
+- A session without `run_as` is not ended when it may be the only one on its server. That server could exit with
+  it, and the broker must not start one. The page says so. Keep a placeholder session on that server to allow the
+  restart. A `run_as` launcher starts its account's own server, so those rows have no such limit.
+- A row still waiting out its backoff is paged, and restarted when the backoff is over if it is still stalled.
+
 ### Status file
 
 Set `FLEETCTL_SUPERVISE_STATUS_PATH` and every sweep replaces that file (atomically) with JSON like:
@@ -390,11 +684,19 @@ Set `FLEETCTL_SUPERVISE_STATUS_PATH` and every sweep replaces that file (atomica
                          "last_error": ""}}}
 ```
 
-`server` is `up`, `down`, `unknown`, or `not_used` (only separate-account rows). With rows on their own tmux
+`server` is `up`, `down`, `unknown`, or `not_used` (only separate-account and Hermes rows). With rows on their own tmux
 servers it sums them up (`up` only when every server is up, `down` when any is down) and a `servers` map gives
 each server's state, keyed `default` for the configured one and by socket path for the rest. A session's `state` is one of
-`alive`, `spawned`, `backoff`, `spawn_failed`, `stood_down`, `error`, `unknown` (driver liveness cannot be
+`alive`, `spawned`, `backoff`, `spawn_failed`, `stood_down`, `error`, `unknown` (liveness cannot be
 determined, no restart), or `unchecked` (the runtime server was not up, so an ordinary row was not looked at).
+
+An `alive` session also has `pane_state` when its row's harness matches `FLEETCTL_PANE_CLASSIFIER` (Claude Code
+by default): the [pane classifier](#pane-classifier-and-gates)'s reading of its pane (`idle`, `busy`, `dialog`,
+`unsent` or `unknown`), from one capture per sweep. Separate-account Claude Code rows have it too, read on their
+own server. It is left out for Codex rows and a pane that cannot be read in time. The sweep reads panes only when
+a status file is set, or the [stuck-dialog page](#stuck-dialogs) or the [stalled-session check](#stalled-sessions)
+is on. The dashboard shows `dialog`
+and `unsent` as **Needs you at the pane** ([configuration.md](configuration.md#the-dashboard)).
 
 ### Supervise settings
 
@@ -406,6 +708,9 @@ determined, no restart), or `unchecked` (the runtime server was not up, so an or
 | `FLEETCTL_SUPERVISE_BACKOFF_MAX_S` | `900` | The longest wait, and how long a session must stay up to count as stable. |
 | `FLEETCTL_SUPERVISE_ESCALATE_AFTER` | `3` | Attempts without becoming stable before a crash loop is escalated. |
 | `FLEETCTL_SUPERVISE_ESCALATE_TO` | unset (log only) | Name to DM escalations to over the bus. Without a bus, escalations stay in the log. |
+| `FLEETCTL_SUPERVISE_DIALOG_PAGE_S` | `180` | Seconds a session's pane must read `dialog` before one page goes out ([Stuck dialogs](#stuck-dialogs)). `0` turns it off. |
+| `FLEETCTL_SUPERVISE_STALL_S` | `0` (off) | Seconds a DM may wait for an idle agent that does nothing before it is paged ([Stalled sessions](#stalled-sessions)). Must be longer than any time a message bridge holds messages. Needs a bus and `bot_env` in the row. |
+| `FLEETCTL_SUPERVISE_STALL_RESTART` | unset (off) | `1`, `true`, `yes` or `on` also restarts a stalled session, once per episode. No effect while `FLEETCTL_SUPERVISE_STALL_S` is `0`. |
 | `FLEETCTL_SUPERVISE_STATUS_PATH` | unset (no file) | JSON status file, replaced every sweep. |
 | `FLEETCTL_WATCHDOG` | unset (off) | `1`, `true`, `yes` or `on` sends systemd `READY=1` after the first sweep and `WATCHDOG=1` after every sweep, from the sweep thread only ([Watchdog](#watchdog-systemd)). Needs `FLEETCTL_SUPERVISE` and a `Type=notify` unit. |
 
@@ -507,7 +812,7 @@ A `PaneClassifier` reads captured pane text and answers one of:
 | State | Meaning |
 |---|---|
 | `idle` | An empty prompt and nothing running. |
-| `busy` | The agent is working (Claude Code: an `esc to interrupt` hint or a spinner line just above the prompt). Text queued in the prompt while busy is still `busy`. |
+| `busy` | The agent is working (Claude Code: a spinner line just above the prompt, or `esc to interrupt` in the footer below it), or the footer shows a background task (`1 shell`). Text queued in the prompt while busy is still `busy`. |
 | `dialog` | A menu or permission prompt is up, so there is no prompt to type into. |
 | `unsent` | An idle prompt with text in it that was never sent. |
 | `unknown` | Anything else: an empty pane, a shell, a screen the classifier does not recognize. |
@@ -515,13 +820,27 @@ A `PaneClassifier` reads captured pane text and answers one of:
 `ClaudeCodeClassifier` handles both prompt styles Claude Code draws: the boxed prompt and the newer prompt
 between two horizontal rules. It only treats a screen as a dialog when no prompt is showing, since Claude Code
 hides the prompt while a dialog is up. So a numbered list in the transcript, or `1. Yes` typed into the prompt,
-is never read as a menu. It reads only the bottom of the pane, so transcript text that mentions `esc to
-interrupt` does not look busy. The dim `Try "..."` hint in a fresh session's prompt counts as empty.
+is never read as a menu. `esc to interrupt` counts only in the footer or on a spinner line, so the same words in
+the transcript or typed into the prompt do not look busy. The dim `Try "..."` hint in a fresh session's prompt
+counts as empty.
 
-The prompt text keeps its spaces and line breaks: a prompt holding only spaces or blank lines is `unsent`, not
-`idle`. Only the UI's own padding is removed (the marker and its separator space, the continuation indent, the
-box border and fill). The boxed prompt pads every line out to its border, so typed trailing spaces cannot be told
-from the padding there; its readings are marked inexact, and `deliver` refuses on a boxed prompt.
+A background task in the footer (a shell, monitor or agent still running, or the `↓ to manage` hint) makes the
+pane `busy` for every clear, one the agent asked for included, because clearing could lose track of that work. An
+agent that wants to be cleared stops its background tasks first.
+
+The prompt text keeps its leading and inner spaces, non-breaking spaces and line breaks: a prompt holding blank
+lines is `unsent`, not `idle`. Only the UI's own padding is removed: the marker and its separator (a normal or a
+non-breaking space), the continuation indent, the box border, and plain spaces at the end of a line. Claude Code
+draws such spaces after an empty prompt, so a prompt holding only plain spaces is `idle`, and typed trailing spaces
+are not seen. That is harmless: `/clear` runs the same with spaces after it, and spaces typed before it show up as
+leading spaces when `deliver` checks what it typed. Readings of the boxed prompt are marked inexact, and `deliver`
+refuses on it.
+
+When a turn ends, Claude Code may draw a dim suggestion for the next prompt in the empty box. The classifier reads
+the pane with its attributes (`capture_styled`): prompt text that is dim from end to end counts as empty, and text
+with any character that is not dim is `unsent`. Only the text after the marker is judged, since the marker itself is
+dim while the agent works. Style codes, OSC 8 links and SO/SI shifts are stripped before anything else is matched.
+Any other or broken escape sequence makes the screen `unknown`.
 
 Text typed into the prompt can never pose as the prompt itself. The rules, box borders and the prompt marker only
 count at the start of a line, where Claude Code never puts typed text (it indents every line after the first). A
@@ -545,7 +864,8 @@ C-u BSpace`) empty a multiline prompt wherever the cursor is.
   reads empty. If a pass changes nothing, it refuses.
 - `deliver(name, text)` is the whole sequence: refuse unless `text` is one of the fixed commands (`/clear` by
   default), leave copy mode, wait for idle, clear unsent text, type the text, check the prompt holds exactly that
-  text, then press Enter. If the prompt holds anything else it is cleared and nothing is submitted.
+  text with no part of it dim (`/cl` completed by a dim `ear` is not `/clear`), then press Enter. If the prompt holds
+  anything else it is cleared and nothing is submitted.
 
 Every refusal calls `page(name, reason)` once and returns a `GateResult(ok=False, state, reason)`. The default
 `page` only logs; the caller wires it to the bus or a pager. Reasons never include pane text or the refused input.
@@ -602,6 +922,9 @@ running, the cooldown, any gate refusal (busy, dialog, wrong process, dead pane,
 not confirmed, and a nudge that is not submitted. Pages go to `FLEETCTL_CLEAR_PAGE_TO` over the bus, or to the
 broker log when that is unset. They name the agent and the reason and never carry pane text.
 
+The agent that sent the `clear-request` also gets a DM with the reason, for both harnesses. A DM that fails to send
+is logged. A force-clear from the context watcher has no requester, so it only pages.
+
 Only two strings are ever typed: `/clear` and the configured nudge. Nothing from a message, a pane or the registry
 is. Each request runs on its own thread, so a slow pane does not hold up the bus listener.
 
@@ -634,7 +957,9 @@ nudge, stopping at `accepted`. `held` is handled as the protocol's queued-reset 
 the cooldown even if subsequent confirmation fails. Every refusal pages once, without echoing server errors
 that could contain composer text. The marker is posted after reset and boot confirmation.
 
-### Clear settings (both harnesses)
+Hermes rows follow the same guards with their own socket requests: see [Hermes](#hermes).
+
+### Clear settings (all harnesses)
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -688,9 +1013,24 @@ Every `FLEETCTL_CONTEXT_PERIOD_S`, for each of this host's agents that is not st
 Each action happens at most once per climb above the floor. A force-clear the clear driver refuses is paged by the
 driver and not retried until the agent's context has gone below its floor again.
 
-A clean tree means `git status --porcelain` in the row's `cwd` prints nothing, untracked files included. A `cwd`
-that is not a git work tree, or a `git` that fails or takes longer than 10 seconds, counts as not clean, so that
-agent is nudged but never force-cleared.
+A clean tree means `git status` in the row's `cwd` lists nothing, untracked files included. A `cwd` that is not a
+git work tree, or a check that fails or takes longer than 10 seconds in all, counts as not clean, so that agent is
+nudged but never force-cleared.
+
+An agent that keeps old untracked files around would never have a clean tree. A clear does not touch files on disk,
+so `FLEETCTL_CONTEXT_UNTRACKED_S` can let old ones pass: with it set above `0`, an untracked file blocks the
+force-clear only if it changed within that many seconds. The newer of its modification and inode change times
+counts, so a file just copied or unpacked with an old date still blocks. These always block, whatever the setting:
+
+- a change to a tracked file, staged or not
+- an untracked file that cannot be read
+- an untracked git repo inside the tree. Git lists it as one directory and does not look inside. Add it to
+  `.gitignore` or `.git/info/exclude` if it should not count.
+
+An agent that cannot be read for 30 minutes while its session is alive is logged once as a warning, and once more
+when it reads again. The lines give its name and how long, never pane text, and nobody is paged. A session that is
+not running restarts the 30 minutes. When the broker cannot tell whether it is running, the time keeps counting but
+nothing is logged until it can. A Codex agent whose token count stays null after a reset counts as unreadable too.
 
 ### The floors file
 
@@ -733,6 +1073,8 @@ pane lines with the default regex above. The footer contract is otherwise unspec
 `codex_context_regex`; there is no guessed `NN.NK used` parser. The fallback is off without a window, cannot
 override fresh post-reset null tokens, and never establishes idle. Anything unreadable stays unknown.
 
+Hermes rows use `HermesContextSource`, which reads the gateway's state file: see [Hermes](#hermes).
+
 ### Context settings
 
 | Variable | Default | Meaning |
@@ -741,6 +1083,7 @@ override fresh post-reset null tokens, and never establishes idle. Anything unre
 | `FLEETCTL_CONTEXT_FLOORS_PATH` | `context-floors.conf` in the config directory | The floors file. Missing: no agent is watched, and an error is logged once. |
 | `FLEETCTL_CONTEXT_PERIOD_S` | `60` | Seconds between sweeps (at least 1). |
 | `FLEETCTL_CONTEXT_IDLE_S` | `600` | Seconds an agent above its floor must sit idle, with an unchanged token count, before the force-clear. `0` means the first idle read is enough. |
+| `FLEETCTL_CONTEXT_UNTRACKED_S` | `0` | An untracked file blocks the force-clear only if it changed within this many seconds. `0`: any untracked file blocks. |
 | `FLEETCTL_CONTEXT_NUDGE` | `Your context is at {tokens} tokens, past your ceiling of {ceiling}. Reach a clean stopping point, save your state, then send clear-request.` | The ceiling DM. `{name}`, `{tokens}`, `{floor}` and `{ceiling}` are filled in. |
 | `FLEETCTL_CONTEXT_PANE_REGEX` | the claude-hud status line | The pane source's regex. One that does not compile or has no `used` group keeps the watcher off and logs an error. |
 
@@ -798,6 +1141,8 @@ against a fake pane, the settings and the off-by-default case.
 `tests/test_fleetctl_watchdog.py` covers the watchdog: a sweep that stalls stops the pings and they resume when
 it returns, readiness goes out once, `SdNotify` against a real datagram socket, the settings, and the refusal to
 run inside the supervised tmux server.
+The Hermes cases sit in the registry, supervise, clear and context suites. They use a fake health server and a fake
+Unix socket, and a runtime that fails the test on any tmux call.
 
 The clear and context suites also exercise Codex with `tests/fixtures/codex_socket.py` (a same-uid fake Unix
 socket server) and `tests/fixtures/codex-status.json`: exact reset requests, busy and plugin-dispatch refusal,

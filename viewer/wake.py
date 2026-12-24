@@ -2,6 +2,10 @@
 
 No broker imports or credentials are needed for presence-only installations. A successful
 DM means sent, not consumed. Only the enrolled agent can acknowledge consumption.
+
+When a wake cannot be sent (no wake channel, or the transport failed), the directory may fall back to a
+DM to the agent's bot (send_dm): a one-line sender prefix, then the same untrusted frame a wake sends, through
+the same transport, shown as "Sent as DM". The recipient comes from AGENTDIR_DM_CHANNELS, else the wake channel.
 """
 import json
 import logging
@@ -14,10 +18,13 @@ from . import steer
 log = logging.getLogger('eph-broker.viewer.wake')
 
 
-def channels():
+DM_PREFIX = 'From {doer} via broker view:'
+
+
+def channels(variable='AGENTDIR_WAKE_CHANNELS'):
     """Administrator-owned name -> channel map. Agents cannot select arbitrary DM recipients."""
     try:
-        value = json.loads(os.environ.get('AGENTDIR_WAKE_CHANNELS', '{}'))
+        value = json.loads(os.environ.get(variable, '{}'))
         if not isinstance(value, dict):
             raise ValueError('expected an object keyed by agent name')
         for name, channel in value.items():
@@ -29,7 +36,7 @@ def channels():
                 raise ValueError('expected none or {kind: zulip-dm, handle: recipient}')
         return {name: c for name, c in value.items() if isinstance(c, dict)}
     except ValueError as exc:
-        log.error('AGENTDIR_WAKE_CHANNELS: %s; wake channels disabled', exc)
+        log.error('%s: %s; channels disabled', variable, exc)
         return {}
 
 
@@ -37,8 +44,28 @@ def frame(message):
     return steer.frame(message['text'], message['doer'], message['id'], message['ns'], untrusted=True)
 
 
+def dm_text(message):
+    """The fallback DM body: a one-line sender prefix (AGENTDIR_DM_PREFIX), then the same untrusted frame a wake
+    sends (steer.frame: NFKC, delimiter neutralising, the TEXT_MAX_CHARS cap, the untrusted wrapper).
+
+    The doer is cut to frame()'s safe character set and substituted literally, so a name cannot add lines, braces
+    or delimiters to the prefix."""
+    doer = steer.sender(' '.join(str(message.get('doer') or '').split())) or 'the operator'
+    prefix = ' '.join(os.environ.get('AGENTDIR_DM_PREFIX', '').split()) or DM_PREFIX
+    return prefix.replace('{doer}', doer) + '\n' + frame(message)
+
+
 def send(channel, message):
     """Bounded argv-only transport. The credentials path is passed through, never opened here."""
+    return _transport(channel, frame(message), 'wake')
+
+
+def send_dm(channel, message):
+    """The fallback when a wake cannot be sent: a framed DM to the agent's bot, same transport and deadline."""
+    return _transport(channel, dm_text(message), 'dm fallback')
+
+
+def _transport(channel, body, what):
     executable = os.environ.get('AGENTDIR_WAKE_ZBUS', '')
     if not executable or channel.get('kind') != 'zulip-dm':
         return False
@@ -47,14 +74,14 @@ def send(channel, message):
     if credentials:
         env['ZBUS_ENV'] = credentials
     try:
-        result = subprocess.run([executable, 'dm', channel['handle'], '--stdin'], input=frame(message),
+        result = subprocess.run([executable, 'dm', channel['handle'], '--stdin'], input=body,
                                 text=True, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 timeout=5)
         if result.returncode == 0:
             return True
-        log.warning('wake: DM transport exit=%s', result.returncode)
-    except (OSError, subprocess.SubprocessError) as exc:
-        log.warning('wake: DM transport failed (%s)', type(exc).__name__)
+        log.warning('%s: DM transport exit=%s', what, result.returncode)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:  # ValueError: text that cannot be encoded
+        log.warning('%s: DM transport failed (%s)', what, type(exc).__name__)
     return False
 
 

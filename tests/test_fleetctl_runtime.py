@@ -2,6 +2,8 @@
 """fleetctl SessionRuntime: command building, scope fail-closed, timeout-as-alive, and a real tmux on a throwaway
 socket. The tmux cases skip (and pass) on a host without tmux; they never touch the default tmux server."""
 import json
+import contextlib
+import io
 import os
 from pathlib import Path
 import shlex
@@ -19,6 +21,7 @@ sys.path.insert(0, str(ROOT))
 import fleetctl
 from fleetctl import PaneFacts, ScopeUnavailable, SessionError, TmuxRuntime
 import fleetctl.tmux
+from fleetctl.__main__ import main as fleetctl_main
 
 HAVE_TMUX = shutil.which("tmux") is not None
 
@@ -216,6 +219,21 @@ class RealTmuxTests(unittest.TestCase):
         self.assertFalse(self.rt.has_session("agent-9101"))
         self.assertIsNone(self.rt.capture_pane("agent-9101"))
         self.assertIsNone(self.rt.pane_facts("agent-9101"))
+
+    def test_styled_capture_reads_a_real_dim_prompt(self):
+        from fleetctl.panes import IDLE, UNSENT, ClaudeCodeClassifier
+        rule = "─" * 40
+        for name, style, state in (("agent-9111", "\\033[2m", IDLE), ("agent-9112", "\\033[38;5;2m", UNSENT)):
+            path = os.path.join(self.dir, name)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("printf '%s\\n❯\u00a0" % rule + style + "check the sync\\033[0m          \\n%s\\nready\\n'\n"
+                        "exec sleep 60\n" % rule)
+            self.rt.spawn(name, ["sh", path], env={"LC_ALL": "C.UTF-8"})
+            self.wait_for(name, "ready")
+            self.assertNotIn("\x1b", self.rt.capture_pane(name))
+            text = self.rt.capture_styled(name)
+            self.assertIn("\x1b[", text)
+            self.assertEqual(ClaudeCodeClassifier().classify(text).state, state)
 
     def test_spawn_env_capture_facts_kill(self):
         self.rt.spawn("agent-9102", "echo ready-$FLEET_X; exec sleep 60", cwd=self.dir,
@@ -416,6 +434,87 @@ class RowArgvTests(unittest.TestCase):
         self.assertIs(router.runtime("unknown"), base)
 
 
+class AttachTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="fleetctl-attach-")
+        self.addCleanup(tmp.cleanup)
+        self.registry = Path(tmp.name) / "sessions.json"
+        self.rows = [dict(name=name, host="box-a", cwd="/srv/agents/" + name, launch_cmd="run-agent " + name)
+                     for name in ("plain", "named", "path", "wrapped")]
+        self.rows[1]["tmux_socket"] = "agent-server"
+        self.rows[2]["tmux_socket"] = "/run/fleet/path.sock"
+        self.rows[3].update(tmux_socket="/run/fleet/wrapped.sock", tmux_cmd="sudo -n -u agent-user /wrapper")
+        self.rows.append(dict(name="remote", host="box-b", cwd="/srv/agents/remote", launch_cmd="run-agent remote"))
+        self.registry.write_text(json.dumps(self.rows))
+        env = patch.dict(os.environ, {"FLEETCTL_REGISTRY_PATH": str(self.registry), "BROKER_HOST": "box-a"},
+                         clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_attach_execs_on_default_and_per_row_servers(self):
+        prefixes = {"plain": ["tmux", "-S", "/tmp/tmux-%d/default" % os.getuid()],
+                    "named": ["tmux", "-L", "agent-server"],
+                    "path": ["tmux", "-S", "/run/fleet/path.sock"],
+                    "wrapped": ["sudo", "-n", "-u", "agent-user", "/wrapper", "-S", "/run/fleet/wrapped.sock"]}
+        for name, prefix in prefixes.items():
+            with self.subTest(name=name), patch("fleetctl.tmux.os.execvp") as execute, \
+                    patch("fleetctl.tmux.subprocess.run") as run:
+                fleetctl_main(["attach", name])
+                execute.assert_called_once_with(prefix[0], prefix + ["attach-session", "-t", "=" + name])
+                run.assert_not_called()  # No capture or timeout: the terminal belongs to the operator.
+
+    def test_plain_row_respects_configured_server_and_inside_pane_default(self):
+        for settings, prefix in (({"FLEETCTL_TMUX_SOCKET": "configured"}, ["tmux", "-L", "configured"]),
+                                 ({"TMUX": "/run/operator.sock,123,0"}, ["tmux", "-S", "/run/operator.sock"])):
+            with self.subTest(settings=settings), patch.dict(os.environ, settings), \
+                    patch("fleetctl.tmux.os.execvp") as execute:
+                fleetctl_main(["attach", "plain"])
+                execute.assert_called_once_with("tmux", prefix + ["attach-session", "-t", "=plain"])
+
+    def refused(self, name, message):
+        with patch("fleetctl.tmux.os.execvp") as execute, contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(SystemExit) as cm:
+                fleetctl_main(["attach", name])
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn(message, err.getvalue())
+            execute.assert_not_called()
+
+    def test_unknown_and_remote_names_list_only_local_choices(self):
+        for name in ("missing", "remote"):
+            self.refused(name, "valid names: named, path, plain, wrapped")
+
+    def test_bad_registry_and_missing_config_refuse(self):
+        self.registry.write_text("{bad json")
+        self.refused("plain", "cannot load registry")
+        os.environ.pop("BROKER_HOST")
+        self.refused("plain", "set FLEETCTL_REGISTRY_PATH and BROKER_HOST")
+
+    def test_unsafe_session_target_refuses_before_exec(self):
+        self.rows[0]["name"] = "plain:other"
+        self.registry.write_text(json.dumps(self.rows))
+        self.refused("plain:other", "refusing session name")
+
+    def test_hermes_row_has_nothing_to_attach_to(self):
+        self.rows[0].update(harness="hermes", hermes_health_url="http://127.0.0.1:8700/health",
+                            hermes_socket="/run/gateway/control.sock")
+        self.registry.write_text(json.dumps(self.rows))
+        self.refused("plain", "no terminal session")
+
+    def test_exec_failure_is_a_clear_cli_error(self):
+        with patch("fleetctl.tmux.os.execvp", side_effect=FileNotFoundError("tmux missing")), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(SystemExit):
+                fleetctl_main(["attach", "plain"])
+            self.assertIn("tmux missing", err.getvalue())
+
+    def test_row_router_forwards_attach(self):
+        router = fleetctl.RowRoutedRuntime(TmuxRuntime(), lambda: self.rows)
+        with patch("fleetctl.tmux.os.execvp") as execute:
+            router.attach("path")
+            execute.assert_called_once_with("tmux", ["tmux", "-S", "/run/fleet/path.sock",
+                                                     "attach-session", "-t", "=path"])
+
+
 FAKE_TMUX = ROOT / "tests" / "fixtures" / "fake_tmux.py"
 
 
@@ -542,6 +641,9 @@ class TwoSocketsNeverCrossTests(unittest.TestCase):
         self.assertIs(drv.gate.runtime, drv.panes)
         for name in ("agent-a", "agent-b", "agent-c"):
             self.assertEqual(drv.panes.capture_pane(name).strip(), "pane of " + name)
+            self.assertEqual(self.calls()[-1]["args"], ["capture-pane", "-p", "-J", "-t", "=%s:" % name])
+            self.assertEqual(drv.panes.capture_styled(name).strip(), "pane of " + name)
+            self.assertEqual(self.calls()[-1]["args"], ["capture-pane", "-p", "-e", "-J", "-t", "=%s:" % name])
             self.assertIsNotNone(drv.panes.pane_facts(name))
             self.assertTrue(drv.panes.exit_copy_mode(name))
             self.assertTrue(drv.panes.send_literal(name, "/clear", enter=True))

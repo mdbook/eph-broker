@@ -30,6 +30,7 @@ import html as _html, json, logging, os, re, socket, threading, time, urllib.req
 from dataclasses import dataclass, field
 
 import site_env  # noqa: F401  (loads config/site.conf before the REPO_INFER_* reads below)
+from repo_catalog import group_of
 
 log = logging.getLogger("eph-broker.repo_infer")
 
@@ -93,16 +94,29 @@ def name_hits(text, catalog):
     """path -> "name" (exact name / full path: strong, tier-B-eligible), "alias" (curated alias: strong but
     NOT tier-B-eligible), or "weak" (common single word / <=3 chars: a shortlist hint only)."""
     t = (text or "").lower()
+    bare = _bare_texts(t, catalog)
     hits = {}
     for r in catalog.repos:
         name = r.name.lower()
-        if _mentions(t, r.path.lower()) or ("-" in name and _mentions(t, name.replace("-", "_"))):
+        b = bare[group_of(r.path, catalog.groups)]
+        if _mentions(t, r.path.lower()) or ("-" in name and _mentions(b, name.replace("-", "_"))):
             hits[r.path] = "name"                     # `ns/name` spelled out, or a `game_sync` package path
-        elif _mentions(t, name):
+        elif _mentions(b, name):
             hits[r.path] = "weak" if (name in WEAK_NAMES or len(name) <= 3) else "name"
-        elif any(_mentions(t, a) for a in r.aliases):
+        elif any(_mentions(b, a) for a in r.aliases):
             hits[r.path] = "alias"
     return hits
+
+
+def _bare_texts(text_lc, catalog):
+    """group ("" = none) -> the text its repos' bare names are looked up in. With several groups, a path spelled
+    out in another group is blanked: `team/app` means that repo, so it never counts as a mention of `main/app`."""
+    out = {}
+    for own in ["", *catalog.groups]:
+        others = [re.escape(g.lower()) for g in catalog.groups if g != own] if len(catalog.groups) > 1 else []
+        out[own] = re.sub(r"(?<![a-z0-9_-])(?:" + "|".join(others) + r")/[a-z0-9_][a-z0-9_./-]*", " ",
+                          text_lc) if others else text_lc
+    return out
 
 
 _PREFIX_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._/-]*)\s*:(?!//)")
@@ -129,9 +143,12 @@ def _listed(ref, catalog):
 
 def unlisted_refs(text, catalog):
     """GitLab paths the ticket names that are NOT in the catalog, best first: the `name:` title prefix (as
-    `<ns>/name`), then each `<ns>/name` spelled out. `<ns>` is the catalog's own namespace, so a file path like
-    `adapters/cc.py` is never a candidate. Pure: whether a candidate exists is the caller's lookup."""
-    namespaces = sorted({r.path.rsplit("/", 1)[0].lower() for r in catalog.repos if "/" in r.path})
+    `<ns>/name`), then each `<ns>/name` spelled out. `<ns>` is one of the catalog's own namespaces (listed groups
+    first, in list order), so a file path like `adapters/cc.py` is never a candidate. Pure: whether a candidate
+    exists is the caller's lookup."""
+    rank = {g.lower(): i for i, g in enumerate(catalog.groups)}
+    namespaces = sorted({r.path.rsplit("/", 1)[0].lower() for r in catalog.repos if "/" in r.path},
+                        key=lambda ns: (rank.get(ns, len(rank)), ns))
     out = []
     prefix = title_prefix((text or "").split("\n", 1)[0])
     if prefix and not _listed(prefix, catalog):
@@ -184,11 +201,10 @@ def _text_hits(text, catalog):
 
 def _strong_pick(hits, catalog):
     """Exactly one strong hit (after dropping names contained in a longer hit, e.g. `agents` inside
-    `coder-agent`...) gives (repo, kind). Ambiguous or none gives (None, None)."""
-    strong = [p for p, k in hits.items() if k in ("name", "alias")]
-    strong = [p for p in strong
-              if not any(o != p and catalog.by_path[p].name.lower() in catalog.by_path[o].name.lower()
-                         for o in strong)]
+    `coder-agent`...) gives (repo, kind). Ambiguous or none gives (None, None). Short names are compared, so
+    the same name in two groups stays ambiguous."""
+    strong = {p: catalog.by_path[p].short.lower() for p, k in hits.items() if k in ("name", "alias")}
+    strong = [p for p, short in strong.items() if not any(short != o and short in o for o in strong.values())]
     if len(strong) != 1:
         return None, None
     return catalog.by_path[strong[0]], hits[strong[0]]

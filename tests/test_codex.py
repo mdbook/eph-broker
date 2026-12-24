@@ -751,6 +751,115 @@ def test_code_portcullis_relay_pins_context_and_fails_closed():
     ok('Codex Portcullis relay pins hook/cwd/env, keeps floors, propagates deny/ask/errors and fails closed on loss')
 
 
+# A stand-in 0.3 hook: its answer is in a file next to it. `socket` connects for real, like the client does.
+FAKE_PORTCULLIS_03 = r'''#!/usr/bin/env python3
+import json, os, socket, sys
+here = os.path.dirname(os.path.abspath(__file__))
+ev = json.load(sys.stdin)
+with open(os.path.join(here, "calls.jsonl"), "a") as f:
+    f.write(json.dumps({"argv": sys.argv[1:], "ev": ev, "project": os.environ.get("CLAUDE_PROJECT_DIR"),
+                        "gate_dir": os.environ.get("PORTCULLIS_GATE_DIR")}) + "\n")
+mode = open(os.path.join(here, "mode")).read()
+if mode == "silence":
+    sys.exit(0)
+if mode == "garbage":
+    print("not json"); sys.exit(0)
+if mode == "socket":
+    socket.socket(socket.AF_UNIX).connect(sys.argv[-1][len("unix:"):])
+question = open(os.path.join(here, "question")).read()
+print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+      "permissionDecision": "deny" if mode == "question" else "allow", "permissionDecisionReason": question}}))
+sys.exit(3 if mode == "nonzero" else 0)
+'''
+QUESTION_03 = 'Question PC-0a1b2c3d4e5f: "git status" needs a yes.\nWait, then retry the same call. ' + "x" * 700
+
+
+def _fake_portcullis_03(d):
+    """-> (bin, set_mode, calls)"""
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, "portcullis")
+    for name, text in (("portcullis", FAKE_PORTCULLIS_03), ("question", QUESTION_03), ("mode", "allow")):
+        with open(os.path.join(d, name), "w") as f:
+            f.write(text)
+    os.chmod(path, 0o755)
+
+    def set_mode(mode):
+        with open(os.path.join(d, "mode"), "w") as f:
+            f.write(mode)
+    return path, set_mode, lambda: _records(os.path.join(d, "calls.jsonl"))
+
+
+def test_code_portcullis_03_codex_decisions():
+    with tempfile.TemporaryDirectory(dir=ROOT) as d:
+        wt = _git_repo(os.path.join(d, "wt"))
+        binary, set_mode, calls = _fake_portcullis_03(os.path.join(d, "pc 03"))
+        address = "unix:" + os.path.join(d, "missing.sock")
+        with _Env(CODE_PORTCULLIS_ADDRESS=address, CODE_PORTCULLIS_BIN=binary):
+            raw = dict(H.gate_policy('code', wt, 'pytest'), code_portcullis=R.code_portcullis("eph-code-9686"))
+        relay = G.PortcullisRelay(raw, dict(os.environ, CLAUDE_PROJECT_DIR="/from/the/worker/env"))
+        direct = GATE.Policy(json.loads(json.dumps(raw)))    # as the hook process reads it
+        relayed = GATE.Policy(dict(raw, code_portcullis_relay=relay.address))
+        relay.start()
+        try:
+            for policy in (direct, relayed):
+                for mode in ("allow", "question", "silence", "garbage", "nonzero", "socket"):
+                    set_mode(mode)
+                    event = dict(_bash(wt, 'git status --short'), session_id=TID, CLAUDE_PROJECT_DIR="/evil", cwd="/evil")
+                    verdict = G.evaluate(event, policy)[2]
+                    assert verdict.allowed == (mode == "allow"), (mode, verdict)
+                    assert mode != "question" or QUESTION_03 in verdict.reason, verdict.reason
+                set_mode("allow")
+                with patch.object(G.subprocess, 'run', side_effect=subprocess.TimeoutExpired('hook', 1)) as run:
+                    assert not _allowed(policy, _bash(wt, 'git status --short'))
+                    assert run.call_args.kwargs["timeout"] >= 28.5
+        finally:
+            relay.close()
+        assert len(calls()) == 12
+        for call in calls():
+            assert call["argv"] == ["hook", "--harness", "claude-code", "--agent", "eph-code-9686",
+                                    "--address", address], call
+            assert call["project"] == wt == call["ev"]["cwd"] and call["gate_dir"] is None, call
+            assert call["ev"]["tool_input"] == {"command": "git status --short"}, call
+    ok('Codex Portcullis 0.3: project dir from the broker policy, question text whole, everything but allow denies')
+
+
+def test_code_portcullis_03_codex_timeouts():
+    old, new = G.timeouts(("hook", "/srv/gate")), G.timeouts(("hook", None))
+    assert old == G.timeouts() == G.timeouts(None, {"provider": "portcullis"}) == (30, 25, 24, 24), old
+    assert new == G.timeouts(None, {"provider": "portcullis03"}), "a general turn asks the same server"
+    assert new.hook > new.deadline > new.relay > new.portcullis >= 28.5, new
+    # the hook process learns from its policy that it needs the longer alarm
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "policy.json")
+        for cfg, want in ((None, [G.DEADLINE_S]), (["hook", "/srv/gate"], [G.DEADLINE_S]),
+                          (["hook", None], [G.DEADLINE_S, new.deadline])):
+            with open(path, "w") as f:
+                json.dump(dict(H.gate_policy('code', d, 'pytest'), code_portcullis=cfg), f)
+            stdin = MagicMock()
+            stdin.read.return_value = json.dumps({"tool_name": "update_plan", "tool_input": {}})
+            with patch.object(G.signal, "alarm") as alarm, patch.object(G.signal, "signal"), patch.dict(sys.modules):
+                assert G.main(["x", path], stdin) == 0
+            got = [c.args[0] for c in alarm.call_args_list]
+            assert len(got) == len(want) and all(w - 1 <= g <= w for g, w in zip(got, want)), (cfg, got)
+    ok('Codex Portcullis 0.3: every limit around the hook is above the server time; 0.2 limits are unchanged')
+
+
+def test_code_portcullis_03_codex_turn():
+    with tempfile.TemporaryDirectory(dir=ROOT) as d, _Codex(d):
+        wt = _git_repo(os.path.join(d, "wt"))
+        binary, _, calls = _fake_portcullis_03(os.path.join(d, "pc03"))
+        a, seen = _adapter(d), []
+        real = X.hooks_config
+        with _Env(CODE_PORTCULLIS_ADDRESS="unix:/run/portcullis/sock", CODE_PORTCULLIS_BIN=binary), \
+                patch.object(X, "hooks_config", side_effect=lambda *args: seen.append(real(*args)) or seen[-1]):
+            w = Worker("vikunja:task:9686", "pc03-turn", wt)
+            assert a._one_turn(w, _route(FAKE_RELEASE_CANARY="1"), "SYS", "P", resume=False)["status"] == "done"
+        assert len(calls()) == 4 and all(
+            c["project"] == wt and "eph-code-9686" in c["argv"] for c in calls()), calls()
+        assert seen[0]["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] == G.timeouts(("hook", None)).hook
+    ok('Codex Portcullis 0.3: a whole turn names the worker, passes the project dir and installs the longer timeout')
+
+
 def test_code_portcullis_relay_inside_required_boundary():
     if not shutil.which('bwrap'):
         return ok('Codex Portcullis real-boundary regression SKIPPED (no bwrap)')

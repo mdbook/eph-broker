@@ -32,7 +32,17 @@ EXPECTED = {
     "unsent-ruled.txt": (UNSENT, "please also check the docs"),
     "unsent-multiline.txt": (UNSENT, "first line of a long note\nsecond line\nthird line"),
     "unsent-looks-like-menu.txt": (UNSENT, "1. Yes"),
+    "busy-footer-nbsp.txt": (BUSY, ""),
+    "idle-footer-nbsp.txt": (IDLE, ""),
 }
+
+
+NBSP = "\u00a0"
+
+
+def fixture(name):
+    """A fixture pane. `{NBSP}` stands for U+00A0, which editors strip from the end of a line."""
+    return (FIXTURES / name).read_text(encoding="utf-8").replace("{NBSP}", NBSP)
 
 
 class ClassifierFixtureTests(unittest.TestCase):
@@ -43,7 +53,7 @@ class ClassifierFixtureTests(unittest.TestCase):
         c = ClaudeCodeClassifier()
         for name, (state, composer) in EXPECTED.items():
             with self.subTest(fixture=name):
-                got = c.classify((FIXTURES / name).read_text(encoding="utf-8"))
+                got = c.classify(fixture(name))
                 self.assertEqual((got.state, got.composer), (state, composer), got.detail)
 
     def test_empty_and_none_are_unknown(self):
@@ -114,6 +124,9 @@ class FakeRuntime(SessionRuntime):
         body = self.composer.split("\n")
         out += [RULE, "❯ " + body[0]] + ["  " + b for b in body[1:]] + [RULE, "  ? for shortcuts"]
         return "\n".join(out) + "\n"
+
+    def capture_styled(self, name):
+        return self.capture_pane(name)
 
     def exit_copy_mode(self, name):
         self.in_copy_mode = False
@@ -299,14 +312,14 @@ def ruled(*prompt_lines):
 
 
 class ComposerWhitespaceTests(unittest.TestCase):
-    """The composer keeps spaces and line breaks; only the UI's padding goes (review fix 1)."""
+    """The composer keeps leading and inner spaces and line breaks; only the UI's padding goes (review fix 1)."""
 
     def classify(self, text):
         return ClaudeCodeClassifier().classify(text)
 
-    def test_leading_and_trailing_spaces_are_kept(self):
-        for line, composer in (("❯    indented", "   indented"), ("❯ /clear  ", "/clear  "), ("❯  /clear", " /clear"),
-                               ("❯    ", "   ")):
+    def test_leading_and_inner_spaces_are_kept_and_trailing_ones_are_padding(self):
+        for line, composer in (("❯    indented", "   indented"), ("❯ /clear  ", "/clear"), ("❯  /clear", " /clear"),
+                               ("❯ a  b  ", "a  b"), ("❯ a" + NBSP + "  ", "a" + NBSP)):
             with self.subTest(line=line):
                 got = self.classify(ruled(line))
                 self.assertEqual((got.state, got.composer, got.exact), (UNSENT, composer, True))
@@ -319,7 +332,7 @@ class ComposerWhitespaceTests(unittest.TestCase):
                 self.assertEqual((got.state, got.composer, got.exact), (UNSENT, composer, True))
 
     def test_empty_ruled_prompt_is_exact_idle(self):
-        for line in ("❯", "❯ "):
+        for line in ("❯", "❯ ", "❯    ", "❯" + NBSP + " " * 98):
             got = self.classify(ruled(line))
             self.assertEqual((got.state, got.composer, got.exact), (IDLE, "", True))
 
@@ -342,9 +355,205 @@ class ComposerWhitespaceTests(unittest.TestCase):
         self.assertEqual((got.state, got.composer), (UNSENT, 'Try "x"\n'))
 
 
+MODE = "  ⏵⏵ bypass permissions on"
+
+
+def screen(prompt="❯" + NBSP, footer=MODE, above="⏺ Done."):
+    """The current Claude Code screen: a non-breaking space after the marker, status lines and hints below."""
+    return "\n".join([above, "", RULE, prompt, RULE, "  [Opus 5.6] │ ops git:(main*)",
+                      "  Context ████░░░░░░ 42% │ Usage Weekly 10%", footer]) + "\n"
+
+
+class FooterAndNbspTests(unittest.TestCase):
+    """Ticket 4635: U+00A0 after the prompt marker, and the working hint below the prompt."""
+
+    def check(self, text, state, composer):
+        got = ClaudeCodeClassifier().classify(text)
+        self.assertEqual((got.state, got.composer), (state, composer), got.detail)
+        return got
+
+    def test_fixtures_hold_the_non_breaking_space(self):
+        for name in ("busy-footer-nbsp.txt", "idle-footer-nbsp.txt"):
+            self.assertIn("\n❯" + NBSP + "\n", fixture(name), name)
+
+    def test_the_reported_working_screen_is_busy(self):
+        self.check(screen(footer=MODE + " · 1 shell · esc to interrupt · ↓ to manage"), BUSY, "")
+
+    def test_text_after_either_separator_is_unsent(self):
+        for sep in (" ", NBSP):
+            for typed in ("check the docs", NBSP, NBSP + "x", "a" + NBSP + "b" + NBSP, " x"):
+                with self.subTest(sep=sep, typed=typed):
+                    self.assertTrue(self.check(screen("❯" + sep + typed), UNSENT, typed).exact)
+
+    def test_boxed_prompt_takes_either_separator(self):
+        for sep in (" ", NBSP):
+            for typed, state in (("", IDLE), ("hello", UNSENT), (NBSP, UNSENT)):
+                with self.subTest(sep=sep, typed=typed):
+                    box = "╭" + "─" * 20 + "╮\n│ >" + sep + typed.ljust(17) + "│\n╰" + "─" * 20 + "╯\n" + MODE
+                    self.check(box, state, typed)
+
+    def test_hint_as_text_does_not_change_the_answer(self):
+        self.check(screen("❯" + NBSP + "esc to interrupt"), UNSENT, "esc to interrupt")
+        self.check(screen(above="⏺ Press esc to interrupt, the footer says."), IDLE, "")
+        self.check(screen("❯" + NBSP + "1 shell"), UNSENT, "1 shell")
+        self.check(screen(above="· 1 shell · ↓ to manage"), IDLE, "")
+
+    def test_hint_wrapped_on_a_narrow_pane_is_busy(self):
+        self.check(screen(footer=MODE + " · esc to\n  interrupt"), BUSY, "")
+
+    def test_spinner_line_with_a_long_verb_is_busy(self):
+        self.check(screen(above="✻ " + "Updating the docs " * 4 + "(3s · esc to interrupt)"), BUSY, "")
+
+    def test_background_tasks_are_busy(self):
+        for chip in ("1 shell", "12 shells", "1 local agent", "3 background tasks", "1 monitor", "↓ to manage"):
+            with self.subTest(chip=chip):
+                got = self.check(screen(footer=MODE + " · " + chip), BUSY, "")
+                self.assertIn("background task", got.detail)
+        self.check(screen("❯" + NBSP + "draft", footer="  1 shell · ? for shortcuts"), BUSY, "draft")
+        self.check(screen(footer=MODE + " · 0 shells"), IDLE, "")
+
+    def deliver(self, footer):
+        rt = FakeRuntime()
+        rt.capture_pane = lambda name, lines=None: screen("❯" + NBSP + rt.composer, footer)
+        g, pages = gate(rt)
+        return g.deliver("agent-a", "/clear"), rt, pages
+
+    def test_gate_types_only_into_the_idle_screen(self):
+        r, rt, pages = self.deliver(MODE)
+        self.assertTrue(r.ok, r.reason)
+        self.assertEqual((rt.submitted, pages), (["/clear"], []))
+        for hint in ("esc to interrupt", "1 shell"):
+            with self.subTest(hint=hint):
+                r, rt, pages = self.deliver(MODE + " · " + hint)
+                self.assertFalse(r.ok)
+                self.assertEqual((rt.typed, rt.keys, len(pages)), ([], [], 1))
+
+
+E = "\x1b"
+END = E + "[0m" + E + "[39m" + E + "[49m"
+MARK = E + "[39m❯" + NBSP                       # the marker as drawn on an idle screen
+PAD = " " * 98
+
+
+def dim(text):
+    return E + "[2m" + text + END
+
+
+class StyledCaptureTests(unittest.TestCase):
+    """Ticket 4640: padding and dim suggestions in a capture taken with attributes (`capture-pane -p -e -J`)."""
+
+    def check(self, prompt, state, composer, is_dim=False):
+        got = ClaudeCodeClassifier().classify(screen(prompt))
+        self.assertEqual((got.state, got.composer, got.dim), (state, composer, is_dim), got.detail)
+        return got
+
+    def test_empty_box_with_padding_is_idle(self):
+        self.assertTrue(self.check(dim("❯" + NBSP) + PAD, IDLE, "").exact)      # the marker itself may be dim
+        self.assertTrue(self.check(MARK + PAD, IDLE, "").exact)
+
+    def test_suggestion_is_idle_and_the_same_words_typed_are_unsent(self):
+        words = "check if the sync is live"
+        for pad in ("", PAD):
+            with self.subTest(pad=len(pad)):
+                self.assertTrue(self.check(MARK + dim(words) + pad, IDLE, "").exact)
+                self.check(MARK + words + END + pad, UNSENT, words)
+                self.check(dim("❯" + NBSP) + words + pad, UNSENT, words)
+
+    def test_wrapped_suggestion_carries_dim_across_the_line_end(self):
+        self.check(MARK + E + "[2mcheck if the sync" + PAD + "\n  is live and then" + PAD + "\n  report" + END + PAD,
+                   IDLE, "")
+        self.check(MARK + dim("check if the sync") + PAD + "\n  " + dim("is live") + PAD, IDLE, "")
+        self.check(MARK + dim("check if") + "\n  typed", UNSENT, "check if\ntyped", True)
+        self.check(MARK + dim("check if") + "\n", UNSENT, "check if\n", True)
+
+    def test_any_character_that_is_not_dim_is_unsent(self):
+        self.check(MARK + "check if" + dim(" the sync is live") + PAD, UNSENT, "check if the sync is live", True)
+        self.check(MARK + dim("check i") + "f", UNSENT, "check if", True)
+        self.check(MARK + dim("a") + NBSP, UNSENT, "a" + NBSP, True)
+
+    def test_boxed_suggestion_is_empty(self):
+        box = "╭" + "─" * 20 + "╮\n" + dim("│") + " > " + "%s" + " " * 13 + "│\n╰" + "─" * 20 + "╯\n" + MODE
+        for text, state in ((dim("next"), IDLE), ("next", UNSENT)):
+            self.assertEqual(ClaudeCodeClassifier().classify(box % text).state, state)
+
+    def test_style_codes(self):
+        for codes, is_dim in (("2", True), ("0;2", True), ("1;2;3", True), ("2;38;5;7", True), ("38;5;2;2", True),
+                              ("2;4:3", True), ("38;5;2", False), ("38;2;2;2;2", False), ("48;5;2", False),
+                              ("58;2;2;2;2", False), ("38:5:2", False), ("38:2::2:2:2", False), ("2;22", False),
+                              ("2;0", False), ("2;", False), ("22", False), ("92", False)):
+            with self.subTest(codes=codes):
+                self.check(MARK + E + "[" + codes + "mword" + END, IDLE if is_dim else UNSENT, "" if is_dim else "word")
+        self.check(MARK + E + "[2m" + E + "[mword", UNSENT, "word")
+
+    def test_links_and_charset_shifts_are_stripped(self):
+        link = E + "]8;id=1;https://example.com/a" + E + "\\"
+        self.check(MARK + link + "see this" + E + "]8;;" + E + "\\", UNSENT, "see this")
+        self.check(MARK + "\x0ehi\x0f", UNSENT, "hi")
+        self.check(MARK + dim(link + "see this" + E + "]8;;\x07"), IDLE, "")
+
+    def test_other_or_broken_sequences_are_unknown(self):
+        for bad in (E, E + "[2", E + "[2J", E + "[?25l", E + "[38;5m", E + "[38;2;1;2m", E + "[38m", E + "[2:1m",
+                    E + "[38;9;1m", E + "[1234m", E + "]0;title\x07", E + "]8;;https://example.com", E + "(0",
+                    "\x9b2m", E + "P1$r" + E + "\\"):
+            with self.subTest(bad=bad):
+                for text in (screen(MARK + bad), screen(MARK, above=bad)):
+                    got = ClaudeCodeClassifier().classify(text)
+                    self.assertEqual((got.state, got.composer, got.exact), (UNKNOWN, None, False))
+
+    def test_styled_chrome_matches_the_same_rules(self):
+        def color(name):
+            return "\n".join(E + "[38;5;2m" + ln + E + "[39m" for ln in fixture(name).splitlines()) + "\n"
+        for name, (state, composer) in EXPECTED.items():
+            with self.subTest(fixture=name):
+                got = ClaudeCodeClassifier().classify(color(name))
+                self.assertEqual((got.state, got.composer), (state, composer), got.detail)
+
+
+class SuggestingRuntime(FakeRuntime):
+    """Pads every prompt line and draws `suggestion` dim in an empty prompt, as `capture-pane -p -e -J` shows it.
+    `ghost` is dim text drawn after whatever is typed."""
+
+    def __init__(self, suggestion="check if the sync is live", ghost="", **kw):
+        super().__init__(**kw)
+        self.suggestion, self.ghost = suggestion, ghost
+
+    def capture_styled(self, name):
+        shown = self.composer + dim(self.ghost) if self.composer else dim(self.suggestion)
+        return screen(MARK + shown.replace("\n", PAD + "\n  ") + PAD)
+
+
+class SuggestionGateTests(unittest.TestCase):
+    def test_deliver_over_a_suggestion(self):
+        for composer in ("", "half a thought\nand more"):
+            with self.subTest(composer=composer):
+                rt = SuggestingRuntime(composer=composer)
+                g, pages = gate(rt)
+                r = g.deliver("agent-a", "/clear")
+                self.assertTrue(r.ok, r.reason)
+                self.assertEqual((rt.typed, rt.submitted, pages), (["/clear"], ["/clear"], []))
+
+    def test_command_completed_by_dim_text_never_gets_enter(self):
+        for echo, ghost in (("/cl", "ear"), ("/clear", " [name]")):
+            with self.subTest(echo=echo):
+                rt = SuggestingRuntime(echo=echo, ghost=ghost)
+                g, pages = gate(rt)
+                r = g.deliver("agent-a", "/clear")
+                self.assertFalse(r.ok)
+                self.assertNotIn("Enter", rt.keys)
+                self.assertEqual((rt.submitted, rt.composer, len(pages)), ([], "", 1))
+                self.assertNotIn("sync", repr(pages))
+
+    def test_runtime_without_a_styled_capture_is_refused(self):
+        rt = FakeRuntime()
+        rt.capture_styled = lambda name: SessionRuntime.capture_styled(rt, name)
+        g, pages = gate(rt)
+        self.assertFalse(g.deliver("agent-a", "/clear").ok)
+        self.assertEqual((rt.typed, rt.keys, len(pages)), ([], [], 1))
+
+
 class ExactEchoTests(unittest.TestCase):
     def test_altered_echo_never_gets_enter(self):
-        for echo in (" /clear", "/clear ", "/clear\n", "\n/clear", "/clear\n\n", " \n/clear", "/ clear", "/clear\t"):
+        for echo in (" /clear", "/clear" + NBSP, "/clear\n", "\n/clear", "/clear\n\n", " \n/clear", "/ clear", "/clear\t"):
             with self.subTest(echo=echo):
                 rt = FakeRuntime(echo=echo)
                 g, pages = gate(rt)
@@ -355,7 +564,7 @@ class ExactEchoTests(unittest.TestCase):
                 self.assertEqual(len(pages), 1)
 
     def test_whitespace_only_composer_is_cleared_first(self):
-        for composer in ("   ", "\n\n", " \n ", "\n"):
+        for composer in ("\n\n", " \n ", "\n"):
             with self.subTest(composer=composer):
                 rt = FakeRuntime(composer=composer, cursor=0)
                 g, pages = gate(rt)
@@ -363,6 +572,20 @@ class ExactEchoTests(unittest.TestCase):
                 self.assertTrue(r.ok, r.reason)
                 self.assertEqual(rt.submitted, ["/clear"])
                 self.assertEqual(pages, [])
+
+    def test_typed_spaces_read_as_empty_but_the_echo_check_sees_them(self):
+        rt = FakeRuntime(composer="   ")
+        g, pages = gate(rt)
+        self.assertEqual(g.observe("agent-a").state, IDLE)
+        self.assertFalse(g.deliver("agent-a", "/clear").ok)
+        self.assertEqual((rt.submitted, rt.composer, len(pages)), ([], "", 1))      # cleared, never submitted
+        self.assertTrue(g.deliver("agent-a", "/clear").ok)
+
+    def test_trailing_spaces_after_the_command_are_harmless(self):
+        rt = FakeRuntime(echo="/clear  ")
+        g, pages = gate(rt)
+        self.assertTrue(g.deliver("agent-a", "/clear").ok)
+        self.assertEqual((rt.submitted, pages), (["/clear  "], []))
 
     def test_boxed_prompt_refuses_before_typing(self):
         rt = FakeRuntime()
@@ -387,7 +610,7 @@ class ForgedPromptTests(unittest.TestCase):
         # How Claude Code draws it: the typed rule and marker sit on indented continuation lines.
         got = self.classify(ruled("❯ arbitrary instructions", "  " + RULE, "  ❯ "))
         self.assertEqual(got.state, UNSENT)
-        self.assertEqual(got.composer, FORGED)
+        self.assertEqual(got.composer, FORGED.rstrip(" "))
         self.assertFalse(got.exact)
 
     def test_column_zero_forgery_is_unknown(self):

@@ -24,6 +24,9 @@ A provider module declares:
                           gate protects its own state with no extra site key
     override_hint(cfg)    optional, broker side: one line telling the operator how to override a deny that carries
                           a token. None = no override path
+    NEEDS_AGENT           optional: True when the gate knows its callers by name. judge_config() then puts the
+                          broker's name for this worker in cfg["agent"], through the provider's check_agent(name)
+                          (ValueError on a missing or bad one)
 
 Shared keys every provider gets in cfg: provider (NAME), timeout (EXEC_GATE_TIMEOUT, seconds as a string, default
 "5.0"), inherit_env (EXEC_GATE_INHERIT_ENV: env names a subprocess gate may inherit). EXEC_GATE_PROTECTED_TERMS adds
@@ -33,9 +36,9 @@ STDLIB ONLY and Python 3.9-safe, like gate.py: this package is copied into the w
 """
 import os, re
 
-from . import deny, exec_cmd, none, portcullis
+from . import deny, exec_cmd, none, portcullis, portcullis03
 
-PROVIDERS = {m.NAME: m for m in (deny, none, exec_cmd, portcullis)}
+PROVIDERS = {m.NAME: m for m in (deny, none, exec_cmd, portcullis, portcullis03)}
 DEFAULT = deny.NAME
 DEFAULT_TIMEOUT = "5.0"
 DEFAULT_INHERIT_ENV = ("TMPDIR", "LANG", "TZ")
@@ -59,9 +62,9 @@ def _csv(v):
     return [x.strip() for x in (v or "").split(",") if x.strip()]
 
 
-def judge_config(env=None):
+def judge_config(env=None, agent=None):
     """The `judge` block of a per-turn policy: the selected provider's config + the shared keys. ValueError on a
-    misconfig."""
+    misconfig. `agent` = the broker's name for this worker; only a NEEDS_AGENT provider uses it."""
     env = os.environ if env is None else env
     prov = selected(env)
     timeout = env.get("EXEC_GATE_TIMEOUT") or DEFAULT_TIMEOUT
@@ -78,6 +81,8 @@ def judge_config(env=None):
         raise ValueError("EXEC_GATE_INHERIT_ENV holds non-identifier name(s) %r" % bad)
     cfg = dict(prov.config(env))
     cfg.update(provider=prov.NAME, timeout=timeout, inherit_env=inherit_env)
+    if getattr(prov, "NEEDS_AGENT", False):
+        cfg["agent"] = prov.check_agent(agent)
     return cfg
 
 

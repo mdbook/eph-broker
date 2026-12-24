@@ -109,6 +109,11 @@ def reply_hint(mid):
             "to the operator on the dashboard.\n")
 
 
+def sender(doer):
+    """The sender name as frame() shows it: NFKC, only [A-Za-z0-9 ._@+:-], at most 64 characters. Empty if none."""
+    return re.sub(r"[^A-Za-z0-9 ._@+:-]", "", unicodedata.normalize("NFKC", str(doer or "")))[:64].strip()
+
+
 def frame(text, doer=None, mid=None, ns=None, untrusted=False):
     """Attribute operator feedback, retaining delimiter neutralising and the text cap.
 
@@ -119,7 +124,7 @@ def frame(text, doer=None, mid=None, ns=None, untrusted=False):
     text = _GT3.sub("\u203a\u203a\u203a", _LT3.sub("\u2039\u2039\u2039", text)).strip()
     if len(text) > TEXT_MAX_CHARS:
         text = text[:TEXT_MAX_CHARS] + " [...truncated]"
-    who = re.sub(r"[^A-Za-z0-9 ._@+:-]", "", unicodedata.normalize("NFKC", str(doer or "")))[:64].strip()
+    who = sender(doer)
     sent = "unknown"
     if re.fullmatch(r"[0-9]{1,24}", str(ns or "")) and int(ns) < 253402300800000000000:  # before year 10000
         try:
@@ -367,6 +372,13 @@ def deliver(sdir, now=None):
         except (OSError, ValueError):
             continue
         if not isinstance(msg, dict) or not isinstance(msg.get("text"), str):
+            continue
+        expires = msg.get("expires")
+        if isinstance(expires, (int, float)) and time.time() >= expires:
+            try:
+                os.unlink(got)             # left from before the client stopped: too old to act on
+            except OSError:
+                pass
             continue
         out.append(frame(msg["text"], msg.get("doer"), msg.get("id"), ns=n.split("-", 1)[0]))
         claims.append((got, msg))

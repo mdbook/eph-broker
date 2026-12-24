@@ -16,9 +16,13 @@ sweep(now=...) directly). Each sweep:
 3. For each row: a stood-down row is left alone. A row whose session exists is fine. A row whose session is
    missing is spawned through the SessionRuntime (launch_cmd, cwd, env), unless it is still in backoff.
 
-Rows with run_as bypass this runtime and its server guard: Codex driver liveness decides alive/dead/unknown,
-and sudo starts the configured launcher in the target account. Unknown is escalated, never respawned.
-Other rows still use session existence only. Nothing here reads the pane.
+Rows with run_as bypass the server guard: sudo starts the configured launcher in the target account, and the
+launcher owns that account's tmux server. Alive/dead/unknown comes from the Codex driver (harness codex) or from
+has-session on the row's own server (session_state, other harnesses). Unknown is escalated, never respawned.
+Rows with harness hermes, with or without run_as, are gateway services: their health URL (fleetctl/hermes.py) says
+alive, dead or unknown, and a dead one runs launch_cmd, directly or through sudo. No tmux call is ever made for them.
+Other rows still use session existence only. Nothing here types into a pane: the only pane read is the status
+reading below.
 
 BACKOFF is per row. Every spawn attempt, good or bad, counts, so a session that starts and dies at once backs off
 the same as one that fails to start. After attempt k the next try waits min(backoff_s * 2**(k-1), backoff_max_s),
@@ -35,12 +39,28 @@ sweep and a watchdog ping after every sweep, and nothing else pings, so a hung s
 also refuses to start when the broker itself runs inside the session server it would supervise.
 
 STATUS: each sweep's result is kept in memory (status()) and, when a path is configured, written atomically to a
-JSON status file for dashboards and watchdogs.
+JSON status file for dashboards and watchdogs. An alive session of the classifier's harness also gets `pane_state`:
+its pane read once per sweep through the pane classifier (fleetctl/panes.py: idle, busy, dialog, unsent, unknown),
+so a dashboard can show an agent stuck on a dialog or holding unsent text (ticket 4590). Each pane is read on the
+row's own server, run_as rows included, on its own thread after every row has been checked. Panes are read only
+when there is a status file or the page below is on.
+
+STUCK DIALOG: a session whose pane reads `dialog` for dialog_page_s (FLEETCTL_SUPERVISE_DIALOG_PAGE_S, 0 = off) is
+escalated once per episode, by name and duration only. Pane text never goes into a page, a log line or the status.
+
+STALLED: a session that is alive and idle, but has done nothing since a DM reached it more than stall_s ago
+(FLEETCTL_SUPERVISE_STALL_S, 0 = off, the default), is escalated once per episode. "Waiting message" comes from the
+bus (Bus.waiting_dm), "last activity" from the sweep's own pane read: a busy pane, or changed lines above the prompt,
+of which only a digest is kept, in memory. Every time is rounded towards "it reacted", and a source that cannot be
+read means no page and no restart. With stall_restart (FLEETCTL_SUPERVISE_STALL_RESTART, off by default) the session
+is ended and started again through _sweep_row, once per episode: see _restart_stalled.
 
 Off by default: from_env() returns None unless FLEETCTL_SUPERVISE is on, and even then a broker without
 BROKER_HOST and FLEETCTL_REGISTRY_PATH owns no rows, so it spawns nothing. Settings are in docs/fleetctl.md.
 """
 import abc
+import collections
+import hashlib
 import json
 import logging
 import math
@@ -54,7 +74,7 @@ import time
 
 from fleetctl.registry import RegistryLoader, registry_path, session_rows
 from fleetctl.runtime import ServerNotRunning, SessionError, runtime_for
-from fleetctl import codex
+from fleetctl import codex, hermes, panes
 from transcript_redaction import _redact_secretish
 
 log = logging.getLogger("eph-broker.fleetctl.supervise")
@@ -63,11 +83,20 @@ DEFAULT_PERIOD_S = 30.0
 DEFAULT_BACKOFF_S = 30.0
 DEFAULT_BACKOFF_MAX_S = 900.0
 DEFAULT_ESCALATE_AFTER = 3
+DEFAULT_DIALOG_PAGE_S = 180.0
+DEFAULT_STALL_S = 0.0       # off
+PANE_WAIT_S = 2.0           # how long one sweep waits for all of its pane reads together
+LAUNCH_TIMEOUT_S = 60       # a run_as launcher must have returned by then
 ESCALATE_RETRY_S = 300.0
 LAUNCHER_STDERR_LIMIT = 65536
 LAUNCHER_STDERR_TAIL = 400
 _TRUE = ("1", "true", "yes", "on")
 _HOSTS_BROKER = "hosts_broker"     # a row's own session server that this broker process runs inside
+
+
+# One reading of a pane: the classifier's state, and a digest of the lines above the prompt (None unless the stall
+# check is on). Both None when the pane could not be read.
+_Reading = collections.namedtuple("_Reading", "state digest")
 
 
 class _LauncherError(SessionError):
@@ -115,13 +144,34 @@ class BusEscalation(Escalation):
         return self.bus.send_dm(self.to, text) is True
 
 
+class _PaneRead:
+    """One pane read on its own thread. The runtime's timeout is not enough to run it on the sweep thread: the reads
+    would add up over the agents, and the broker cannot always kill a sudo child that is past its timeout."""
+
+    def __init__(self, read):
+        self.state, self.stale, self.done = None, False, threading.Event()
+        threading.Thread(target=self._run, args=(read,), name="fleetctl-pane-read", daemon=True).start()
+
+    def _run(self, read):
+        try:
+            self.state = read()
+        finally:
+            self.done.set()
+
+
 class Supervisor:
     """The supervise sweep. `loader` has load() and `error` (RegistryLoader), `runtime` is a SessionRuntime."""
 
     def __init__(self, loader, runtime, escalation=None, status_path="", period=DEFAULT_PERIOD_S,
                  backoff_s=DEFAULT_BACKOFF_S, backoff_max_s=DEFAULT_BACKOFF_MAX_S,
-                 escalate_after=DEFAULT_ESCALATE_AFTER, host="", notifier=None):
+                 escalate_after=DEFAULT_ESCALATE_AFTER, host="", notifier=None, classifier=None,
+                 dialog_page_s=DEFAULT_DIALOG_PAGE_S, stall_s=DEFAULT_STALL_S, stall_restart=False, bus=None):
         self.loader = loader
+        self.bus = bus              # fleetctl.bus.Bus for waiting_dm(), or None: nobody is ever judged stalled
+        self.stall_s = float(stall_s) if bus is not None and classifier is not None else 0.0    # 0 = never
+        self.stall_restart = bool(stall_restart)
+        self.classifier = classifier  # fleetctl.panes.PaneClassifier, or None: panes are never read
+        self.dialog_page_s = float(dialog_page_s)   # page after this long on a dialog; 0 = never
         self.notifier = notifier    # fleetctl.watchdog.Notifier, or None: readiness + watchdog pings
         self.runtime = runtime
         self.escalation = escalation or LogEscalation()
@@ -134,6 +184,10 @@ class Supervisor:
         self._rows = {}             # name -> {"attempts", "next_at", "last_spawn_at", "last_error"}
         self._sent = set()          # escalation subjects delivered and not yet cleared
         self._retry_at = {}         # escalation subject -> earliest retry after a failed send
+        self._reads = {}            # name -> _PaneRead not consumed yet
+        self._dialogs = {}          # name -> {"seconds", "since"}: the dialog episode it is in
+        self._stalls = {}           # name -> {"digest", "active_at", "restarted", "settled"}: see _check_stall
+        self._restart_reports = {}  # name -> text of a stall restart's report that has not been delivered yet
         self._status = {}
         self._status_error = ""
         self._stop = threading.Event()
@@ -149,6 +203,8 @@ class Supervisor:
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=5)
+        if self.stall_s > 0:
+            self.bus.watch_inboxes({})
 
     def _loop(self):
         # Sweep once at start, then every period: a broker restart should not wait a period to notice.
@@ -181,6 +237,7 @@ class Supervisor:
     # ---- the sweep ----
     def sweep(self, now=None):
         now = time.time() if now is None else now
+        began = time.monotonic()
         rows = self.loader.load()
         reg_error = getattr(self.loader, "error", "") or ""
         if reg_error:
@@ -192,7 +249,7 @@ class Supervisor:
         # one). Every distinct server is probed once per sweep and guards only its own rows. A row's own server
         # that this process runs inside is never probed, swept or spawned into (from_env() already refuses the
         # configured one): a control plane must not supervise the server it lives in.
-        local_rows = [r for r in rows if not r.get("run_as")]
+        local_rows = [r for r in rows if not self._off_server(r)]
         runtimes, servers, counts = {}, {}, {}
         for row in local_rows or ([] if rows else [None]):
             try:
@@ -215,7 +272,7 @@ class Supervisor:
             names.add(name)
             rt = runtimes.get(name)
             server = servers[id(rt)] if rt is not None else None
-            if row.get("run_as") or (server is not None and server[1] is True):
+            if self._off_server(row) or (server is not None and server[1] is True):
                 try:
                     sessions[name] = self._sweep_row(row, now, rt)
                 except ServerNotRunning as e:            # died after the probe: nothing was started
@@ -229,7 +286,7 @@ class Supervisor:
             elif server is not None and server[1] == _HOSTS_BROKER:
                 sessions[name] = dict(self._entry("error", self._rows.get(name)),
                                       last_error="this broker runs inside this row's session server; not supervised")
-            elif not row.get("run_as") and rt is None and row.get("stood_down") is not True:
+            elif rt is None and row.get("stood_down") is not True:
                 sessions[name] = dict(self._entry("error", self._rows.get(name)),
                                       last_error="no usable session runtime for this row")
             else:
@@ -278,6 +335,19 @@ class Supervisor:
         else:
             server_state = "unknown"
 
+        # Last, once every row has been checked and restarted, so a slow pane cannot hold any of that up.
+        try:
+            read = self._read_panes([r for r in rows if sessions[r["name"]]["state"] == "alive" and self._has_pane(r)])
+            for name, pane in read.items():
+                if pane.state:
+                    sessions[name]["pane_state"] = pane.state
+            self._page_dialogs(sessions, now)
+            if self.stall_s > 0:
+                # A slow launcher can hold a sweep up for a minute, so this pass needs the time it is now.
+                self._check_stalls(rows, sessions, read, lambda: now + time.monotonic() - began)
+        except Exception as e:                           # a pane bug must not cost the sweep its status
+            log.error("fleetctl supervise: the pane pass failed: %s", type(e).__name__)
+
         self._status = {"updated_at": now, "host": self.host, "server": server_state,
                         "registry_error": reg_error, "sessions": sessions}
         if set(states) - {"default"}:                    # rows on their own servers: report each one
@@ -292,6 +362,12 @@ class Supervisor:
             return "server"
         return "server:" + str(getattr(rt, "socket", "") or id(rt))
 
+    @staticmethod
+    def _off_server(row):
+        """Whether the sweep handles this row without the broker's session servers: a run_as launcher owns its
+        account's server, and a hermes gateway is a service with no tmux session at all."""
+        return bool(row.get("run_as")) or row.get("harness") == "hermes"
+
     def _sweep_row(self, row, now, rt=None):
         name = row["name"]
         rt = self.runtime if rt is None else rt
@@ -302,18 +378,31 @@ class Supervisor:
             return self._entry("stood_down", None)
         st = self._rows.setdefault(name, {"attempts": 0, "next_at": 0.0, "last_spawn_at": None,
                                           "last_error": ""})
+        gateway = row.get("harness") == "hermes"
+        driver = bool(row.get("run_as")) and row.get("harness") == "codex"
+        kind = "gateway" if gateway else "driver" if driver else "session"
+        unknown = "%s liveness unknown; not restarting" % kind
         try:
-            alive = codex.alive(row, now) if row.get("run_as") else rt.has_session(name)
+            if gateway:
+                alive = hermes.alive(row)
+            elif driver:
+                alive = codex.alive(row, now)
+            elif row.get("run_as"):
+                # run_as rows are not in the sweep's server map: ask the row's own server, never the broker's.
+                alive = runtime_for(self.runtime, row).session_state(name)
+            else:
+                alive = rt.has_session(name)
         except SessionError as e:                         # an invalid session name for this runtime
             st["last_error"] = str(e)
             self._escalate("session:" + name, "cannot check session %s: %s" % (name, e), now)
             return self._entry("error", st)
         if alive is None:
-            st["last_error"] = "driver liveness unknown; not restarting"
-            self._escalate("liveness:" + name, "cannot determine driver liveness for %s; not restarting" % name, now)
+            st["last_error"] = unknown
+            self._escalate("liveness:" + name, "cannot determine %s liveness for %s; not restarting" % (kind, name),
+                           now)
             return self._entry("unknown", st)
         self._clear("liveness:" + name)
-        if st["last_error"] == "driver liveness unknown; not restarting":
+        if st["last_error"] == unknown:
             st["last_error"] = ""
         if alive:
             if st["attempts"] and (st["last_spawn_at"] is None or now - st["last_spawn_at"] >= self.backoff_max_s):
@@ -330,6 +419,8 @@ class Supervisor:
         try:
             if row.get("run_as"):
                 self._spawn_as(row)
+            elif gateway:
+                self._launch(row, [], row["cwd"], "launch command")
             else:
                 rt.spawn(name, row["launch_cmd"], cwd=row["cwd"], env=row.get("env") or None,
                          start_server=False)
@@ -350,16 +441,214 @@ class Supervisor:
                            "for %.0fs" % (name, st["attempts"], self.backoff_max_s), now)
         return self._entry("spawned", st)
 
-    @staticmethod
-    def _spawn_as(row):
-        # launch_cmd is argv syntax, not shell syntax. The launcher creates its own tmux and returns.
+    # ---- pane reads and the stuck-dialog page ----
+    def _has_pane(self, row):
+        """Whether the classifier can read this row's pane: its own harness only, and never a Codex driver row."""
+        harness = row.get("harness", "claude-code")
+        return (self.classifier is not None and harness == self.classifier.harness and harness != "hermes"
+                and not (row.get("run_as") and harness == "codex"))
+
+    def _pane_state(self, row):
+        """The _Reading of an alive session's pane. Runs on a _PaneRead thread. Read through the row's own runtime
+        (as RowRoutedRuntime does for the clear driver), never the broker's server for a row that has its own. Never
+        types anything, and never logs what it read."""
         try:
-            argv = ["sudo", "-n", "-u", row["run_as"], "--"] + shlex.split(row["launch_cmd"])
+            text = runtime_for(self.runtime, row).capture_styled(row["name"])
+            if not text:
+                return _Reading(None, None)
+            above = self.classifier.above_prompt(text) if self.stall_s > 0 else None
+            digest = None if above is None else hashlib.sha256(above.encode("utf-8", "replace")).hexdigest()
+            return _Reading(self.classifier.classify(text).state, digest)
+        except Exception as e:                           # the exception's text may quote the pane: type only
+            log.warning("fleetctl supervise: reading %s's pane failed: %s", row["name"], type(e).__name__)
+            return _Reading(None, None)
+
+    def _read_panes(self, rows):
+        """{name: _Reading} for the panes of `rows` that answered. All are read at once, and the sweep waits at most
+        PANE_WAIT_S for the lot. A read that finishes after that is used by the next sweep; one still running then
+        is dropped, and that agent gets no second read until it returns, so a hung one holds one thread at most."""
+        names = {row["name"] for row in rows}
+        for name, read in list(self._reads.items()):
+            if read.done.is_set() and (read.stale or name not in names):
+                del self._reads[name]
+            elif name not in names or not read.done.is_set():
+                read.stale = True
+        started = []
+        for row in rows:
+            if row["name"] not in self._reads:
+                self._reads[row["name"]] = _PaneRead(lambda row=row: self._pane_state(row))
+                started.append(row["name"])
+        deadline = time.monotonic() + PANE_WAIT_S
+        for name in started:
+            if not self._reads[name].done.wait(max(0.0, deadline - time.monotonic())):
+                log.warning("fleetctl supervise: reading %s's pane is slow, not waiting for it", name)
+        out = {}
+        for name in names:
+            read = self._reads[name]
+            if read.done.is_set() and not read.stale:
+                out[name] = read.state
+                del self._reads[name]
+        return out
+
+    def _page_dialogs(self, sessions, now):
+        """Page once per episode for a session that has shown a dialog for dialog_page_s. The page holds the name
+        and the duration only: a pane can show private data. Each reading stands until the next sweep, so the time
+        after an unknown one (or none) is not counted, and it does not end the episode. Any other reading does, and
+        so does a session that is gone or stood down."""
+        if self.dialog_page_s <= 0 or self.classifier is None:
+            return
+        for name in set(self._dialogs) | set(sessions):
+            entry = sessions.get(name) or {}
+            pane = entry.get("pane_state") or panes.UNKNOWN
+            if entry.get("state") not in ("alive", "unknown", "unchecked", "error"):
+                pane = None                              # no such session any more, so no dialog either
+            episode = self._dialogs.get(name)
+            if pane not in (panes.DIALOG, panes.UNKNOWN):
+                if episode is not None:
+                    del self._dialogs[name]
+                    self._clear("dialog:" + name)
+                continue
+            if episode is None:
+                if pane == panes.UNKNOWN:
+                    continue
+                episode = self._dialogs[name] = {"seconds": 0.0, "since": None}
+            if episode["since"] is not None:
+                episode["seconds"] += max(0.0, now - episode["since"])
+            episode["since"] = now if pane == panes.DIALOG else None
+            if pane == panes.DIALOG and episode["seconds"] >= self.dialog_page_s:
+                self._escalate("dialog:" + name, "PROMPT stuck: %s (%d min)"
+                               % (name, max(1, episode["seconds"] // 60)), now, prefix="")
+
+    # ---- the stalled-session check ----
+    def _check_stalls(self, rows, sessions, read, clock):
+        """Judge every session whose pane the classifier can read. `clock` gives the current time."""
+        self._send_restart_reports(clock())
+        watched = {r["name"]: r for r in rows if self._has_pane(r) and r.get("stood_down") is not True}
+        self.bus.watch_inboxes({name: row.get("bot_env") for name, row in watched.items()})
+        for name in set(self._stalls) - set(watched):
+            self._end_stall(name)
+        at = clock()                                     # after every pane read, before any restart below
+        for name, row in watched.items():
+            try:
+                self._check_stall(row, sessions, read.get(name), at, clock)
+            except Exception as e:                       # one agent's failure must not cost the others
+                log.error("fleetctl supervise: the stall check of %s failed: %s", name, type(e).__name__)
+
+    def _check_stall(self, row, sessions, reading, at, clock):
+        """Stalled: idle, and nothing has happened since a DM arrived more than stall_s ago. Activity is stamped with
+        the time it was noticed, never earlier, so an agent that answered between two sweeps is not taken for one
+        that did not. After a restart, activity alone does not end the episode, since a booting agent is busy too:
+        only activity after a DM that arrived once the new session had been seen idle and unchanged does."""
+        name = row["name"]
+        st = self._stalls.get(name)
+        if sessions[name]["state"] not in ("alive", "unknown", "unchecked", "error"):
+            if st is not None and not st["restarted"]:
+                self._end_stall(name)                    # the session it was about is gone
+            return
+        if sessions[name]["state"] != "alive" or reading is None or reading.state is None:
+            return
+        if st is None:
+            st = self._stalls[name] = {"digest": None, "active_at": None, "restarted": False, "settled": False}
+        if reading.state == panes.BUSY or reading.digest not in (None, st["digest"]):
+            if st["restarted"] and st["settled"]:
+                waited = self.bus.waiting_dm(name, st["active_at"])
+                reacted = bool(waited) and waited <= at
+            else:
+                reacted = not st["restarted"]
+            if reacted:
+                self._end_stall(name)
+                st = self._stalls[name] = dict(st, restarted=False, settled=False)
+            st["active_at"] = at
+            if reading.digest is not None:
+                st["digest"] = reading.digest
+            return
+        if reading.state != panes.IDLE or reading.digest is None:
+            return
+        st["settled"] = True
+        waited = self.bus.waiting_dm(name, st["active_at"])
+        if not waited or at - waited <= self.stall_s:    # None: the bus cannot tell
+            return
+        waiting = "%s (%d min)" % (name, max(1, (at - waited) // 60))
+        if st["restarted"]:
+            self._escalate("stall-again:" + name, "STALLED again after a restart: %s, not restarting it again"
+                           % waiting, at, prefix="")
+        elif self.stall_restart:
+            self._restart_stalled(row, st, sessions, waiting, clock)
+        else:
+            self._escalate("stall:" + name, "STALLED: " + waiting, at, prefix="")
+
+    def _restart_stalled(self, row, st, sessions, waiting, clock):
+        """End a stalled session and start it again through its row's usual launch path, at most once per episode.
+        Refused, and paged, when that could take down a server this process must not start, or while the row is in
+        backoff. The rule is checked again on a fresh pane read right before the kill; if it no longer holds, or
+        cannot be told, nothing happens this sweep."""
+        name = row["name"]
+        rt = runtime_for(self.runtime, row)
+        refused = ""
+        if not row.get("run_as"):                        # a run_as launcher starts its own account's server
+            count = rt.session_count()
+            if count is None or count < 2:
+                refused = "it may be the only session on its server"
+        if not refused and clock() < (self._rows.get(name) or {}).get("next_at", 0):
+            refused = "still in restart backoff"
+        if refused:
+            self._escalate("stall:" + name, "STALLED: %s, not restarted: %s" % (waiting, refused), clock(), prefix="")
+            return
+        # On its own thread and kept in _reads until it returns, like every other pane read.
+        read = self._reads[name] = _PaneRead(lambda: self._pane_state(row))
+        if not read.done.wait(PANE_WAIT_S):
+            return
+        del self._reads[name]
+        waited = self.bus.waiting_dm(name, st["active_at"])
+        if read.state != _Reading(panes.IDLE, st["digest"]) or not waited or clock() - waited <= self.stall_s:
+            return
+        st.update(restarted=True, settled=False)         # first, so no failure below can lead to a second one
+        outcome = "restart failed, the session could not be ended"
+        try:
+            if rt.kill(name):
+                outcome = "ended the session, but it has not started again yet"
+                sessions[name] = self._entry("unchecked", self._rows.get(name))
+                sessions[name] = self._sweep_row(row, clock(), rt)
+                if sessions[name]["state"] == "spawned":
+                    outcome = "restarted"
+        except Exception as e:                           # the next sweep finds it missing and carries on
+            log.warning("fleetctl supervise: restarting stalled %s failed: %s", name, type(e).__name__)
+        st.update(digest=None, active_at=clock())
+        self._clear("stall:" + name)
+        self._restart_reports[name] = "STALLED: %s, %s" % (waiting, outcome)
+        self._send_restart_reports(clock())
+
+    def _send_restart_reports(self, now):
+        """A restart is always reported, so its text is kept until it is delivered, whatever the agent does next."""
+        for name, text in list(self._restart_reports.items()):
+            subject = "stall-restart:" + name
+            self._escalate(subject, text, now, prefix="")
+            if subject in self._sent:
+                del self._restart_reports[name]
+                self._clear(subject)
+
+    def _end_stall(self, name):
+        self._stalls.pop(name, None)
+        self._clear("stall:" + name)
+        self._clear("stall-again:" + name)
+
+    def _spawn_as(self, row):
+        # The launcher creates its own tmux session (or starts a service) and returns.
+        # Not row["cwd"]: Popen would chdir there as this account, before sudo, and the agent's folder may be
+        # private to the agent. The launcher sets the session's directory itself.
+        self._launch(row, ["sudo", "-n", "-u", row["run_as"], "--"], "/", "account launcher")
+
+    @staticmethod
+    def _launch(row, prefix, cwd, what):
+        """Run launch_cmd, which must return within LAUNCH_TIMEOUT_S. It is argv syntax, not shell syntax. `what`
+        names it in the error."""
+        try:
+            argv = prefix + shlex.split(row["launch_cmd"])
             env = dict(os.environ, **(row.get("env") or {}))
             raw, overflow = bytearray(), False
-            with subprocess.Popen(argv, cwd=row["cwd"], env=env, shell=False,
+            with subprocess.Popen(argv, cwd=cwd, env=env, shell=False,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
-                deadline = time.monotonic() + codex.NEW_TIMEOUT_S
+                deadline = time.monotonic() + LAUNCH_TIMEOUT_S
                 try:
                     # Drain while waiting, without unbounded communicate() buffering or a reader thread
                     # left behind when a descendant inherits stderr. No raw diagnostics go to disk.
@@ -368,7 +657,7 @@ class Supervisor:
                         while selector.get_map():
                             remaining = deadline - time.monotonic()
                             if remaining <= 0:
-                                raise subprocess.TimeoutExpired(argv, codex.NEW_TIMEOUT_S)
+                                raise subprocess.TimeoutExpired(argv, LAUNCH_TIMEOUT_S)
                             exited = proc.poll() is not None
                             ready = selector.select(0 if exited else min(remaining, 0.1))
                             # A detached child can keep the pipe open after its launcher has returned.
@@ -389,9 +678,9 @@ class Supervisor:
                     proc.wait()
                     raise
         except (OSError, subprocess.SubprocessError, ValueError):
-            raise SessionError("account launcher failed or timed out; outcome may be indeterminate")
+            raise SessionError("%s failed or timed out; outcome may be indeterminate" % what)
         if returncode != 0:
-            raise _LauncherError("account launcher exited %s" % returncode, _launcher_stderr(raw, overflow))
+            raise _LauncherError("%s exited %s" % (what, returncode), _launcher_stderr(raw, overflow))
 
     def _delay(self, attempts):
         """min(backoff_s * 2**(attempts-1), backoff_max_s), saturating before the power so a huge count can't
@@ -409,10 +698,11 @@ class Supervisor:
                 "last_spawn_at": st.get("last_spawn_at"), "last_error": st.get("last_error", "")}
 
     # ---- escalation: once per subject until it clears ----
-    def _escalate(self, subject, text, now):
+    def _escalate(self, subject, text, now, prefix=None):
         if subject in self._sent or now < self._retry_at.get(subject, 0):
             return
-        prefix = "fleetctl supervise%s: " % (" on " + self.host if self.host else "")
+        if prefix is None:
+            prefix = "fleetctl supervise%s: " % (" on " + self.host if self.host else "")
         try:
             delivered = self.escalation.escalate(prefix + text, subject) is True
         except Exception as e:
@@ -518,6 +808,19 @@ def escalation_from_env(bus_factory=None, key="FLEETCTL_SUPERVISE_ESCALATE_TO"):
     return BusEscalation(bus, to)
 
 
+def _stall_bus(bus_factory=None):
+    """The bus that watches the agents' inboxes for the stall check, or None (logged) when none is configured. Its
+    own instance, never start()ed: it reads arrival times and admits nobody's messages."""
+    if bus_factory is None:
+        from fleetctl import bus as _bus
+        bus_factory = _bus.from_env
+    bus = bus_factory(_all_registry_names)
+    if bus is None:
+        log.error("fleetctl config: FLEETCTL_SUPERVISE_STALL_S is set but no bus is configured (FLEETCTL_BUS), "
+                  "stalled sessions are not detected")
+    return bus
+
+
 def from_env(runtime=None, escalation=None, notifier=None):
     """The configured Supervisor, or None when FLEETCTL_SUPERVISE is off (the default), the runtime config is
     invalid, or this process runs inside the configured session server it would supervise. Not started: call
@@ -548,14 +851,26 @@ def from_env(runtime=None, escalation=None, notifier=None):
                   "(%.0fs), so the watchdog will restart the broker between healthy sweeps. Raise WatchdogSec "
                   "or lower the period", period, wd)
     backoff_s = _num("FLEETCTL_SUPERVISE_BACKOFF_S", DEFAULT_BACKOFF_S, 0)
+    status_path = os.environ.get("FLEETCTL_SUPERVISE_STATUS_PATH", "").strip()
+    dialog_page_s = _num("FLEETCTL_SUPERVISE_DIALOG_PAGE_S", DEFAULT_DIALOG_PAGE_S, 0)
+    stall_s = _num("FLEETCTL_SUPERVISE_STALL_S", DEFAULT_STALL_S, 0)
+    classifier = None
+    if status_path or dialog_page_s > 0 or stall_s > 0:     # nothing else needs the panes
+        try:
+            classifier = panes.classifier_from_env()
+        except ValueError as e:
+            log.error("%s; no pane_state in the supervise status and no pages for stuck dialogs or stalled sessions", e)
     return Supervisor(RegistryLoader(), runtime,
                       escalation=escalation or escalation_from_env(),
-                      status_path=os.environ.get("FLEETCTL_SUPERVISE_STATUS_PATH", "").strip(),
+                      status_path=status_path,
                       period=period,
                       backoff_s=backoff_s,
                       backoff_max_s=_num("FLEETCTL_SUPERVISE_BACKOFF_MAX_S", DEFAULT_BACKOFF_MAX_S, 0),
                       escalate_after=_num("FLEETCTL_SUPERVISE_ESCALATE_AFTER", DEFAULT_ESCALATE_AFTER, 1, int),
-                      host=os.environ.get("BROKER_HOST", "").strip(), notifier=notifier)
+                      host=os.environ.get("BROKER_HOST", "").strip(), notifier=notifier, classifier=classifier,
+                      dialog_page_s=dialog_page_s, stall_s=stall_s,
+                      stall_restart=os.environ.get("FLEETCTL_SUPERVISE_STALL_RESTART", "").strip().lower() in _TRUE,
+                      bus=_stall_bus() if stall_s > 0 and classifier is not None else None)
 
 
 def start_from_env():

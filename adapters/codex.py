@@ -200,7 +200,8 @@ HOME_MAX_AGE_S = 24 * 3600
 APP_SERVER_TIMEOUT_S = 60
 HOOK_TIMEOUT_S = 30          # the hook entry's Codex timeout: above the exec gate's own (EXEC_GATE_TIMEOUT, 5 s).
                              # Codex fails OPEN past it, so codex_gate.py denies itself first (its own copy, pinned
-                             # equal by test_codex.py: the hook process imports hermes_gate only, never this module)
+                             # equal by test_codex.py: the hook process imports hermes_gate only, never this module).
+                             # A Portcullis 0.3 turn needs a longer one: codex_gate.timeouts.
 GATE_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "codex_gate.py")
 HOOKS_FILE, CONFIG_FILE, INSTRUCTIONS_FILE, AUTH_FILE = "hooks.json", "config.toml", "eph-instructions.md", "auth.json"
 CODEX_SANDBOXES = {"mr-review": "read-only", "write": "workspace-write", "code": "workspace-write",
@@ -373,9 +374,9 @@ def hook_command(policy_path, python=None):
     return " ".join(shlex.quote(p) for p in (python or sys.executable, "-I", GATE_SCRIPT, policy_path))
 
 
-def hooks_config(command, steer_command=None):
+def hooks_config(command, steer_command=None, timeout=HOOK_TIMEOUT_S):
     cfg = {"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [
-        {"type": "command", "command": command, "timeout": HOOK_TIMEOUT_S}]}]}}
+        {"type": "command", "command": command, "timeout": timeout}]}]}}
     if steer_command:   # mid-turn dashboard messages (steer.py): a PostToolUse hook that only ever adds context
         cfg["hooks"]["PostToolUse"] = [{"matcher": "*", "hooks": [
             {"type": "command", "command": steer_command, "timeout": HOOK_TIMEOUT_S}]}]
@@ -852,14 +853,14 @@ def list_hooks(codex_bin, env, cwd):
     return hooks, ("hooks/list reported errors: " + "; ".join(errs)[:300]) if errs else None
 
 
-def run_hook(command, tool, tool_input, cwd, env):
+def run_hook(command, tool, tool_input, cwd, env, timeout=HOOK_TIMEOUT_S):
     """Run the hook command the way Codex does (sh -c, event JSON on stdin, cwd = session cwd) -> (rc, stderr)."""
     ev = {"session_id": "eph-preflight", "transcript_path": None, "cwd": cwd, "hook_event_name": "PreToolUse",
           "model": "preflight", "turn_id": "preflight", "tool_name": tool, "tool_use_id": "preflight",
           "tool_input": tool_input, "permission_mode": "never"}
     try:
         r = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(ev), capture_output=True, text=True,
-                           cwd=cwd, env=env, timeout=HOOK_TIMEOUT_S + 5)
+                           cwd=cwd, env=env, timeout=timeout + 5)
     except (OSError, subprocess.SubprocessError) as e:
         return None, type(e).__name__
     return r.returncode, r.stderr or ""
@@ -1035,7 +1036,8 @@ class CodexHarness:
         self._write_new(policy_path, json.dumps(policy))
         command = hook_command(policy_path)
         hooks_path = os.path.join(home, HOOKS_FILE)
-        self._write_new(hooks_path, json.dumps(hooks_config(command, steer_command), indent=1))
+        timeout = codex_gate.timeouts(policy.get("code_portcullis"), policy.get("judge")).hook
+        self._write_new(hooks_path, json.dumps(hooks_config(command, steer_command, timeout), indent=1))
 
         def refuse(why):
             raise CodexRefused(f"codex adapter: eph-gate hook not verifiably live ({why}) - refusing the turn "
@@ -1076,10 +1078,11 @@ class CodexHarness:
         if stray:
             refuse(f"{len(stray)} other trusted hook(s) resolved (e.g. {str(stray[0].get('sourcePath'))[:120]})")
         nonce = policy["nonce"]
-        rc, err = run_hook(command, _gate.PROBE_TOOL, {}, cwd, env)
+        rc, err = run_hook(command, _gate.PROBE_TOOL, {}, cwd, env, timeout)
         if rc != 2 or f"eph-gate probe ok {nonce}" not in err:
             refuse(f"probe rc={rc} {err.strip()[:200]!r}")
-        rc, err = run_hook(command, "Bash", {"command": "git push https://example.invalid HEAD"}, cwd, env)
+        rc, err = run_hook(command, "Bash", {"command": "git push https://example.invalid HEAD"}, cwd, env,
+                           timeout)
         if rc != 2 or "eph-gate" not in err:
             refuse(f"floor probe rc={rc} {err.strip()[:200]!r}")
         try:
@@ -1100,7 +1103,8 @@ class CodexHarness:
             raise CodexRefused(f"codex adapter: binary {CODEX_BIN!r} not found - refusing")
         self._check_version()          # M3 residual: cheap unless the binary file itself changed since __init__
         capability = getattr(route, "capability", "read")
-        portcullis = _cc.routing.code_portcullis() if capability == "code" else None
+        agent = _cc.routing.portcullis_agent(route, worker.key)               # only Portcullis 0.3 uses it
+        portcullis = _cc.routing.code_portcullis(agent) if capability == "code" else None
         if getattr(worker, "require_portcullis", False) and portcullis is None:
             raise CodexRefused("canary requires the live code Portcullis gate armed enforce/full")
         sandbox = codex_sandbox(capability)                                   # refuse BEFORE any launch
@@ -1122,7 +1126,7 @@ class CodexHarness:
         try:
             policy = gate_policy(capability, cwd, test_runner, test_repo,
                                  bus_enabled=bool(getattr(route, "env", {}).get("ZBUS_ENV")),
-                                 companions=getattr(worker, "companions", []),
+                                 companions=getattr(worker, "companions", []), agent=agent,
                                  write_grant=capability == "code" and bool(
                                      getattr(worker, "write_grant_path", None)))
         except ValueError as e:

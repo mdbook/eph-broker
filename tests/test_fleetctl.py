@@ -148,14 +148,54 @@ def test_run_as_schema_fails_closed():
             assert "run_as" in str(e)
         else:
             raise AssertionError("accepted %r" % fields)
+    claude = dict(good, harness="claude-code", tmux_socket="/run/fleet/a.sock",
+                  tmux_cmd="sudo -n -u agent-user /opt/fleetctl-tmux")
+    assert R.validate([claude]) == [claude]
+    for fields in ({"tmux_socket": "agents"}, {"tmux_cmd": ""}, {"launch_cmd": "--help"}, {"harness": "hermes"}):
+        try:
+            R.validate([dict(claude, **fields)])
+        except R.RegistryError:
+            pass
+        else:
+            raise AssertionError("accepted %r" % fields)
     legacy = _row("legacy", run_as="agent-user")
     try:
         R.validate([legacy])
     except R.RegistryError:
         pass
     else:
-        raise AssertionError("run_as without explicit codex accepted")
-    ok("run_as requires an account name, Codex harness and parseable launch argv")
+        raise AssertionError("run_as without an explicit harness accepted")
+    ok("run_as requires an account name, a supported harness and parseable launch argv")
+
+
+def test_hermes_schema_fails_closed():
+    good = _row("gateway", harness="hermes", launch_cmd="start-gateway agent-9001",
+                hermes_health_url="http://127.0.0.1:8700/health", hermes_socket="/run/gateway/control.sock")
+    for fields in ({}, {"run_as": "agent-user"}, {"hermes_home": "/srv/gateway", "hermes_context_window": 200000},
+                   {"hermes_peer_uid": 1201}, {"hermes_health_url": "https://[::1]:8700/health?full=1"}):
+        row = dict(good, **fields)
+        assert R.validate([row]) == [row], fields
+    bad = [("hermes_health_url", v) for v in (None, "", 7, "ftp://box-a/health", "/health", "http://", "http://a:x/",
+                                              "http://a:99999/", "http://a/he alth", "http://a/\n",
+                                              "http://user:pw@a/")]
+    bad += [(key, v) for key in ("hermes_socket", "hermes_home") for v in (None, "", 7, "run/a.sock", "/run/a\0")]
+    bad += [("hermes_context_window", v) for v in (None, 0, -1, True, "200000", 1.5)]
+    bad += [("launch_cmd", v) for v in ("'broken", "''", "--help", "a\0b")]
+    for key, value in bad:
+        try:
+            R.validate([dict(good, **{key: value})])
+        except R.RegistryError as e:
+            assert key in str(e), (key, value, str(e))
+        else:
+            raise AssertionError("accepted %s=%r" % (key, value))
+    for key in ("hermes_health_url", "hermes_socket"):
+        try:
+            R.validate([{k: v for k, v in good.items() if k != key}])
+        except R.RegistryError as e:
+            assert key in str(e)
+        else:
+            raise AssertionError("accepted a hermes row without " + key)
+    ok("a hermes row needs a health URL, an absolute socket and an argv launch_cmd; its optional fields are checked")
 
 
 def test_per_row_tmux_schema_fails_closed():

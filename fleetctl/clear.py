@@ -1,8 +1,10 @@
 """fleetctl/clear.py: the clear driver. An agent asks the control plane to clear its own context by DMing the exact
 verb `clear-request` over the fleetctl bus. Claude Code uses pane-gated `/clear` and a fixed boot nudge. A row
-with harness=codex uses codex-driver's queue gate and `/new` with the boot prompt in the same socket request.
+with harness=codex uses codex-driver's queue gate and `/new` with the boot prompt in the same socket request. A row
+with harness=hermes uses the gateway's queue gate, `/new`, then the boot nudge as a second request.
 
-One request, in order. Any refusal pages once (a pluggable Escalation sink, see supervise.py) and stops:
+One request, in order. Any refusal pages once (a pluggable Escalation sink, see supervise.py), is DMed with its
+reason to the agent that asked, and stops:
 
 1. The sender is the registry name the bus derived from the authenticated address (fleetctl.bus); the body is
    only compared against the verb, never read for a name. Anything that is not exactly the verb is ignored.
@@ -39,7 +41,7 @@ from fleetctl.panes import BUSY, DIALOG, IDLE, TIMEOUT, UNSENT, PaneGate
 from fleetctl.registry import RegistryLoader
 from fleetctl.runtime import RowRoutedRuntime
 from fleetctl.supervise import LogEscalation
-from fleetctl import codex
+from fleetctl import codex, control_socket, hermes
 
 log = logging.getLogger("eph-broker.fleetctl.clear")
 
@@ -65,8 +67,8 @@ class ClearDriver:
     default). `clock` and `sleep` drive every wait, the gate's included."""
 
     # A harness adds a handler here and an observer below. Unknown harnesses never fall through to pane typing.
-    handlers = {"claude-code": "_clear", "codex": "_clear_codex"}
-    observers = {"claude-code": "_observe_pane", "codex": "_observe_codex"}
+    handlers = {"claude-code": "_clear", "codex": "_clear_codex", "hermes": "_clear_hermes"}
+    observers = {"claude-code": "_observe_pane", "codex": "_observe_codex", "hermes": "_observe_hermes"}
 
     def __init__(self, loader, runtime, classifier, bus, page=None, marker=None, nudge=DEFAULT_NUDGE,
                  cooldown_s=DEFAULT_COOLDOWN_S, confirm_s=DEFAULT_CONFIRM_S, submit_s=DEFAULT_SUBMIT_S,
@@ -134,7 +136,19 @@ class ClearDriver:
             log.info("fleetctl clear: ignored a DM from %s that is not %r", msg.sender, CLEAR_VERB)
             return
         name = msg.sender
-        self.run(lambda: self.handle(name))
+        self.run(lambda: self._handle_request(name))
+
+    def _handle_request(self, name):
+        """One DMed request: run it and, when it did not complete, tell the agent that asked why. A forced clear
+        (the context watcher calling handle()) has no requester, so it only pages."""
+        result = self.handle(name)
+        if result.ok:
+            return
+        try:
+            if self.bus.send_dm(name, "Your clear-request did not complete: " + result.reason) is not True:
+                log.warning("fleetctl clear: the refusal DM to %s was not delivered", name)
+        except Exception as e:
+            log.warning("fleetctl clear: the refusal DM to %s raised: %s", name, e)
 
     # ---- one request ----
     def handle(self, name):
@@ -193,19 +207,53 @@ class ClearDriver:
     def _observe_codex(self, name, row):
         return codex.observe(row)
 
-    def _clear_codex(self, name, row):
-        # A self-request arrives mid-turn. Give that turn time to finish, but never reset unknown state.
+    def _observe_hermes(self, name, row):
+        return hermes.observe(row)
+
+    def _await_idle(self, observe):
+        """None once `observe()` reads idle, else why /new must not be sent. A self-request arrives mid-turn: give
+        that turn time to finish, but never reset unknown state."""
         deadline = self.clock() + self.gate.idle_wait_s
         while True:
-            cur = codex.observe(row)
+            cur = observe()
             if cur.state != BUSY:
                 break
             left = deadline - self.clock()
             if left <= 0:
-                return self._refuse(name, "/new refused: timed out waiting for idle (%s)" % cur.detail)
+                return "/new refused: timed out waiting for idle (%s)" % cur.detail
             self.sleep(min(self._poll_s(), left))
-        if cur.state != IDLE:
-            return self._refuse(name, "/new refused: %s (%s)" % (cur.state, cur.detail))
+        return None if cur.state == IDLE else "/new refused: %s (%s)" % (cur.state, cur.detail)
+
+    def _clear_hermes(self, name, row):
+        why = self._await_idle(lambda: hermes.observe(row))
+        if why:
+            return self._refuse(name, why)
+        lines, why = hermes.call(row, {"op": "say", "text": "/new", "when": "idle", "silent": True},
+                                 stop_on="held")
+        if lines is None:
+            return self._refuse(name, "/new refused: " + why)
+        _, err, reason = control_socket.verdict(lines)
+        if err and err.startswith("busy:"):
+            return self._refuse(name, "/new busy refusal; the session was not reset")
+        # The gateway took the request, so whatever it answered the reset may have run: cool down.
+        with self._lock:
+            self._last[name] = self.clock()
+        # held: a turn started after the idle read, and /new runs when it ends.
+        if err or reason not in ("finished", "held"):
+            # The reason and the error are the server's text. Page only words from here.
+            known = reason if reason in ("finished", "held", "timeout", "closed", "oversize") else "other"
+            return self._refuse(name, "/new not confirmed (%s, done=%s)" % ("error" if err else "no error", known))
+        nudged, _ = hermes.call(row, {"op": "say", "text": self.nudge}, stop_on="accepted")
+        accepted, err, _ = control_socket.verdict(nudged)
+        if not accepted or err:
+            return self._refuse(name, "reset accepted but boot nudge was not accepted")
+        self._post_marker(name)
+        return self._done(name, ClearResult(True, "reset accepted and boot nudge queued by the gateway"))
+
+    def _clear_codex(self, name, row):
+        why = self._await_idle(lambda: codex.observe(row))
+        if why:
+            return self._refuse(name, why)
         tid0 = codex.thread_id(row)
         lines, why = codex.call(row, {"op": "say", "text": "/new", "when": "idle", "boot": self.nudge},
                                 stop_on="held")
@@ -288,8 +336,9 @@ class ClearDriver:
 
     def _may_retry_enter(self, cur):
         # Narrower than _holds_nudge: a BUSY pane with the nudge queued is still not submitted, but an Enter
-        # there would land while the agent works, so it is refused and paged instead of retried.
-        return cur.state == UNSENT and cur.exact and cur.composer == self.nudge
+        # there would land while the agent works, so it is refused and paged instead of retried. A dim part was
+        # drawn by the harness, not typed, so Enter would submit something else.
+        return cur.state == UNSENT and cur.exact and not cur.dim and cur.composer == self.nudge
 
     def _submitted(self, name):
         """None once the nudge has left the prompt: an empty prompt, idle or busy. A busy pane is not proof on its

@@ -229,6 +229,7 @@ from refusing to touch a file that holds none.
 | `GENERAL_SETTING_SOURCES` | Which Claude Code settings the general worker loads (Claude Code harness only). | `user` |
 | `GENERAL_MCP_CONFIG` | The only MCP config file the general worker may load (`--strict-mcp-config`, Claude Code harness only), see [The general worker](#the-general-worker). | `~/.config/eph-broker/general-mcp.json`; the worker refuses to start if it's missing |
 | `CODE_PORTCULLIS_HOOK` + `CODE_PORTCULLIS_GATE_DIR` | Set BOTH to put the code worker (Claude Code harness only) on the `general` posture: no Bash allow-list, `--permission-mode auto`, a small hard deny-floor (`curl`/`wget`/`ssh` no longer floored), and a PreToolUse(Bash) hook adjudicating every call. The hook is the shell command in `CODE_PORTCULLIS_HOOK`; `CODE_PORTCULLIS_GATE_DIR` (absolute) is passed to it as `PORTCULLIS_GATE_DIR`. The dir must be a worker-only dir holding `mode` = `enforce` AND `full` = `on` (`enforce` alone blocks every call). Unset or half-set: the legacy allow-list grant, unchanged. codex/hermes code workers always keep the allow-list. | Unset (off) |
+| `CODE_PORTCULLIS_ADDRESS`, `CODE_PORTCULLIS_BIN` | Send code and infra worker calls to a Portcullis 0.3 server instead, see [Portcullis 0.3](#portcullis-03). | Unset (off) |
 | `CODE_BROWSER_MCP_CONFIG` | Playwright MCP config loaded only by the label-routed UI code row (`--strict-mcp-config`, Claude Code only). Unset: UI tickets park; ordinary code/issue workers are unchanged. See [The code worker's browser](#the-code-workers-browser). | Unset |
 | `AUTO_MERGE_REPOS` | Repos (`ns/name` list) whose worker MRs merge once the pipeline is green, **with no reviewer**. See [cd-deploy-paths.md](cd-deploy-paths.md#auto-merge-without-a-reviewer-auto_merge_repos). | Off |
 | `CODE_NONCLAUDE_OK` | `1` lets a code worker run on a non-Anthropic backend. Any code worker on the hermes or Codex harness needs it too. | Such a code worker is refused |
@@ -240,6 +241,24 @@ Process settings read by `app.py`: `PORT` (8787), `CONCURRENCY` (5), `CONFIG_DIR
 `routing.py` reads `ROUTES_PATH` (default
 `CONFIG_DIR/routes.json`), the file with your own agent types ([routes.md](routes.md)). Everything else is in
 [settings.md](settings.md).
+
+### Repo catalog groups
+
+`REPO_CATALOG_NS` names the GitLab groups whose repos a ticket may use when
+[repo inference](repo-push-cred.md#repo-inference-experimental) is on. It takes one group or a comma list, for
+example `REPO_CATALOG_NS=you,team`. Spaces, empty items and repeats are ignored. Unset or empty means there is no
+catalog.
+
+- The first group is the main one. A bare name (`repo: app`) means the first group in the list that has it. If
+  that repo is denied, the ticket parks instead of using another group's repo.
+- A full path (`repo: team/app`) always means that exact repo.
+- When two groups have a repo with the same name, the matchers see the later one by its full path.
+- Only whole group names match: `team` does not admit `team-other/app`. Subgroups of a listed group are included.
+- `REPO_DENY`, `REPO_TIER_B` and the push credential check apply to every group. A glob without a group, such as
+  `infra`, matches that name in all of them.
+- The broker account has to be a member of the projects in each group.
+
+A change needs a restart. The cached listing belongs to one exact list, so a changed list is read from GitLab again.
 
 ## Limits and batching
 
@@ -343,6 +362,27 @@ mode judging each action. Two things come from the broker user's home directory 
 So run the broker as a dedicated service user (the RPM creates `eph-broker`), and keep that user's
 `~/.claude/settings.json` and `CLAUDE.md` short and intentional. Anything in them applies to every general
 worker.
+
+## Portcullis 0.3
+
+Set `CODE_PORTCULLIS_ADDRESS=unix:/run/portcullis/sock` to send the shell calls of code and infra workers to a
+Portcullis 0.3 server. For general workers on hermes or Codex set `EXEC_GATE=portcullis03` and
+`EXEC_GATE_PORTCULLIS03_ADDRESS`. Unset both to go back: the 0.2 settings are not touched or read while 0.3 is on.
+
+- **Names.** The server knows each worker as `eph-code-<ticket id>`, `eph-infra-<ticket id>` or
+  `eph-general-<ticket id>`, built from the row and the broker's own ticket id. A worker without a tracker ticket id (a
+  forge issue, an MR note, a release canary) gets `x` and a hash in place of the id, like `eph-code-x1f2e3d4c5b6a`.
+- **Modes live on the server.** The broker reads no `mode` or `full` file, so it can't tell whether an agent is
+  enforced. In shadow mode the hook prints nothing. Codex and hermes then deny the call. Claude Code falls back to its
+  own permission mode, with the broker's deny floors still in place, and `INFRA_GENERAL_NETWORK_PROBES` run without a
+  gate decision. Enforce the names on the server before you turn this on.
+- **A stopped server, a crashed hook or a timeout** blocks the call on every harness. On Claude Code the timeout part
+  needs version 2.1.295 or later. A hook that exits 0 with no answer or bad output is a deny on Codex and hermes only.
+- **Questions** come back as a deny whose text says what to do. The worker retries the same call after a yes.
+- **A bad setting refuses the spawn**: an address that isn't `unix:/absolute/socket`, or a `CODE_PORTCULLIS_BIN` /
+  `EXEC_GATE_PORTCULLIS03_BIN` that isn't an executable file. It never falls back to 0.2 or to the allow-list grant.
+- **Not covered**, as with 0.2: code workers on hermes, and code workers on a non-Anthropic backend on Claude Code. They
+  keep the allow-list grant.
 
 ## The code worker's browser
 
@@ -545,7 +585,7 @@ You can rename any of them with the `*_ENV` variable in parentheses.
 | `NOTIFY_WEBHOOK_SECRET` (`NOTIFY_WEBHOOK_SECRET_ENV`) | Signing notification webhooks (optional) |
 | `NOTIFY_SMTP_PASSWORD` (`NOTIFY_SMTP_PASSWORD_ENV`) | Logging in to the SMTP server (optional) |
 | `EVENTS_WEBHOOK_SECRET` (`EVENTS_WEBHOOK_SECRET_ENV`) | Signing run events (required when `EVENTS_WEBHOOK_URL` is set) |
-| `GITLAB_MR_TOKEN` (`GITLAB_MR_TOKEN_ENV`) | Opening MRs and posting notes. Scope `api`, and at least the Developer role on each project. With repo inference it also lists the catalog namespace. |
+| `GITLAB_MR_TOKEN` (`GITLAB_MR_TOKEN_ENV`) | Opening MRs and posting notes. Scope `api`, and at least the Developer role on each project. With repo inference it also lists the catalog groups. |
 | `GITLAB_ISSUE_TOKEN` (`GITLAB_ISSUE_TOKEN_ENV`) | Optional. Comments on GitLab issues; falls back to `GITLAB_MR_TOKEN` when unset. Scope `api`, and at least the Reporter role on the issue's project. |
 | `GITLAB_MERGE_TOKEN` (`GITLAB_MERGE_TOKEN_ENV`) | Only with the CD module or `AUTO_MERGE_REPOS`; falls back to `GITLAB_MR_TOKEN` when unset. Scope `api`, and a role that may merge into the target branch (Maintainer, or whatever the protected-branch rule requires). |
 | `GITLAB_PUSH_TOKEN` | Only with `REPO_PUSH_BROAD_CRED_ENABLED`, see [repo-push-cred.md](repo-push-cred.md) |
@@ -1049,6 +1089,18 @@ stdlib example, proxy/auth requirements, hot reload and the Fleet quick-view hoo
 - `FLEET_STATUS_PATH`: one JSON status file for all agents, written by your own generator;
 - the `FLEET_MODE:` line in the file at `FLEET_MD_PATH`;
 - `SUPERVISOR_STATUS_PATH` if set, for health flags.
+
+A supervisor session with `"pane_state": "dialog"` (or the older `"prompt_dialog": true`) or
+`"pane_state": "unsent"` shows **Needs you at the pane** (a warning) instead of Working, in the Fleet
+table and in the Agents tab list and detail header. These follow the pane classifier's names
+([fleetctl.md](fleetctl.md#pane-classifier-and-gates)): a harness dialog such as a permission prompt or
+menu, or text typed into the prompt and never sent. The fleetctl supervise sweep writes `pane_state`
+for its Claude Code sessions ([status file](fleetctl.md#status-file)), so point `SUPERVISOR_STATUS_PATH`
+at `FLEETCTL_SUPERVISE_STATUS_PATH`, or at a supervisor that writes the same field. The Agents tab
+reads the same file in the viewer module (`SUPERVISOR_STATUS_PATH` in its environment) on each
+presence poll and ignores a file older than 180 seconds. A session reported dead (`"alive": false`)
+never shows it. The copy-to-attach chip copies
+`fleetctl attach <agent>`, which reaches the agent on its own tmux server.
 
 ### Container TFAs
 

@@ -258,13 +258,13 @@ own TEXT: every `Bash` / `exec_command` command must start with the EXACT litera
 and contain no OTHER `cd`. Whatever hidden directory Codex actually starts the shell in, an absolute `cd` into
 the worktree moves it there before anything else runs, and with no second `cd` available to leave again, every
 relative path really is relative to the worktree from then on. The prefix ends in `|| exit 1; ` (a statement
-terminator), not `&& ` (H1, eph-broker !185 review): `cd WT && A & B` backgrounds `(cd WT && A)` into a forked
+terminator), not `&& `: `cd WT && A & B` backgrounds `(cd WT && A)` into a forked
 subshell, so the `cd` never reaches the parent shell and `B` runs in whatever hidden workdir Codex actually
 started the shell in instead; `cd WT || exit 1; ...` always runs the `cd` to completion in the parent shell
 first, whatever follows. When the part after the prefix does not even parse (e.g. a bare `&`), the gate denies
 outright rather than skipping the second-cd / bare-interpreter checks. The worker's signed prompt is told the
 exact required prefix (`codex_gate.worker_system_prompt`, appended the same way `hermes.worker_system_prompt`
-appends `gate.PATCH_EDIT_RULE`) for EVERY capability, `mr-review` included (M1, eph-broker !185 review): it
+appends `gate.PATCH_EDIT_RULE`) for EVERY capability, `mr-review` included: it
 still reads through the shell and needs the prefix on its reads too, even though it is otherwise read-only.
 
 Codex's sandbox runs as the broker's user, so the same-user reads in

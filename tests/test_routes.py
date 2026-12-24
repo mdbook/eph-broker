@@ -19,7 +19,7 @@ import site_env  # noqa: F401
 import coalescer
 import label_row  # noqa: F401
 import routing
-from routing import Router,RoutesConfigError, load_config_routes
+from routing import Router, RoutesConfigError, load_config_routes
 from adapters.cc import CCAdapter
 from echo_guard import EchoGuard, RunRegistry
 from envelope import EnvelopeParser

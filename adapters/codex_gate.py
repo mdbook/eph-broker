@@ -65,7 +65,7 @@ WORKDIR BYPASS FIX (HIGH, pre-existing on main whatever code_mode_host is): an o
     appends `gate.PATCH_EDIT_RULE`.
     Portcullis gets the command without the prefix (`cwd` says the same): it can't resolve git's checkout after it.
     Its environment also drops the broker's own git history slots (_portcullis_env), for the same reason.
-    H1 (FAIL on main 0624ceaf): the prefix used to end `&& ` (a list AND-operator, not a
+    H1: the prefix used to end `&& ` (a list AND-operator, not a
     statement terminator). bash parses `cd WT && A & B` as `(cd WT && A) &` followed by `B`: the backgrounded
     `(cd WT && A)` runs in a FORKED subshell, so its `cd` never touches the parent shell's directory at all, and
     `B` then runs in whatever hidden workdir Codex actually started the shell in - neither this hook nor the judge

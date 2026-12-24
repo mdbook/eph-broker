@@ -131,7 +131,7 @@ def test_dead_session_is_spawned_and_alive_left_alone():
 
 
 def test_alive_session_reports_pane_state_from_the_classifier():
-    """Ticket 4590: the sweep's one pane read gives the dashboard dialog / unsent text (fleetctl/panes.py)."""
+    """The sweep's one pane read gives the dashboard dialog / unsent text (fleetctl/panes.py)."""
     from fleetctl.panes import ClaudeCodeClassifier
     panes_dir = os.path.join(HERE, "fixtures", "panes", "claude-code")
     screens = {n: open(os.path.join(panes_dir, f), encoding="utf-8").read() for n, f in (
@@ -350,7 +350,7 @@ def test_no_pane_text_in_pages_logs_or_status():
     ok("pages, logs and the status file carry the name and duration, never pane text")
 
 
-# ---- stalled sessions (ticket 4680) ----
+# ---- stalled sessions ----
 class InboxBus:
     """The two inbox calls of a Bus. `dms` are arrival times by name; a name in `blind` cannot be told."""
 

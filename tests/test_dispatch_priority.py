@@ -209,7 +209,7 @@ class DispatchTests(unittest.TestCase):
         assert fresh not in co.pending_held_by()
 
     def check_model_label_dispatch(self, path, label):
-        """Exercise intake through first-turn admission, not just apply_model_label (ticket 3062)."""
+        """Exercise intake through first-turn admission, not just apply_model_label."""
         import routing_overrides
 
         class CapturedTurn(Exception):

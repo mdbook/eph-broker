@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""sync_clone.py: cut granted workers away from the live checkout that a docker sync updates (ticket 4374).
+"""sync_clone.py: cut granted workers away from the live checkout that a docker sync updates.
 
 The write relay's `docker-rw.sh sync` trusts EPH_WRITE_DOCKER_SYNC_REPO and its `.git`. A worktree cut from that
 checkout shares the `.git`, so its worker could write what the sync trusts, and the relay rightly refuses it.

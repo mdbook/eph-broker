@@ -6254,7 +6254,7 @@ def test_code_floor_guard_denies_before_portcullis_allows():
                    'grep -rn "rm" src', "git commit -m 'git push is blocked, use git reset docs'",
                    "git --no-pager log -3", "git --version", "git -P diff --stat HEAD~1"):
         assert run(ok_cmd) is None, ok_cmd   # no answer: network moved to Portcullis, not floored
-    # ticket 4150: an unscoped content diff over a revision range is on the git secret floor
+    # an unscoped content diff over a revision range is on the git secret floor
     assert run("git -P diff HEAD~1") == "deny"
     # FAIL CLOSED: any internal error on a Bash payload is a deny, never "no answer"
     assert run("git status", payload="not json") == "deny"
@@ -6527,7 +6527,7 @@ def test_code_judged_mode_deny_floor_and_nonclaude_fallback():
     backend (bypass_classifier=True) has NO judge to run under at all under judged mode (the classifier
     stalls there, and the test-shaped guard is a narrow Bash fast-path, not a tool-call judge) - so judged
     mode must never apply to it: it keeps acceptEdits + the same narrow allow-list as the non-judged call,
-    byte-identical, never a --dangerously-skip-permissions widening (fix for the !203 Full review FAIL)."""
+    byte-identical, never a --dangerously-skip-permissions widening (fix for a Full review FAIL)."""
     for runner in (None, "pytest", "npm", "bogus"):
         g_legacy = capability_tool_grant("code", test_runner=runner)
         g_judged = capability_tool_grant("code", test_runner=runner, judged=True)
@@ -6793,7 +6793,7 @@ def test_code_test_shaped_guard_never_allows_lookalikes_or_non_test_commands():
         "go test -overlay=overlay.json ./...", "go test -modfile=go.mod1 ./...", "go test -C /tmp ./...",
         "cargo test -C /tmp",
         "tox -x",
-        # fix round 4, opus delta review of !209: B1 - shlex leaves bash expansion
+        # fix round 4, opus delta review: B1 - shlex leaves bash expansion
         # syntax unexpanded, so a flag allowlist checked on shlex's OUTPUT is bypassable wholesale; every
         # command from the review's bypass table, verbatim, must now be a non-allow.
         "pytest $'-p' os", "pytest $'--basetemp=/tmp/victim'", "pytest ${UNSET_X:---rootdir=/tmp}",
@@ -6826,12 +6826,12 @@ def test_code_test_shaped_guard_never_allows_lookalikes_or_non_test_commands():
         # STARTS with `=` is rejected explicitly; the leading `~` forms are already excluded by the charset.
         "=pytest", "pytest =pytest", "pytest =/usr/bin/pytest", "go test =go",
         "=pytest tests/", "tox =tox -e py39",
-        # fix round 5 (opus delta review of !210, B1): the env-prefix stripper's word boundary is a
+        # fix round 5 (opus delta review, B1): the env-prefix stripper's word boundary is a
         # literal single ASCII space ONLY, never Python `\s`/str.split() semantics - each of these embeds a
         # DIFFERENT whitespace-ish byte between the env assignment and the next word (VT, FF, CR, FS,
         # NEL, NBSP, EM SPACE respectively); bash treats every one of them as part of the env VALUE, not a
         # word break, so the command bash actually runs is `git push origin HEAD:main` (the env word
-        # swallows "CI=1<char>pytest" whole) - the exact !210 delta-review bypass table. Checked on the
+        # swallows "CI=1<char>pytest" whole) - the exact delta-review bypass table. Checked on the
         # WHOLE raw command now (not just the post-env-strip remainder), so these fail outright.
         "CI=1\x0bpytest git push origin HEAD:main", "CI=1\x0cpytest git push origin HEAD:main",
         "CI=1\rpytest git push origin HEAD:main", "CI=1\x1cpytest git push origin HEAD:main",
@@ -6865,7 +6865,7 @@ def test_code_test_shaped_guard_never_allows_lookalikes_or_non_test_commands():
 
 
 def test_code_test_shaped_guard_realpath_confines_symlinked_positional():
-    """fix round 5 / B2 (opus delta review of !210), extended by fix round 6 (B2 blocking fix), fix
+    """fix round 5 / B2 (opus delta review), extended by fix round 6 (B2 blocking fix), fix
     round 7 (F1 go import paths, F5 worktree-root anchor) and fix round 8 (F5 regression): a path-like
     positional is realpath-confined, with the TWO directories kept distinct - the broker's worktree root
     (hook argv) is the realpath BOUNDARY, while the PreToolUse payload `cwd` is the RESOLUTION BASE a
@@ -6984,7 +6984,7 @@ def test_code_test_shaped_guard_realpath_confines_symlinked_positional():
 
 
 def test_code_test_shaped_guard_floor_wins_even_when_test_shaped():
-    """The deny-floor is checked by the HOOK ITSELF before any allow (the !202 BLOCK's floor-wins
+    """The deny-floor is checked by the HOOK ITSELF before any allow (an earlier BLOCK's floor-wins
     requirement): a command that matches the test-shaped table but ALSO matches one of the code row's
     deny-floor `Bash(...)` patterns gets no answer at all from this hook - never "allow" - so it falls
     through to the harness's own pipeline, where the floor enforces itself exactly as it would for any
@@ -7918,7 +7918,7 @@ def test_inbox_hindsight_guard_blocks_alerts_but_keeps_receipts():
                   "17 new remote systems engineer jobs", "Job-board notification",
                   "Systems Engineer at Example Corp; Security Analyst at Other Corp",
                   "Receipt: Developer at Example Corp; Administrator at Other Corp"):
-        assert "ticket 3598" in run(call({"content": alert})), alert
+        assert "job-alert content is not a memory" in run(call({"content": alert})), alert
         assert run(call({"content": alert}, wrapper="/opt/site/bin/mcp-ro.sh")), alert
     # Tags/context alone count; batch items cannot hide an alert behind a valid receipt.
     for args in ({"content": "Captured six roles", "tags": ["Claude-Job-Alert"]},
@@ -7938,7 +7938,8 @@ def test_inbox_hindsight_guard_blocks_alerts_but_keeps_receipts():
     # The guard follows the configured wrapper name, which the hook command passes.
     assert guard[-1] == "mcp-ro.sh", guard
     guard[-1] = "read-tools.sh"
-    assert "ticket 3598" in run(call({"content": "New board JOB-ALERT captured"}, wrapper="read-tools.sh"))
+    assert "job-alert content is not a memory" in run(
+        call({"content": "New board JOB-ALERT captured"}, wrapper="read-tools.sh"))
     assert run(call(receipt, wrapper="read-tools.sh")) is None
     # The chat worker has a fixed recall-only wrapper, not this triage retain path.
     from adapters.cc import _INBOX_CHAT_DENIED
@@ -8658,9 +8659,9 @@ def test_mr_review_tier_selection():
 
 
 def test_mr_review_tier_reason_never_leaks_the_matched_path():
-    """Fix round 3 for !186 (B1): a "full" reason from a MR_REVIEW_FULL_PATHS hit must name
+    """Fix round 3 (B1): a "full" reason from a MR_REVIEW_FULL_PATHS hit must name
     only the matching GLOB (site config, trusted), never the matched PATH (diff content, which can be
-    worker-chosen) - the string is posted verbatim into the MR note. Round 2 (!184) instead tried to
+    worker-chosen) - the string is posted verbatim into the MR note. Round 2 instead tried to
     regex-redact a rendered path back out of the string in adapters/cc.py
     (_TIER_REASON_PATH_RE/_redact_tier_reason_paths, now deleted); that shape-based redaction still leaked
     a root-level slash-free path (no '/' to match on) and could be confused by a quote inside the path.
@@ -8702,7 +8703,7 @@ def test_mr_review_tier_reason_never_leaks_the_matched_path():
 
 
 def test_mr_review_tier_quick_is_a_narrow_allowlist_not_a_denylist():
-    """B2, fix round 6 (H1, broker Full-review FAIL on !190): quick is a CLOSED POSITIVE
+    """B2, fix round 6 (H1, broker Full-review FAIL): quick is a CLOSED POSITIVE
     allowlist - a fixed set of prose-named files (README/LICENSE/CHANGELOG/CONTRIBUTING/COPYING/NOTICE,
     bare or with a prose extension - .md/.txt/.rst) matched by ANCHORED exact basename, plus docs/doc
     directory content that ITSELF carries a prose extension - NEVER a blanket by-extension OR by-prefix
@@ -8761,7 +8762,7 @@ def test_mr_review_tier_quick_is_a_narrow_allowlist_not_a_denylist():
 
 
 def test_mr_review_tier_quick_closed_prose_set_rejects_lookalike_code_paths():
-    """Fix round 6 (H1, broker Full-review FAIL on !190): the exact lookalike paths the
+    """Fix round 6 (H1, broker Full-review FAIL): the exact lookalike paths the
     failed review named as still rating quick under round 5's prefix/directory-based allowlist must now
     all rate standard - a prefix match (README*/CHANGELOG*/LICENSE*/CONTRIBUTING*) let "readme_utils.py"
     and "license_check.py" (basename merely STARTS WITH the prose name) and "changelog/gen.py" (full-path
@@ -8814,7 +8815,7 @@ def test_mr_review_tier_quick_excludes_agent_instruction_and_build_files():
 
 
 def test_mr_review_tier_quick_excludes_docs_requirements_txt():
-    """N2, fix round 7 (Full review of !192): docs/*.txt (and */docs/*.txt) admit a pip
+    """N2, fix round 7 (Full review): docs/*.txt (and */docs/*.txt) admit a pip
     requirements file by directory+extension alone, same class as CMakeLists.txt - but a docs BUILD
     executes it, and it has no single fixed name an exact-name exclude could catch: docs/doc-requirements.
     txt and docs/rtd_requirements.txt (both real Read-the-Docs conventions) don't even start with
@@ -8870,7 +8871,7 @@ def test_mr_review_tier_mode_symlink_submodule_changes_never_quick():
 
 
 def test_mr_review_tier_symlink_retarget_and_bodyless_gitlink_never_quick():
-    """Fix round 5 (broker BLOCK on !188): M1's _MODE_OR_LINK_RE only matched `new|deleted
+    """Fix round 5 (broker BLOCK): M1's _MODE_OR_LINK_RE only matched `new|deleted
     file mode`, `old|new mode`, and `Subproject commit` lines - all of which require either a NEW/DELETED
     path or a rendered Subproject-commit body. A RETARGET of an ALREADY-TRACKED symlink emits NEITHER: git
     prints no mode line at all for an existing path, so the mode shows up ONLY on the `index
@@ -8954,7 +8955,7 @@ def test_mr_review_tier_rename_or_copy_of_non_regular_file_never_quick():
 
 
 def test_mr_review_tier_renamed_symlink_to_fake_index_header_path_never_quick():
-    """N1, fix round 7 (Full review of !192): _REGULAR_FILE_MODE_RE's first alternative
+    """N1, fix round 7 (Full review): _REGULAR_FILE_MODE_RE's first alternative
     (`index <sha>..<sha> 100644`) had no leading `^` anchor, so it matched that text ANYWHERE in a diff
     block - not only on its own `index` header line, but also inside a `rename to <path>` (or
     `diff --git a/x b/<path>`) line whose PATH happens to END in literal text shaped exactly like that
@@ -9154,7 +9155,7 @@ def test_mr_review_tier_reads_site_cd_tier_config_additions():
 
 
 def test_mr_review_tier_quick_allowlist_is_config_driven_add_only():
-    """Fix round 5 (broker BLOCK on !188): the quick allowlist (README*/CHANGELOG*/
+    """Fix round 5 (broker BLOCK): the quick allowlist (README*/CHANGELOG*/
     LICENSE*/CONTRIBUTING*/docs//doc) is config-driven the same way MR_REVIEW_FULL_PATHS is - a site's
     config/cd-tier.json `quick_patterns` list (routing._quick_patterns) UNIONS onto the built-in default,
     add-only: it can WIDEN which paths qualify for quick, never narrow the shipped defaults away (there is
@@ -9693,7 +9694,7 @@ def _launch_review(heads, *, head_sha="a" * 40, make=None, extra=None, wt=None):
 
 
 def test_mr_review_queued_in_a_drain_reviews_the_moved_head():
-    """Ticket 4229: a review queued during a drain whose branch is pushed to meanwhile gives ONE review, cut at
+    """A review queued during a drain whose branch is pushed to meanwhile gives ONE review, cut at
     the head GitLab reports at launch, with the brief, the diff and the verdict all bound to that commit."""
     git = lambda *a: subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout.strip()
     with tempfile.TemporaryDirectory() as d, _hold_test_broker(durable=True) as (b, calls):
@@ -14491,7 +14492,7 @@ assert(rendered.includes('Temporary · Hermes · pool-&lt;b&gt; · age 1h'));
 assert(rendered.includes('Checking &lt;ticket&gt;') && rendered.includes('NOW.md last edited'));
 assert(rendered.includes('example-model') && !rendered.includes('pool-<b>'));
 assert(!needCard({...container, busy:true}, {sev:'warn', head:'Check'}).includes('attach'));
-// The copy chip names fleetctl, which reaches the agent's own tmux server (ticket 4590).
+// The copy chip names fleetctl, which reaches the agent's own tmux server.
 const card = needCard({name:'ops', busy:true}, {sev:'warn', head:'Check'});
 assert(card.includes('>fleetctl attach ops</code>') && !card.includes('tmux attach'));
 assert(!needCard({name:'a;b', busy:true}, {sev:'warn', head:'Check'}).includes('attach'));   // not shell-safe: no chip
@@ -14502,7 +14503,7 @@ assert(!needCard({name:'a;b', busy:true}, {sev:'warn', head:'Check'}).includes('
 
 
 def test_fleet_needs_you_at_the_pane():
-    """A dialog or unsent prompt text reads "Needs you at the pane", never "Working" (ticket 4590)."""
+    """A dialog or unsent prompt text reads "Needs you at the pane", never "Working"."""
     node = shutil.which("node")
     if not node:
         SKIPPED.append("Fleet needs-you-at-the-pane: node unavailable")
@@ -15564,7 +15565,7 @@ def test_codex_context_contract():
 
 
 def test_fleet_row_of_an_agent_on_another_host():
-    """Ticket 4761: a live module entry beats this host's stood-down flag; without one the row stays stood down."""
+    """A live module entry beats this host's stood-down flag; without one the row stays stood down."""
     node = shutil.which("node")
     if not node:
         SKIPPED.append("Fleet row of a moved agent: node unavailable")
@@ -15767,7 +15768,7 @@ def test_supervisor_flags():
         assert set(flags) == {"cards", "agent-a", "agent-b", "agent-d", "agent-e"}, flags
         assert [f["t"] for f in flags["cards"]] == ["resurrecting, attempt 2", "auto-mode stopped 10m ago",
                                                   "heartbeat stale"]
-        # A dead pane's last dialog reading is not a reason to go to it (ticket 4590)
+        # A dead pane's last dialog reading is not a reason to go to it
         assert [(f["t"], f["sev"]) for f in flags["agent-a"]] == [("supervisor gave up resurrecting", "bad")]
         assert flags["agent-d"] == [{"t": "Needs you at the pane", "sev": "warn", "pane": "dialog"}]
         assert flags["agent-e"] == [{"t": "Needs you at the pane", "sev": "warn", "pane": "unsent"}]
@@ -19004,8 +19005,8 @@ def test_catalog_force_refresh():
     REPO_CATALOG_TTL_S (the memo doesn't expire). repo_catalog.refresh_now() (the POST /catalog/refresh
     backing) must bypass that TTL so the new repo is visible immediately, must report added/removed repos,
     and a GitLab listing failure must NEVER report ok=True off the stale-cache fallback, nor swap the older
-    cached contents into _MEM, whether or not a cache file happens to exist (
-    MR !150 fix round): _MEM must be left byte-for-byte untouched (same object, same "at") on any failure,
+    cached contents into _MEM, whether or not a cache file happens to
+    exist: _MEM must be left byte-for-byte untouched (same object, same "at") on any failure,
     and the PREVIOUS catalog keeps serving ordinary routing."""
     import repo_catalog as RC
     import urllib.request as UR
@@ -19432,7 +19433,7 @@ def test_cc_ladder_enabled():
                 assert made == [] and labels == [9356] and "WAITING ON YOU" in comments[0][1], (made, comments)
             finally:
                 RI.infer = o_inf
-            # ticket 4146 FR1: an explicit repo: first token that resolves to nothing (a bare unlisted name, with or
+            # an explicit repo: first token that resolves to nothing (a bare unlisted name, with or
             # without trailing prose, or a malformed token) parks with ONE comment quoting the line and the reason;
             # it never falls through to inference, even when the title names a listed repo
             import html
@@ -19472,7 +19473,7 @@ def _laya_never(text, options):
 
 
 def test_title_prefix_and_unlisted_repo():
-    """Ticket 3544: a `name:` title prefix exactly naming a catalog repo is a strong pick (even a common word);
+    """A `name:` title prefix exactly naming a catalog repo is a strong pick (even a common word);
     a prefix or spelled-out `ns/name` naming a GitLab project outside the catalog asks, naming it."""
     import repo_infer as RI
     cat = _catalog()
@@ -19800,7 +19801,7 @@ def test_enable_rerun_requires_dev_assignee_and_clears_marker():
 
 
 def test_general_row_park_comment_rerun_and_prune():
-    """Ticket 3544 fix round 1: a general-row (@eph) ladder park is owned by the general row's assignee, so a
+    """A general-row (@eph) ladder park is owned by the general row's assignee, so a
     human comment naming the repo re-arms it and a task event keeping eph keeps the marker."""
     import app as A, routing
     assert routing.park_assignees("general") == {routing.FLEET_ASSIGNEE.lower()}
@@ -19836,7 +19837,7 @@ def test_general_row_park_comment_rerun_and_prune():
 
 
 def test_general_inferred_repo_gate_is_separate():
-    """Ticket 3544 fix round 1: only the general row's inference path admits catalog repos; the plain
+    """Only the general row's inference path admits catalog repos; the plain
     general allowlist (routes.json validation, config-row spawn gate) is unchanged and never reads the catalog."""
     import routing, repo_catalog as RC
     cat = _catalog()
@@ -21781,7 +21782,7 @@ class _DmProgressWriteRejectingStore:
 
 
 def test_cd_failed_dm_progress_write_preserves_the_acknowledged_comment():
-    """ROUND 6 (BLOCKING, !228 review): a failed DM-PROGRESS write must NOT erase an already-acknowledged
+    """ROUND 6 (BLOCKING): a failed DM-PROGRESS write must NOT erase an already-acknowledged
     comment. Start in state {"dm": false, "comment": true}: the comment is already acknowledged and the DM is
     outstanding. The phase write is ACCEPTED; the DM-progress write is REJECTED once. Reverting the fix (the
     helper's early return hard-codes {"dm": True, "comment": False}) turns this RED: the helper drops comment
@@ -22406,7 +22407,7 @@ def test_notify_dm_verbatim():
 
 def test_engine_code_is_full_by_default():
     """Fleet policy: shared engine/gate/launcher code = Full. eph-broker engine paths are Full with NO config
-    (code default) and via the shipped config/cd-tier.json; dash/docs/tests stay Light; a worker MR touching
+    (code default) and with the example or site cd-tier config; dash/docs/tests stay Light; a worker MR touching
     adapters/cc.py -> no merge + ops DM."""
     import cd
     eb = "owner/eph-broker"
@@ -22419,10 +22420,11 @@ def test_engine_code_is_full_by_default():
         assert cd.classify_paths([p], None, eb) == ("light", []), p
     assert cd.classify_paths(["adapters/cc.py"], None, "owner/other") == ("light", [])   # per-repo only
     assert cd.classify_paths(["adapters/cc.py"], None, "Owner/Eph-Broker")[0] == "full"  # case-insensitive
-    with open(os.path.join(ROOT, "config", "cd-tier.json")) as f:
-        shipped = json.load(f)
-    assert shipped["repo_patterns"] == cd.DEFAULT_REPO_PATTERNS, "shipped cd-tier.json drifted from code default"
-    assert cd.classify_paths(["adapters/cc.py"], shipped, eb)[0] == "full"
+    with open(os.path.join(ROOT, "config", "cd-tier.example.json")) as f:
+        example = json.load(f)
+    assert cd.classify_paths(["adapters/cc.py"], example, eb)[0] == "full"
+    assert cd.classify_paths(["billing/x.py"], example, "group/my-app") == ("full", [("billing", "billing/x.py")])
+    assert cd.classify_paths(["x.py"], example, "group/my-infra") == ("full", [("unlisted", "x.py")])
     assert cd.classify_paths(["adapters/cc.py"], {"repo_patterns": {}}, eb)[0] == "full"   # config can't remove
     restore = _cd_env()
     try:
@@ -22435,7 +22437,7 @@ def test_engine_code_is_full_by_default():
     finally:
         restore()
     ok("eph-broker engine code (adapters/*, app/routing/coalescer/..., prompts, hooks, packaging, workers) "
-       "is Full by default + via shipped cd-tier.json; docs/tests/README stay Light; a worker MR touching "
+       "is Full by default + with a cd-tier config; docs/tests/README stay Light; a worker MR touching "
        "adapters/cc.py -> no merge + ops DM")
 
 
@@ -22500,6 +22502,7 @@ def test_review2_engine_repo_unlisted_is_full():
        "Full; only docs/tests/README stay Light; config can add default-Full repos")
 
 
+@_needs("config/cd-tier.json")
 def test_portcullis_repos_shipped_default_full():
     """Gate repos default to Full, with only docs/tests/README eligible for Light."""
     import cd
@@ -23104,7 +23107,7 @@ def test_retired_set_registry_exclude_ttl_and_listener_flip():
 
 
 def test_registry_host_filter_moved_agent_never_autoreplied():
-    """Ticket 3991 dual run: an agent moved to another host keeps a stale stood-down legacy row (no host). Neither
+    """Dual run: an agent moved to another host keeps a stale stood-down legacy row (no host). Neither
     the new host's broker nor the old one may listen for (auto-reply as) its bot while its hosted row is live."""
     import zulip_wake as ZW
     d = tempfile.mkdtemp()
@@ -23145,7 +23148,7 @@ def test_registry_host_filter_moved_agent_never_autoreplied():
 
 
 def test_moved_bot_rechecked_in_handler_before_reconcile():
-    """Ticket 3991 fix round 2: a listener outlives a registry change until the next reconcile. A retired bot that
+    """A listener outlives a registry change until the next reconcile. A retired bot that
     moves to a live row on another host must not be woken or auto-replied as from here once the cache refreshes,
     even when the message arrives through the listener that already exists."""
     d = tempfile.mkdtemp()
@@ -23188,7 +23191,7 @@ def test_moved_bot_rechecked_in_handler_before_reconcile():
 
 
 def test_live_registry_row_drops_retired_bot():
-    """Ticket 4545: a moved agent keeps a stood-down row in the chat registry while its live row is only in the
+    """A moved agent keeps a stood-down row in the chat registry while its live row is only in the
     fleetctl registry. It gets no listener, whichever way the live row names it."""
     import zulip_wake as ZW
     d = tempfile.mkdtemp()
@@ -24938,7 +24941,7 @@ def test_resolve_infra_repo_defaults_to_docker():
 
 
 def test_resolve_infra_repo_slug_maps_or_parks():
-    # ticket 4085: a GitLab slug on the repo: line resolves through INFRA_REPO_MAP; an unknown slug raises
+    # a GitLab slug on the repo: line resolves through INFRA_REPO_MAP; an unknown slug raises
     # (the caller parks the ticket) and NEVER falls back to the row default.
     import routing as R
     allowed = {"/srv/infra", "/srv/ansible"}.__contains__
@@ -25090,7 +25093,7 @@ def test_infra_worker_rejected_when_docker_not_allowlisted():
 
 
 def test_infra_worker_unresolvable_repo_line_parks_without_worktree():
-    # ticket 4085 FR1: the adapter's infra branch must PARK (comment + parked label) and cut no worktree when
+    # the adapter's infra branch must PARK (comment + parked label) and cut no worktree when
     # the repo: line names an unmapped slug or an unsupported value; raising alone is not proof of parking.
     for val in ("group/unknown", "https://gitlab.example.com/group/ansible"):
         labels = []
@@ -25102,7 +25105,7 @@ def test_infra_worker_unresolvable_repo_line_parks_without_worktree():
         note = comments[0][1]
         assert "WAITING ON YOU" in note and "no worker was spawned" in note and "INFRA_REPO_MAP" in note, note
         assert val in note, (val, note)   # the comment names the offending value
-        # ticket 4146 FR1: it also quotes the declaration line and the token read from it
+        # it also quotes the declaration line and the token read from it
         assert f"Read the line <code>repo: {val}</code> as <code>{val}</code>" in note, (val, note)
         assert labels == [9361], (val, labels)
         assert any("infra worker" in m and "rejected" in m for m in alerts) and dms == [], (val, alerts, dms)
@@ -25252,7 +25255,7 @@ def test_infra_general_network_probes_grant():
 def test_network_probes_need_an_armed_adjudicator():
     """No armed Portcullis = no probe grant. Absent, incomplete (no hook, relative gate dir) and unarmed (mode or
     full off) config, and a classifier-bypass turn under an armed gate, all spawn the row's restricted grant and
-    hooks, changed only by the row's remote-exec/probe floor (ticket 3986) being added: curl stays denied and no
+    hooks, changed only by the row's remote-exec/probe floor being added: curl stays denied and no
     probe is allowed, because nothing would judge each call."""
     row = cc._PROBE_ROW_FLOORED
 
@@ -25372,7 +25375,7 @@ def test_infra_general_floor_hook_allows_ssh_keyscan_denies_ssh():
 
 
 def test_infra_general_floor_hook_denies_remote_exec_and_probe_writes():
-    """Ticket 3986: RUN the armed infra/general floor guard on real commands. The rest of the remote-exec class
+    """RUN the armed infra/general floor guard on real commands. The rest of the remote-exec class
     (scp, sftp, rsync, sshfs, git --upload-pack/--receive-pack/--exec/-u, GIT_SSH*/GIT_CONFIG*), nmap's Lua
     options (--script and its spellings, -sC, -A, --resume) and curl's upload/write/config flags are hard-denied,
     bundled short options included, with and without the probes; the probe set (curl GET, openssl s_client,
@@ -25503,7 +25506,7 @@ def _guard_repo(files):
 
 
 def test_code_floor_guard_git_secret_floor():
-    """Ticket 4150: workers can review their own change. git merge-base, name/stat diffs, content diffs with an
+    """Workers can review their own change. git merge-base, name/stat diffs, content diffs with an
     explicit non-env file list, diffs carrying the three env excludes, and a plain index/HEAD diff in a repo that
     tracks no env file get no floor answer. Unscoped content diffs, env-file pathspecs, directories, globs, partial
     excludes and shapes the shell or a wrapper could change are denied with a message naming the passing forms."""
@@ -25582,7 +25585,7 @@ def test_code_floor_guard_git_secret_floor():
 
 
 def test_code_floor_guard_git_secret_floor_history_and_spelling():
-    """Ticket 4150 fix round 1: in a repo whose history tracks env files, options that widen the patch past the
+    """In a repo whose history tracks env files, options that widen the patch past the
     pathspec (--full-diff, --follow), a path that was a directory holding an env file before it was deleted, a
     log.follow reach-back across a secret file's rename, and quoted/escaped/unresolvable spellings of git all deny.
     A plain explicit-file log/diff over the same history still passes."""
@@ -25645,7 +25648,7 @@ def test_code_floor_guard_git_secret_floor_history_and_spelling():
 
 
 def test_code_floor_guard_merge_base_lifted_plumbing_still_denied():
-    """Ticket 4150: `git merge-base` is no longer caught by the merge floor; the merge -F/--file closers, the named
+    """`git merge-base` is no longer caught by the merge floor; the merge -F/--file closers, the named
     merge plumbing and any other `git merge-<x>` still deny, in the grant patterns and the floor hook."""
     import fnmatch
     from hooks.code_floor_guard import violates
@@ -25665,7 +25668,7 @@ def test_code_floor_guard_merge_base_lifted_plumbing_still_denied():
 
 
 def test_infra_general_floor_hook_probe_exact_forms():
-    """Ticket 4150: on the armed infra/general row `ssh -V` (client version, no host) and openssl s_client with
+    """On the armed infra/general row `ssh -V` (client version, no host) and openssl s_client with
     -servername/-brief/-showcerts and stdin from /dev/null pass the floor hook; any ssh with a host stays denied."""
     _, denied = _infra_general_floor_hook()
     for cmd in ("ssh -V", " ssh -V ", "openssl s_client -connect host.example:443",
@@ -25681,7 +25684,7 @@ def test_infra_general_floor_hook_probe_exact_forms():
 
 
 def test_ansible_syntax_extra_vars_floor_hook():
-    """Ticket 4150: the floor hook lets literal `-e key=value` / `--extra-vars key=value` through on the ansible-syntax
+    """The floor hook lets literal `-e key=value` / `--extra-vars key=value` through on the ansible-syntax
     runner's empty-inventory call; @file, JSON, Jinja, shell syntax, vault and every other option stay denied, and
     `-i /dev/null` stays mandatory."""
     from hooks import code_floor_guard as G
@@ -25712,7 +25715,7 @@ def test_ansible_syntax_extra_vars_floor_hook():
 
 
 def test_infra_general_curl_probe_is_an_allowlist():
-    """Ticket 3986 fix round: curl on infra/general is held to an ALLOWLIST of read-only options, not a deny-list of
+    """curl on infra/general is held to an ALLOWLIST of read-only options, not a deny-list of
     prefixes. curl accepts any unambiguous long-option abbreviation, so abbreviated upload/body/output options
     (--upl, --data-b, --outp), unknown options and `--no-` forms are denied, as is any probe whose FIRST argument
     is not -q/--disable (curl would read ~/.curlrc). The list is a per-row knob (INFRA_GENERAL_CURL_PROBE_OPTIONS)
@@ -25771,7 +25774,7 @@ def test_infra_general_curl_probe_is_an_allowlist():
 
 
 def test_infra_general_curl_probe_must_be_shell_literal():
-    """Ticket 3986 fix round 2: the hook checks shlex.split(piece), but the shell expands and redirects before curl
+    """The hook checks shlex.split(piece), but the shell expands and redirects before curl
     runs, so a curl probe must be shell-literal: no $ or backtick outside single quotes, no redirection, process
     substitution, unquoted glob, brace, escape or comment. Quoted literal headers and -w formats still pass."""
     _, denied = _infra_general_floor_hook()
@@ -25809,7 +25812,7 @@ def test_infra_general_curl_probe_must_be_shell_literal():
 
 
 def test_infra_general_curl_probe_must_be_a_simple_command():
-    """Ticket 3986 fix round 4: the hook used to cut the line into pieces on groups, pipes and lists and check only
+    """The hook used to cut the line into pieces on groups, pipes and lists and check only
     the curl piece, so a redirect or pipe on a group around the call (`(curl -q ...) > f`, `|&`) escaped. Now a
     line that mentions curl anywhere must be exactly one curl call: no unquoted ( ) { } ; & | < > $ backtick,
     newline or other control character, nothing chained before or after, and curl itself as the command word.
@@ -25845,7 +25848,7 @@ def test_infra_general_curl_probe_must_be_a_simple_command():
 
 
 def test_infra_general_curl_probe_ignores_curlrc():
-    """Ticket 3986 fix round: a ~/.curlrc can add a body, upload or output file the hook never sees. With HOME
+    """A ~/.curlrc can add a body, upload or output file the hook never sees. With HOME
     (and XDG_CONFIG_HOME) pointed at a temp dir holding a .curlrc with data/upload/output lines, the hook still
     denies a probe without the leading -q, and every accepted probe starts with -q, which tells curl to skip
     the config file. Static check of the argv; when curl is installed it is also run offline on a file:// URL to
@@ -26428,7 +26431,6 @@ def test_infra_codex_write_grant_refuses_with_ticket_note():
         assert len(comments) == 1 and comments[0][0] == 9361, comments
         note = comments[0][1]
         assert "Granted write refused" in note and "intent audit" in note and "Claude Code" in note, note
-        assert "ticket 3345" in note, note
         # Neither a disabled/unset flag nor a ticket opt-out should change the selected harness.
         for flag, labels in (("0", []), (None, []), ("1", ["write:none"])):
             def turn(adapter, worker, route, *args, **kwargs):
@@ -26611,7 +26613,7 @@ def test_general_ticket_worker_cuts_allowlisted_repo_and_fires_mr_opened_hook():
 
 
 def test_general_row_runs_repo_ladder():
-    """Ticket 3544: a general-row ticket with no `repo:` line runs the repo ladder. A `name:` title prefix
+    """A general-row ticket with no `repo:` line runs the repo ladder. A `name:` title prefix
     naming a catalog repo cuts from that repo; a repo that exists on GitLab but is not in the catalog parks
     naming the missing membership; no repo named at all keeps the row default; the brief says which and why."""
     import repo_catalog as RC, repo_infer as RI
@@ -26681,7 +26683,7 @@ def test_general_row_runs_repo_ladder():
     finally:
         RC.has_push_cred, RC.ensure_clone, RC.gitlab_project_exists, RI.laya_pick, RI.qwen_pick = o
         RC.set_catalog(None)
-    ok("general row (ticket 3544): no repo: line runs the ladder - `name:` title prefix cuts that catalog repo, "
+    ok("general row: no repo: line runs the ladder - `name:` title prefix cuts that catalog repo, "
        "a GitLab repo outside the catalog parks naming the membership, no repo named keeps the row default, "
        "the brief says which repo and why; GENERAL_REPO_INFER_ENABLED=0 restores the old default")
 
@@ -27438,7 +27440,7 @@ def test_try_limit_lowered_live_limit_announces_stop_once():
 def test_try_limit_stop_notice_acks_each_sink_after_delivery():
     """The stop notice is acked per sink only after that sink delivered: a failed (False or raising) comment or
     alert is retried on a later tick without re-sending the sink that went out, and a stop claimed but never
-    acked before a restart is delivered after it (MR !564 review: the claim was persisted as delivered)."""
+    acked before a restart is delivered after it (the claim was persisted as delivered)."""
     from broker_state import BrokerState
     key = "vikunja:task:9605"
     W = lambda: type("W", (), {"process_started": True, "api_overloaded": False, "had_hard_kill": False,
@@ -27546,7 +27548,7 @@ def test_try_limit_stop_notice_acks_each_sink_after_delivery():
 
 
 def test_try_limit_stop_alert_acks_real_delivery_only_and_comment_ack_lands_first():
-    """MR !565 review: (1) a rate-limited notify.SUPPRESSED alert is not a delivery, so it stays pending until a
+    """(1) A rate-limited notify.SUPPRESSED alert is not a delivery, so it stays pending until a
     real one, and the delivered comment is never repeated; (2) the comment's ack is checkpointed BEFORE the alert
     is tried, so a process that dies mid-alert repeats only the alert after a restart."""
     import notify
@@ -29256,12 +29258,12 @@ def test_base_branch_adapter_refuses_bad_or_missing_base():
 
 
 def test_repo_and_base_lines_tolerate_trailing_prose():
-    """Ticket 4146: a `repo:`/`base:` line with trailing prose reads its first token; exact forms unchanged."""
+    """A `repo:`/`base:` line with trailing prose reads its first token; exact forms unchanged."""
     from routing import (parse_repo_token, parse_repo_ref, parse_base_branch, declared_line,
                          resolve_infra_repo)
     assert parse_repo_token("repo: /srv/app (the live stack)") == "/srv/app"
     assert parse_repo_token("<p>repo: /srv/app - the live stack</p>") == "/srv/app"
-    # an absolute path is the first token taken LITERALLY (ticket 4146 FR1): no punctuation/quote stripping
+    # an absolute path is the first token taken LITERALLY: no punctuation/quote stripping
     assert parse_repo_token("repo: `/srv/app` - see notes") is None, "a wrapped path is not an absolute path"
     assert parse_repo_token("repo: /srv/app. (live)") == "/srv/app." and parse_repo_ref("repo: /srv/app,") \
         == "/srv/app,"
@@ -29282,7 +29284,7 @@ def test_repo_and_base_lines_tolerate_trailing_prose():
 
 
 def test_unknown_repo_token_comments_on_the_ticket():
-    """Ticket 4146: a declared repo that fails the allowlist posts one ticket comment naming the line it read and
+    """A declared repo that fails the allowlist posts one ticket comment naming the line it read and
     why, instead of a journal-only reject. An allowlisted repo with trailing prose reaches the worktree cut."""
     import routing
     ticket = ("**title:** x\n**done:** false\n"
@@ -29312,7 +29314,7 @@ def test_unknown_repo_token_comments_on_the_ticket():
                 pass
         assert made == ["/srv/git/sample-app"] and not [m for m in alerts if "rejected" in m], (made, alerts)
         assert not comments, comments
-        # ticket 4146 FR1: an absolute path is taken literally. With both `/x` and `/x.` allowed, each line cuts
+        # an absolute path is taken literally. With both `/x` and `/x.` allowed, each line cuts
         # exactly the path it wrote; trailing punctuation is never stripped onto the other repo.
         routing.CODE_REPO_ALLOWLIST = {"/srv/git/sample-app", "/srv/git/sample-app."}
         for path in ("/srv/git/sample-app", "/srv/git/sample-app."):
@@ -29485,7 +29487,7 @@ def test_code_contract_edited_tree_first_and_environment_preservation():
         assert "If everything passes" in cap and "no base run is needed" in cap
         assert "If anything fails" in cap and "ONLY the failing suites/tests on the untouched base" in cap
         assert "same options and environment" in cap and "Do not rerun the full suite on the base" in cap
-        # Worktrees share one stash list, so the base check runs in a clone, never through a stash (ticket 4267).
+        # Worktrees share one stash list, so the base check runs in a clone, never through a stash.
         # The gate refuses a variable in the clone or cd path, so only the echo may carry $TMPDIR.
         assert 'run `echo "$TMPDIR"`' in cap and "leave your edited tree alone" in cap
         assert "git clone -q . <scratch folder>/base" in cap and "cd <scratch folder>/base && <runner command>" in cap
@@ -29538,7 +29540,7 @@ def test_ui_mockup_sections_in_code_and_review_prompts():
                     "Open every PNG with your file-read tool", "Commit the screenshots",
                     "`mockup-<width>x<height>.png` and `build-<width>x<height>.png`",
                     "never claim you viewed an image you did not open",
-                    # explained minor deviations may stay (ticket 3325 FR1)
+                    # explained minor deviations may stay
                     "A **minor deviation** may stay when it has a valid reason",
                     "tap-target size, spacing forced by real data, a platform constraint, accessibility",
                     "with its reason. An unlisted deviation reads as a mismatch.")
@@ -29569,7 +29571,7 @@ def test_ui_mockup_sections_in_code_and_review_prompts():
 
 
 def test_ui_controls_in_worker_and_reviewer_prompts():
-    """UI rules survive site/public rendering and the changed prompts remain signed (ticket 3341)."""
+    """UI rules survive site/public rendering and the changed prompts remain signed."""
     rp = _load_render_module()
     root = pathlib.Path(ROOT)
     keys = ["code/change-proposer", "mr-review/agent", "mr-review/quick"]
@@ -29621,7 +29623,7 @@ def test_ui_controls_in_worker_and_reviewer_prompts():
 
 
 def test_mr_review_manifests_exclude_ui_write_instructions():
-    """Reviewers check UI changes, never receive the worker's build instructions (ticket 3341)."""
+    """Reviewers check UI changes, never receive the worker's build instructions."""
     root = pathlib.Path(ROOT)
     rp = _load_render_module()
     manifests = sorted((root / "workers/mr-review").glob("*.json"))
@@ -29636,7 +29638,7 @@ def test_mr_review_manifests_exclude_ui_write_instructions():
 
 
 def test_shared_fleet_rules_cover_every_worker_manifest():
-    """Every row gets the shared rules and UI policy, with or without site overrides (ticket 3341)."""
+    """Every row gets the shared rules and UI policy, with or without site overrides."""
     rp = _load_render_module()
     root = pathlib.Path(ROOT)
     module = "scopes/fleet-rules"
@@ -29694,7 +29696,7 @@ def test_shared_fleet_rules_cover_every_worker_manifest():
 
 
 def test_fleet_names_glossary_in_every_worker_prompt():
-    """Every row carries the fleet-names glossary (ticket 4089). The generic module is an empty slot, so the
+    """Every row carries the fleet-names glossary. The generic module is an empty slot, so the
     public render has no glossary and no stray blank section; the site layer supplies the entries."""
     rp = _load_render_module()
     root = pathlib.Path(ROOT)

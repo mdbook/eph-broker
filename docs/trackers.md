@@ -3,9 +3,9 @@
 Status: steps 1 and 2 of the migration plan (ticket refs, the interface and the Vikunja adapter) are built. The
 rest is the plan for letting the broker talk to more ticket trackers without each user writing their own glue.
 
-Incremental implementation note (global ticket 1151): GitLab issue write-back is now built, and the first
+Incremental implementation note: GitLab issue write-back is now built, and the first
 [native GitHub Issues increment](github-issues.md) adds signed `issues.opened` intake and summary comments
-using the existing forge route/settings. That page lists adapter main SHAs and exact setup/limits. The
+using the existing forge route/settings. That page lists the adapters and exact setup/limits. The
 configured registry, generic endpoint, GitHub PR workflow and Jira/direct Vikunja intake below remain a
 design, not shipped configuration. GitHub PR payloads are explicitly ignored until the safe review route exists.
 

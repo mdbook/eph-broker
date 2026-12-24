@@ -72,17 +72,17 @@ this is an estimate, not a timed end-to-end first-MR install.
 Tests use synthetic webhooks and mocked HTTP, with signature, malformed-input, author/repo gate, echo,
 credential-scrub and summary-write-back checks. No real GitHub calls are made.
 
-## Adapter inventory on main before this increment
+## Adapter inventory
 
-SHAs below identify adapter-relevant changes already present on main, not claims of complete support:
+What each adapter covers today, not a claim of complete support:
 
-| Adapter/seam | Main SHA | Existing surface |
-|---|---|---|
-| Tracker interface + Vikunja wrapper | `2a49df57bb800e4e5b54d5540e4d90b5de03939c` | Ref-based read/comment/parked label/assignment over the bridge; intake still external tap |
-| GitLab | `8756274580c1bc7e442a2a605db6509faa323f6d` | Native issue webhook + summary notes; MR intake/review remains the existing GitLab path |
-| Shipped Vikunja API bridge | `94b552164bb0e6286df951dde4b6c8299b87945e` | Executable bridge for task reads/writes; not a native webhook receiver |
-| GitHub | none | This MR adds opened-issue intake and comments; PR intake/review is deferred |
-| Jira/Atlassian (including Confluence) | none | Not implemented; needs its own payload/identity/echo-carrier contract |
+| Adapter/seam | Existing surface |
+|---|---|
+| Tracker interface + Vikunja wrapper | Ref-based read/comment/parked label/assignment over the bridge; intake still external tap |
+| GitLab | Native issue webhook + summary notes; MR intake/review remains the existing GitLab path |
+| Shipped Vikunja API bridge | Executable bridge for task reads/writes; not a native webhook receiver |
+| GitHub | Opened-issue intake and comments; PR intake/review is deferred |
+| Jira/Atlassian (including Confluence) | Not implemented; needs its own payload/identity/echo-carrier contract |
 
 Next small MRs can add the configured registry and safe GitHub PR review routing, then Jira and direct
 Vikunja intake. A PR must never fall into the existing issue **write** route; fork/draft/head-SHA review

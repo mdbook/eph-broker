@@ -224,7 +224,7 @@ class RegistryCache:
             sessions = fleet_registry.session_rows(data)
             host = fleet_registry.broker_host()
             # A bot whose session is live on another host belongs to that host's agent: never auto-reply or
-            # wake as it here, whatever a stood-down row says (dual run during a move, ticket 3991).
+            # wake as it here, whatever a stood-down row says (dual run during a move).
             claimed = {bot_handle(e.get("bot_env")) for e in sessions if fleet_registry.live_elsewhere(e, host)}
             # A moved agent's live row may exist only in the live registry, on any host including this one.
             live_handles, live_names = _live_claims()
@@ -739,7 +739,7 @@ class ZulipWake:
     def _still_retired(self, bot):
         """The bot is still eligible in the CURRENT host-filtered registry. A listener lives until the next
         reconcile, so a bot that moved to a live row on another host (or un-retired) in between must not be
-        woken or auto-replied as from here (ticket 3991 dual run)."""
+        woken or auto-replied as from here (dual run)."""
         return bool(self.registry.retired().get(bot))
 
     def _count(self, k):

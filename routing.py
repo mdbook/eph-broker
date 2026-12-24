@@ -92,7 +92,7 @@ def general_repo_allowed(repo_path):
 
 
 def general_inferred_repo_allowed(repo_path):
-    """The general row's gate for a repo the inference ladder resolved (ticket 3544): the general allowlist,
+    """The general row's gate for a repo the inference ladder resolved: the general allowlist,
     plus, while general_repo_infer_enabled, any non-denied repo_catalog repo's local checkout / cache clone
     (like code_repo_allowed). Used ONLY on that spawn path; routes.json validation and the config-row spawn
     gate keep general_repo_allowed, so they never widen or fetch the GitLab catalog."""
@@ -105,7 +105,7 @@ def general_inferred_repo_allowed(repo_path):
 
 
 def general_repo_infer_enabled():
-    """The general row runs the repo inference ladder when a ticket has no `repo:` path (ticket 3544): a
+    """The general row runs the repo inference ladder when a ticket has no `repo:` path: a
     confident pick cuts from that catalog repo, the row default is used only when the ticket names no repo at
     all. Needs REPO_INFER_ENABLED; GENERAL_REPO_INFER_ENABLED (default on) opts the general row back out."""
     return repo_infer_enabled() and _flag("GENERAL_REPO_INFER_ENABLED", "1")
@@ -307,7 +307,7 @@ def comment_respawn_domains():
 def park_assignees(row_key):
     """Lowercased assignees whose ticket keeps a repo-ladder park (adapter repo_parked marker = the parking
     row's key) alive: the trigger assignee(s) of the plain-assignee PROFILES rows for that row (DEV_ASSIGNEE
-    for code, FLEET_ASSIGNEE for general, ticket 3544). An unknown/legacy marker falls back to DEV_ASSIGNEE,
+    for code, FLEET_ASSIGNEE for general). An unknown/legacy marker falls back to DEV_ASSIGNEE,
     the only row that parked before. Derived from PROFILES so the env knobs stay the source of truth."""
     out = {str(entry[1]).strip().lower() for entry in PROFILES
            if len(entry) > 3 and entry[3] is _assignee_signal_predicates and entry[2].row_key == row_key
@@ -696,7 +696,7 @@ def resolve_infra_repo(ticket_text, default, allowed_fn, repo_map=None):
     worktree). The row default applies ONLY when the ticket has no bare `repo:` line at all. No inference ladder."""
     # Presence is decided by the bare `repo:` line itself, not by whether its value parses: the FIRST line
     # wins, and a present-but-unsupported value (a URL, an empty line, garbage) raises instead of quietly
-    # meaning "nothing declared" and cutting the row default (ticket 4085 FR1).
+    # meaning "nothing declared" and cutting the row default.
     lines = list(_repo_token_values(ticket_text))
     declared = _repo_ref_value(lines[0]) if lines else None
     if lines and not declared:
@@ -1652,7 +1652,7 @@ def _assignee_label_signal_predicates(signal):
 # is the label, assignee or event source that DEFINES the row (a config knob), and the optional 4th element is the
 # matcher FACTORY for it, `_label_signal_predicates` by default.
 # Only the label-routed UI row gets the playwright MCP. Ordinary code/issue rows must stay browser-free,
-# even when they use codex and this knob is set (ticket 2960). An unset knob parks UI tickets at spawn,
+# even when they use codex and this knob is set. An unset knob parks UI tickets at spawn,
 # not at import: the neutral quick start and every other row still work without a browser config.
 CODE_BROWSER_MCP_CONFIG = os.getenv("CODE_BROWSER_MCP_CONFIG", "")
 
@@ -1848,7 +1848,7 @@ MR_REVIEW_FULL_PATHS = ",".join(dict.fromkeys(
 MR_REVIEW_FULL_DIFF_LINES = int(os.getenv("MR_REVIEW_FULL_DIFF_LINES", "") or 400)
 MR_REVIEW_QUICK_MAX_DIFF_LINES = int(os.getenv("MR_REVIEW_QUICK_MAX_DIFF_LINES", "") or 20)
 # Quick is a NARROW ALLOWLIST of provably low-risk NAMES/DIRECTORIES, never a blanket by-extension rule.
-# Fix round 5 (broker BLOCK on !188): the round-4 allowlist (*.md/*.rst/*.txt, matched by
+# Fix round 5 (broker BLOCK): the round-4 allowlist (*.md/*.rst/*.txt, matched by
 # EXTENSION alone) still admitted EVERY prose-looking file in the tree into quick just because it ended in
 # .md/.rst/.txt - identities.md, a charters/*.md policy file, a random agents/*.txt note - with only the
 # named agent-instruction globs (MR_REVIEW_FULL_PATHS, above) escalating out. Round 5 then rewrote this as
@@ -1894,7 +1894,7 @@ MR_REVIEW_QUICK_PATHS = os.getenv("MR_REVIEW_QUICK_PATHS", _MR_REVIEW_QUICK_PATH
 # rule can tell a build script from a text file; and the prompt-module directories this repo's OWN
 # prompts render from.
 #
-# Fix round 7 (N2, Full review of !192): a pip requirements file is ALSO build config, not
+# Fix round 7 (N2, Full review): a pip requirements file is ALSO build config, not
 # prose, same class as CMakeLists.txt - but it has no single fixed name (docs/doc-requirements.txt,
 # docs/rtd_requirements.txt are both real Read-the-Docs conventions, neither starting with "requirements"
 # the way an exact-name exclude could catch), and a docs BUILD executes it. docs/*.txt (and */docs/*.txt)
@@ -1976,8 +1976,8 @@ def _diff_header_mismatch(diff_text):
 
 def _diff_changed_lines(diff_text):
     """A cheap, format-agnostic diff 'size': the count of added/removed content lines, counted ONLY
-    inside a hunk body (after a `@@ ... @@` line, until the next `diff --git `). Fix round 4 (ticket
-    1625, L1): a line-prefix check alone (every line starting with `+`/`-`, except `+++`/`---`) silently
+    inside a hunk body (after a `@@ ... @@` line, until the next `diff --git `). Fix round 4
+    (L1): a line-prefix check alone (every line starting with `+`/`-`, except `+++`/`---`) silently
     miscounts hunk CONTENT that itself starts with `++`/`--` (C/JS `++i;`, a SQL/Lua `--` comment, or
     even a markdown `---` rule): the diff-added `+`/`-` prefix plus that content starts with `+++`/`---`,
     which the old check mistook for the `+++ b/file`/`--- a/file` extended-header line and silently
@@ -2015,7 +2015,7 @@ def _diff_has_binary(diff_text):
 # front of the quick check, regardless of the (fail-closed to full, not quick) is_regular_file-shaped
 # contract the allowlist above already states.
 #
-# Fix round 5 (broker BLOCK on !188): those four shapes still missed a RETARGET of an
+# Fix round 5 (broker BLOCK): those four shapes still missed a RETARGET of an
 # ALREADY-TRACKED symlink/gitlink - git emits no `new file mode` line for an existing path (that only
 # appears when the path is newly created) and, for a gitlink whose body isn't rendered as `Subproject
 # commit` (worktree.mr_diff's `git diff` calls now force `--ignore-submodules=none --submodule=short` -
@@ -2054,7 +2054,7 @@ def _diff_has_mode_or_link_change(diff_text):
 # regular-file-ness (a `100644` on its index/mode line) to stay eligible for quick; its absence escalates
 # to at least standard, same spirit as every other guard in this section.
 #
-# Fix round 7 (N1, Full review of !192): the first alternative had no `^` anchor, so it
+# Fix round 7 (N1, Full review): the first alternative had no `^` anchor, so it
 # matched `index <sha>..<sha> 100644` ANYWHERE in the block, not just on its own header line - including
 # inside a `rename to <path>` (or `diff --git a/x b/<path>`) line whose PATH happens to end in literal
 # text shaped like that header (e.g. a symlink renamed to `docs/index 1234567..89abcde 100644`). That

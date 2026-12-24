@@ -2,20 +2,22 @@
 
 ## Unreleased
 
-- One site's rows and launcher wording are out of the defaults (ticket 4783). **If you use the external launcher, set
+- New example `config/cd-tier.example.json` for your own review-tier paths. The public tree ships it instead of one
+  site's `config/cd-tier.json`; the built-in lists in `cd.py` still apply without that file.
+- One site's rows and launcher wording are out of the defaults. **If you use the external launcher, set
   these before you upgrade**, in the config your broker actually reads:
   - `LAUNCHER_PROMPT_FILE` names a file with the launcher's kickoff text. Unset: a short neutral text.
   - `LAUNCHER_LEASE_PATTERN` is a regex for the names your launcher leases. Unset: they count as people and tickets are
     not assigned to them. Before, one naming scheme was built in.
   - `wiki` is no longer always treated as a bot. If you have an agent with that name, add it to `agent_basenames` in
     `config/provenance.json`.
-- A worker refuses to start when a script in `hooks/` that its tool checks run is missing (ticket 4783). A bare `sync`
+- A worker refuses to start when a script in `hooks/` that its tool checks run is missing. A bare `sync`
   call on the Codex relay is refused, naming the setting, when the `docker-sync` bundle and checkout are set but
   `EPH_WRITE_DOCKER_SYNC_WRAPPER` is not. `WORKER_READ_WRAPPER` no longer accepts command runners such as `npm`.
-- Messages say "the operator" and "the deployer" instead of one site's agent names (ticket 4783).
+- Messages say "the operator" and "the deployer" instead of one site's agent names.
 - `routing.py` no longer has rows whose prompts don't ship (infrastructure, docs wiki, mail). Add your own in
   `config/routes.json`; see [docs/routes.md](docs/routes.md).
-- A fresh install no longer assumes one site's tools (ticket 4782). **If you relied on the old defaults, set these
+- A fresh install no longer assumes one site's tools. **If you relied on the old defaults, set these
   before you upgrade**, in the `site.conf` your broker actually reads (an RPM install reads
   `/etc/eph-broker/site.conf`, which upgrades do not change):
   - `NOTIFY_BACKEND` defaults to `log`. Set `zbus` to keep sending through that CLI.
@@ -25,29 +27,29 @@
     checkout on Codex (before: `docker-rw.sh`).
   - `MODEL_LABEL_ALIASES` replaces the built-in `local` label. Bare model labels now come from your own backend
     registry; `MODEL_BARE_LABELS` limits them to a list. See [docs/settings.md](docs/settings.md).
-- Extra test commands for a repo are now a setting (ticket 4781). `EPH_GATE_TEST_COMMANDS` lists the scripts, arguments
+- Extra test commands for a repo are now a setting. `EPH_GATE_TEST_COMMANDS` lists the scripts, arguments
   and environment values that code workers with the `repo-test` runner may use on hermes and Codex. Before, one
   site's scripts were built into the gate. The default is none, so **a site that relied on the built-in
   `PORTCULLIS_PYTHON` or parser suites has to list them**. See
   [docs/hermes.md](docs/hermes.md#extra-test-commands-per-repo-hermes-and-codex).
-- The shipped worker prompts no longer carry one site's house rules (ticket 4780). `scopes/fleet-rules` is now a short
+- The shipped worker prompts no longer carry one site's house rules. `scopes/fleet-rules` is now a short
   generic set and `capabilities/fleet-dm` is an empty slot. **If you rely on the old text, put it in `modules/site/`
   under the same path before you re-render.** See [docs/prompts.md](docs/prompts.md#site-overrides).
-- Setting `EPH_WRITE_DOCKER_SYNC_REPO` no longer stops granted workers on that repo (ticket 4374). They are cut from a
+- Setting `EPH_WRITE_DOCKER_SYNC_REPO` no longer stops granted workers on that repo. They are cut from a
   separate clone under the new `EPH_WRITE_DOCKER_SYNC_CLONE_ROOT` (default `~/.cache/ew/s`), so nothing they can write
   is shared with the live checkout. A missing or non-git live checkout now refuses only the sync. See
   [docs/security.md](docs/security.md#separate-clone-for-granted-workers).
-- The Agents tab shows model and context size for every Claude Code and Codex agent with a live transcript, on any host
-  (ticket 4762). Before, only agents this host's fleet file measured had them. Codex agents need the new
+- The Agents tab shows model and context size for every Claude Code and Codex agent with a live transcript, on any
+  host. Before, only agents this host's fleet file measured had them. Codex agents need the new
   `agentdir tail` too; update the viewer first.
-- The Agents tab and the Fleet tab show the live status of an agent that runs on another host (ticket 4761). Before, they
+- The Agents tab and the Fleet tab show the live status of an agent that runs on another host. Before, they
   said "Stood down" when this host's fleet file had the agent stood down. The Fleet tab needs the new viewer too.
-- fleetctl supports agents on a Hermes gateway (ticket 4714): a registry row with `harness: "hermes"` is checked through
+- fleetctl supports agents on a Hermes gateway: a registry row with `harness: "hermes"` is checked through
   its health URL, started with its `launch_cmd` when the connection is refused, cleared with `/new` over its command
   socket, and its context is read from the gateway's state file. No tmux call is made for it. Such a row now needs
   `hermes_health_url` and `hermes_socket`: **a registry that already has a `hermes` row without them is refused**, on
   every host that reads it. See [docs/fleetctl.md](docs/fleetctl.md#hermes).
-- Any harness can show a live transcript in the Agents tab (ticket 4664): register `--kind generic --caps tail` and
+- Any harness can show a live transcript in the Agents tab: register `--kind generic --caps tail` and
   write the small JSON line format in
   [docs/agent-directory.md](docs/agent-directory.md#any-other-harness). Claude Code and Codex work as before.
   Codex transcripts now show what current Codex versions record: commands run in code mode, edits with their diffs,
@@ -57,65 +59,65 @@
   Tool output that is itself JSON no longer shows as empty, for every kind of agent.
   `agentdir tail` also fetches messages sent from the Agents tab when the agent registered `--steer-dir`, so it needs
   no second `beat` process.
-- New server `python3 -m viewer.panes` (ticket 4664): an agent's live terminal over HTTP, for typing into it from the
+- New server `python3 -m viewer.panes`: an agent's live terminal over HTTP, for typing into it from the
   browser. Nothing starts it by default. With `AGENTDIR_PANE_HOSTS` set, the Agents tab gets a Transcript | Pane switch
   for the agents it covers, and with `"messages": true` messages to an idle agent go through that server. Read who can
   get in before you run it: [docs/agent-directory.md](docs/agent-directory.md#live-panes).
   After lost keys the key buttons also wait for a click in the pane, a quick return to the pane keeps the key order,
   and the warning about the last keys shows in the agent list too.
   `"pane": false` in an `AGENTDIR_PANE_HOSTS` entry offers messages without the switch.
-- Messages from the Agents tab no longer wait for ever (ticket 4664): one the agent has not taken within an hour shows
+- Messages from the Agents tab no longer wait for ever: one the agent has not taken within an hour shows
   "Not delivered: expired" and is withdrawn. `AGENTDIR_MESSAGE_MAX_AGE_S` sets the time, `0` turns it off. Update the
   viewer before the clients. A message with a broken character no longer hangs on "Sent, awaiting consumption".
-- `agentdir tail` keeps going (ticket 4664) when one session file is unreadable or its message inbox is broken, still
+- `agentdir tail` keeps going when one session file is unreadable or its message inbox is broken, still
   fetches messages while transcript pushes fail, and writes its state file once per call instead of up to four times.
   `--pull-every` sets how often it looks for messages. For Codex it ignores `codex exec` runs started by the agent;
   if your agent itself runs through `codex exec`, pass `--skip-sources ""`.
-- `agentdir tail` retries when the viewer answers 408, 429 or 5xx, for example during a broker restart (ticket 4750).
+- `agentdir tail` retries when the viewer answers 408, 429 or 5xx, for example during a broker restart.
   Before, it exited with status 2.
-- `agentdir register` without `--steer-dir` turns messages off (ticket 4719): undelivered ones are withdrawn. Before, the
+- `agentdir register` without `--steer-dir` turns messages off: undelivered ones are withdrawn. Before, the
   old directory stayed in use. **If you register again by hand or from a script, pass `--steer-dir` every time.**
-- The repo catalog can cover several GitLab groups (ticket 4698): `REPO_CATALOG_NS` takes a comma list, main group
+- The repo catalog can cover several GitLab groups: `REPO_CATALOG_NS` takes a comma list, main group
   first. A bare repo name means the first group that has it, a full path always means that exact repo, and the deny,
   control-plane and push credential rules apply to every group. One value works as before. See
   [docs/configuration.md](docs/configuration.md#repo-catalog-groups).
-- Workers can ask a Portcullis 0.3 server (ticket 4686), off by default. `CODE_PORTCULLIS_ADDRESS` turns it on for code
+- Workers can ask a Portcullis 0.3 server, off by default. `CODE_PORTCULLIS_ADDRESS` turns it on for code
   and infra workers on Claude Code and Codex, and the new exec gate `EXEC_GATE=portcullis03` for general workers on
   hermes and Codex. Each worker gets its own name, such as `eph-code-<ticket id>`. A bad 0.3 setting refuses the spawn.
   With the settings unset nothing changes. See [docs/configuration.md](docs/configuration.md#portcullis-03).
-  A stopped server, a crashed hook or a hook timeout blocks the call on Claude Code too (ticket 4687).
+  A stopped server, a crashed hook or a hook timeout blocks the call on Claude Code too.
 - fleetctl supervise can page about an agent that is alive and idle but no longer reacts to its messages, and restart
-  it once (ticket 4680). Off by default: `FLEETCTL_SUPERVISE_STALL_S` sets how long a direct message may wait, and
+  it once. Off by default: `FLEETCTL_SUPERVISE_STALL_S` sets how long a direct message may wait, and
   `FLEETCTL_SUPERVISE_STALL_RESTART` allows the restart. It needs a bus and a `bot_env` in the agent's registry row,
   and runs a second listener on that agent's bot, so test it on one agent first. See
   [docs/fleetctl.md](docs/fleetctl.md#stalled-sessions).
-- An idle `agentdir tail` sends one empty batch every third of its `--ttl` instead of two a second (ticket 4664), so
+- An idle `agentdir tail` sends one empty batch every third of its `--ttl` instead of two a second, so
   many quiet agents no longer fill the proxy's access log. New lines are still sent within half a second.
-- `agentdir tail --transcript-dir DIR` (ticket 4664) follows the newest session file in a directory, so a service can
+- `agentdir tail --transcript-dir DIR` follows the newest session file in a directory, so a service can
   show a running agent in the Agents tab without a change to its launcher or hooks. See
   [docs/agent-directory.md](docs/agent-directory.md#transcript-tail-claude-code-codex-and-other-harnesses).
-- The fleetctl context watcher logs an agent it cannot read (ticket 4644): one warning after 30 minutes unreadable
+- The fleetctl context watcher logs an agent it cannot read: one warning after 30 minutes unreadable
   with its session alive, and one line when it reads again. Name and duration only, no page. New setting
   `FLEETCTL_CONTEXT_UNTRACKED_S` (default `0`, no change): an untracked file blocks a force-clear only if it changed
   within that many seconds, so old untracked files no longer keep an idle agent from being cleared. Changes to
   tracked files always block. See [docs/fleetctl.md](docs/fleetctl.md#the-context-watcher).
-- fleetctl supervise pages once when an agent sits on a dialog or permission prompt (ticket 4642):
+- fleetctl supervise pages once when an agent sits on a dialog or permission prompt:
   `PROMPT stuck: <agent> (<minutes> min)`, never any pane text. On by default with the supervise loop, after 180
   seconds; `FLEETCTL_SUPERVISE_DIALOG_PAGE_S` changes that and `0` turns it off. Claude Code rows with `run_as` now
   get `pane_state` too, so the dashboard shows their state. Panes are read on their own threads, so a slow one
   no longer holds up the sweep, and without a status file when the page is on. See
   [docs/fleetctl.md](docs/fleetctl.md#stuck-dialogs).
-- fleetctl reads an empty Claude Code prompt as empty again, so idle agents can be cleared (ticket 4640). Plain
+- fleetctl reads an empty Claude Code prompt as empty again, so idle agents can be cleared. Plain
   spaces at the end of a prompt line are padding, and prompt text that is dim from end to end is Claude Code's
   suggestion, not typed text. A command that is partly dim after typing is never submitted. The pane classifier now
   captures with attributes: **a `tmux_cmd` wrapper that checks its arguments must allow `capture-pane -p -e -J`**, or
   every clear for that agent is refused. The context watcher's capture is unchanged. A custom session runtime must
   implement `capture_styled`. See [docs/fleetctl.md](docs/fleetctl.md#the-wrapper-contract).
-- fleetctl reads the current Claude Code screen again (ticket 4635): the prompt marker may be followed by a
+- fleetctl reads the current Claude Code screen again: the prompt marker may be followed by a
   non-breaking space, and `esc to interrupt` in the footer below the prompt means busy. A background task in the
   footer (`1 shell`) also counts as busy, so that agent is not cleared until the task ends. An agent whose
   `clear-request` is refused now gets a DM with the reason.
-- Agent view (ticket 4590): the copy-to-attach chip copies `fleetctl attach <agent>` instead of a bare
+- Agent view: the copy-to-attach chip copies `fleetctl attach <agent>` instead of a bare
   `tmux attach`. An agent on a harness dialog or with unsent prompt text shows **Needs you at the pane**
   instead of Working, in the Fleet table and the Agents tab list and header, from the supervisor status
   (`pane_state`, or the older `prompt_dialog`). The fleetctl supervise sweep now writes `pane_state` from one

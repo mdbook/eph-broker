@@ -1,0 +1,14 @@
+{
+  "default_full_repos": {
+    "group/my-infra": ["docs/*", "tests/*", "README*"]
+  },
+  "repo_patterns": {
+    "group/my-app": {
+      "billing": ["billing/*", "*invoice*"]
+    }
+  },
+  "extra_patterns": {
+    "schema": ["schemas/*"]
+  },
+  "quick_patterns": ["notes/*.md"]
+}

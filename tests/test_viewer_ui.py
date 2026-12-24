@@ -71,7 +71,7 @@ def agent_listener(directory, timeout=10):
 
 class UI(ViewerTest):
     def test_snapshot_carries_the_supervisor_pane_reading(self):
-        """Ticket 4590: a dialog or unsent prompt text from the supervisor status shows in the Agents tab."""
+        """A dialog or unsent prompt text from the supervisor status shows in the Agents tab."""
         status = self.tmp_path / 'supervisor.json'
         directory = Directory(KEY, self.tmp_path / 'state', clock=lambda: 100, pane_path=str(status))
         for name in ('demo', 'other', 'gone'):
@@ -352,13 +352,13 @@ class UI(ViewerTest):
             assert status == 404 and b'missing app.css' in body
 
     def test_native_view_uses_broker_styles(self):
-        # Ticket 3193: the hermes view is broker DOM in the dash styles, not the sidecar's page in a shadow root.
+        # The hermes view is broker DOM in the dash styles, not the sidecar's page in a shadow root.
         import dash
         root = Path(__file__).parent.parent
         script = (root / 'viewer' / 'ui.js').read_text()
         for gone in ('hermes-ui/view.js', 'attachShadow', 'gradient', 'Steer'):
             assert gone not in script, gone
-        # Ticket 3322 FR1: a transcript, not a chat. No bubbles, no right-aligned turns, no fill behind user turns.
+        # A transcript, not a chat. No bubbles, no right-aligned turns, no fill behind user turns.
         for gone in ('.ad-ev', 'align-self:flex-end', 'border-radius:14px'):
             assert gone not in script, gone
         # The mockup's layout: a gutter column, a 2px rule in the sender's colour, replies in its reading serif.
@@ -534,7 +534,7 @@ console.log('ok');
                 browser.close()
 
     def test_agents_tab_fits_the_viewport(self):
-        # Ticket 3322: in the real dash page the Agents tab is exactly the viewport. The page never scrolls, only the
+        # In the real dash page the Agents tab is exactly the viewport. The page never scrolls, only the
         # transcript does; the card header and composer stay on screen; no page title; 44px tap targets on a phone.
         try:
             from playwright.sync_api import sync_playwright
@@ -657,7 +657,7 @@ console.log('ok');
                 browser.close()
 
     def test_claude_code_transcript_in_browser(self):
-        # Ticket 3543: a Claude Code agent's tail records paint through the same rows as hermes. Channel events read as
+        # A Claude Code agent's tail records paint through the same rows as hermes. Channel events read as
         # messages (sender, kind, channel and topic, held batches, attachments), never raw <channel> markup; edits
         # show as diffs; system events wait behind Everything; the channel mark follows the Display setting.
         try:
@@ -986,7 +986,7 @@ console.log('ok');
         assert out.returncode == 0 and out.stdout.strip() == 'ok', out.stderr + out.stdout
 
     def test_stood_down_row_leaves_the_status_to_the_directory(self):
-        # Ticket 4761: an agent that moved to another host stays stood down in this host's fleet file.
+        # An agent that moved to another host stays stood down in this host's fleet file.
         import dash
         node = shutil.which('node')
         if not node:

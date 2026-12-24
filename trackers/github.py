@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native GitHub Issues intake and summary comments (ticket 1151).
+"""Native GitHub Issues intake and summary comments.
 
 This first increment only admits issues.opened. PRs, comments and reviews are deliberately
 ignored until there is a separate, read-only PR route. No payload URL is used for API calls.

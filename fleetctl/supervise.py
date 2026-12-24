@@ -41,7 +41,7 @@ also refuses to start when the broker itself runs inside the session server it w
 STATUS: each sweep's result is kept in memory (status()) and, when a path is configured, written atomically to a
 JSON status file for dashboards and watchdogs. An alive session of the classifier's harness also gets `pane_state`:
 its pane read once per sweep through the pane classifier (fleetctl/panes.py: idle, busy, dialog, unsent, unknown),
-so a dashboard can show an agent stuck on a dialog or holding unsent text (ticket 4590). Each pane is read on the
+so a dashboard can show an agent stuck on a dialog or holding unsent text. Each pane is read on the
 row's own server, run_as rows included, on its own thread after every row has been checked. Panes are read only
 when there is a status file or the page below is on.
 

@@ -201,7 +201,7 @@ def test_bad_max_age_falls_back_to_default():
     ok("bad_max_age_falls_back_to_default")
 
 
-# ---- inbox watch (ticket 4680) ----
+# ---- inbox watch ----
 class FakeProc:
     def __init__(self):
         self.code = None

@@ -232,7 +232,7 @@ _MR_BRIEF = {"mr": {"project": "x/y", "mr_iid": 7, "repo_path": "/srv/x", "sourc
 
 def _proc_state(pid):
     """State letter from /proc/PID/stat, or "gone". A process that dies between open() and read() makes the read
-    raise ProcessLookupError (ESRCH), not FileNotFoundError (ticket 4778)."""
+    raise ProcessLookupError (ESRCH), not FileNotFoundError."""
     try:
         with open(f"/proc/{pid}/stat") as f:
             return f.read().rsplit(")", 1)[1].split()[0]

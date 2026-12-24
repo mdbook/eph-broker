@@ -1606,7 +1606,7 @@ class Broker:
         exactly like the triggering comment does on the human paths. Audited: one OPS-RERUN line. `caller` names who
         asked (the dashboard passes web:<user>); unset means the token holder, RERUN_CALLER. `model` (validated by
         ops_rerun) runs this one spawn on that model; a row that pins its model refuses it.
-        A ticket stopped by the try limit (ticket 4043) is refused unless `reset_tries` or `try_limit` is set:
+        A ticket stopped by the try limit is refused unless `reset_tries` or `try_limit` is set:
         that marks the rerun as deliberate, so it starts a fresh count (try_limit also sets this ticket's limit)."""
         caller = caller or RERUN_CALLER
         def audit(result, key="-", domain="-"):

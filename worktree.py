@@ -648,7 +648,7 @@ class WorktreeManager:
             else:
                 _git(repo, "worktree", "add", "--detach", path)   # fallback: current HEAD (fetch skipped/failed)
                 _cut_desc = "local HEAD"
-        # Worker git trust is injected by adapters.cc.worker_env for every harness (ticket 3571).
+        # Worker git trust is injected by adapters.cc.worker_env for every harness.
         # No shared global config writes here: concurrent spawns must not race on ~/.gitconfig.lock.
         if suppress_hooks:
             # WORKTREE-LOCAL only: `git config core.hooksPath` without --worktree writes the SHARED repo

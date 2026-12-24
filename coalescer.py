@@ -69,7 +69,7 @@ COMPLETED_PATH = os.getenv("COMPLETED_PATH") or (
 PENDING_MAX_AGE = float(os.getenv("PENDING_MAX_AGE", "3600"))
 # Clock-skew tolerance for an armed_at slightly in the future; beyond it the row is dropped (never ages out).
 PENDING_FUTURE_SKEW = 300.0
-# Per-ticket try limit (ticket 4043). After WORKER_TRY_LIMIT failed worker tries in a row on one ticket, tick()
+# Per-ticket try limit. After WORKER_TRY_LIMIT failed worker tries in a row on one ticket, tick()
 # stops dispatching it until an operator rerun resets the count or sets a per-ticket limit. A failed try is a
 # launched worker that crashed, hit the wall-clock kill, or ended without a result envelope (the adapter
 # decides, see adapters/cc.classify_try). A run that returns any result resets the count. 0 turns it off.
@@ -368,8 +368,8 @@ class Coalescer:
         # subject_key to completion ts, for "one completed run per subject" dedup. FIFO-capped
         # (MAX_COMPLETED) under self.lock alongside pending/live; see on_event/tick/finish_close.
         self.completed = collections.OrderedDict()
-        # ticket key -> {"failed": n, "limit": per-ticket override or None, "reason", "at", "notice"} (ticket
-        # 4043). "notice" is a stop's per-sink delivery acks ({"comment": bool, "alert": bool}). Durable with the
+        # ticket key -> {"failed": n, "limit": per-ticket override or None, "reason", "at", "notice"}.
+        # "notice" is a stop's per-sink delivery acks ({"comment": bool, "alert": bool}). Durable with the
         # scheduler checkpoint; in memory only without a state store.
         self.tries = {}
         self._try_notice_inflight = set()   # keys whose notice delivery is running now (never persisted)
@@ -595,7 +595,7 @@ class Coalescer:
                         self.deduped += 1
                         log.info("DEDUP-DROP (pending) key=%s: subject already completed a run", key)
                         continue
-                    if self.try_stopped(key):      # ticket 4043: no third try after two failed ones
+                    if self.try_stopped(key):      # no third try after two failed ones
                         self.pending.pop(key, None)
                         if self.slots:
                             self.slots.discard(key)
@@ -1117,7 +1117,7 @@ class Coalescer:
         self._notify_close(key)   # prune route_stamps etc. OUTSIDE the lock (mirror finish_close/force_pop)
         return popped
 
-    # ---- per-ticket try limit (ticket 4043). Only Vikunja ticket subjects count: /rerun and the dash reset
+    # ---- per-ticket try limit. Only Vikunja ticket subjects count: /rerun and the dash reset
     # reach only those, so a GitLab/GitHub issue key is never counted or stopped. ----
     def try_limit(self, key):
         """The limit that applies to `key`: its per-ticket override, else WORKER_TRY_LIMIT. 0 means no limit."""

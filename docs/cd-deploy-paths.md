@@ -133,7 +133,7 @@ read on every MR, no restart needed).
   a hermes summary says. When a hermes PASS merges or arms merge-when-green, the ticket note and the escalation DM
   are marked `(hermes verdict)`.
 - `CD_ANSIBLE_HANDLE` (site overlay; unset = hand-off DM fails and the escalation target is told) and `CD_WORKER_BRANCH_PREFIX` (default `eph/`).
-- `config/cd-tier.json` adds tier patterns. It is hot-reloaded and can only **add** to the built-in lists in
+- `config/cd-tier.json` (example: `config/cd-tier.example.json`) adds tier patterns. It is hot-reloaded and can only **add** to the built-in lists in
   `cd.py`; it can never remove a Full glob or make a path Light. It also extends the reviewer's Quick allowlist.
   - `{"repo_patterns": {"<ns/name>": {"<category>": [globs]}}}` adds per-repo Full categories.
   - `{"extra_patterns": {"<category>": ["glob", ...]}}` and `{"full_patterns": {...}}` add global Full globs.

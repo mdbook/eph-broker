@@ -90,7 +90,7 @@ DEFAULT_REPO_PATTERNS = {
                    "provenance.py", "cd.py", "worktree.py", "gitlab_mr.py", "forge.py", "stream.py",
                    "poster.py", "notify.py", "hooks/*", "prompts/*", "prompts.py", "approved-prompts.json",
                    "packaging/*", "workers/*",
-                   # N3 (fix round 7, Full review of !192): this deployment's private-overlay drop-list
+                   # N3 (fix round 7, Full review): this deployment's private-overlay drop-list
                    # doc under docs/ names every private file this deployment's export tooling drops from
                    # the public tree - a quiet edit there (e.g. dropping a row) could make a real private
                    # file ship. docs/* is otherwise Light-only below (DEFAULT_FULL_REPOS), so it needs its
@@ -950,7 +950,7 @@ def _verify_pipeline(api, token, repo, sha, attrs):
 
 def _no_deploy_change(api, token, repo, sha, entry):
     """Only a complete, nonempty comparison of BOTH sides of every path can suppress a hand-off.
-    Unlike pipeline verification, comparison errors fail open to deploying (ticket 3104)."""
+    Unlike pipeline verification, comparison errors fail open to deploying."""
     patterns = entry.get("no_deploy_paths")
     if not patterns:
         return False
@@ -1044,7 +1044,7 @@ def _hand_off(payload, repo, sha, entry, kind, attrs, comment, dm, dm_ops, api):
             return "handoff-failed"
         posted = note(f"<p>🚚 <b>CD: published</b> <code>{html.escape(ver)}</code> "
              f"(<a href=\"{html.escape(pipe_url)}\">pipeline</a>, <code>{sha[:8]}</code>); deploy hand-off "
-             f"sent to the deployer (play<code>{html.escape(str(entry.get('play', '?')))}</code>, pin "
+             f"sent to the deployer (play <code>{html.escape(str(entry.get('play', '?')))}</code>, pin "
              f"<code>{html.escape(str(entry.get('pin_var', '?')))}</code>). The deployer closes this ticket on "
              f"live-verify.</p>")
         return "handoff-sent" if posted else "comment-failed"

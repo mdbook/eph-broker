@@ -1,4 +1,4 @@
-// The Pane side of an agent's view (ticket 4664): the agent's real terminal, and typing into it. ui.js loads this file
+// The Pane side of an agent's view: the agent's real terminal, and typing into it. ui.js loads this file
 // only when somebody opens a pane. The server is viewer/panes.py: output arrives as server-sent events, keys leave as
 // POSTs. The pane keeps its own size; this page only picks the font size.
 //

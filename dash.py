@@ -50,7 +50,7 @@ FLEET_MD_DEFAULT = ""
 # stuck dialogs), rewritten every sweep (~30s). Optional: if it's missing, no flags are shown.
 SUPERVISOR_STATUS_DEFAULT = ""   # SUPERVISOR_STATUS_PATH (site.conf); unset means no flags
 SUPERVISOR_STALE_S = 180
-PANE_NEEDS = "Needs you at the pane"   # supervisor saw a dialog or unsent prompt text (ticket 4590)
+PANE_NEEDS = "Needs you at the pane"   # supervisor saw a dialog or unsent prompt text
 SILENT_S = 3 * 3600   # Tower: busy this long with no STATE.md/TASKS.md edit = "silent while busy"
 FLEET_STALE_S = 300
 FLEET_CACHE_S = 15
@@ -534,7 +534,7 @@ def supervisor_flags(path, now):
             flags.append({"t": "resurrecting, attempt %d" % n, "sev": "warn"})
         # A person has to act in the pane: a harness dialog (permission prompt, menu) or text typed into the prompt
         # and never sent. pane_state uses the pane classifier's names (fleetctl/panes.py); prompt_dialog is the older
-        # dialog-only field. A dead pane's last reading is not a reason to go to it (ticket 4590).
+        # dialog-only field. A dead pane's last reading is not a reason to go to it.
         pane = st.get("pane_state")
         pane = "dialog" if st.get("prompt_dialog") is True or pane == "dialog" else "unsent" if pane == "unsent" else None
         if pane and st.get("alive") is not False:
@@ -673,7 +673,7 @@ def snapshot(broker, cap=None, hist=HISTORY_PAGE):
         "live": sorted(live, key=lambda r: r["key"]),
         "pending": sorted(pending, key=lambda r: r["key"]),
         "workers": sorted(workers, key=lambda r: r["key"]),
-        # Tickets the try limit stopped (ticket 4043): key, failed, limit, reason ("stopped: N failed tries"),
+        # Tickets the try limit stopped: key, failed, limit, reason ("stopped: N failed tries"),
         # last (the last failure) and at. The page lists them under "Needs you".
         "stopped": stopped,
         # Previous (and current) stream sessions, newest first: key, 8-char prefix and start ts only.
@@ -1756,7 +1756,7 @@ function paintFleet(f){
       : 'Show ' + off + ' stood-down ' + (off === 1 ? 'agent' : 'agents')) + '</button></td></tr>' : '');
 }
 // Tower: click a `fleetctl attach` chip to copy it (user-select:all is the no-clipboard fallback). fleetctl finds
-// the agent's own tmux server and command, which a bare `tmux attach` would miss (ticket 4590).
+// the agent's own tmux server and command, which a bare `tmux attach` would miss.
 $('f-needs').addEventListener('click', e => {
   const c = e.target.closest('.cmd');
   if(!c || !navigator.clipboard) return;
@@ -1810,7 +1810,7 @@ function needsYou(d){
     sub: String(dr.error) + '. New runs cannot start until it is fixed.'});
   for(const key of dr.recovery_subjects || []) out.push({k: 'block', key: String(key),
     head: 'Launch outcome unknown after a restart', sub: 'New runs are blocked until you settle this one.'});
-  // A ticket the try limit stopped (ticket 4043) never starts again on its own: rewrite, fix or drop it.
+  // A ticket the try limit stopped never starts again on its own: rewrite, fix or drop it.
   for(const s of d.stopped || []) out.push({k: 'block', key: String(s.key), stopped: true, head: String(s.reason),
     sub: 'Last try: ' + (s.last || 'unknown') + '. Rewrite, fix or drop the ticket, then reset and run it again.'});
   return out;
@@ -2428,7 +2428,7 @@ function setHarness(on){
 $('hr').onclick = () => setHarness(true);
 $('cv').onclick = () => setHarness(false);
 
-// Shared detail surfaces: keep the list's place even when a poll replaces its rows (ticket 2809).
+// Shared detail surfaces: keep the list's place even when a poll replaces its rows.
 let detailSheet = null, detailRoute = null, pendingDetailPlace = null;
 function rememberPlace(target){
   if(detailSheet && detailSheet.dialog.contains(target)) return detailSheet.place;
@@ -2538,7 +2538,7 @@ PAGE = (PAGE.replace('/* TRANSCRIPT_TEXT_HELPERS */', transcript_basic())
 
 
 # A module view whose root carries data-fill (the Agents tab) gets exactly the viewport: the page itself never
-# scrolls, only the view's own panes do, so its card header and composer stay on screen (ticket 3322). The page top
+# scrolls, only the view's own panes do, so its card header and composer stay on screen. The page top
 # padding drops to 16px; the tab names the view, so there is no page title. Other views keep normal document flow.
 FILL = "section:not([hidden]) [data-fill]"
 FILL_CSS = (
@@ -2549,7 +2549,7 @@ FILL_CSS = (
     "main > section:not([hidden]):has([data-fill]),main > section:not([hidden]) > div:has(> [data-fill])"
     "{flex:1;min-height:0;display:flex;flex-direction:column}\n"
     "@media (min-width:721px){main.page:has(> %(f)s){padding-top:16px;padding-bottom:16px}}\n"
-    # Phones: the view's card goes edge to edge, so the transcript gets the height (ticket 3322 fix round 1).
+    # Phones: the view's card goes edge to edge, so the transcript gets the height.
     "@media (max-width:720px){main.page:has(> %(f)s){padding:0 0 env(safe-area-inset-bottom)}}\n"
 ) % {"f": FILL}
 

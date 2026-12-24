@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Granted live writes for a Codex worker (ticket 4320).
+"""Granted live writes for a Codex worker.
 
 Codex's exec sandbox has no syslog socket, so a write wrapper run inside it cannot record its intent audit and
 refuses. The wrapper therefore runs OUTSIDE that sandbox, started by the broker:

@@ -269,7 +269,7 @@ SITE = dict(EXEC_GATE="portcullis", EXEC_GATE_PORTCULLIS_WRAPPER="~/.gatehome/bi
             EXEC_GATE_PORTCULLIS_PYTHON="~/gate-venv/bin/python",
             EXEC_GATE_PORTCULLIS_DIR="~/.gatehome/eph-general", EXEC_GATE_TIMEOUT="5.0",
             EXEC_GATE_INHERIT_ENV="BUS_ENV,TMPDIR,LANG,TZ", EXEC_GATE_PROTECTED_TERMS="gatehome")
-# hermes.GENERAL_JUDGE and gate.py's floors exactly as main 841a7ee built them, with the names above swapped in
+# hermes.GENERAL_JUDGE and gate.py's floors exactly as they were hardcoded before, with the names above swapped in
 OLD_JUDGE = {"wrapper": os.path.expanduser("~/.gatehome/bin/gate-wrapper.sh"),
              "hook": os.path.expanduser("~/.gatehome/bin/gate-hook.py"),
              "python": os.path.expanduser("~/gate-venv/bin/python"),

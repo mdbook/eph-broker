@@ -1198,4 +1198,5 @@ own, so put an authenticating proxy in front of it.
   mail until you build one.
 - `deploy-paths.example.json`: maps repos to a deploy hand-off; only read when `CD_ENABLED` is on
   ([cd-deploy-paths.md](cd-deploy-paths.md)).
-- `cd-tier.json`: path globs that force the strictest review tier (no auto-merge) in `cd.py`.
+- `cd-tier.example.json`: path globs that force the strictest review tier (no auto-merge) in `cd.py`. Copy it to
+  `cd-tier.json` and put in your own repos and paths ([cd-deploy-paths.md](cd-deploy-paths.md)).

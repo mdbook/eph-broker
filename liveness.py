@@ -223,7 +223,7 @@ class LivenessDriver:
     # ---- force close (also re-arms a non-empty buffer) ----
     def _force_close(self, key, now, reason):
         # Claim ownership before dispatch: cleanup may outlast the adapter's join warning, but must
-        # block only this subject's respawn, never the global watchdog (ticket 3317).
+        # block only this subject's respawn, never the global watchdog.
         if not self.coalescer.begin_force_close(key):
             return
         t = threading.Thread(target=self._do_force_close, args=(key, now, reason),

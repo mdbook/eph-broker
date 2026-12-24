@@ -43,7 +43,7 @@ def ok(name):
 
 def _proc_state(pid):
     """State letter from /proc/PID/stat, or "gone". A process that dies between open() and read() makes the read
-    raise ProcessLookupError (ESRCH), not FileNotFoundError (ticket 4778)."""
+    raise ProcessLookupError (ESRCH), not FileNotFoundError."""
     try:
         with open(f"/proc/{pid}/stat") as f:
             return f.read().rsplit(")", 1)[1].split()[0]
@@ -1407,7 +1407,7 @@ def test_gate_workdir_bypass_fix():
         assert not _allowed(p, {"tool_name": "exec_command", "tool_input": {"cmd": ["git", "status"]}})
         assert not _allowed(p, {"tool_name": "exec_command",
                                 "tool_input": {"cmd": ["cd", wt, "&&", "git", "status"]}})
-        # H1 (FAIL on main 0624ceaf): a bare `&` in the rest does not parse
+        # H1: a bare `&` in the rest does not parse
         # (gate.split_command denies it outright), so it must itself be denied outright here too - never silently
         # skip the second-cd / bare-interpreter checks by treating it as an empty segment list. Pre-fix, this used
         # to fall through to gate.decide("terminal") (denied here too, since `code` has no judge - but for
@@ -1776,10 +1776,9 @@ def test_codex_refuses_worker_write_grant_before_dispatch():
                 result = a._turn_with_envelope(w, _route(capability=cap), "SYS", "P", resume, w.run_id)
                 harness.assert_not_called()
             assert result["status"] == "blocked" and result["wake"] == [], result
-            assert "ticket 3345" in result["summary"], result
             assert "Claude Code" in result["summary"] and "intent audit" in result["summary"], result
             assert w.done and a.codex is None
-    ok("codex: granted seed/resume turns refuse before harness construction with a ticket 3345 receipt")
+    ok("codex: granted seed/resume turns refuse before harness construction with a ticket note")
 
 
 def test_codex_ungranted_policy_and_env_unchanged():

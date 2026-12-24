@@ -207,7 +207,7 @@ def _strip_env_prefix(raw):
 # __pycache__ there (verified in the delta review with `wt/link -> outside/`). This resolves the token with
 # os.path.realpath and requires the result to stay inside (or be exactly) the realpath of the worktree root.
 #
-# FIX ROUND 6 (opus delta review of !210, blocking B2): round 5 short-circuited `return True` the moment
+# FIX ROUND 6 (opus delta review, blocking B2): round 5 short-circuited `return True` the moment
 # `os.path.exists(candidate)` was False, reasoning "a token that does not exist has nothing to resolve".
 # That fails OPEN for a path that only LOOKS nonexistent because of a wildcard/selector suffix: go's `...`
 # wildcard never exists on disk (`go test link/...`, `go test ./link/...` - `link` a symlink inside the

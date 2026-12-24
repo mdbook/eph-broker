@@ -307,7 +307,7 @@ def infer(text, catalog, laya=None, qwen=None, lookup=None):
     if not catalog.repos:
         return _ask("repo catalog is empty", [])
     title = (text or "").split("\n", 1)[0]
-    # A `name:` title prefix is the author saying which repo this is (ticket 3544, "app: add an x"). An exact
+    # A `name:` title prefix is the author saying which repo this is ("app: add an x"). An exact
     # catalog name there wins over everything else, a common word or a tier-B name included (it is the title's
     # bare name, so tier B stays reachable as documented above).
     prefix = title_prefix(title)

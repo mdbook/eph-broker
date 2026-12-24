@@ -3,7 +3,6 @@
 Status: **bubblewrap is on by code default; residuals remain.** `WORKER_SANDBOX=bwrap` hides the broker's PID
 namespace and selected secret paths, makes the host read-only, and leaves the worktree, base `.git` and harness
 runtime state writable. See [security.md](security.md#os-boundary-on-by-default) for knobs and mount semantics.
-The private site overlay keeps `WORKER_SANDBOX=off` until a canary passes; no live rollout is part of this change.
 
 Even with bubblewrap, **rw `.git` permits planted config** (section below) and **egress is unrestricted**.
 Unhidden files and Unix sockets remain accessible; alternate stores and sibling secrets must be hidden by

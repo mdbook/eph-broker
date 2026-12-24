@@ -114,7 +114,7 @@ class Directory:
             raise ValueError('enrollment key must contain at least 32 bytes')
         self.key, self.clock = key, clock
         # The supervisor's per-sweep pane readings: an agent on a dialog or holding unsent text needs a person at its
-        # pane, whatever its own busy beat says (ticket 4590). Read on demand, no polling of its own.
+        # pane, whatever its own busy beat says. Read on demand, no polling of its own.
         self.pane_path = os.environ.get('SUPERVISOR_STATUS_PATH', '') if pane_path is None else pane_path
         self._pane_cache = []
         self.pane_hosts = pane_hosts()
@@ -313,7 +313,7 @@ class Directory:
                            doer=str(doer)[:64], state='pending', at=self.clock())
             idle = entry['status'] == 'idle'
             channel = entry['wake'] if idle else None
-            # When the wake cannot be sent, the text goes as a plain DM to the agent's bot (ticket 4590).
+            # When the wake cannot be sent, the text goes as a plain DM to the agent's bot.
             fallback = (self.dm_channels.get(name) or channel) if idle else None
             if idle:
                 message['via'] = 'wake'

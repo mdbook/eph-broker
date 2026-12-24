@@ -365,7 +365,7 @@ def screen(prompt="❯" + NBSP, footer=MODE, above="⏺ Done."):
 
 
 class FooterAndNbspTests(unittest.TestCase):
-    """Ticket 4635: U+00A0 after the prompt marker, and the working hint below the prompt."""
+    """U+00A0 after the prompt marker, and the working hint below the prompt."""
 
     def check(self, text, state, composer):
         got = ClaudeCodeClassifier().classify(text)
@@ -440,7 +440,7 @@ def dim(text):
 
 
 class StyledCaptureTests(unittest.TestCase):
-    """Ticket 4640: padding and dim suggestions in a capture taken with attributes (`capture-pane -p -e -J`)."""
+    """Padding and dim suggestions in a capture taken with attributes (`capture-pane -p -e -J`)."""
 
     def check(self, prompt, state, composer, is_dim=False):
         got = ClaudeCodeClassifier().classify(screen(prompt))

@@ -53,7 +53,7 @@ a running worker are wrapped and labelled as data. Authors listed in `untrusted_
 
 Codex's per-exec sandbox cannot access the syslog socket required by the `mcp-rw` intent audit.
 By default, workers with a live-write grant (`worker.write_grant_path` set) are refused on Codex before
-harness dispatch, with a blocked ticket comment naming ticket 3345.
+harness dispatch, with a blocked ticket comment that says why.
 
 ### Granted writes on Codex
 

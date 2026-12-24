@@ -317,7 +317,7 @@ def _detect_turn_cap(raw):
 
 
 def classify_try(worker, last_env, error):
-    """How one finished run counts toward the per-ticket try limit (ticket 4043): None (not a try), or
+    """How one finished run counts toward the per-ticket try limit: None (not a try), or
     (failed, reason). Only a launched harness process is a try: a spawn-time reject, a drain park or a
     ticket-done drop never started one. An API-overload give-up is transient and not counted. A failed try is a
     crash (the run raised), a wall-clock kill, or an exit without a result envelope (a turn-cap stop included).
@@ -792,7 +792,7 @@ def _broker_scratch_dir():
 
 
 def _worker_ssh(env, base, worker, mcp_granted=False):
-    """Own the SSH configuration choice, not just the broker's accidental PATH (ticket 2268).
+    """Own the SSH configuration choice, not just the broker's accidental PATH.
 
     OpenSSH's implicit system config can fail ownership checks in a uid-mapped sandbox. An explicit
     -F keeps the broker user's host aliases/identity settings, but skips /etc/ssh/ssh_config and its
@@ -944,7 +944,7 @@ _SECRET_FILE_GLOBS = ("//**/.*-env", "//**/.*-*-env", "//**/*-env", "//**/*.env"
                       "//**/.vault-password*", "//**/.credentials.json", "//**/.config/eph-broker/**",
                       "//**/.ssh/**", "//**/.git-credentials", "//**/.netrc",
                       "//**/.docker/config.json", "//**/.config/gh/**", "//**/.npmrc")
-# A site's own key files (ticket 4216). Append-only, and added here, before any list below is derived, so every
+# A site's own key files. Append-only, and added here, before any list below is derived, so every
 # user of the floor gets them (hermes and codex included). A bad value raises: the broker refuses to start.
 _SECRET_FILE_GLOBS = tuple(dict.fromkeys(_SECRET_FILE_GLOBS + tuple(
     runtime_settings.extra_secret_file_globs(os.getenv("EXTRA_SECRET_FILE_GLOBS", "[]")))))
@@ -987,7 +987,7 @@ _BASH_N_DENIED = [
 # `--inventory`, `-e @file`/`--extra-vars`, `--vault-password-file`/`--vault-id`/`-J`, `-M`, combined short
 # flags...), so only bare playbook paths remain. Same residual as pytest: ansible.cfg in the worktree is
 # honoured (the cred-free worktree and human MR gate bound it). A no-op for every other runner.
-# Exception (ticket 4150): on an adjudicated turn hooks/code_floor_guard.py lifts this one rule for literal
+# Exception: on an adjudicated turn hooks/code_floor_guard.py lifts this one rule for literal
 # `-e key=value` / `--extra-vars key=value` pairs (no @file, JSON, braces or shell syntax), since a playbook that
 # needs an extra var to parse cannot be checked otherwise; every other option stays denied there too. The
 # --disallowedTools pattern cannot express that exception, so a legacy (non-adjudicated) turn keeps the full deny.
@@ -1082,7 +1082,7 @@ _WRITE_DENIED = ["Bash(git push:*)", "Bash(git remote:*)", "Bash(git config:*)",
                  # SHA instead. `git merge-file` (writes to an arbitrary path) and the other `git merge-*`
                  # plumbing are denied outright, as is `git cherry-pick` reading a commit list from stdin/file.
                  # `git merge-base` (prints commit ids only) is NOT denied, so workers can diff against the fork
-                 # point (ticket 4150): the merge rules need the space after `merge`, and the plumbing is named;
+                 # point: the merge rules need the space after `merge`, and the plumbing is named;
                  # hooks/code_floor_guard.py also denies any other `git merge-<x>` (PATH-dispatched ones too).
                  "Bash(git merge *F*)", "Bash(git merge --fi*)", "Bash(git merge * --fi*)",
                  "Bash(git merge-file*)", "Bash(git merge-index*)", "Bash(git merge-one-file*)",
@@ -1553,7 +1553,7 @@ def _code_portcullis_entries(portcullis, write_grant=False, network_probes=(), s
 # verdict cannot override an explicit deny). The general worker still reaches memory + read-only bridges via
 # `mcp-ro.sh` (see _MCP_RO above): that is a DIFFERENT command token this deny does not match, and it stays
 # explicitly allow-listed: this reviewed read-only wrapper is the sole classifier exception, and lets
-# Codex enable network by the explicit-grant rule (ticket 2522). The account-connector surface stays
+# Codex enable network by the explicit-grant rule. The account-connector surface stays
 # contained by --strict-mcp-config + Hindsight-only --mcp-config in
 # build_argv (no direct Gmail-send / credentialed connector tools). git-escape vectors (-C / --git-dir reach
 # another repo, bypassing the "git push:*" prefix) + rm-substitutes (dd/shred/truncate) are floored too.
@@ -1599,14 +1599,13 @@ _PROBE_UNFLOORABLE = ("Bash(curl:*)", "Bash(wget:*)")
 # and local copies have cp. git reaches remote exec through --upload-pack/--receive-pack/--exec (clone and
 # ls-remote also spell it -u) and through the GIT_SSH*/GIT_PROXY_COMMAND/GIT_CONFIG* variables (git -c is
 # already on the floor). Program rules use the `prog *` form so the hooks' word-bounded token scan sees them.
-# Ticket 3986.
 _REMOTE_EXEC_FLOORED = ("Bash(ssh *)", "Bash(scp *)", "Bash(sftp *)", "Bash(rsync *)", "Bash(sshfs *)",
                         "Bash(slogin *)", "Bash(autossh *)", "Bash(mosh *)", "Bash(pdsh *)", "Bash(pssh *)",
                         "Bash(parallel-ssh *)",
                         "Bash(*git*--upload-pack*)", "Bash(*git*--receive-pack*)", "Bash(*git*--exec*)",
                         "Bash(*git*clone* -u*)", "Bash(*git*ls-remote* -u*)",
                         "Bash(*GIT_SSH*)", "Bash(*GIT_PROXY_COMMAND*)", "Bash(*GIT_CONFIG*)")
-# nmap stays read-only by flooring its code-running options (ticket 3986). The leading `*` catches wrappers
+# nmap stays read-only by flooring its code-running options. The leading `*` catches wrappers
 # (`env nmap`, `/usr/bin/nmap`); code_floor_guard also matches each command with bundled short options split
 # (`-sVC` as `-s -V -C`), so `-sC` and `-vA` hit the single-letter rules. This over-matches on purpose: any
 # single-dash nmap token holding an A or C (the ACK scan -sA, the ACK ping -PA, -oA) is denied too, as is a
@@ -1621,7 +1620,7 @@ _PROBE_ROW_FLOORED = _REMOTE_EXEC_FLOORED + _PROBE_NARROWED
 _CODE_ADJUDICATED_DENIED = ([d for d in _WRITE_DENIED if d not in _CODE_NETWORK_UNFLOORED]
                             + [d for d in _GENERAL_DENIED if d not in _WRITE_DENIED])
 
-# Snapshot wrappers ONLY AFTER constructing the independent floors (ticket 3096). Derive protected
+# Snapshot wrappers ONLY AFTER constructing the independent floors. Derive protected
 # command names from all code/hook floor rules, including subcommand-specific rules such as git/bash.
 # Never let configuration turn a pre-existing deny into a write-wrapper exception.
 _INDEPENDENT_CODE_DENIED = frozenset(_CODE_DENIED + _CODE_ADJUDICATED_DENIED)
@@ -3013,7 +3012,7 @@ class CCAdapter(Adapter):
             self.coalescer.mark_idle(key)
 
     def _record_try(self, key, worker, last_env, error, run_id):
-        """Count this run toward the ticket's try limit (ticket 4043), then announce any stop on this ticket not
+        """Count this run toward the ticket's try limit, then announce any stop on this ticket not
         yet announced. The coalescer's claim makes every stop post exactly once, whether this failure caused it
         or the live limit changed (tick() announces those). The dash shows the stopped row from the ledger."""
         verdict = classify_try(worker, last_env, error)
@@ -3965,7 +3964,7 @@ class CCAdapter(Adapter):
                 log.warning("repo-infer parked label failed key=%s: %s", key, e)
 
     def _park_untrusted_ticket_labels(self, key, ticket, run_id):
-        """Never silently replace unreadable ticket labels with the row default (ticket 3062)."""
+        """Never silently replace unreadable ticket labels with the row default."""
         if ticket is None or ticket.creator is not None or not ticket_fetch.ticket_has_labels(ticket.text):
             return False
         reason = ticket_fetch.ticket_meta_error(ticket.text) or "ticket labels/creator untrusted"
@@ -4199,7 +4198,7 @@ class CCAdapter(Adapter):
         `comment`: human comment text from a comment rerun; appended to the inference text, but never
         parsed for routing declarations. A re-park is quiet (no second alert DM).
         `default` (general row): the row repo, used ONLY when the ladder is unsure AND the ticket names no repo
-        at all; the note then says so (ticket 3544)."""
+        at all; the note then says so."""
         park = self._code_repo_park
         if comment:
             park = lambda *a: self._code_repo_park(*a, quiet=True)
@@ -4616,7 +4615,7 @@ class CCAdapter(Adapter):
                 self._alert_ops(f"UI code worker {key} parked: CODE_BROWSER_MCP_CONFIG is unset "
                                 f"(browser required){self._dash_url(_ref)}", subject=f"reject:{key}")
                 return
-            # Decide from fetched broker-side facts BEFORE model/harness selection (ticket 3413).
+            # Decide from fetched broker-side facts BEFORE model/harness selection.
             # Config rows never used the built-in infra grant path; keep that boundary unchanged.
             if (getattr(route, "domain", "") == "infra" and getattr(route, "capability", "") == "code"
                     and not getattr(route, "from_config", False) and _task_id is not None and ticket is not None):
@@ -4837,7 +4836,7 @@ class CCAdapter(Adapter):
                     # non-allowlisted declared OR default means no worktree and no worker (mirrors inbox unknown-acct).
                     declared = routing.parse_repo_token(ticket_text)
                     repo_allowed = routing.general_repo_allowed
-                    # No `repo:` path: run the same repo ladder as the code row (ticket 3544), so a ticket
+                    # No `repo:` path: run the same repo ladder as the code row, so a ticket
                     # naming a repo (e.g. an `app:` title prefix) cuts from that repo instead of silently
                     # running in the row default. The default is used only when the ticket names no repo at
                     # all, and the note + brief say which repo and why. A row with its own repo gate (not the
@@ -5133,7 +5132,7 @@ class CCAdapter(Adapter):
                     _m = re.match(r"^eph/.*-([0-9a-f]{8})$", source_branch or "")
                     expect_sha = _m.group(1) if _m else None
                 # That head is as old as the queue entry: a review held by a drain outlives pushes to its MR, and
-                # a push the broker didn't make queues no new review (ticket 4229). So GitLab's current head
+                # a push the broker didn't make queues no new review. So GitLab's current head
                 # wins when it can be read. One more read and cut if the branch moved again during the cut.
                 mr_head = self._current_mr_head(mr_review)
                 for last_cut in (False, True):
@@ -6005,18 +6004,18 @@ class CCAdapter(Adapter):
         if getattr(worker, "done", False):
             return None
         # Codex's per-exec sandbox has no usable syslog socket, so mcp-rw cannot record its required
-        # intent audit (ticket 3345). Unless the broker relays the write outside that sandbox
-        # (EPH_WRITE_GRANT_CODEX_ENABLED, ticket 4320), refuse before even constructing the harness, including
+        # intent audit. Unless the broker relays the write outside that sandbox
+        # (EPH_WRITE_GRANT_CODEX_ENABLED), refuse before even constructing the harness, including
         # warm turns and label-selected routes. The normal envelope path posts this broker-generated ticket note.
         if (getattr(route, "adapter", "cc") == "codex" and getattr(worker, "write_grant_path", None)
                 and not write_grant.codex_enabled()):
             worker.done = True
-            log.warning("write grant: key=%s refused on codex; audit socket unavailable (ticket 3345)", worker.key)
+            log.warning("write grant: key=%s refused on codex; audit socket unavailable", worker.key)
             return {"status": "blocked", "summary": (
                 "<p>Granted write refused on the Codex route: its exec sandbox cannot access the syslog "
                 "socket required for the mcp-rw intent audit. No worker was launched for this turn. "
-                "Move this ticket to a Claude Code row and retry. The write wrapper remains fail-closed. "
-                "See ticket 3345.</p>"), "wake": []}
+                "Move this ticket to a Claude Code row and retry. The write wrapper remains fail-closed.</p>"),
+                "wake": []}
         try:
             delta = json.loads(prompt_text)
         except (TypeError, ValueError):
@@ -6281,7 +6280,7 @@ class CCAdapter(Adapter):
         # The strict MCP config and permission grants above still define the callable surface.
         if bypass_classifier and _env_flag("CC_PRELOAD_MCP_TOOLS_NONANTHROPIC", "1"):
             env["ENABLE_TOOL_SEARCH"] = "false"
-        # A login profile can replace PATH and silently undo the shared SSH launcher (ticket 2104).
+        # A login profile can replace PATH and silently undo the shared SSH launcher.
         env["CLAUDE_BASH_NO_LOGIN"] = "1"
         test_environment.apply_tmpdir(env, worker, capability, test_runner)
         # A src-layout repo (e.g. game-sync) would otherwise import the package the venv has INSTALLED
@@ -6593,7 +6592,7 @@ class CCAdapter(Adapter):
         # same-subject respawn's worktree make()). Joining first makes "old worktree removed" happen-BEFORE
         # "respawn make()" BY CONSTRUCTION, not by ~1s tick latency and defensively-coded make(). Recovery
         # can outlast the warning threshold (network calls, repo lock, ticket POST). Never release the subject
-        # while that old thread can still remove its worktree by key (ticket 3317).
+        # while that old thread can still remove its worktree by key.
         # LOCK-FREE with respect to the coalescer lock: teardown only ever
         # runs in the lock-free _do_close/_force_close window, and this join holds neither the coalescer lock
         # nor (during the wait) self._lock; both were released above, so the worker's own finally can pop.

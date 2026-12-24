@@ -38,10 +38,10 @@ is the accepted cost:
     group, subshell, pipe, list, expansion, redirection or glob around or inside it), so the argv checked is
     the argv executed;
   * a floor carrying the secret-file Read denies also denies a `git diff` / `git log -p` that could print an env
-    file's content (git_secret_denied, ticket 4150): name/stat forms, an explicit non-env file list after `--`, the
+    file's content (git_secret_denied): name/stat forms, an explicit non-env file list after `--`, the
     three env exclude pathspecs, and a plain index/HEAD diff in a repo that tracks no env file pass; the deny
     message names those forms;
-  * a few exact forms are lifted from one floor rule (ticket 4150): the whole command `ssh -V` (client version, no
+  * a few exact forms are lifted from one floor rule: the whole command `ssh -V` (client version, no
     host), `git merge-base` (any git `merge-<x>` other than merge-base still denies while the floor names merge
     plumbing), and literal `-e|--extra-vars key=value` pairs on the ansible-syntax runner's
     `ansible-playbook --syntax-check -i /dev/null` call (every other floor rule still applies to that call).
@@ -189,7 +189,7 @@ def _git_normalized(text):
 
 def _merge_plumbing_denied(norm, floor):
     """True iff `norm` ('git <subcommand> ...') runs git merge plumbing other than `git merge-base` while the floor
-    carries a `git merge-<x>` rule (ticket 4150). The grant names the plumbing it floors (merge-file, merge-tree,
+    carries a `git merge-<x>` rule. The grant names the plumbing it floors (merge-file, merge-tree,
     ...); this catches any other `git merge-<x>` too (git also dispatches a `git-merge-<x>` found on PATH), so only
     the read-only merge-base, which prints commit ids, is lifted."""
     words = norm.split()
@@ -264,7 +264,7 @@ def _program_data_scan(cmd):
     return "".join(scan)
 
 
-# ---- curl probe allowlist (ticket 3986) ----------------------------------------------------------------------
+# ---- curl probe allowlist ----------------------------------------------------------------------
 # A probe row that lifts Bash(curl:*) puts {"curl_probe_options": [<long option>, ...]} in its floor (adapters/cc.py
 # _code_floor, from the row's <ROW>_CURL_PROBE_OPTIONS setting). Every curl call must then be exactly
 # `curl -q|--disable <allowed options> <http(s) URL>...`. A deny-list of option prefixes cannot work: curl takes any
@@ -405,7 +405,7 @@ def curl_denied(cmd, allowed):
     return not (toks and toks[0] == "curl" and _curl_argv_ok(toks[1:], allowed))
 
 
-# ---- git diff/log secret floor (ticket 4150) -------------------------------------------------------------------------
+# ---- git diff/log secret floor -------------------------------------------------------------------------
 # A floor that carries the secret-file Read denies (Read(//**/*-env)) also keeps env-file bytes out of `git diff` and
 # `git log -p` output. What passes:
 #   * `git merge-base` (any args) and name/stat forms: `git diff --stat|--numstat|--shortstat|--name-only|
@@ -676,7 +676,7 @@ def git_secret_denied(cmd, cwd, depth=0):
     return False
 
 
-# ---- exact forms lifted from a floor rule (ticket 4150) -----------------------------------------------------------
+# ---- exact forms lifted from a floor rule -----------------------------------------------------------
 # `ssh -V` prints the local client version and reaches no host; the remote-exec floor (`Bash(ssh *)`) otherwise
 # denies it. Only that exact whole command is lifted; any other ssh word anywhere still denies.
 _EXACT_LIFTED = frozenset({"ssh -V"})

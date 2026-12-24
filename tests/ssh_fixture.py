@@ -29,7 +29,7 @@ def assert_ssh_config(argv=None, env=None):
 
 
 def assert_ssh_launcher(env, directory):
-    """Exercise shell startup, not just the harness parent's PATH lookup (ticket 2522)."""
+    """Exercise shell startup, not just the harness parent's PATH lookup."""
     import shutil
     shells = ["/bin/bash"]
     zsh = shutil.which("zsh")

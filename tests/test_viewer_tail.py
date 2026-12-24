@@ -788,7 +788,7 @@ if (plan.verb !== 'Plan' || plan.code !== '1 of 2 done') throw Error(JSON.string
         return directory, refused, process
 
     def test_cli_tail_survives_a_502(self):
-        # In-process tests cannot see this: only under -m is agentdir.py loaded as __main__ (ticket 4750).
+        # In-process tests cannot see this: only under -m is agentdir.py loaded as __main__.
         path = self.tmp_path / 'session.jsonl'
         path.write_text(message('first') + '\n')
         directory, refused, process = self.start_cli_tail(path, 502, 2)

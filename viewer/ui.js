@@ -1,14 +1,14 @@
 // Module host contract (docs/modules.md): mount and quickView may return cleanup;
 // ctx.baseUrl prefixes UI routes and ctx.signal aborts on unmount.
 // The Agents tab: the directory on the left, the picked agent on the right, drawn in the broker's own DOM as the
-// approved mockup draws it (docs/mockups/agent-view.html, tickets 3193 and 3322): a transcript, not a chat. Every
+// approved mockup draws it (docs/mockups/agent-view.html): a transcript, not a chat. Every
 // turn is a full-width row with a left gutter (sender, source, time) and a thin rule in the sender's colour; replies
 // are set in the mockup's reading serif; a turn's tool steps fold behind one tally line. One header row for every
 // agent kind. A hermes agent with a view streams its sidecar's rows through this module's re-typed JSON/SSE proxy
 // (api/a/NAME/...); no sidecar page, script or stylesheet is loaded. A claude-code, codex or generic agent
 // with the tail cap streams its transcript records (api/agents/NAME/transcript) into the same rows (tailView), with steer-pull a
 // composer under it. Inbound channel events (<channel ...> prompts, held batches) read as messages with their sender,
-// kind, channel and topic, never as raw markup (ticket 3543).
+// kind, channel and topic, never as raw markup.
 // The optional host hook ctx.agentSummary(name) adds what the host knows (what it is doing, model, context).
 const DIR_STATE = {busy: ['run', 'Working'], idle: ['idle', 'Idle'], live: ['run', 'Online'], grey: ['off', 'Offline']};
 // The directory's pane reading (from the supervisor): a harness dialog or unsent prompt text. A person has to act at
@@ -235,7 +235,7 @@ const BASE_CSS = `
 .ov-cnotes{margin:0;min-height:1.1em;padding:0 .2rem;color:var(--dim);font-size:.78rem}
 .ov-cnotes.ov-err{color:var(--bad)}
 
-/* ---- channel messages (ticket 3543): a normal row plus where it came from. External rows (anything that did not
+/* ---- channel messages: a normal row plus where it came from. External rows (anything that did not
    come from this page) get a dashed rule by default, or a small icon, per the viewer's Display setting. */
 .ov-cm{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 .45rem;margin:0 0 .2rem;font:500 .78rem/1.4 var(--sans);color:var(--faint)}
 .ov-kd{color:var(--dim);font-weight:600}
@@ -278,7 +278,7 @@ const BASE_CSS = `
 .ov-latest{position:sticky;bottom:10px;display:flex;margin:8px 0 0 auto;align-items:center;gap:6px;height:32px;padding:0 12px;border-radius:99px;
   border:1px solid var(--rule2);background:var(--ground);color:var(--ink);font:600 .8rem var(--sans);box-shadow:var(--pop);cursor:pointer}
 
-/* Transcript | Pane, for agents whose terminal can be opened here (ticket 4664; the pane itself is pane.js) */
+/* Transcript | Pane, for agents whose terminal can be opened here (the pane itself is pane.js) */
 .ov-seg{display:inline-flex;flex:none;box-sizing:border-box;height:var(--ctl);padding:3px;gap:2px;border-radius:9px;background:var(--s3,var(--panel))}
 .ov-seg button{min-width:88px;padding:0 12px;border:0;border-radius:7px;background:none;color:var(--dim);font:600 13px var(--sans);cursor:pointer;white-space:nowrap}
 .ov-seg button[aria-pressed=true]{background-color:var(--ground);color:var(--ink);box-shadow:var(--shadow,none)}
@@ -375,8 +375,8 @@ const CSS = BASE_CSS + `
 .adir-empty{padding:12px 14px;color:var(--t2,inherit)}
 .adir-unsent{margin:0;font-size:13px}.adir-unsent:empty{display:none}
 /* Hosted (data-fill, the dash's Agents tab): the host gives the directory exactly the space under its header, so the
-   page never scrolls. Only the transcript and a long list scroll, and the card header and composer stay on screen
-   (ticket 3322). Standalone keeps the sticky card above. */
+   page never scrolls. Only the transcript and a long list scroll, and the card header and composer stay on
+   screen. Standalone keeps the sticky card above. */
 .adir[data-fill]{flex:1;min-height:0;grid-template-rows:minmax(0,1fr);align-items:stretch}
 .adir[data-fill] .adir-listcard{align-self:start;max-height:100%;overflow:auto}
 .adir[data-fill] .adir-detail{position:static;max-height:100%;min-height:0;height:auto}

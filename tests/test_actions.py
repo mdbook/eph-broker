@@ -408,7 +408,7 @@ def test_backend_default_rerun_and_pin_settings():
 
 
 def test_operator_message_endpoint():
-    # Same for POST /message (ticket 4263).
+    # Same for POST /message.
     for name in ("test_operator_message_needs_the_rerun_token",
                  "test_operator_message_is_checked_queued_framed_and_audited_without_its_text",
                  "test_message_rides_the_next_turn_as_untrusted_comment",

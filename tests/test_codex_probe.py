@@ -684,7 +684,7 @@ def _measure_sockets(bin_, network, masked=None):
 
 
 def test_codex_probe_syslog_reach_and_broker_mask():
-    """Ticket 4320: what the installed codex's exec sandbox can reach of the journal, printed for the record (run
+    """What the installed codex's exec sandbox can reach of the journal, printed for the record (run
     with -s), and that the masks a codex launch carries while codex writes are enabled leave it nothing."""
     bin_ = _bin()
     if not bin_:
@@ -705,7 +705,7 @@ def test_codex_probe_syslog_reach_and_broker_mask():
 
 
 def test_codex_probe_granted_write_runs_outside_the_sandbox():
-    """Ticket 4320 end to end on the real binary: the stand-in inside codex's sandbox reaches the broker relay, the
+    """End to end on the real binary: the stand-in inside codex's sandbox reaches the broker relay, the
     (fake) wrapper runs outside it with the run's own grant, and the sandbox sees neither the grant nor another
     run's spool."""
     bin_ = _bin()

@@ -89,7 +89,7 @@ CODE MODE (code_mode_host, explicitly ENABLED, not merely left off DISABLED_FEAT
       honours it, so the command text itself must force its own cwd; a bare `workdir`/`cwd` argument is denied,
     - `apply_patch` nested under code mode is the same tool name as the classic one, so it is already covered,
     - `write_stdin` (feed a running exec session) is denied outright too: Codex never routes it through
-      PreToolUse (LOW-1, eph-broker !169 review) - the real floor is `unified_exec_tty = false` above; the gate
+      PreToolUse (LOW-1) - the real floor is `unified_exec_tty = false` above; the gate
       additionally refuses to ever START a bare stdin-reading interpreter (a shell or script interpreter given no
       script / inline code) via `Bash` or `exec_command`, in every capability, as a second belt,
     - any other nested tool name the gate does not recognise is denied (unmapped-tool, e.g. create_goal,
@@ -149,7 +149,7 @@ CODEX_VERIFIED = ("Codex CLI 0.154.0 (exec --json, app-server hooks/list, hooks.
                   "Bash/exec_command's tool_input the hook sees is `{\"command\": cmd}` ONLY - workdir/tty/shell/"
                   "login/sandbox_permissions are stripped but still honoured when the command actually runs, the "
                   "HIGH workdir-bypass this fixes (codex_gate._decide_exec's required `cd <worktree> || exit 1; ` "
-                  "prefix, H1-strengthened per eph-broker !185 review to end in a statement terminator rather "
+                  "prefix, H1-strengthened to end in a statement terminator rather "
                   "than `&& ` so a later top-level `&` cannot background the cd into a forked subshell, and to "
                   "deny outright - not judge - an unparseable rest; NOT yet re-run against the real binary with "
                   "the fix in place - that is still owed before any codex row), (b) `[features] unified_exec_tty "
@@ -160,7 +160,7 @@ CODEX_VERIFIED = ("Codex CLI 0.154.0 (exec --json, app-server hooks/list, hooks.
                   "--strict-config, (d) create_goal, clockcurr_time (no `__`, the namespace separator Codex "
                   "drops), list_mcp_resources, list_mcp_resource_templates, read_mcp_resource and a namespaced "
                   "collaborationspawn_agent were all denied as unmapped-tool by the real gate. clockcurr_time "
-                  "is now mapped read-only, along with clock__curr_time (ticket 4348). Still owed: a "
+                  "is now mapped read-only, along with clock__curr_time. Still owed: a "
                   "codex-binary-present offline test porting the probe (tests/test_codex.py/"
                   "test_codex_canary.py per the report's section 5), and the real-login canary + strict-config "
                   "test updated to assert the fix and the new feature keys - see tests/test_codex_canary.py's "
@@ -350,13 +350,13 @@ def codex_config(model, effort, sandbox, instructions_path, network=False, writa
                   "writable_roots = [%s]" % ", ".join(toml_str(p) for p in writable_roots)]
     lines += ["", "[shell_environment_policy]", 'exclude = ["CODEX_HOME"]']
     # Pin the shared launcher's PATH in tool shells, not just the codex parent. Login profiles and
-    # shell snapshots must not substitute /usr/bin/ssh for the managed SSH launcher (ticket 2104).
+    # shell snapshots must not substitute /usr/bin/ssh for the managed SSH launcher.
     lines += ["", "[shell_environment_policy.set]"]
     if shell_path is not None:
         lines.append(f"PATH = {toml_str(shell_path)}")
         lines += [f"{k} = {toml_str(v)}" for k, v in (git_identity or {}).items()]
     # Codex's default secret-name filtering can drop GIT_CONFIG_KEY_N. Set the command-scope
-    # config explicitly so tool shells retain the same scoped trust as the parent (ticket 3571).
+    # config explicitly so tool shells retain the same scoped trust as the parent.
     if shell_init_dir:
         lines += [f"BASH_ENV = {toml_str(os.path.join(shell_init_dir, '.zshenv'))}",
                   f"ZDOTDIR = {toml_str(shell_init_dir)}"]
@@ -1134,12 +1134,12 @@ class CodexHarness:
         if portcullis:
             policy["code_portcullis"] = portcullis
         instructions = os.path.join(home, INSTRUCTIONS_FILE)
-        # Granted writes (ticket 4320). cc._one_turn refuses a granted worker while the setting is off.
+        # Granted writes. cc._one_turn refuses a granted worker while the setting is off.
         relayed = bool(write_grant.codex_enabled() and capability == "code"
                        and getattr(worker, "write_grant_path", None))
         # workdir-bypass fix: every capability's signed prompt gets the exact `cd <worktree> || exit 1; ` prefix
         # codex_gate.py requires on every Bash / exec_command call (hermes.worker_system_prompt's PATCH_EDIT_RULE
-        # pattern) - mr-review included (M1, eph-broker !185 review): it still reads through the shell, so it
+        # pattern) - mr-review included (M1): it still reads through the shell, so it
         # needs the prefix too, even though write_file/patch/terminal are hard-denied for it.
         self._write_new(instructions, codex_gate.worker_system_prompt(system_prompt, capability, cwd)
                         + (codex_write.PROMPT_NOTE if relayed else ""))

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The docker sync relay no longer masks regular files that git tracks, such as a versioned `config.env`. The mask
+  made a clean checkout look modified, so the sync was refused. Untracked and ignored secret files stay masked.
 - A merge request review ignores the model and harness labels (`model:`, `hermes`, `codex`) on its source ticket and
   runs on the review row's own harness. Before, some of them stopped the review without a word. A review that is still
   refused before it starts gets one comment on the ticket saying nobody reviewed the merge request, and why.

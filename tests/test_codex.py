@@ -2304,6 +2304,183 @@ def test_codex_docker_sync_ignored_paths_are_masked_without_walking():
     ok("docker sync: ignored data pruned and masked, ignored stack env hidden, clean git context, query fails closed")
 
 
+def _sync_relay(ws, d, live):
+    """A relay whose grant carries the docker-sync bundle for the fixture checkout `live`."""
+    with patch.dict(os.environ, {"EPH_WRITE_DOCKER_SYNC_REPO": live}):
+        w = Worker("vikunja:task:9320", "tracked-contract", d)
+        grant = ws.grant(w)
+        grant["bundles"].append("docker-sync")
+        X.write_grant.write_grant_file(grant)
+        return X.codex_write.WriteRelay(ws.root, w, _route()), grant
+
+
+def _fixture_files(repo, *names):
+    for name in names:
+        path = os.path.join(repo, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write("fixture")
+
+
+def test_codex_docker_sync_tracked_files_are_not_masked():
+    with tempfile.TemporaryDirectory() as d, _Writes(d) as ws:
+        live = _git_repo(os.path.join(ws.d, "live"))
+        tracked = ("jobs/x/config.env", ".env.example", "ordinary")
+        _fixture_files(live, *tracked, "jobs/x/other.env", "jobs/x/.x-env")
+        with open(os.path.join(live, ".gitignore"), "w") as f:
+            f.write("**/.x-env\n")
+        os.symlink("ordinary", os.path.join(live, "link.env"))
+        # A tracked file replaced by a symlink on disk is a symlink, not tracked content.
+        _fixture_files(live, "swapped.env")
+        subprocess.run(["git", "-C", live, "add", ".gitignore", "link.env", "swapped.env", *tracked], check=True)
+        os.unlink(os.path.join(live, "swapped.env"))
+        os.symlink("ordinary", os.path.join(live, "swapped.env"))
+        relay, _ = _sync_relay(ws, d, live)
+        try:
+            _, masks = relay._write_contract("docker-rw.sh", ["sync"])
+            assert sorted(masks) == sorted(os.path.join(live, n) for n in (
+                "jobs/x/other.env", "jobs/x/.x-env", "link.env", "swapped.env")), masks
+        finally:
+            relay.close()
+    ok("docker sync: tracked regular files unmasked; untracked, ignored and symlinked secret names masked")
+
+
+def test_codex_docker_sync_secret_directory_with_tracked_files_is_walked():
+    with tempfile.TemporaryDirectory() as d, _Writes(d) as ws:
+        live = _git_repo(os.path.join(ws.d, "live"))
+        # "named.env" matches a file pattern, so its children match nothing by themselves.
+        _fixture_files(live, "a/.ssh/config", "a/.ssh/id", "a/.ssh/sub/key", "b/.ssh/id",
+                       "named.env/sub/tracked", "named.env/sub/plain", "named.env/plain", "named.env/deep/plain")
+        os.symlink("config", os.path.join(live, "a/.ssh/link"))
+        subprocess.run(["git", "-C", live, "add", "a/.ssh/config", "a/.ssh/link", "named.env/sub/tracked"],
+                       check=True)
+        relay, _ = _sync_relay(ws, d, live)
+        scanned, real_scandir = [], os.scandir
+
+        def scandir(path):
+            scanned.append(path)
+            return real_scandir(path)
+
+        try:
+            with patch.object(os, "scandir", scandir):
+                _, masks = relay._write_contract("docker-rw.sh", ["sync"])
+            assert sorted(masks) == sorted(os.path.join(live, n) for n in (
+                "a/.ssh/id", "a/.ssh/link", "a/.ssh/sub", "b/.ssh",
+                "named.env/sub/plain", "named.env/plain", "named.env/deep")), masks
+            assert os.path.join(live, "a/.ssh") in scanned, scanned
+            for unwalked in ("b/.ssh", "a/.ssh/sub", "named.env/deep"):
+                assert os.path.join(live, unwalked) not in scanned, scanned
+        finally:
+            relay.close()
+    ok("docker sync: secret directory with tracked files masks the rest; without any it is masked and never walked")
+
+
+def test_codex_docker_sync_failed_tracked_query_refuses_and_runs_nothing():
+    with tempfile.TemporaryDirectory() as d, _Writes(d) as ws:
+        live = _git_repo(os.path.join(ws.d, "live"))
+        relay, grant = _sync_relay(ws, d, live)
+        try:
+            for i, error in enumerate((subprocess.CalledProcessError(1, "git"),
+                                       subprocess.TimeoutExpired("git", 30), FileNotFoundError("git"))):
+                calls = []
+
+                def run(argv, **kwargs):
+                    calls.append((argv, kwargs))
+                    if "--others" not in argv:
+                        raise error
+                    return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
+
+                with open(os.path.join(relay.spool, f"{i}.req"), "w") as f:
+                    json.dump({"wrapper": "docker-rw.sh", "args": ["sync"], "nonce": grant["nonce"]}, f)
+                with patch.object(relay, "refusal", return_value=None), \
+                        patch.object(X.codex_write.subprocess, "run", run), \
+                        patch.object(X.codex_write.subprocess, "Popen") as launch, \
+                        patch.object(os, "walk") as walk:
+                    relay.serve_once()
+                    launch.assert_not_called()
+                    walk.assert_not_called()
+                with open(os.path.join(relay.spool, f"{i}.res")) as f:
+                    answer = json.load(f)
+                assert answer["rc"] == 126 and "cannot list tracked docker sync paths" in answer["stderr"], answer
+                (ignored_argv, ignored_kw), (tracked_argv, tracked_kw) = calls
+                assert tracked_argv[-2:] == ["ls-files", "-z"], tracked_argv
+                assert tracked_argv[:-1] == ignored_argv[:len(tracked_argv) - 1], (ignored_argv, tracked_argv)
+                assert tracked_kw == ignored_kw, (ignored_kw, tracked_kw)
+        finally:
+            relay.close()
+    ok("docker sync: failed tracked-files query refuses the sync before the walk and the wrapper")
+
+
+def test_codex_docker_sync_tracked_env_real_boundary():
+    if not shutil.which("bwrap"):
+        return ok("docker sync tracked env regression SKIPPED (no bwrap installed)")
+    with tempfile.TemporaryDirectory(dir=ROOT) as d:
+        d = os.path.realpath(d)
+        upstream = _git_repo(os.path.join(d, "upstream"))
+        live, tools = os.path.join(d, "live"), os.path.join(d, "tools")
+        os.mkdir(tools)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.test",
+                   GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.test")
+
+        def git(repo, *args):
+            return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-C", repo, *args],
+                                  env=env, capture_output=True, text=True, check=True, timeout=30).stdout.strip()
+
+        config, hidden = "jobs/x/config.env", "jobs/x/hidden.env"
+        _fixture_files(upstream, config, hidden)
+        git(upstream, "add", ".")
+        git(upstream, "commit", "-qm", "initial")
+        git(d, "clone", "-q", upstream, live)
+        with open(os.path.join(upstream, config), "w") as f:
+            f.write("updated")
+        git(upstream, "commit", "-qam", "change the tracked env file")
+        expected = git(upstream, "rev-parse", "HEAD")
+        secret = os.path.join(live, "jobs/x/other.env")
+        _fixture_files(live, "jobs/x/other.env")
+        wrapper = os.path.join(tools, "docker-rw.sh")
+        with open(wrapper, "w") as f:
+            f.write('#!%s -I\n' % sys.executable +
+                    'import subprocess\n'
+                    'def git(*args):\n'
+                    '    return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-C", %r, *args], check=True,\n'
+                    '                          stdout=subprocess.PIPE, text=True, timeout=15).stdout\n' % live +
+                    # A masked file is /dev/null: empty, or not openable where the boundary mounts it nodev.
+                    'def read(path):\n'
+                    '    try: return open(path).read()\n'
+                    '    except PermissionError: return ""\n'
+                    'assert read(%r) == ""\n' % secret +
+                    'print("hidden=" + read(%r), flush=True)\n' % os.path.join(live, hidden) +
+                    'print("status=" + git("status", "--porcelain", "--untracked-files=no"))\n'
+                    'git("fetch", "-q", "origin")\n'
+                    'git("merge", "-q", "--ff-only", "FETCH_HEAD")\n')
+        os.chmod(wrapper, 0o700)
+        with patch.dict(os.environ, {"WORKER_SANDBOX": "off", "EPH_WRITE_DOCKER_SYNC_REPO": live,
+                                     "EPH_WRITE_GRANT_DIR": os.path.join(d, "grants"), "WORKER_SANDBOX_HIDE": "",
+                                     "PATH": tools + os.pathsep + os.environ["PATH"]}), \
+                patch.object(CC, "_MCP_DIR", ""), patch.object(CC, "_WRITE_WRAPPERS", ("docker-rw.sh",)):
+            w = Worker("vikunja:task:9320", "tracked-boundary", d)
+            grant = {"ticket": 9320, "bundles": ["docker-sync"], "nonce": "contract-nonce",
+                     "expires": time.time() + 600}
+            w.write_grant, w.write_grant_path = grant, X.write_grant.write_grant_file(grant)
+            relay = X.codex_write.WriteRelay(os.path.join(d, "relay"), w, _route())
+            try:
+                rc, out, err = relay._run("docker-rw.sh", ["sync"])
+                assert rc == 0 and out == "hidden=fixture\nstatus=\n", (rc, out, err)
+                assert git(live, "rev-parse", "HEAD") == expected
+                with open(os.path.join(live, config)) as f:
+                    assert f.read() == "updated"
+                with open(secret) as f:
+                    assert f.read() == "fixture"
+                # An operator hide still wins over the tracked-file exemption.
+                with patch.dict(os.environ, {"WORKER_SANDBOX_HIDE": os.path.join(live, hidden)}):
+                    rc, out, err = relay._run("docker-rw.sh", ["sync"])
+                assert out.startswith("hidden=\n") and hidden in out, (rc, out, err)
+            finally:
+                relay.close()
+    ok("docker sync: tracked env file is clean and fast-forwards in the real boundary; untracked and hidden stay masked")
+
+
 def test_codex_docker_sync_unconfigured_relay_answers_without_running():
     with tempfile.TemporaryDirectory() as d, _Writes(d) as ws, \
             patch.dict(os.environ, {"EPH_WRITE_DOCKER_SYNC_REPO": ""}), \

@@ -259,25 +259,45 @@ class WriteRelay:
         # hooks or fsmonitor commands. --directory reports ignored trees without opening them.
         env = {"PATH": os.defpath, "HOME": self.cwd, "GIT_CONFIG_GLOBAL": os.devnull,
                "GIT_CONFIG_NOSYSTEM": "1"}
-        try:
-            result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-                                     "-c", "safe.directory=" + repo, "-C", repo,
-                                     "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
-                                    env=env, capture_output=True, check=True, timeout=30)
-        except (OSError, subprocess.SubprocessError) as e:
-            raise sandbox.SandboxError("cannot list ignored docker sync paths; no sync was run") from e
-        masks = []
-        for raw in result.stdout.split(b"\0"):
-            if not raw:
-                continue
-            relative = os.fsdecode(raw).rstrip("/")
-            if (os.path.isabs(relative) or any(part in ("", ".", "..", ".git")
-                                                 for part in relative.split("/"))):
-                raise sandbox.SandboxError("invalid ignored docker sync path; no sync was run")
-            masks.append(os.path.join(repo, relative))
+
+        def list_paths(kind, *options):
+            try:
+                result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+                                         "-c", "safe.directory=" + repo, "-C", repo, "ls-files", *options, "-z"],
+                                        env=env, capture_output=True, check=True, timeout=30)
+            except (OSError, subprocess.SubprocessError) as e:
+                raise sandbox.SandboxError(f"cannot list {kind} docker sync paths; no sync was run") from e
+            paths = []
+            for raw in result.stdout.split(b"\0"):
+                if not raw:
+                    continue
+                relative = os.fsdecode(raw).rstrip("/")
+                if (os.path.isabs(relative) or any(part in ("", ".", "..", ".git")
+                                                     for part in relative.split("/"))):
+                    raise sandbox.SandboxError(f"invalid {kind} docker sync path; no sync was run")
+                paths.append(os.path.join(repo, relative))
+            return paths
+
+        masks = list_paths("ignored", "--others", "--ignored", "--exclude-standard", "--directory")
         ignored = set(masks)
+        # Tracked content is already in every clone. A mask over it hides nothing, makes git report the file
+        # as modified and stops a fast-forward from replacing it.
+        tracked = set(list_paths("tracked"))
+        tracked_dirs = set()
+        for path in tracked:
+            parent = os.path.dirname(path)
+            while parent != repo and parent not in tracked_dirs:
+                tracked_dirs.add(parent)
+                parent = os.path.dirname(parent)
         patterns = (*_cc._SECRET_FILE_GLOBS, "//**/.env", "//**/.env.*")
         directory_patterns = tuple(p[:-3] for p in patterns if p.endswith("/**"))
+        secret_dirs = set()     # secret-named directories walked only because they hold tracked files
+
+        def tracked_file(path):
+            try:
+                return path in tracked and stat.S_ISREG(os.lstat(path).st_mode)
+            except OSError:
+                return False
 
         def unreadable(error):
             raise sandbox.SandboxError("cannot inspect docker sync checkout for secret masks") from error
@@ -293,12 +313,18 @@ class WriteRelay:
                 # A descendants-only deny must also hide its directory root. os.walk does not follow
                 # directory symlinks, so mask those wholesale rather than leave unclassified external
                 # descendants readable. sandbox.wrap resolves each mask, hiding the target too.
-                if (any(fnmatch.fnmatch("/" + path, pattern) for pattern in patterns)
+                # Everything below a secret directory is secret too, whatever its name.
+                if (directory in secret_dirs or any(fnmatch.fnmatch("/" + path, pattern) for pattern in patterns)
                         or (is_directory and (os.path.islink(path) or any(
                             fnmatch.fnmatch("/" + path, pattern) for pattern in directory_patterns)))):
+                    if is_directory and path in tracked_dirs and not os.path.islink(path):
+                        secret_dirs.add(path)    # walk it and mask all but its tracked regular files
+                        continue
+                    if not is_directory and tracked_file(path):
+                        continue
                     masks.append(path)
                     if is_directory:
-                        dirs.remove(entry)       # never inspect a secret directory's contents
+                        dirs.remove(entry)       # never inspect a secret directory without tracked files
             if directory == repo and ".git" in dirs:
                 dirs.remove(".git")             # git metadata is not working-tree content
         return (dotgit, repo), tuple(masks)

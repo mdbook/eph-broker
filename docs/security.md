@@ -173,7 +173,15 @@ and hooks and fsmonitor suppressed. It masks ignored files and whole ignored dir
 their contents, so unreadable service data and backups do not prevent sync. A failed git query refuses sync.
 The working-tree mount does not unmask secrets. The relay masks other existing checkout paths matching the shared
 secret-file deny floor, plus `.env` and `.env.*`, without reading their contents or descending into secret
-directories. Descendants-only denies also mask their directory roots. Directory symlinks are masked
+directories. Descendants-only denies also mask their directory roots.
+
+Regular files that git tracks (`git ls-files -z`, same clean context, and a failed query also refuses sync) are
+not masked, whatever their name: every clone already has their content, and a mask would make git report them
+as modified. A secret directory that holds tracked files is walked, and everything in it except those tracked
+files is masked. Symlinks with a secret-looking name stay masked even when tracked, and the mask covers the
+link's target. If that target is a tracked file, git still sees it as modified.
+
+Directory symlinks are masked
 wholesale, including their resolved targets, because their external descendants cannot be classified by
 the checkout walk. This can prevent sync from replacing a directory symlink. Configured sandbox hides
 still apply last and always win; use `WORKER_SANDBOX_HIDE` for secret paths with other names.

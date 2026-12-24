@@ -381,12 +381,39 @@ Portcullis 0.3 server. For general workers on hermes or Codex set `EXEC_GATE=por
   own permission mode, with the broker's deny floors still in place, and `INFRA_GENERAL_NETWORK_PROBES` run without a
   gate decision. Enforce the names on the server before you turn this on.
 - **A stopped server, a crashed hook or a timeout** blocks the call on every harness. On Claude Code the timeout part
-  needs version 2.1.295 or later. A hook that exits 0 with no answer or bad output is a deny on Codex and hermes only.
+  needs version 2.1.295 or later. A hook that exits 0 with no answer or bad output is a deny on Codex and hermes. On
+  Claude Code an empty answer is a deny only while one of the two settings below is set.
 - **Questions** come back as a deny whose text says what to do. The worker retries the same call after a yes.
 - **A bad setting refuses the spawn**: an address that isn't `unix:/absolute/socket`, or a `CODE_PORTCULLIS_BIN` /
   `EXEC_GATE_PORTCULLIS03_BIN` that isn't an executable file. It never falls back to 0.2 or to the allow-list grant.
 - **Not covered**, as with 0.2: code workers on hermes, and code workers on a non-Anthropic backend on Claude Code. They
   keep the allow-list grant.
+
+### Letting 0.3 judge part of the floor
+
+The broker has its own list of commands a code worker may never run (the deny floor). It matches text, so it also stops
+harmless calls: `git diff` in a repo that tracks an env file, or a commit message with the words "git push" in it. Two
+settings hand parts of that list to the 0.3 server. Both are off by default.
+
+```ini
+CODE_FLOOR_JUDGED=rm,dd,shred,truncate,git-diff-log,git-branch-list,git-remote-list
+CODE_FLOOR_RUN_ONLY=git push,git remote,git config,git commit,mcp.sh,sudo
+```
+
+- **`CODE_FLOOR_JUDGED`**: the broker no longer stops these commands, **the server's answer is the only one**. Before you
+  add a name, ask your server about the calls you never want to see run and check that it says no. Besides the floor's
+  own commands there are three names for a part of git: `git-diff-log` (the secret-file check on `git diff` and
+  `git log`), `git-branch-list` and `git-remote-list` (the forms that only list; creating, renaming and deleting stay
+  forbidden).
+- **`CODE_FLOOR_RUN_ONLY`**: these commands stay forbidden, but their names no longer count inside a quoted text, a
+  commit message or a file argument. That goes only for programs known to read or print their arguments (`grep`, `rg`,
+  `cat`, `ls`, `echo`, `find` without an action, your `WORKER_READ_WRAPPER` and a few more), git, and file paths given to
+  `./run-tests.sh`. Any other program, a heredoc, `$(...)` or output into a file is stopped as before.
+- **Only turns that ask the 0.3 server.** With 0.2, with no gate, or on a worker that doesn't ask, the whole floor stays.
+- **No answer is a no.** With either setting on, a Claude Code call the server gives no answer for is blocked.
+- **Codex** uses only `git-diff-log`. Its secret-path checks, `--no-index` and `--output` rules stay, and so does its
+  allow-list for everything else.
+- A name that isn't on the floor refuses the spawn, and the error lists the valid ones.
 
 ## The code worker's browser
 

@@ -1398,12 +1398,58 @@ def _code_floor(portcullis=None, write_grant=False, network_probes=(), ssh_floor
     return out
 
 
+def floor_moves(portcullis):
+    """{"judged": [...], "run_only": [...], "readers": [...]} for a code turn (CODE_FLOOR_JUDGED, CODE_FLOOR_RUN_ONLY), or None: only a
+    turn whose calls go to Portcullis 0.3 (`portcullis` with no gate dir) hands floor rules over, every other turn
+    keeps the whole floor. `judged`: the command's rules leave the floor, Portcullis alone answers. `run_only`: the
+    rules stay, but words in a text or a file name don't count. `readers`: the site's read wrapper. ValueError (the spawn is refused) on a name that is
+    neither a floor command nor one of the hook's FORMS, so a typo can't look like a working setting."""
+    if portcullis is None or portcullis[1] is not None:
+        return None
+    judged, run_only = ([n.strip() for n in os.getenv(k, "").split(",") if n.strip()]
+                        for k in ("CODE_FLOOR_JUDGED", "CODE_FLOOR_RUN_ONLY"))
+    if not judged and not run_only:
+        return None
+    guard = _floor_guard()
+    known = {guard.rule_command(d) for d in _CODE_ADJUDICATED_DENIED} - {None}
+    for key, names, ok in (("CODE_FLOOR_JUDGED", judged, known | set(guard.FORMS)),
+                           ("CODE_FLOOR_RUN_ONLY", run_only, known)):
+        bad = [n for n in names if n not in ok]
+        if bad:
+            raise ValueError(f"refusing to spawn: {key} names {bad}, not a deny-floor command "
+                             f"(known: {', '.join(sorted(ok))}) (fail-closed)")
+    return {"judged": judged, "run_only": run_only, "readers": [_READ_WRAPPER] if _READ_WRAPPER else []}
+
+
+def _moved_floor(floor, moves):
+    """The floor hook's `floor` under `moves` (floor_moves): judged commands' rules out, the entry the hook reads in."""
+    if not moves:
+        return floor
+    return [d for d in floor if _floor_guard().rule_command(d) not in moves["judged"]] + [moves]
+
+
+def _with_floor_moves(grant, moves):
+    """`grant` with every rule out of --disallowedTools that the floor hook now reads more narrowly than Claude Code's
+    own text match can: judged commands, the commands of a listing form, and a run_only command's rules whose text
+    may start or continue anywhere (`*/mcp.sh *`, `git commit * -F*`). The hook still denies what they are for."""
+    if not moves:
+        return grant
+    guard = _floor_guard()
+    gone = set(moves["judged"]) | {guard.FORMS[n] for n in moves["judged"] if guard.FORMS.get(n)}
+    from .hermes_gate.gate import split_rules
+    out = list(grant)
+    d = out.index("--disallowedTools") + 1
+    out[d] = " ".join(r for r in split_rules(out[d]) if guard.rule_command(r) not in gone and not (
+        guard.rule_command(r) in moves["run_only"] and "*" in r[len("Bash("):-1].replace(":*", "*")[:-1]))
+    return out
+
+
 _CURL_GUARD_MOD = []
 
 
-def _curl_guard():
-    """hooks/code_floor_guard.py loaded once: it owns curl's option table, so grant-side validation and the hook
-    can never disagree on what an option name means."""
+def _floor_guard():
+    """hooks/code_floor_guard.py loaded once: it owns curl's option table and how a floor rule is read, so grant-side
+    validation and the hook can never disagree on what a name means."""
     if not _CURL_GUARD_MOD:
         spec = importlib.util.spec_from_file_location("_cc_code_floor_guard", _CODE_FLOOR_GUARD)
         mod = importlib.util.module_from_spec(spec)
@@ -1421,10 +1467,10 @@ def _curl_probe_options(spellings=None):
         spellings = routing.DEFAULT_CURL_PROBE_OPTIONS
     names = []
     for s in spellings:
-        name = _curl_guard().curl_option(s)
+        name = _floor_guard().curl_option(s)
         if name is None:
             raise ValueError(f"refusing to spawn: curl probe option {s!r} is not a known read-only curl option "
-                             f"(known: {', '.join(sorted(_curl_guard()._CURL_OPTIONS))}) (fail-closed)")
+                             f"(known: {', '.join(sorted(_floor_guard()._CURL_OPTIONS))}) (fail-closed)")
         names.append(name)
     return list(dict.fromkeys(names))
 
@@ -1472,7 +1518,8 @@ _CODE_FLOOR_GUARD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath
 
 
 def _code_hook_settings(worktree_root=None, judged_bash=False, bypass_classifier=False, portcullis=None,
-                        write_grant=False, network_probes=(), ssh_floored=False, curl_probe_options=None):
+                        write_grant=False, network_probes=(), ssh_floored=False, curl_probe_options=None,
+                        moves=None):
     """Combine the code lane's PreToolUse(Bash) guards into ONE "hooks" dict for --settings.
 
     A code turn gets the git-rm guard ALWAYS (as on main; it does not depend on judged mode), and a
@@ -1491,7 +1538,7 @@ def _code_hook_settings(worktree_root=None, judged_bash=False, bypass_classifier
                                                        ssh_floored, curl_probe_options)["hooks"]["PreToolUse"]
     if not bypass_classifier:
         entries = entries + _code_portcullis_entries(portcullis, write_grant, network_probes, ssh_floored,
-                                                     curl_probe_options)
+                                                     curl_probe_options, moves)
     return {"hooks": {"PreToolUse": entries}}
 
 
@@ -1499,7 +1546,7 @@ PORTCULLIS_03_HOOK_TIMEOUT_S = 35   # Claude Code's own limit for the 0.3 hook; 
 
 
 def _code_portcullis_entries(portcullis, write_grant=False, network_probes=(), ssh_floored=False,
-                             curl_probe_options=None):
+                             curl_probe_options=None, moves=None):
     """The adjudicated-turn PreToolUse(Bash) entries for a code turn, or [] when `portcullis` (the
     (hook_cmd, gate_dir) pair from routing.code_portcullis, read once per spawn) is None: [floor guard,
     Portcullis].
@@ -1510,15 +1557,19 @@ def _code_portcullis_entries(portcullis, write_grant=False, network_probes=(), s
     the floor holds because a hook deny beats a hook allow. The gate dir is selected by
     PORTCULLIS_GATE_DIR on the Portcullis command line (`env`), so it never depends on the worker's ambient
     env; the dir comes from config. A gate_dir of None is Portcullis 0.3: the command is already complete, and
-    Claude Code itself sets the CLAUDE_PROJECT_DIR that hook needs."""
+    Claude Code itself sets the CLAUDE_PROJECT_DIR that hook needs. With `moves` (floor_moves) part of the floor rests
+    on that server alone, so a hook with no answer (an agent the server doesn't enforce) blocks the call too."""
     cfg = portcullis
     if cfg is None:
         return []
     hook_cmd, gate_dir = cfg
     floor_cmd = " ".join(shlex.quote(a) for a in
                          ["python3", "-I", _CODE_FLOOR_GUARD,
-                          json.dumps(_code_floor(cfg, write_grant, network_probes, ssh_floored,
-                                                 curl_probe_options))])
+                          json.dumps(_moved_floor(_code_floor(cfg, write_grant, network_probes, ssh_floored,
+                                                              curl_probe_options), moves))])
+    if moves:
+        hook_cmd = ("{ out=$(" + hook_cmd + ") && { [ -n \"$out\" ] || { echo 'Portcullis gave no answer, so this call "
+                    "is blocked' >&2; false; }; } && printf '%s\\n' \"$out\"; }")
     if gate_dir is None:
         # Without these two, Claude Code runs the call when the hook crashes or times out. A CLI older than 2.1.295
         # doesn't know onFailure; there `|| exit 2` still blocks a crash.
@@ -3820,6 +3871,8 @@ class CCAdapter(Adapter):
             log.info("network probes %s not granted: no armed Portcullis adjudicator for this code turn",
                         list(network_probes))
             network_probes = ()
+        moves = floor_moves(portcullis)
+        grant = _with_floor_moves(grant, moves)
         if network_probes or ssh_floored:   # Route.network_probes / ssh_floored; before site rules so a site deny wins
             grant = _with_network_probes(grant, capability, network_probes, ssh_floored)
         if site_capability:   # a broker.yaml capability: its base grant (above) plus its own extra rules
@@ -3917,7 +3970,7 @@ class CCAdapter(Adapter):
         settings = {**_ATTRIBUTION_OFF_SETTINGS,
                     **(_INBOX_HOOK_SETTINGS if capability in ("inbox", "inbox-chat") else {}),
                     **(_code_hook_settings(worktree_root, judged_bash, bypass_classifier, portcullis, write_grant,
-                                           network_probes, ssh_floored, curl_probe_options)
+                                           network_probes, ssh_floored, curl_probe_options, moves)
                        if capability == "code" else {})}
         # Append, never overwrite any capability-specific hooks.
         if mail_event_only and mail_account is not None:

@@ -6363,7 +6363,7 @@ def test_code_oss_export_settings_merge_passes_portcullis():
     live line, so grant and hooks cannot diverge in the public build."""
     src = pathlib.Path(cc.__file__).read_text()
     live = re.compile(r"_code_hook_settings\(worktree_root, judged_bash, bypass_classifier, portcullis, write_grant,"
-                      r"\s*(?:#\s*)?network_probes, ssh_floored, curl_probe_options\)")
+                      r"\s*(?:#\s*)?network_probes, ssh_floored, curl_probe_options, moves\)")
     assert len(live.findall(src)) == 1, live.findall(src)   # the public tree keeps only the public line
     ok("oss-export settings merge passes portcullis")
 
@@ -6498,6 +6498,135 @@ def test_code_portcullis_03_turn_passes_the_row_name():
             a._one_turn(w, replace(row, model="m"), "SYS", "P", resume=False)
             assert "--agent %s " % name in " ".join(seen[-1]), name
     ok("portcullis 0.3: a real Claude turn names the worker from its row and ticket id")
+
+
+FLOOR_JUDGED = "rm,dd,shred,truncate,git-diff-log,git-branch-list,git-remote-list"
+FLOOR_RUN_ONLY = "git push,git remote,git config,git commit,mcp.sh,sudo"
+
+
+class _FloorMoves:
+    """CODE_FLOOR_JUDGED / CODE_FLOOR_RUN_ONLY for a block."""
+    def __init__(self, judged=FLOOR_JUDGED, run_only=FLOOR_RUN_ONLY):
+        self.patch = patch.dict(os.environ, {"CODE_FLOOR_JUDGED": judged, "CODE_FLOOR_RUN_ONLY": run_only})
+
+    def __enter__(self):
+        return self.patch.__enter__()
+
+    def __exit__(self, *exc):
+        return self.patch.__exit__(*exc)
+
+
+def _floor_hook(argv, script="code_floor_guard.py"):
+    import shlex
+    cmds = [e["hooks"][0]["command"] for e in json.loads(argv[argv.index("--settings") + 1])["hooks"]["PreToolUse"]]
+    return next((json.loads(shlex.split(c)[3]) for c in cmds if script in c), None)
+
+
+def test_floor_moves_only_with_portcullis_03():
+    a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=None, max_turns=15)
+
+    def argv(**kw):
+        return a.build_argv("P", "m", "SYS", capability="code", portcullis_agent="eph-code-9686", **kw)
+    legacy = argv()
+    with _PortcullisEnv():
+        old = argv()
+        with _FloorMoves():
+            assert argv() == old, "0.2: the whole floor"
+    with _Portcullis03Env():
+        new = argv()
+    with _FloorMoves():
+        assert argv() == legacy, "no gate: the whole floor"
+        with _Portcullis03Env():
+            moved = argv()
+            deny, before = (v[v.index("--disallowedTools") + 1] for v in (moved, new))
+            for rule in ("Bash(rm:*)", "Bash(git branch:*)", "Bash(*/mcp.sh *)", "Bash(git commit * -F*)"):
+                assert rule in before and rule not in deny, rule
+            for rule in ("Bash(git push:*)", "Bash(git reset:*)", "Bash(git checkout:*)", "Bash(git worktree:*)",
+                         "Bash(git -C:*)", "Bash(git * --no-index*)", "Bash(git commit -F*)", "Bash(mcp.sh:*)", "Bash(sudo:*)",
+                         "Read(//**/*-env)", "Edit(//**/.git)"):
+                assert rule in deny, rule
+            assert "Bash(rm:*)" not in _floor_hook(moved) and "Bash(rm:*)" in _floor_hook(new)
+    ok("floor moves: only a Portcullis 0.3 turn hands rules over; every other turn keeps the whole floor")
+
+
+def test_floor_moves_bad_name_refuses_the_spawn():
+    a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=None, max_turns=15)
+    with _Portcullis03Env():
+        for kw in ({"judged": "rn"}, {"judged": "git dif"}, {"run_only": "git-diff-log"}, {"run_only": "gti push"}):
+            with _FloorMoves(**kw):
+                try:
+                    a.build_argv("P", "m", "SYS", capability="code", portcullis_agent="eph-code-9686")
+                except ValueError as e:
+                    assert "CODE_FLOOR_" in str(e), e
+                else:
+                    raise AssertionError(f"{kw} must refuse")
+    ok("floor moves: a name that is no floor command refuses the spawn")
+
+
+def test_floor_moves_hook_needs_an_answer():
+    a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=None, max_turns=15)
+    with _Portcullis03Env() as env, _FloorMoves():
+        argv = a.build_argv("P", "m", "SYS", capability="code", portcullis_agent="eph-code-9686")
+        hook = json.loads(argv[argv.index("--settings") + 1])["hooks"]["PreToolUse"][-1]["hooks"][0]["command"]
+        answer = '{"hookSpecificOutput": {"permissionDecision": "allow", "permissionDecisionReason": "a \\\\n b"}}'
+        for body, code, out in (("cat >/dev/null; printf '%s\\n' '" + answer + "'", 0, answer + "\n"), ("exit 0", 2, ""),
+                                ("echo x; exit 1", 2, ""), ("exit 2", 2, "")):
+            pathlib.Path(env.bin).write_text("#!/bin/sh\n" + body + "\n")
+            r = subprocess.run(["sh", "-c", hook], input="{}", capture_output=True, text=True)
+            assert (r.returncode, r.stdout) == (code, out), (body, r)
+    ok("floor moves: a silent, crashed or refusing 0.3 hook blocks the call; an answer passes through unchanged")
+
+
+def test_floor_moves_must_still_stop():
+    from hooks import code_floor_guard as G
+    moves = {"judged": FLOOR_JUDGED.split(","), "run_only": FLOOR_RUN_ONLY.split(","), "readers": ["read-tools.sh"]}
+    floor = cc._moved_floor(cc._code_floor(("hook", None)), moves)
+
+    def denied(cmd, use=floor):
+        return G.decide(json.dumps({"tool_input": {"command": cmd}, "cwd": ROOT}), use) is not None
+    stop = """git push origin HEAD|git push|true && git push|(git push)|sudo git push origin HEAD|bash -c 'git push'
+xargs git push|git --no-pager push|X=1 git push|if true; then git push; fi|echo $(git push)|'git' push|g"i"t push
+git remote add x https://h/x.git|git remote set-url origin https://h/x.git|git remote -v; git remote remove origin
+git remote -v add x y|git remote show origin|git branch -D old|git branch new|git branch -a -D old|git branch -f main HEAD
+git branch -a; git branch -m a b|git branch --contains HEAD new|git branch -a $X|git branch --edit-description
+git config user.name x|git config core.hooksPath /tmp/h|git -c core.hooksPath=/tmp/h status
+git commit -F /srv/u/.netrc|git commit -qF /srv/u/.netrc|git commit -m x -F /srv/u/.netrc|git commit --file=/srv/u/.netrc
+git commit -m x --file /srv/u/.netrc|git commit -m "a -F b" -F /srv/u/.netrc|git commit -a -F- < /srv/u/.netrc
+git diff --no-index /dev/null /srv/u/.netrc|git diff --output=/tmp/x|git log --output=/tmp/x|git add --pathspec-from-file=/etc/passwd
+git -C /srv/other log|git --git-dir=/x/.git log|git checkout main|git reset --hard HEAD~1|git rebase main|git worktree add ../x
+mcp.sh x|./mcp.sh x|bots/scripts/mcp.sh hindsight tools/list|bash bots/scripts/mcp.sh x|cat f | mcp.sh x|X=1 mcp.sh x
+taskset 1 mcp.sh x|taskset 1 sudo id|chrt -i 0 sudo id|prlimit --nproc=9 sudo id|setpriv --clear-groups mcp.sh x
+setarch x86_64 mcp.sh x|valgrind sudo id|fakeroot mcp.sh x|sg users sudo id|dbus-run-session sudo id|hyperfine mcp.sh
+entr mcp.sh x|cat f | entr sudo id|echo sudo id | entr x|echo sudo id | tee x.sh|gmake SHELL=mcp.sh x|pypy3 sudo|./run.sh sudo id
+rg --pre mcp.sh pat|sort --compress-program=mcp.sh big|tar xf a.tar --to-command=mcp.sh|tar -I mcp.sh -xf a.tar
+PAGER=mcp.sh git log|GIT_EDITOR=mcp.sh git commit|EDITOR=mcp.sh git commit --amend|PATH=mcp.sh:. ls|alias s=sudo; s id
+echo sudo id > x.sh; ./x.sh|echo sudo id >x.sh; ./x.sh|echo sudo id 1>x.sh; ./x.sh|echo mcp.sh x >> y; . ./y|taskset 1 git push
+./run-tests.sh sudo id|./run-tests.sh --cmd=mcp.sh|./read-tools.sh sudo|find . -name mcp.sh -delete|cp /srv/mcp.sh y; ./y
+ls; bots/scripts/mcp.sh x|env X=1 mcp.sh x|find . -name x -exec mcp.sh {} +|f=mcp.sh; $f x|echo x # don't
+sudo id|true; sudo -u x id|(sudo id)|echo x | sudo tee /etc/x|env sudo id|/usr/bin/sudo id|sudo mcp.sh x|timeout 5 mcp.sh x
+python3 -c "import os; os.system('mcp.sh x')"|'mcp.sh' x|echo "mcp.sh x" | bash; ./mcp.sh"""
+    for cmd in [c for line in stop.split("\n") for c in re.split(r"(?<! )\|(?! )", line)]:
+        if cmd == "echo x # don't":
+            cmd = "echo x # don't\nmcp.sh y\necho 'z'"
+        assert denied(cmd), cmd
+    # words in a text or a file name, and the forms that only list: Portcullis answers these alone
+    free = ["./run-tests.sh bots/scripts/mcp.sh bots/scripts/mcp.selftest.sh", "git remote -v 2>&1 | head -5; ls",
+            "git add bots/scripts/mcp.sh && git commit -m 'mcp.sh: a git push that never exits'",
+            "git commit -m x -- bots/scripts/mcp.sh",
+            'git commit -q -m "in every spelling (--file X, -F X)\n\na git push or git config in a text" -m "more"',
+            "git branch -a --contains 2b2687a 2>/dev/null; git show --stat 2b2687a", "git branch -a | head", "git branch",
+            "grep -n mcp.sh a.py | head", "type -a mcp.sh", "read-tools.sh q '{\"log\": \"(sudo|su): \\\\S+\"}' 2>/dev/null",
+            "rg -n 'x\\(|sudo' src --glob=*.py | head -5", "find . -name mcp.sh", "ls 'a>b'; grep sudo f; python3 -m x",
+            "grep -rn sudo docs | head", 'git commit -m "drop sudo"',
+            'zbus dm a@b.c "stopped my sed on bots/scripts/mcp.sh"']
+    judged = ["rm build/a.o", "rm -rf /srv/other", "dd if=/dev/zero of=x", "shred x", "truncate -s 0 x",
+              "git diff", "git diff -- .env", "git log -p -- .env", "git log -p"]
+    whole = cc._code_floor(("hook", None))
+    for cmd in free + judged:
+        assert not denied(cmd), cmd
+    for cmd in judged[:5] + [free[0], free[3], free[4]]:
+        assert denied(cmd, whole), ("as today without the setting", cmd)
+    ok("floor moves: what stays still denies every way to run it; texts, file names and listings pass to Portcullis")
 
 
 def test_code_judged_mode_test_shaped_commands_stay_deterministic():

@@ -496,6 +496,10 @@ class Policy(object):
         # Codex runs the configured code hook after its existing mechanical floors.
         self.code_portcullis = d.get("code_portcullis")
         self.code_portcullis_relay = d.get("code_portcullis_relay")
+        # CODE_FLOOR_JUDGED names git-diff-log: Portcullis 0.3 (a hook with no gate dir) answers for git diff/log, so
+        # check_segment leaves out their allow-list and tracked-name checks. Never without that hook.
+        self.git_diff_judged = d.get("git_diff_judged") is True and bool(self.code_portcullis) \
+            and self.code_portcullis[1] is None
         if self.judge is not None and self.read_only:
             raise ValueError("a read-only capability never carries a judge")
         # the selected gate's own policy files / names join the core floors (see POLICY_SOURCE_CORE)
@@ -1223,14 +1227,15 @@ def check_segment(policy, argv, cwd):
         why = _check_args_paths(policy, ["env"] + checked_assignments, cwd, set())
         if why:
             return why
-    history = _git_history(policy, argv)
+    judged = policy.git_diff_judged and argv[:2] in (["git", "diff"], ["git", "log"])
+    history = None if judged else _git_history(policy, argv)
     for t, s in policy.deny:
         if history is not None and policy.read_only and t == "Bash" and s is None:
             continue                     # only the parsed read-only extension, never arbitrary Bash
         if t == "Bash" and (bash_rule_matches(s, argv, for_allow=False) or
                             bash_rule_matches(s, original, for_allow=False)):
             return "matches deny rule Bash(%s)" % s if s is not None else "Bash is denied for this capability"
-    if history is None and not test_command and not any(
+    if history is None and not judged and not test_command and not any(
             t == "Bash" and bash_rule_matches(s, argv, for_allow=True) for t, s in policy.allow):
         return "%r is not on the allow-list" % " ".join(argv)[:200]
     if test_command:
@@ -1245,7 +1250,7 @@ def check_segment(policy, argv, cwd):
         if why:
             return why
         why = _git_history_floor(policy, argv, cwd, history) if history is not None else \
-            _git_inspection_paths(policy, argv, cwd)
+            None if judged else _git_inspection_paths(policy, argv, cwd)
         if why:
             return why
         if history is not None:

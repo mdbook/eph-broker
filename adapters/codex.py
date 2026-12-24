@@ -1133,6 +1133,11 @@ class CodexHarness:
             raise CodexRefused(f"codex adapter: {e}")
         if portcullis:
             policy["code_portcullis"] = portcullis
+            try:
+                moves = _cc.floor_moves(portcullis)
+            except ValueError as e:                               # a bad name refuses the turn, as on Claude Code
+                raise CodexRefused(f"codex adapter: {e}")
+            policy["git_diff_judged"] = bool(moves) and "git-diff-log" in moves["judged"]
         instructions = os.path.join(home, INSTRUCTIONS_FILE)
         # Granted writes. cc._one_turn refuses a granted worker while the setting is off.
         relayed = bool(write_grant.codex_enabled() and capability == "code"

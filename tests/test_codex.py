@@ -872,7 +872,46 @@ def test_code_portcullis_03_codex_turn():
         assert len(calls()) == 4 and all(
             c["project"] == wt and "eph-code-9686" in c["argv"] for c in calls()), calls()
         assert seen[0]["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] == G.timeouts(("hook", None)).hook
+        with _Env(CODE_PORTCULLIS_ADDRESS="unix:/run/portcullis/sock", CODE_PORTCULLIS_BIN=binary,
+                  CODE_FLOOR_JUDGED="git-dif-log"):
+            try:
+                a._one_turn(Worker("vikunja:task:9686", "pc03-bad", wt), _route(), "SYS", "P", resume=False)
+                raise AssertionError("a bad CODE_FLOOR_JUDGED must refuse the turn")
+            except X.CodexRefused as e:
+                assert "CODE_FLOOR_JUDGED" in str(e), e
     ok('Codex Portcullis 0.3: a whole turn names the worker, passes the project dir and installs the longer timeout')
+
+
+def test_floor_moves_codex_git_diff_goes_to_portcullis_03():
+    with tempfile.TemporaryDirectory(dir=ROOT) as d:
+        wt = _git_repo(os.path.join(d, "wt"))
+        os.makedirs(os.path.join(wt, "pkg"))
+        for name in ("pkg/a.py", ".env"):       # a tracked env file: the names check stops every content diff today
+            open(os.path.join(wt, name), "w").write("x = 1\n")
+        subprocess.run(["git", "-C", wt, "add", "-f", "pkg/a.py", ".env"], check=True)
+        subprocess.run(["git", "-C", wt, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x"],
+                       check=True)
+        raw = H.gate_policy("code", wt, "pytest")
+        on, old, unset = (GATE.Policy(dict(raw, **kw)) for kw in (
+            {"code_portcullis": ("hook", None), "git_diff_judged": True},
+            {"code_portcullis": ("hook", "/srv/gate"), "git_diff_judged": True}, {"code_portcullis": ("hook", None)}))
+        assert not GATE.Policy(dict(raw, git_diff_judged=True)).git_diff_judged, "never without the hook"
+        with patch.object(G, "_code_portcullis", return_value=GATE.Verdict(True, "yes")) as hook:
+            for cmd in ("git diff", "git diff HEAD", "git diff HEAD~0 HEAD", "git log -p", "git log -p -3",
+                        "git status --short; git diff HEAD"):
+                assert _allowed(on, _bash(wt, cmd)), cmd
+                assert hook.call_count == 1, cmd
+                hook.reset_mock()
+                assert not _allowed(old, _bash(wt, cmd)) and not _allowed(unset, _bash(wt, cmd)), cmd
+                assert not hook.called, cmd
+            for cmd in ("git diff -- .env", "git log -p -- .env", "git diff --no-index /dev/null /etc/passwd",
+                        "git diff --output=out", "git log --output=out", "git -C /etc diff", "git diff > out",
+                        "git diff; git push", "git show HEAD", "git diff $(echo .env)", "git push origin HEAD"):
+                assert not _allowed(on, _bash(wt, cmd)), cmd
+                assert not hook.called, cmd
+        with patch.object(G, "_code_portcullis", return_value=GATE.Verdict(False, "no")):
+            assert not _allowed(on, _bash(wt, "git diff")), "Portcullis has the last word"
+    ok("floor moves, Codex: git diff/log go to Portcullis 0.3, secret paths, --no-index and --output still stop")
 
 
 def test_code_portcullis_relay_inside_required_boundary():

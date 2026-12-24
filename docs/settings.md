@@ -336,6 +336,8 @@ own separate repo settings.
 | `CODE_PORTCULLIS_GATE_DIR` | unset | Absolute worker-only gate state directory, armed with `mode=enforce` and `full=on`; required with the hook. |
 | `CODE_PORTCULLIS_ADDRESS` | unset | Opt in to a Portcullis 0.3 server for code and infra workers: `unix:/absolute/socket`. Replaces the hook and gate directory above, which are then not read. A bad value refuses the spawn. See [Portcullis 0.3](configuration.md#portcullis-03). |
 | `CODE_PORTCULLIS_BIN` | `/opt/portcullis/venv/bin/portcullis` | Absolute path of the `portcullis` command for that server. It must be an executable file. |
+| `CODE_FLOOR_JUDGED` | unset | Comma list of deny-floor commands that a Portcullis 0.3 server judges instead of the broker, for example `rm,git-diff-log`. Counts only on turns whose shell calls go to that server; every other turn keeps the whole floor. An unknown name refuses the spawn. See [Letting 0.3 judge part of the floor](configuration.md#letting-03-judge-part-of-the-floor). |
+| `CODE_FLOOR_RUN_ONLY` | unset | Comma list of deny-floor commands that stay forbidden but may be named in a text or a file argument, for example `git push,sudo`. Same turns and same check of the names. |
 | `CODE_ZBUS_ENV` | unset | Chat identity file handed to the worker (zbus only). |
 
 ### UI code worker
@@ -771,7 +773,7 @@ variable when it needs it; it says nothing about whether a file reload applies.
 | `EPH_WRITE_WRAPPER_USAGE` | Usage line and owned bundles per extra write wrapper | **Needs re-render and re-sign**: the infra prompts list each granted wrapper with its line; [how to add a wrapper](configuration.md#naming-extra-wrappers-in-the-infra-prompts) |
 | `WORKER_SANDBOX`, `EPH_GATE_NONSECRET_PATHS`, `EPH_GATE_TEST_ENV_ALLOW`, `EPH_GATE_TEST_COMMANDS` | On demand | **Hot** for future launches; unavailable bubblewrap, invalid path-exception policy and invalid test commands are rejected |
 | `EXTRA_SECRET_FILE_GLOBS` | Startup; deny lists are built once | **Needs restart**: an invalid value refuses startup |
-| `WORKER_SANDBOX_EXTRA_RO`, `WORKER_SANDBOX_HIDE`, `WORKER_MCP_SSH_CONFIG`, `WORKER_MCP_SSH_CONTROL_BASE`, `WORKER_MCP_SSH_FILES`, `WORKER_MCP_RESOLVER_FILES`, `CODE_PORTCULLIS_HOOK`, `CODE_PORTCULLIS_GATE_DIR`, `CODE_PORTCULLIS_ADDRESS`, `CODE_PORTCULLIS_BIN`, `GIT_CONFIG_GLOBAL` | Bootstrap paths | **Needs restart**: filesystem/exec roots remain fixed |
+| `WORKER_SANDBOX_EXTRA_RO`, `WORKER_SANDBOX_HIDE`, `WORKER_MCP_SSH_CONFIG`, `WORKER_MCP_SSH_CONTROL_BASE`, `WORKER_MCP_SSH_FILES`, `WORKER_MCP_RESOLVER_FILES`, `CODE_PORTCULLIS_HOOK`, `CODE_PORTCULLIS_GATE_DIR`, `CODE_PORTCULLIS_ADDRESS`, `CODE_PORTCULLIS_BIN`, `CODE_FLOOR_JUDGED`, `CODE_FLOOR_RUN_ONLY`, `GIT_CONFIG_GLOBAL` | Bootstrap paths | **Needs restart**: filesystem/exec roots remain fixed |
 | `HMAC_SECRET_ENV`, `RERUN_TOKEN_ENV`, `CATALOG_REFRESH_TOKEN_ENV`, `GITLAB_MR_TOKEN_ENV`, `GITLAB_WEBHOOK_TOKEN_ENV`, `GITLAB_ISSUE_TOKEN_ENV`, `GITLAB_MERGE_TOKEN_ENV`, `GITLAB_PUSH_TOKEN_ENV`, `GITHUB_TOKEN_ENV`, `GITHUB_WEBHOOK_SECRET_ENV`, `EVENTS_WEBHOOK_SECRET_ENV`, `NOTIFY_WEBHOOK_SECRET_ENV`, `NOTIFY_SMTP_PASSWORD_ENV`, `BROKER_ACTIONS_PROXY_SECRET_ENV` | Bootstrap credential variable names | **Needs restart**: names only, not secret bytes |
 | The variables named by those credential selectors, `VIKUNJA_TOKEN`, backend auth variables | Secret values, already read at use/launch | **Secret**: environment/credential provisioning only, never broker config |
 

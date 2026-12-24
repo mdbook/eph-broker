@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A Portcullis 0.3 server can judge parts of the code worker's deny floor, off by default. `CODE_FLOOR_JUDGED` names
+  the commands the server answers for alone, `CODE_FLOOR_RUN_ONLY` the ones that stay forbidden but may appear in a
+  text or a file name. Turns that don't ask a 0.3 server keep the whole floor. See
+  [docs/configuration.md](docs/configuration.md#letting-03-judge-part-of-the-floor).
 - The fleetctl stall check can watch an agent's inbox as the agent's own account. The new registry row key `inbox_cmd`
   names the command to run as the listener, for example `sudo -n -u agent-helper /usr/local/libexec/inbox-listener`.
   Such a row needs no `bot_env`, and the broker's account needs no read access to the agent's bot file. Rows with only

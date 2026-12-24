@@ -46,6 +46,9 @@ is the accepted cost:
     plumbing), and literal `-e|--extra-vars key=value` pairs on the ansible-syntax runner's
     `ansible-playbook --syntax-check -i /dev/null` call (every other floor rule still applies to that call).
 
+  * a floor carrying a {"judged": [...], "run_only": [...], "readers": [...]} entry belongs to a turn whose every call Portcullis 0.3
+    answers (adapters/cc.py floor_moves): see "rules handed to Portcullis" below.
+
 FAILS CLOSED: any internal error (import failure, bad argv, parse error, non-string command) answers deny.
 Reuses the pattern matcher of code_test_shaped_guard.
 """
@@ -764,6 +767,173 @@ def _violates(cmd, floor):
     return False
 
 
+# ---- rules handed to Portcullis ---------------------------------------------------------------------
+# A turn whose calls all go to Portcullis 0.3 may carry {"judged": [...], "run_only": [...], "readers": [...]} in its floor (the settings
+# CODE_FLOOR_JUDGED and CODE_FLOOR_RUN_ONLY, checked by adapters/cc.py floor_moves). A judged command's rules are
+# already out of the floor. What is left for this hook:
+#   * judged "git-diff-log": the secret check on git diff/log content is skipped;
+#   * judged "git-branch-list" / "git-remote-list": the forms of git branch / git remote that only list pass;
+#   * run_only: the rules of these commands deny a command that runs, not the same words in a quoted text, a commit
+#     message or a file argument. Only programs known to take their arguments as data count for that (_reads_only).
+# The last two only ever lift a deny that violates() already gave, and only when EVERY part of the command line is
+# plain enough to tell (_reduced); anything else keeps the over-matching answer.
+FORMS = {"git-diff-log": None, "git-branch-list": "git branch", "git-remote-list": "git remote"}
+_KEYWORDS = frozenset({"!", "if", "then", "elif", "else", "do", "while", "until"})
+# Programs that only read, compare or print what they are given: a name in their arguments is data. An allowlist, any
+# other program may run its arguments (a launcher, `--pre`, `-exec`). _reads_only adds a few with their safe options.
+_READERS = frozenset({"cat", "grep", "head", "tail", "wc", "diff", "ls", "echo", "printf", "type", "which", "test", "[", "stat", "basename", "dirname", "realpath",
+                      "readlink", "cut", "tr", "cmp", "comm", "true", "false", "pwd", "cd", "zbus"})
+_FIND_ACTS = ("-exec", "-ok", "-delete", "-fprint", "-fls")
+_STDERR_REDIRECT = re.compile(_HARMLESS_REDIRECT.pattern.replace("(?=\\s|$)", "(?=[\\s;|&)]|$)"))   # `2>/dev/null; ls` too
+_BRANCH_FLAGS = frozenset({"-a", "-r", "-v", "-vv", "--all", "--remotes", "--verbose", "--list", "--show-current",
+                           "--no-color", "--no-column", "--merged", "--no-merged"})
+_BRANCH_VALUES = frozenset({"--contains", "--no-contains", "--points-at"})
+
+
+def rule_command(entry):
+    """The command a Bash floor rule is about: its program, for git with the subcommand (`Bash(git commit * -F*)` ->
+    `git commit`, `Bash(*/mcp.sh *)` -> `mcp.sh`, `Bash(git * --output*)` -> `git *`); None for any other entry."""
+    words = next(_patterns([entry]), "").split()
+    if not words:
+        return None
+    if words[0] == "git" and len(words) > 1:
+        return "git " + (words[1].rstrip("*") or "*")
+    return os.path.basename(words[0].rstrip("*")) or None
+
+
+def _bare(cmd):
+    """`cmd` with every quoted or escaped character as `x`: what is left of ; | < > # is shell syntax."""
+    out, quote, i = [], None, 0
+    while i < len(cmd):
+        c = cmd[i]
+        if c == "\\" and quote != "'":
+            out.append("xx")
+            i += 2
+            continue
+        if quote:
+            quote = None if c == quote else quote
+            c = "x"
+        elif c in "'\"":
+            quote, c = c, "x"
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _reads_only(toks, readers):
+    """True iff the command `toks` only reads, compares or prints: names in its arguments are data. readers: programs
+    the site says so of (its read wrapper, which workers may run with any arguments)."""
+    if toks[0] == "find":
+        return not any(t.startswith(_FIND_ACTS) for t in toks)
+    if toks[0] == "rg":
+        return not any(t.startswith(("--pre", "--hostname-bin")) for t in toks)
+    return toks[0] in _READERS or toks[0] in readers or _data_command(shlex.join(toks)) == "sed"
+
+
+def _only_lists(sub, args):
+    """True iff `git <sub> <args>` (branch or remote) only prints what exists."""
+    if sub == "remote":
+        return all(a in ("-v", "--verbose") for a in args)
+    args = list(args)
+    while args:
+        a = args.pop(0)
+        if a in _BRANCH_VALUES and args and not args[0].startswith("-"):
+            args.pop(0)
+        elif a not in _BRANCH_FLAGS and not a.startswith(("--sort=", "--format=", "--contains=", "--points-at=")):
+            return False
+    return True
+
+
+def _reduced(cmd, listing, names, readers=()):
+    """The commands of `cmd` without what is only data, for a second look by violates(): a program that only reads
+    keeps just its name, git keeps its arguments without message texts, and a git call of a `listing` subcommand that
+    only lists is dropped. None when any part can't be read for certain: a substitution, heredoc, comment or file
+    redirection, an expansion in a command word, any other program that has one of `names` (commands such as
+    "git push") anywhere in its words or that reads a pipe, or an assignment with such a name."""
+    cmd = _STDERR_REDIRECT.sub(" ", cmd)
+    bare = _bare(cmd)
+    if re.search(r"\$[('\"]|`", cmd) or re.search(r"[<>]|(?:^|[\s;&|(){}])#", bare):
+        return None
+    piped, out = re.search(r"(?<!\|)\|(?!\|)", bare), []
+    for seg in _segments(cmd):
+        try:
+            toks = shlex.split(seg)
+        except ValueError:
+            return None
+        while toks and toks[0] in _KEYWORDS:
+            toks.pop(0)
+        if not toks:
+            continue
+        text = " ".join(toks)
+        named = any(all(w in text for w in n.split()) for n in names)
+        assigned = len(toks)
+        while toks and re.match(r"[A-Za-z_]\w*=", toks[0]):
+            toks.pop(0)
+        assigned -= len(toks)
+        if assigned and named:
+            return None
+        if not toks:
+            continue
+        if not re.fullmatch(r"[\w./+\[-]+", toks[0]):
+            return None
+        if toks[0] == "./run-tests.sh":   # the repo's own test entrypoint: file paths say what to test
+            toks = [t for t in toks if t == toks[0] or "/" not in t or t.startswith("-")]
+            named = any(all(w in " ".join(toks) for w in n.split()) for n in names)
+        if toks[0] != "git":
+            if (named or piped) and not _reads_only(toks, readers):
+                return None
+            out.append(toks[0])
+            continue
+        i = 1
+        while i < len(toks) and toks[i] in _GIT_SKIP:
+            i += 1
+        if i >= len(toks) or not re.fullmatch(r"[a-z][a-z-]*", toks[i]):
+            return None
+        sub, args = toks[i], toks[i + 1:]
+        if sub in listing and _shell_literal(seg) and _only_lists(sub, args):
+            continue
+        if sub == "commit":
+            args = _without_messages(args)
+        out.append(" ".join(["git", sub] + args))
+    return out
+
+
+def _without_messages(args):
+    """git commit's arguments without its -m/--message texts and without the file names after `--`."""
+    out, args = [], list(args)
+    while args and args[0] != "--":
+        a = args.pop(0)
+        if a == "--message" or re.fullmatch(r"-[aqsvne]*m", a):
+            del args[:1]
+        elif not a.startswith("--message=") and not re.match(r"-[aqsvne]*m", a):
+            out.append(a)
+    return out
+
+
+def floor_denies(cmd, floor, moves):
+    """violates(), with the rules named in `moves` (run_only commands, listing forms) read as described above."""
+    listing = {rule.split()[1] for form, rule in FORMS.items() if rule and form in moves["judged"]}
+    soft = set(moves["run_only"]) | {"git " + s for s in listing}
+    read = [e for e in floor if isinstance(e, str) and rule_command(e) in soft]
+    if violates(cmd, [e for e in floor if e not in read]):
+        return True
+    if not read or not violates(cmd, read):
+        return False
+    commands = _reduced(cmd, listing, soft, moves.get("readers", ()))
+    return commands is None or any(violates(c, read) for c in commands)
+
+
+def _moves(floor):
+    """The floor's {"judged", "run_only", "readers"} entry, or None. Raises on a malformed one (deny)."""
+    for entry in floor:
+        if isinstance(entry, dict) and "judged" in entry:
+            if set(entry) != {"judged", "run_only", "readers"} or not all(
+                    isinstance(v, list) and all(isinstance(x, str) for x in v) for v in entry.values()):
+                raise ValueError("bad floor moves")
+            return entry
+    return None
+
+
 def _deny(reason):
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                    "permissionDecisionReason": reason}}
@@ -777,10 +947,12 @@ def decide(raw, floor_patterns):
     cmd = (payload.get("tool_input") or {}).get("command")
     if not isinstance(cmd, str):
         raise ValueError("no command string")
-    if violates(cmd, floor_patterns):
+    moves = _moves(floor_patterns) or {"judged": [], "run_only": [], "readers": []}
+    if floor_denies(cmd, floor_patterns, moves):
         return _deny("code worker hard floor: this command matches the deny-floor (not adjudicable by Portcullis).")
     cwd = payload.get("cwd")
-    if _secret_floor(floor_patterns) and git_secret_denied(cmd, cwd if isinstance(cwd, str) and cwd else os.getcwd()):
+    cwd = cwd if isinstance(cwd, str) and cwd else os.getcwd()
+    if "git-diff-log" not in moves["judged"] and _secret_floor(floor_patterns) and git_secret_denied(cmd, cwd):
         return _deny(GIT_SECRET_DENY)
     if curl_denied(cmd, _curl_policy(floor_patterns)):
         return _deny("code worker hard floor: curl probes must be `curl -q <allowed read-only options> <http(s) "

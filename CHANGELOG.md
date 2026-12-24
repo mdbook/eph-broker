@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Broken sync clones stay in place while a linked worktree still exists or their worktree metadata cannot
+  be checked safely. Stale worktree entries still allow replacement. Changes to `sync_clone.py`, `sandbox.py`
+  and `write_grant.py` now receive full review as engine code.
 - New example `config/cd-tier.example.json` for your own review-tier paths. The public tree ships it instead of one
   site's `config/cd-tier.json`; the built-in lists in `cd.py` still apply without that file.
 - One site's rows and launcher wording are out of the defaults. **If you use the external launcher, set

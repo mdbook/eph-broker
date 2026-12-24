@@ -9134,6 +9134,21 @@ def test_mr_review_tier_engine_glob_keyed_to_the_mrs_own_repo():
        "escalate everywhere, repo or no repo")
 
 
+def test_sync_clone_and_write_boundaries_receive_full_review():
+    import cd, routing as R
+    configs = [None]
+    for cfg in configs:
+        for path in ("sync_clone.py", "sandbox.py", "write_grant.py"):
+            if cfg is not None:
+                assert path in cfg["repo_patterns"]["*/eph-broker"]["engine"], path
+            assert cd.classify_paths([path], cfg, "owner/eph-broker") == ("full", [("engine", path)])
+            diff = (f"diff --git a/{path} b/{path}\nindex 1111111..2222222 100644\n"
+                    "--- a/x\n+++ b/x\n@@ -1,1 +1,1 @@\n-a\n+b\n")
+            assert R.select_mr_review_tier(diff, repo="owner/eph-broker", tier_cfg=cfg)[0] == "full", path
+            assert R.select_mr_review_tier(diff, repo="owner/other", tier_cfg=cfg)[0] == "standard", path
+    ok("sync clone, sandbox and write grant changes each require full review, scoped to eph-broker")
+
+
 def test_mr_review_tier_reads_site_cd_tier_config_additions():
     """L3: a site's config/cd-tier.json full_patterns/repo_patterns additions widen cd.py's
     own deploy-merge gate (cd.classify_paths), but before this fix never reached the review-depth tier

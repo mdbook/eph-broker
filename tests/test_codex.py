@@ -2549,29 +2549,13 @@ def test_docker_sync_clone_missing_broken_and_failed_fetch():
             wm.remove("vikunja:task:9320")
             warning.assert_not_called()
 
-            def pointer(dotgit):
-                shutil.rmtree(dotgit)
-                with open(dotgit, "w") as f:
-                    f.write("gitdir: %s\n" % os.path.join(fx.live, ".git"))
-
-            def symlink(dotgit):
-                shutil.rmtree(dotgit)
-                os.symlink(os.path.join(fx.live, ".git"), dotgit)
-
-            def commondir(dotgit):
-                with open(os.path.join(dotgit, "commondir"), "w") as f:
-                    f.write(os.path.join(fx.live, ".git"))
-
-            def headless(dotgit):
-                os.unlink(os.path.join(dotgit, "HEAD"))
-            for n, damage in enumerate((pointer, symlink, commondir, headless), 1):
-                damage(os.path.join(clone, ".git"))
-                wm, again, path = fx.cut()
-                assert again == clone and fx.git(path, "rev-parse", "HEAD") == fx.new, damage.__name__
-                assert CC.sandbox.gitdir(path) == os.path.join(clone, ".git"), damage.__name__
-                wm.remove("vikunja:task:9320")
-                assert warning.call_count == n, "each replacement is logged"
-                assert len([e for e in os.listdir(fx.root) if ".broken-" in e]) == n, "set aside, never deleted"
+            os.unlink(os.path.join(clone, ".git", "HEAD"))
+            wm, again, path = fx.cut()
+            assert again == clone and fx.git(path, "rev-parse", "HEAD") == fx.new
+            assert CC.sandbox.gitdir(path) == os.path.join(clone, ".git")
+            wm.remove("vikunja:task:9320")
+            assert warning.call_count == 1, "replacement is logged"
+            assert len([e for e in os.listdir(fx.root) if ".broken-" in e]) == 1, "set aside, never deleted"
             os.rename(fx.upstream, gone)
             try:
                 fx.cut()
@@ -2581,6 +2565,91 @@ def test_docker_sync_clone_missing_broken_and_failed_fetch():
             assert os.listdir(os.path.join(fx.root, "w")) == []
         assert SC.redact("fatal: https://user:fixture@git.example.test/a/b") == "fatal: https://git.example.test/a/b"
     ok("docker sync clone: created when missing, replaced when broken; a failed clone or fetch refuses the cut")
+
+
+def test_docker_sync_broken_clone_with_live_worktree_is_not_moved():
+    with tempfile.TemporaryDirectory() as d:
+        fx = _SyncFixture(d)
+        with patch.dict(os.environ, fx.settings), patch.object(SC.log, "warning") as warning:
+            wm, clone, path = fx.cut()
+            dotgit = os.path.join(clone, ".git")
+            os.unlink(os.path.join(dotgit, "HEAD"))  # git itself can no longer list worktrees
+            before = sorted(os.listdir(fx.root))
+            with patch.object(SC, "_git", wraps=SC._git) as git:
+                try:
+                    fx.cut("vikunja:task:9321")
+                    raise AssertionError("a live worktree must prevent replacement")
+                except SC.SyncCloneError as e:
+                    assert "while a worktree still exists" in str(e), e
+                assert not any(c.args[1:3] == ("worktree", "list") for c in git.call_args_list)
+            assert sorted(os.listdir(fx.root)) == before, "nothing renamed or cloned"
+            assert os.path.isfile(os.path.join(path, ".git")) and os.path.isdir(dotgit)
+            warning.assert_not_called()
+    ok("docker sync clone: a broken clone with a live worktree stays in place without relying on git")
+
+
+def test_docker_sync_broken_clone_with_only_stale_worktrees_is_replaced():
+    with tempfile.TemporaryDirectory() as d:
+        fx = _SyncFixture(d)
+        with patch.dict(os.environ, fx.settings), patch.object(SC.log, "warning") as warning:
+            wm, clone, path = fx.cut()
+            shutil.rmtree(path)  # leave git's registration behind
+            dotgit = os.path.join(clone, ".git")
+            assert os.listdir(os.path.join(dotgit, "worktrees")), "the stale entry still exists"
+            os.unlink(os.path.join(dotgit, "HEAD"))
+            wm, again, path = fx.cut()
+            assert again == clone and fx.git(path, "rev-parse", "HEAD") == fx.new
+            aside = [e for e in os.listdir(fx.root) if ".broken-" in e]
+            assert len(aside) == 1 and warning.call_count == 1
+            assert os.path.isdir(os.path.join(fx.root, aside[0], ".git", "worktrees"))
+            wm.remove("vikunja:task:9320")
+    ok("docker sync clone: stale worktree entries allow setting aside the broken clone and cloning again")
+
+
+def test_docker_sync_broken_clone_with_unsafe_metadata_is_not_moved():
+    for damage in ("pointer", "symlink", "commondir", "missing", "unreadable", "malformed"):
+        with tempfile.TemporaryDirectory() as d:
+            fx = _SyncFixture(d)
+            with patch.dict(os.environ, fx.settings), patch.object(SC.log, "warning") as warning:
+                wm, clone, path = fx.cut()
+                wm.remove("vikunja:task:9320")
+                dotgit = os.path.join(clone, ".git")
+                if damage in ("pointer", "symlink", "missing"):
+                    shutil.rmtree(dotgit)
+                    if damage == "pointer":
+                        with open(dotgit, "w") as f:
+                            f.write("gitdir: %s\n" % os.path.join(fx.live, ".git"))
+                    elif damage == "symlink":
+                        os.symlink(os.path.join(fx.live, ".git"), dotgit)
+                elif damage == "commondir":
+                    with open(os.path.join(dotgit, "commondir"), "w") as f:
+                        f.write(os.path.join(fx.live, ".git"))
+                else:
+                    os.unlink(os.path.join(dotgit, "HEAD"))
+                    if damage == "malformed":
+                        entry = os.path.join(dotgit, "worktrees", "bad")
+                        os.makedirs(entry)
+                        with open(os.path.join(entry, "gitdir"), "w") as f:
+                            f.write("/invalid\0path\n")
+                before = sorted(os.listdir(fx.root))
+                listdir = os.listdir
+
+                def read_metadata(p):
+                    if damage == "unreadable" and p == dotgit:
+                        raise PermissionError("fixture")
+                    if damage != "malformed":
+                        assert p == dotgit and damage == "commondir", "must not follow redirected metadata"
+                    return listdir(p)
+
+                with patch.object(SC.os, "listdir", side_effect=read_metadata):
+                    try:
+                        fx.cut()
+                        raise AssertionError("unsafe metadata must prevent replacement")
+                    except SC.SyncCloneError as e:
+                        assert "metadata cannot be checked safely" in str(e), (damage, e)
+                assert sorted(os.listdir(fx.root)) == before and os.path.isdir(clone), damage
+                warning.assert_not_called()
+    ok("docker sync clone: missing, unreadable or redirected metadata refuses replacement without following it")
 
 
 def test_codex_write_relay_logs_requests_and_outcomes_without_payloads():

@@ -87,7 +87,8 @@ DEFAULT_FULL_PATTERNS = {
 DEFAULT_REPO_PATTERNS = {
     "*/eph-broker": {
         "engine": ["adapters/*", "app.py", "routing.py", "coalescer.py", "echo_guard.py", "envelope.py",
-                   "provenance.py", "cd.py", "worktree.py", "gitlab_mr.py", "forge.py", "stream.py",
+                   "provenance.py", "cd.py", "worktree.py", "sync_clone.py", "sandbox.py", "write_grant.py",
+                   "gitlab_mr.py", "forge.py", "stream.py",
                    "poster.py", "notify.py", "hooks/*", "prompts/*", "prompts.py", "approved-prompts.json",
                    "packaging/*", "workers/*",
                    # N3 (fix round 7, Full review): this deployment's private-overlay drop-list

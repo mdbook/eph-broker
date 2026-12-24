@@ -7,8 +7,9 @@ While the setting is on, a granted worker for that repo is cut from a separate c
 
 The clone comes from the checkout's origin over a real transport, never from the checkout itself: a local clone
 hardlinks its object files, so the two would still share them.
+Broken clones stay in place unless their own metadata rules out every live worktree without redirection.
 """
-import hashlib, logging, os, re, subprocess, tempfile, time
+import hashlib, logging, os, re, stat, subprocess, tempfile, time
 
 import sandbox
 from worktree import _git
@@ -80,8 +81,43 @@ def _usable(clone):
         return False
 
 
+def _refuse_live_worktrees(clone):
+    """Do not move shared git data while a worktree exists, or when its metadata cannot be checked safely."""
+    unsafe = "cannot replace the broken clone: its worktree metadata cannot be checked safely"
+    try:
+        dotgit = os.path.join(clone, ".git")
+        if not stat.S_ISDIR(os.lstat(clone).st_mode) or not stat.S_ISDIR(os.lstat(dotgit).st_mode):
+            raise SyncCloneError(unsafe)
+        names = os.listdir(dotgit)
+        if "commondir" in names:
+            raise SyncCloneError(unsafe)
+        if "worktrees" not in names:
+            return
+        worktrees = os.path.join(dotgit, "worktrees")
+        if not stat.S_ISDIR(os.lstat(worktrees).st_mode):
+            raise SyncCloneError(unsafe)
+        for name in os.listdir(worktrees):
+            entry = os.path.join(worktrees, name)
+            if not stat.S_ISDIR(os.lstat(entry).st_mode):
+                raise SyncCloneError(unsafe)
+            gitdir = os.path.join(entry, "gitdir")
+            if not stat.S_ISREG(os.lstat(gitdir).st_mode):
+                raise SyncCloneError(unsafe)
+            with open(gitdir) as f:
+                path = f.read().strip()
+            if not os.path.isabs(path):
+                raise SyncCloneError(unsafe)
+            try:
+                os.lstat(path)
+            except FileNotFoundError:
+                continue
+            raise SyncCloneError("cannot replace the broken clone while a worktree still exists")
+    except (OSError, UnicodeError, ValueError) as e:
+        raise SyncCloneError(unsafe) from e
+
+
 def _ensure(repo, root):
-    """The clone for `repo`, created on first use. A broken one is set aside, not deleted, and replaced."""
+    """The clone for `repo`, created on first use. Replace a broken one only after ruling out live worktrees."""
     real = os.path.realpath(repo)
     clone = os.path.join(root, f"{os.path.basename(real)}-{hashlib.sha256(real.encode()).hexdigest()[:8]}")
     config = {}
@@ -91,6 +127,7 @@ def _ensure(repo, root):
         except subprocess.CalledProcessError:
             config[name] = ""
     if os.path.lexists(clone) and not _usable(clone):
+        _refuse_live_worktrees(clone)
         aside = f"{clone}.broken-{time.time_ns()}"
         os.rename(clone, aside)
         log.warning("sync clone: %s is not a usable git clone; moved to %s, cloning again", clone, aside)

@@ -151,7 +151,11 @@ another repo outside the checkout, nothing changes.
 - Each worktree starts from a freshly fetched `origin/<base>`. If the clone or the fetch fails, no worker starts
   and the ticket says why.
 - A clone that is no longer a usable git directory is renamed to `<name>.broken-<time>`, logged, and cloned
-  again. Delete the renamed copy once you have looked at it.
+  again only when none of the paths in its `.git/worktrees/*/gitdir` files still exist. This check does not
+  need working git commands. Stale entries do not prevent replacement. If the clone or its `.git` is a
+  symlink, `.git` has a `commondir` entry, or the worktree metadata is unreadable or malformed, replacement
+  is refused without following redirected metadata: live worktrees cannot safely be ruled out. The clone
+  stays in place and no new worker starts. Delete a renamed copy once you have looked at it.
 - Push credentials and the CI policy are still looked up by the live checkout's path, and cleanup removes the
   worktree from the clone.
 

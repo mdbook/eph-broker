@@ -29427,19 +29427,15 @@ def test_shared_fleet_rules_cover_every_worker_manifest():
     rp = _load_render_module()
     root = pathlib.Path(ROOT)
     module = "scopes/fleet-rules"
-    body = (root / "modules" / (module + ".md")).read_text(encoding="utf-8").rstrip("\n")
-    assert not (root / "modules/site" / (module + ".md")).exists()
-    assert chr(0x2014) not in body
-    for rule in ("plain prose, no em dashes", "site specifics in config, never core", "10 minutes",
-                 "Never include private data", "`fleet-category:`", "nearest `.fleet-category`",
-                 "Never edit `upstream`", "Edit `vetted` only as the ticket explicitly asks",
-                 "name vetted files in result/MR",
-                 "global ticket id and full link",
-                 "never a project-relative identifier", "https://tickets.example.com/tasks/<id>",
-                 "Restricted overlays", "Do not read further", "Find the mechanism before fixing",
-                 "one runnable check", "When the change touches UI"):
-        assert rule in body, rule
-    assert "`vetted` or `upstream` means do not edit" not in body
+    generic_body = (root / "modules" / (module + ".md")).read_text(encoding="utf-8").rstrip("\n")
+    site = root / "modules/site" / (module + ".md")
+    body = site.read_text(encoding="utf-8").rstrip("\n") if site.exists() else generic_body
+    for text in (generic_body, body):
+        assert chr(0x2014) not in text
+        for rule in ("Find the mechanism before fixing", "one runnable check", "When the change touches UI"):
+            assert rule in text, rule
+    # The generic DM module is an empty slot: a site with a message bus describes it.
+    assert (root / "modules/capabilities/fleet-dm.md").read_text(encoding="utf-8").strip() == ""
     manifests = sorted((root / "workers").rglob("*.json"))
     assert manifests
     for mf in manifests:
@@ -29477,8 +29473,8 @@ def test_shared_fleet_rules_cover_every_worker_manifest():
                 assert rendered == committed, key
             with patch.object(rp, "ROOT", public):
                 _, generic = rp.render(local_mf)
-            for text in (rendered, generic):
-                assert text.count(body) == 1 and text.count(ui_body) == 1, key
+            for text, rules in ((rendered, body), (generic, generic_body)):
+                assert text.count(rules) == 1 and text.count(ui_body) == 1, key
                 assert "You loaded the fleet rules" not in text, key
                 assert "your session inherited the fleet charter" not in text, key
     ok("all worker manifests include shared fleet rules and UI policy once; generic/site renders and approvals checked")

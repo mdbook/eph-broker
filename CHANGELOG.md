@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The shipped worker prompts no longer carry one site's house rules (ticket 4780). `scopes/fleet-rules` is now a short
+  generic set and `capabilities/fleet-dm` is an empty slot. **If you rely on the old text, put it in `modules/site/`
+  under the same path before you re-render.** See [docs/prompts.md](docs/prompts.md#site-overrides).
 - Setting `EPH_WRITE_DOCKER_SYNC_REPO` no longer stops granted workers on that repo (ticket 4374). They are cut from a
   separate clone under the new `EPH_WRITE_DOCKER_SYNC_CLONE_ROOT` (default `~/.cache/ew/s`), so nothing they can write
   is shared with the live checkout. A missing or non-git live checkout now refuses only the sync. See

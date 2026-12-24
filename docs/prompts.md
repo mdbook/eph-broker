@@ -145,12 +145,11 @@ prompts nor approvals. Changes to approved behavior still require operator re-si
 ### Explicit shared fleet rules
 
 Every manifest includes `scopes/fleet-rules` exactly once, including specialist workers,
-inbox workers that write human-facing text, and both review tiers. This single generic source
-covers writing voice, configurable OSS code, code categories, global ticket links, restricted
-overlays and mechanism-first fixes with runnable checks. It does not claim that a harness has
-loaded a fleet charter or wiki skills. Site details come from configuration or explicitly
-supplied site/repo rules. The core's ticket-link example uses `tickets.example.com`; workers
-use the real global id and URL in their runtime brief.
+inbox workers that write human-facing text, and both review tiers. The generic module covers
+plain writing, private data, files a repo marks as protected, ticket links and mechanism-first
+fixes with runnable checks. It does not claim that a harness has loaded a fleet charter or wiki
+skills. To use your own house rules, write `modules/site/scopes/fleet-rules.md`: it replaces the
+generic module, so carry over the rules you want to keep.
 
 The existing `scopes/ui-controls` module completes the shared rules for every non-review
 worker. Reviewers instead include `scopes/mr-review-ui`, with the matching read-only blocker
@@ -175,6 +174,10 @@ rules, the generic file is empty, and a site defines the names its prompts use (
 operator, its memory service, its gates) in `modules/site/scopes/fleet-names.md`, one line each, under a
 `## Fleet names` heading. A fresh worker then knows who and what each name means. Without a site file the
 section does not appear.
+
+`capabilities/fleet-dm` is an empty slot too. If your workers have a message bus (`ZBUS_ENV` and
+`AGENT_DM_RECIPIENTS`, see [settings.md](settings.md)), say in `modules/site/capabilities/fleet-dm.md` whom they
+may message and when. The setting grants the tool, but without that file no prompt mentions it.
 
 ## Inline sources
 

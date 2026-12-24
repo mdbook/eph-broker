@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- A fresh install no longer assumes one site's tools (ticket 4782). **If you relied on the old defaults, set these
+  before you upgrade**, in the `site.conf` your broker actually reads (an RPM install reads
+  `/etc/eph-broker/site.conf`, which upgrades do not change):
+  - `NOTIFY_BACKEND` defaults to `log`. Set `zbus` to keep sending through that CLI.
+  - `WORKER_READ_WRAPPER` names the read-only script code, general and mail workers may run. Before, `mcp-ro.sh` was
+    built in. Unset: no grant and no "memory broken" alert.
+  - `EPH_WRITE_BUNDLES` defaults to none, and `EPH_WRITE_DOCKER_SYNC_WRAPPER` names the wrapper that may sync a live
+    checkout on Codex (before: `docker-rw.sh`).
+  - `MODEL_LABEL_ALIASES` replaces the built-in `local` label. Bare model labels now come from your own backend
+    registry; `MODEL_BARE_LABELS` limits them to a list. See [docs/settings.md](docs/settings.md).
 - Extra test commands for a repo are now a setting (ticket 4781). `EPH_GATE_TEST_COMMANDS` lists the scripts, arguments
   and environment values that code workers with the `repo-test` runner may use on hermes and Codex. Before, one
   site's scripts were built into the gate. The default is none, so **a site that relied on the built-in

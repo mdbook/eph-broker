@@ -1295,17 +1295,50 @@ def model_label_trusted_creators():
     return {u.strip().lower() for u in creators if u.strip()}
 
 
+def parse_model_label_aliases(raw):
+    """MODEL_LABEL_ALIASES (`label=model,...`) -> {lowercase label: model}. A malformed entry, or one that would
+    redefine a native name, is logged and dropped."""
+    out = {}
+    for item in (raw or "").split(","):
+        label, sep, target = (s.strip() for s in item.partition("="))
+        if not label and not sep:
+            continue
+        if not label or not target or label.lower() in NATIVE_MODEL_ALIASES | {"claude"}:
+            log.error("MODEL_LABEL_ALIASES: ignoring entry %r (expected label=model, and no native model name as "
+                      "the label)", item.strip())
+            continue
+        out[label.lower()] = target
+    return out
+
+
 # Friendly aliases for a model label, and BARE labels accepted as model names (Vikunja
-# quick-add `*haiku` == `*model:haiku`). A bare label is matched whole-label, case-insensitively, against this
-# fixed allowlist only; any other label is not a model label. An alias is resolved in apply_model_label, BEFORE
-# the native/backend branches, so it still goes through the backend_resolvable + trusted-creator checks.
-MODEL_LABEL_ALIASES = {"local": "vLLM-Main"}
-BARE_MODEL_LABELS = frozenset({"opus", "sonnet", "haiku", "deepseek", "local"})
+# quick-add `*haiku` == `*model:haiku`). Both come from the deployment's own settings, never from names in this
+# file. An alias is resolved in apply_model_label, BEFORE the native/backend branches, so it still goes through the
+# backend_resolvable + trusted-creator checks. MODEL_BARE_LABELS (None = unset) replaces the derived bare names,
+# for a deployment whose backend names collide with ordinary labels; see _is_bare_model_label.
+MODEL_LABEL_ALIASES = parse_model_label_aliases(os.getenv("MODEL_LABEL_ALIASES", ""))
+MODEL_BARE_LABELS = (frozenset(s.strip().lower() for s in os.environ["MODEL_BARE_LABELS"].split(",") if s.strip())
+                     if "MODEL_BARE_LABELS" in os.environ else None)
+
+
+def _is_bare_model_label(label):
+    """True when a whole label with no `model:` prefix names a model: a native name always; then the names in
+    MODEL_BARE_LABELS when set (case-insensitive), else every alias (case-insensitive) and every usable backend in
+    the deployment's spawn registry (exact spelling). A harness label (`hermes`, `codex`) stays a harness label."""
+    low = label.lower()
+    if low in NATIVE_MODEL_ALIASES:
+        return True
+    if MODEL_BARE_LABELS is not None:
+        return low in MODEL_BARE_LABELS
+    if low in MODEL_LABEL_ALIASES:
+        return True
+    from routing_overrides import backend_ok
+    return low not in ADAPTER_LABELS and backend_ok(label)
 
 
 def _model_key(name):
-    """Dedupe key: native names and aliases compare case-insensitively (model:OPUS == model:opus; local ==
-    vLLM-Main). Any other name is a case-sensitive registry backend, so it keeps its exact spelling."""
+    """Dedupe key: native names and aliases compare case-insensitively (model:OPUS == model:opus; an alias ==
+    its target). Any other name is a case-sensitive registry backend, so it keeps its exact spelling."""
     low = name.lower()
     if low in NATIVE_MODEL_ALIASES:
         return low
@@ -1314,9 +1347,9 @@ def _model_key(name):
 
 def _model_label_hits(labels, trusted=True):
     """[(name, bare)] for the model labels on a ticket: `model:<name>` (case-insensitive prefix) or a bare
-    BARE_MODEL_LABELS label. Duplicates collapse (see _model_key); the first spelling wins. A bare NON-Anthropic
-    label on an UNTRUSTED ticket is IGNORED (log.info), dropped before the conflict check, so an ordinary label
-    never refuses a spawn. Two DIFFERENT models raise ValueError (ambiguous, fail-closed). Pure."""
+    model label (_is_bare_model_label). Duplicates collapse (see _model_key); the first spelling wins. A bare
+    NON-Anthropic label on an UNTRUSTED ticket is IGNORED (log.info), dropped before the conflict check, so an
+    ordinary label never refuses a spawn. Two DIFFERENT models raise ValueError (ambiguous, fail-closed)."""
     if isinstance(labels, str):
         labels = [labels]
     hits = []
@@ -1326,7 +1359,7 @@ def _model_label_hits(labels, trusted=True):
             name, bare = s[len(MODEL_LABEL_PREFIX):].strip(), False
             if not name:
                 raise ValueError(f"empty model label {s!r} (fail-closed)")
-        elif s.lower() in BARE_MODEL_LABELS:
+        elif _is_bare_model_label(s):
             name, bare = s, True
             if not trusted and name.lower() not in NATIVE_MODEL_ALIASES:
                 log.info("bare model label %r ignored: ticket creator is not trusted for a non-Anthropic model", s)
@@ -1372,10 +1405,10 @@ def apply_model_label(route, labels, creator, backend_resolvable):
 
 
 def apply_model_choice(route, name, trusted, backend_resolvable, creator=None):
-    """`route` on model `name` (a native alias, `local`, `claude` or a registry backend). The core of
+    """`route` on model `name` (a native name, `claude`, a MODEL_LABEL_ALIASES label or a registry backend). The core of
     apply_model_label, also used for an operator's pick from the dashboard (trusted=True). Ignores the pin;
     callers check route.backend_pinned first. Raises ValueError (fail-closed) like apply_model_label."""
-    if name.lower() in MODEL_LABEL_ALIASES:      # `local` maps to vLLM-Main, before any branch below
+    if name.lower() in MODEL_LABEL_ALIASES:      # an alias becomes its target before any branch below
         name = MODEL_LABEL_ALIASES[name.lower()]
     low = name.lower()
     if low in NATIVE_MODEL_ALIASES:

@@ -123,10 +123,12 @@ Limits:
 
 #### Docker sync relay contract
 
-For installations offering `docker-rw.sh`, set `EPH_WRITE_DOCKER_SYNC_REPO` to the absolute live checkout
-the wrapper updates, for example `/srv/containers`. There is no built-in site path. Unset keeps the live
-filesystem read-only and the relay refuses `docker-rw.sh sync` with the missing setting's name, before
-running the wrapper. If the `docker-sync` bundle is enabled without this setting, broker startup logs one
+For installations with a write wrapper that updates a live checkout, name the wrapper in
+`EPH_WRITE_DOCKER_SYNC_WRAPPER` (called `docker-rw.sh` below) and set `EPH_WRITE_DOCKER_SYNC_REPO` to the absolute
+checkout it updates, for example `/srv/containers`. There is no built-in name or path. Without the wrapper name, no
+wrapper gets the mounts described here. Without the checkout, the live
+filesystem stays read-only and the relay refuses `docker-rw.sh sync` with the missing setting's name, before
+running the wrapper. If the `docker-sync` bundle is enabled without either setting, broker startup logs one
 warning. This is operator configuration, not a route environment override or a worker argument.
 The checkout must have a real `.git` directory, not a worktree pointer or symlink. If it is missing or has no
 usable `.git`, only the sync is refused, with the reason in the relay's answer; the worker and its other writes
@@ -344,7 +346,9 @@ only for repos you trust. Its cache uses private per-worktree scratch, not the b
 - No user or project Claude Code settings (`--setting-sources ''`). The general worker is the exception and
   loads user-level settings by default (`GENERAL_SETTING_SOURCES=user`).
 - The allowlist and the deny list are passed as `--allowedTools` and `--disallowedTools`.
-- The general worker explicitly allows only `Bash(mcp-ro.sh:*)`. On native Claude it runs in Claude Code's
+- The general worker explicitly allows only the script named by `WORKER_READ_WRAPPER`, and nothing when that is
+  unset (the default). The code worker gets the same rule. The broker can't check what the script does, so it has
+  to refuse writes itself. A path, a shell or a command on the deny list is refused as a value. On native Claude it runs in Claude Code's
   `auto` permission mode, where a classifier judges other actions, with the deny list on top. On a
   non-Anthropic backend that classifier doesn't work, so the worker runs with `--dangerously-skip-permissions`
   and the same grants and deny list. Treat a general worker

@@ -7902,6 +7902,11 @@ def test_inbox_hindsight_guard_blocks_alerts_but_keeps_receipts():
     assert run(call([]))
     assert run(call(receipt) + "; git status")
     assert run('mcp-ro.sh hindsight tools/call "$(echo unsafe)"')
+    # The guard follows the configured wrapper name, which the hook command passes.
+    assert guard[-1] == "mcp-ro.sh", guard
+    guard[-1] = "read-tools.sh"
+    assert "ticket 3598" in run(call({"content": "New board JOB-ALERT captured"}, wrapper="read-tools.sh"))
+    assert run(call(receipt, wrapper="read-tools.sh")) is None
     # The chat worker has a fixed recall-only wrapper, not this triage retain path.
     from adapters.cc import _INBOX_CHAT_DENIED
     assert "Bash(mcp-ro.sh:*)" in _INBOX_CHAT_DENIED
@@ -11821,6 +11826,13 @@ def test_followup_loud_guard_silent_127_mcp_ro_unresolvable():
             a._one_turn(w2, route, "SYS", "PROMPT", False)
             assert w2.turns == 1, "worker must still spawn in the healthy case too"
             assert len(alerts) == 1, ("guard must NOT fire when mcp-ro.sh resolves on the worker PATH", alerts)
+
+            # (3) NO-FIRE: WORKER_READ_WRAPPER unset -> nothing granted, so nothing to alert about
+            CC.scrub_worker_env = lambda *a, **k: {"PATH": "/usr/bin:/bin", "HOME": d}
+            with patch.object(CC, "_READ_WRAPPER", ""), patch.object(CC, "_CODE_MEMORY", []):
+                w3 = Worker("vikunja:task:9378", "rg3", d)
+                a._one_turn(w3, route, "SYS", "PROMPT", False)
+            assert w3.turns == 1 and len(alerts) == 1, ("no wrapper configured: no alert", alerts)
         finally:
             CC.subprocess.Popen, CC.scrub_worker_env = o_popen, o_scrub
     ok("followup: _one_turn loud-guards the silent-127 tripwire - a worker granted mcp-ro.sh but with "
@@ -26251,7 +26263,7 @@ def test_infra_spawn_writes_grant_and_revokes_at_teardown():
     seen, comments, left = _flag_run(_ticket("owner"))
     assert seen and seen[0][0] is True and seen[0][1] is True, seen   # grant file exists during the turn
     import write_grant as WG
-    assert seen[0][2]["bundles"][0] == WG.DEFAULT_BUNDLES[0], seen
+    assert WG.bundles() and seen[0][2]["bundles"] == list(WG.bundles()), seen
     assert left == [], "grant file revoked at teardown"
     assert comments and "mcp-rw audit" in comments[0][1] and "update_dashboard &lt;ok&gt;" in comments[0][1], comments
     for t, flag, doer in ((_ticket("someguest"), "1", "ops"), (_ticket("owner", ["write:none"]), "1", "ops"),
@@ -27868,6 +27880,90 @@ def test_test_overlays_mirror_the_deployment_overlays():
     la = json.load(open(os.path.join(ROOT, "config", "inbox-accounts.json")))["accounts"]
     assert len(ACCOUNTS) == len(la) and all(set(v) == set(f) for v, f in zip(la.values(), ACCOUNTS.values()))
     ok("test overlays carry the deployment overlays' keys (site.conf, roster, inbox accounts)")
+
+
+def _site_tools(site, **settings):
+    """What a fresh broker process derives from the settings that name a site's own tools: worker grants, bare model
+    labels, write bundles, the docker sync wrapper and the notification channel. `site` is a BROKER_SITE_ENV path."""
+    probe = '''import json, os
+import adapters.cc as C, notify as N, routing as R, write_grant as WG
+from adapters import codex_write as W
+def rules(cap, flag, **kw):
+    argv = C.capability_tool_grant(cap, **kw)
+    return argv[argv.index(flag) + 1]
+A, D = "--allowedTools", "--disallowedTools"
+os.environ["EPH_WRITE_GRANTS_ENABLED"] = "1"
+os.environ["MODEL_LABEL_TRUSTED_CREATORS"] = "owner"
+print(json.dumps({
+    "wrapper": C._READ_WRAPPER,
+    "general": rules("general", A), "general_bypass": rules("general", A, bypass_classifier=True),
+    "code": rules("code", A), "code_base": " ".join(C._WRITE_ALLOWED + C._CODE_GIT),
+    "adjudicated": rules("code", A, adjudicated=True), "read_base": " ".join(C._READ_ALLOWED),
+    "inbox": rules("inbox", A), "mail": rules("inbox", A, mail_event_only=True),
+    "chat_denied": rules("inbox-chat", D),
+    "aliases": R.MODEL_LABEL_ALIASES,
+    "bare": [n for n in ("opus", "sonnet", "haiku", "deepseek", "Local", "glm", "codex", "bug") if R._is_bare_model_label(n)],
+    "bundles": WG.bundles(), "grant": WG.make_grant(9361, [], "owner")["bundles"],
+    "sync": WG.docker_sync_wrapper(), "note": W.PROMPT_NOTE,
+    "backend": N.NOTIFY_BACKEND, "dm": N.dm("someone@chat.example.test", "hello log")}))
+'''
+    keep = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "TMPDIR")}
+    # NOTIFY_ZBUS points at nothing: the real environment wins over any site file, so no message can leave the test
+    env = {**keep, "BROKER_SITE_ENV": site, "PYTHONPATH": ROOT, "NOTIFY_ZBUS": "/nonexistent/zbus",
+           **_FIXTURE_ROSTERS, **settings}
+    out = subprocess.run([sys.executable, "-c", probe], cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr[-2000:]
+    return json.loads(out.stdout.strip().splitlines()[-1]), out.stderr
+
+
+def test_fresh_install_assumes_no_site_tools():
+    got, err = _site_tools(os.devnull)
+    # workers: no read wrapper in any grant
+    assert got["wrapper"] == got["general"] == got["general_bypass"] == "", got
+    assert got["code"] == got["code_base"] and got["adjudicated"] == got["read_base"], got
+    assert "mcp-ro" not in got["inbox"] + got["mail"] + got["note"], got
+    # notifications: the message is in the log, and it does not count as delivered
+    assert got["backend"] == "log" and got["dm"] is False and "hello log" in err, (got, err)
+    # labels: native names only, nothing points at a backend
+    assert got["aliases"] == {} and got["bare"] == ["opus", "sonnet", "haiku"], got
+    # live writes: no bundle, and no wrapper gets the docker sync mounts
+    assert got["bundles"] == got["grant"] == [] and got["sync"] == "", got
+    with tempfile.TemporaryDirectory() as d:
+        reg = _temp_registry(d, backends=("glm", "codex"))
+        own, _ = _site_tools(os.devnull, SPAWN_MODELS_JSON=reg)
+        assert own["bare"] == ["opus", "sonnet", "haiku", "glm"], own["bare"]    # own backends; `codex` is a harness label
+        own, _ = _site_tools(os.devnull, SPAWN_MODELS_JSON=reg, MODEL_LABEL_ALIASES="LOCAL=glm")
+        assert own["aliases"] == {"local": "glm"} and own["bare"][3:] == ["Local", "glm"], own
+        own, _ = _site_tools(os.devnull, SPAWN_MODELS_JSON=reg, MODEL_BARE_LABELS="")
+        assert own["bare"] == ["opus", "sonnet", "haiku"], own["bare"]
+    ok("no site config: no read wrapper grant, notifications logged, bare labels only from the own registry, no bundle")
+
+
+def test_worker_read_wrapper_refuses_unsafe_names():
+    import adapters.cc as CC
+    protected = CC._WRITE_PROTECTED_COMMANDS | set(CC._WRITE_WRAPPER_NAMES)
+    for name in ("", "  "):
+        assert CC._read_wrapper(name, protected) == ""
+    for name in ("read-tools.sh", " mcp-ro.sh "):
+        assert CC._read_wrapper(name, protected) == name.strip()
+    with patch.object(CC.log, "error") as error:
+        bad = ("/opt/x/read.sh", "./read.sh", "read.sh --all", "a:*)", "read*", "$SHELL", "a,b", "a;b", "-c",
+               "bash", "sh", "python3.11", "env", "xargs", "make", "git", "curl", "sudo", "mcp.sh", "mcp-rw.sh")
+        for name in bad:
+            assert CC._read_wrapper(name, protected) == "", name
+        assert error.call_count == len(bad), error.call_args_list
+    ok("WORKER_READ_WRAPPER: a bare script name only; paths, shell syntax, shells, floored commands and write "
+       "wrappers are logged and grant nothing")
+
+
+def test_model_label_aliases_parse():
+    import routing as R
+    assert R.parse_model_label_aliases(None) == R.parse_model_label_aliases(" , ") == {}
+    assert R.parse_model_label_aliases("Local=vLLM-Main, fast = haiku") == {"local": "vLLM-Main", "fast": "haiku"}
+    with patch.object(R.log, "error") as error:
+        assert R.parse_model_label_aliases("opus=glm,claude=glm,novalue,x=,=y,ok=glm") == {"ok": "glm"}
+        assert error.call_count == 5, error.call_args_list
+    ok("MODEL_LABEL_ALIASES: label=model pairs; a malformed entry or a redefined native name is logged and dropped")
 
 
 def test_provenance_roster_overlay_fails_closed():

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""notify.py self-tests: the NOTIFY_BACKEND channels (zbus, webhook, email).
+"""notify.py self-tests: the NOTIFY_BACKEND channels (log, zbus, webhook, email).
 
 stdlib assert only, same runner shape as test_routes.py. The webhook goes to a local http.server, the email to a
 fake smtplib.SMTP and zbus to a fake script, so nothing leaves the host.
@@ -229,13 +229,36 @@ def test_bad_backend_refuses_import():
     ok("an unknown NOTIFY_BACKEND stops the import; the value is trimmed and case-folded")
 
 
-def test_zbus_default_is_unchanged():
+def test_log_is_the_default_and_sends_nothing():
+    env = {k: v for k, v in os.environ.items() if k != "NOTIFY_BACKEND"}
+    env["BROKER_SITE_ENV"] = os.devnull
+    p = subprocess.run([sys.executable, "-c", "import notify; print(notify.NOTIFY_BACKEND)"], cwd=ROOT, env=env,
+                       capture_output=True, text=True)
+    assert p.returncode == 0 and p.stdout.strip() == "log", p.stderr[-500:]
+    lines, calls = [], []
+    real_warning, real_run = N.log.warning, N.subprocess.run
+    N.log.warning = lambda msg, *a: lines.append(msg % a)
+    N.subprocess.run = lambda *a, **k: calls.append(a)
+    try:
+        with _Patch(NOTIFY_BACKEND="log", OPS_HANDLE="ops@chat.example.test"):
+            assert N.delivered(N.wake_ops("worker stuck", subject="t4")) is False   # logged is not delivered
+            assert N.dm("deploy@chat.example.test", "DEPLOY-HANDOFF x") is False
+            N._subject_suppressed["t4"] = 2
+            N.flush_subject("t4")
+    finally:
+        N.log.warning, N.subprocess.run = real_warning, real_run
+    assert calls == [] and len(lines) == 3, (calls, lines)
+    assert "worker stuck" in lines[0] and "DEPLOY-HANDOFF x" in lines[1] and "2 escalation(s)" in lines[2], lines
+    ok("NOTIFY_BACKEND unset = log: every message is one log line, nothing runs and nothing counts as delivered")
+
+
+def test_zbus_is_unchanged():
     log = os.path.join(_TMP.name, "zbus.log")
     fake = os.path.join(_TMP.name, "zbus")
     with open(fake, "w") as f:
         f.write(f"#!/bin/sh\necho \"$*\" >> {log}\ncat >> {log}\necho >> {log}\n")
     os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
-    assert N.NOTIFY_BACKEND == "zbus"                                   # the default with nothing set
+    assert N.NOTIFY_BACKEND == "zbus"                                   # from the site file
     sent = []
     with _Patch(OPS_HANDLE="ops@chat.example.test"):
         real = N._send_other
@@ -248,7 +271,7 @@ def test_zbus_default_is_unchanged():
     assert sent == []
     assert open(log).read() == (f"dm ops@chat.example.test --stdin\n{N.MSG_PREFIX}hello\n"
                                 f"dm deploy@chat.example.test --stdin\nline\n"), open(log).read()
-    ok("NOTIFY_BACKEND unset = zbus, the same argv and stdin as before; the other channels are never called")
+    ok("NOTIFY_BACKEND=zbus: the same argv and stdin as before; the other channels are never called")
 
 
 if __name__ == "__main__":

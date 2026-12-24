@@ -58,7 +58,8 @@ an older live reviewer to close rather than forwarding into it.
 
 Escalations (an unparseable worker result or a refused start, for example) also go to `OPS_HANDLE` through
 the channel `NOTIFY_BACKEND` picks (webhook, email or zbus; see
-[configuration.md](configuration.md#notifications)). Without a working channel they're only in the log.
+[configuration.md](configuration.md#notifications)). By default, or without a working channel, they're only in
+the log.
 
 ## State on disk
 

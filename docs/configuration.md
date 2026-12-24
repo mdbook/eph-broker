@@ -64,7 +64,7 @@ changing those checks:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `EPH_WRITE_BUNDLES` | `grafana-edit,n8n-workflow-edit` | Bundles written into new grant files. Proxmox is no longer included. |
+| `EPH_WRITE_BUNDLES` | none | Bundles written into new grant files: the names your own write wrapper checks. |
 | `EPH_WRITE_WRAPPERS` | `mcp-rw.sh` | Bare script names allowed only when the code route has a write grant. Absolute/path forms remain denied, including the original `mcp-rw.sh` and raw `mcp.sh` gateways. |
 | `EPH_WRITE_AUDIT_TAGS` | `mcp-rw` | Journal tags queried together for the closing comment. Only this ticket's nonce/id matches are included, with one shared 50-line cap. |
 
@@ -213,7 +213,7 @@ from refusing to touch a file that holds none.
 | `MR_REVIEW_QUICK_MODEL`, `MR_REVIEW_STANDARD_MODEL`, `MR_REVIEW_FULL_MODEL`, `MR_REVIEW_QUICK_MODEL_CODEX` | Per-tier reviewer model, see [Tiered MR review](#tiered-mr-review). | `haiku`, unset, `opus`, unset |
 | `MR_REVIEW_QUICK_PATHS`, `MR_REVIEW_FULL_PATHS`, `MR_REVIEW_QUICK_MAX_DIFF_LINES`, `MR_REVIEW_FULL_DIFF_LINES` | Which diffs count as `quick`/`full`, see [Tiered MR review](#tiered-mr-review). | Generic built-in globs/thresholds |
 | `OPS_HANDLE` | Who gets escalations: a chat handle, the webhook's `to`, or an email address, depending on `NOTIFY_BACKEND`. | Escalations are only logged |
-| `NOTIFY_BACKEND` | How escalations and hand-off messages go out: `webhook`, `email` or `zbus`, see [Notifications](#notifications). Anything else stops the broker. | `zbus`, which without `NOTIFY_ZBUS` only logs |
+| `NOTIFY_BACKEND` | How escalations and hand-off messages go out: `log`, `webhook`, `email` or `zbus`, see [Notifications](#notifications). Anything else stops the broker. | `log`: they're only in the broker's log |
 | `NOTIFY_ZBUS`, `NOTIFY_ZBUS_ENV` | With `zbus`: the chat CLI the original deployment used, and the path of the sender's credentials file (the broker never reads it). | Messages are only logged |
 | `EVENTS_WEBHOOK_URL`, `EVENTS_WEBHOOK_KINDS` | Where signed run events go, and which ones, see [events.md](events.md). | Off |
 | `RERUN_CALLER` | The name `/rerun` calls are logged and commented as. | `operator` |
@@ -557,10 +557,10 @@ curl --fail-with-body http://127.0.0.1:8787/event \
 
 Worker escalations go to `OPS_HANDLE`; hand-offs (the CD deploy line, infra MR links) go to their own handle. All
 of them use one channel, picked by `NOTIFY_BACKEND`. A failed send is logged and never stops the worker.
-Most installs want `webhook` or `email`. The default, `zbus`, is the chat CLI the original deployment used;
-without `NOTIFY_ZBUS` it only logs, so set `NOTIFY_BACKEND` and `OPS_HANDLE` to hear about escalations.
+The default, `log`, sends nothing, so set `NOTIFY_BACKEND` and `OPS_HANDLE` to hear about escalations. Most
+installs want `webhook` or `email`.
 
-- `zbus` (the default): `NOTIFY_ZBUS dm <handle> --stdin`, message on stdin. You probably don't have this CLI.
+- `log` (the default): one warning line per message in the broker's own log. It never counts as delivered.
 - `webhook`: a JSON `POST` of `{"to": <handle>, "kind": "escalation" or "dm", "text": ...}` to
   `NOTIFY_WEBHOOK_URL`. It has to be `https`, or `http` to localhost. With `NOTIFY_WEBHOOK_SECRET` set, the body
   is signed: `X-Eph-Signature: sha256=<hex HMAC-SHA256 of the body>`. Any non-2xx answer counts as a failure.
@@ -569,6 +569,8 @@ without `NOTIFY_ZBUS` it only logs, so set `NOTIFY_BACKEND` and `OPS_HANDLE` to 
   and the server's certificate and host name are checked against the system CA store. It logs in when
   `NOTIFY_SMTP_USER` and `NOTIFY_SMTP_PASSWORD` are both set. With STARTTLS off and a login configured, nothing
   is sent (logged as an error), so the password never goes out in clear.
+- `zbus`: `NOTIFY_ZBUS dm <handle> --stdin`, message on stdin. This is the chat CLI the original deployment used;
+  you probably don't have it. Without `NOTIFY_ZBUS` it only logs.
 
 ## Secrets
 
@@ -646,6 +648,10 @@ harness label can still select a different harness after a model label. An opera
 takes precedence over both ticket model and harness labels. Existing capability checks and
 `CODE_NONCLAUDE_OK` still apply at spawn. Non-Anthropic model labels still require a creator in
 `MODEL_LABEL_TRUSTED_CREATORS`; untrusted bare non-Anthropic labels are ignored as before.
+
+A bare label (no `model:` prefix) names a model when it is `opus`, `sonnet` or `haiku`, a short name you define in
+`MODEL_LABEL_ALIASES`, or a usable backend in your `SPAWN_MODELS_JSON`. `MODEL_BARE_LABELS` replaces the last two
+with a list of your own ([settings.md](settings.md)).
 
 To ignore ticket choices, set `"pin": true` on the row, or `<ROW>_PIN=true` alongside its backend
 environment setting (for example `CODE_CHANGE_PIN=true`, `GENERAL_PIN=true`, `MR_REVIEWER_PIN=true`).
@@ -845,7 +851,7 @@ worktree, branch, MR, test runner and result envelope are the same as on `cc`. H
 | `CODEX_BACKEND` | The registry backend whose `codex` block gives the model when the row's own backend has none (see below). | The row's backend must have one |
 | `CODEX_BIN` | The `codex` executable. | `codex` on `PATH` |
 | `CODEX_HOME_ROOT` | Where the per-worker private `CODEX_HOME` directories go. Local disk: Codex keeps its thread files there. | `~/.cache/eph-codex-homes` |
-| `CODEX_SANDBOX_NETWORK` | `1` gives write, code and general workers network access inside Codex's sandbox (for example to reach `mcp-ro.sh`). An explicit `Bash(mcp-ro.sh:*)`, `Bash(mcp-rw.sh:*)` or `Bash(mcp.sh:*)` allow rule also enables it unless denied. Auto grants and recall-only grants do not. The gate still judges every command. | Network off without an explicit MCP wrapper allow rule |
+| `CODEX_SANDBOX_NETWORK` | `1` gives write, code and general workers network access inside Codex's sandbox. An explicit allow rule for the `WORKER_READ_WRAPPER` script, `Bash(mcp-ro.sh:*)`, `Bash(mcp-rw.sh:*)` or `Bash(mcp.sh:*)` allow rule also enables it unless denied. Auto grants and recall-only grants do not. The gate still judges every command. | Network off without an explicit MCP wrapper allow rule |
 
 The model and reasoning effort come from a `codex` block on a backend in the registry file
 ([Models and backends](#models-and-backends)):
@@ -864,8 +870,9 @@ malformed block, or no block at all, refuses the worker. A `codex`-only entry is
 
 What each capability gets: `mr-review` runs in Codex's read-only sandbox; `write`, `code` and `general` run in
 the workspace-write sandbox (writes confined to the worktree plus `/tmp` and `$TMPDIR`, network enabled
-by an explicit MCP wrapper allow or `CODEX_SANDBOX_NETWORK=1`). Code and general explicitly allow
-`Bash(mcp-ro.sh:*)`; auto/classifier grants alone still leave network off.
+by an explicit MCP wrapper allow or `CODEX_SANDBOX_NETWORK=1`). Code and general explicitly allow the
+`WORKER_READ_WRAPPER` script when one is set, which turns their network on; without one, or with auto/classifier
+grants alone, it stays off.
 Approvals are always off (`never`), since nobody could answer one. `code` also needs `CODE_NONCLAUDE_OK=1`, and
 `general` sends every effectful call to the exec gate (`EXEC_GATE`), exactly as on hermes ([hermes.md](hermes.md)).
 Anything else is refused. Codex has no per-turn tool-call cap, so the capability's time limit is the only hard cap.

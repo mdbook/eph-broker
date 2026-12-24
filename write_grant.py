@@ -19,7 +19,7 @@ Decision (make_grant), every input broker-side (never worker-derived):
     is not a trustworthy author for a live-write grant). An unknown or absent
     creator means NO grant (fail-closed);
   * the ticket does not carry the opt-out label `write:none`.
-Then bundles = EPH_WRITE_BUNDLES (unset = DEFAULT_BUNDLES). Anything else gives None (no grant).
+Then bundles = EPH_WRITE_BUNDLES (unset = none). Anything else gives None (no grant).
 
 Value-free: identity NAMES only, no secrets. The grant file holds no credential; the wrapper owns auth.
 """
@@ -30,7 +30,7 @@ import routing
 
 log = logging.getLogger("eph-broker.write-grant")
 
-DEFAULT_BUNDLES = ("grafana-edit", "n8n-workflow-edit")
+DEFAULT_BUNDLES = ()                     # bundle names are a deployment's own: none until EPH_WRITE_BUNDLES names them
 OPT_OUT_LABEL = "write:none"
 AUDIT_TAG = "mcp-rw"                     # default journal SYSLOG_IDENTIFIER
 AUDIT_MAX_LINES = 50                     # cap on audit lines carried into the closing comment
@@ -48,9 +48,23 @@ def bundles():
     return _env_list("EPH_WRITE_BUNDLES", DEFAULT_BUNDLES)
 
 
+def docker_sync_wrapper():
+    """The write wrapper whose exact `sync` call may update EPH_WRITE_DOCKER_SYNC_REPO on the Codex relay
+    (adapters/codex_write.py). Unset = "" = no wrapper."""
+    return os.getenv("EPH_WRITE_DOCKER_SYNC_WRAPPER", "").strip()
+
+
 def log_startup():
-    if "docker-sync" in bundles() and not os.getenv("EPH_WRITE_DOCKER_SYNC_REPO", ""):
-        log.warning("write grants: %s; docker-rw.sh sync will be refused", DOCKER_SYNC_UNCONFIGURED)
+    if enabled() and not bundles():
+        log.warning("write grants: EPH_WRITE_GRANTS_ENABLED is on but EPH_WRITE_BUNDLES names no bundle; "
+                    "grants will carry none")
+    if "docker-sync" not in bundles():
+        return
+    if not docker_sync_wrapper():
+        log.warning("write grants: EPH_WRITE_DOCKER_SYNC_WRAPPER is unset; no wrapper can sync the live checkout "
+                    "on Codex")
+    elif not os.getenv("EPH_WRITE_DOCKER_SYNC_REPO", ""):
+        log.warning("write grants: %s; %s sync will be refused", DOCKER_SYNC_UNCONFIGURED, docker_sync_wrapper())
 
 
 def wrappers(protected_commands):

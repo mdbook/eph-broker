@@ -2324,7 +2324,19 @@ def test_codex_docker_sync_unconfigured_relay_answers_without_running():
             assert relay.refusal({"wrapper": "mcp-rw.sh", "args": ["sync"], "nonce": grant["nonce"]}) is None
         finally:
             relay.close()
-    ok("docker sync: unset checkout produces a clear relay answer without invoking the wrapper")
+        # The sync wrapper's name is a setting: only that wrapper gets the checkout, and unset means none does.
+        live = _git_repo(os.path.join(ws.d, "live"))
+        for setting, paths in (("", ()), ("mcp-rw.sh", ()), ("docker-rw.sh", (os.path.join(live, ".git"), live))):
+            with patch.dict(os.environ, {"EPH_WRITE_DOCKER_SYNC_REPO": live,
+                                         "EPH_WRITE_DOCKER_SYNC_WRAPPER": setting}):
+                relay = X.codex_write.WriteRelay(ws.root, w, _route())
+            try:
+                assert relay._write_contract("docker-rw.sh", ["sync"])[0] == paths, setting
+                assert relay._write_contract("", ["sync"]) == ((), ()), setting
+            finally:
+                relay.close()
+    ok("docker sync: unset checkout produces a clear relay answer without invoking the wrapper; only the wrapper "
+       "EPH_WRITE_DOCKER_SYNC_WRAPPER names gets the mounts")
 
 
 class _SyncFixture:

@@ -47,7 +47,7 @@ No differences means you can delete the site copies. If you changed a prompt and
 
 | Path | What it is |
 |---|---|
-| `modules/` | 12 Markdown fragments, one concern each |
+| `modules/` | 20 Markdown fragments, one concern each |
 | `workers/<domain>/<class>.json` | One manifest per worker class; four ship |
 | `prompts/<domain>/<class>.md` | The rendered prompts, committed so you can read and diff them |
 | `approved-prompts.json` | The sha256 you approved for each rendered prompt |
@@ -61,13 +61,17 @@ modules/
   role/ephemeral-oneshot.md          who the worker is (one ticket, then exit)
   scopes/code-change.md              what the job is
   scopes/general.md
+  scopes/fleet-names.md              empty slot for a glossary of your own names
   scopes/fleet-rules.md              explicit shared rules for every worker, including reviewers
   scopes/mr-review.md
+  scopes/mr-review-quick.md          the lighter review for small, low-risk MRs
   scopes/ui-mockup.md                UI tickets: port the mockup, render and view it (code worker)
   scopes/ui-controls.md              UI workers: themed controls, open pickers, 390/1440 shots
   scopes/mr-review-ui.md             UI MRs: view the screenshots, BLOCK on mismatch (both review tiers)
   capabilities/code-change.md        what tools it has and how to use them
   capabilities/general.md
+  capabilities/file-access.md        how to read and edit files on each harness
+  capabilities/fleet-dm.md           empty slot for your own agent messaging rules
   constraints/code-change.md         hard rules it must not break
   constraints/general.md
   constraints/mr-review.md

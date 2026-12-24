@@ -4,8 +4,9 @@
 The broker's escalation sinks used to be unwired: EnvelopeParser.escalate()
 (envelope.py), the CCAdapter HARD-KILL (cc.py), and the LivenessDriver force-close (liveness.py) all
 had log-only defaults, so a degraded or wedged worker only ever wrote to the journal and nobody
-learned eph was rotting. This module is the LOUD sink: it shells out to the `zbus` CLI to DM
-the escalation handle, so an escalation actually reaches a human or agent.
+learned eph was rotting. This module is the LOUD sink: it sends the escalation to the escalation handle over
+the channel NOTIFY_BACKEND names, so it actually reaches a human or agent. The default channel is the log, until
+a deployment picks one. The rest of this header is about `zbus`, a chat CLI.
 
 VALUE-FREE: no secrets/credentials here; zbus owns auth. The broker process itself carries no
 ZBUS_ENV (it runs from a systemd --user unit that doesn't set it), so we point zbus at the coder-agent
@@ -58,11 +59,12 @@ ZBUS_ENV = os.getenv("NOTIFY_ZBUS_ENV", "")   # unset -> ZBUS_ENV left as inheri
 # Identifiable prefix so an escalation DM is greppable and obviously from eph, not a stray bus message.
 MSG_PREFIX = "[eph-broker escalation] "
 
-# Where escalations and hand-off DMs go: "zbus" (the default, everything above), "webhook" or "email". The
-# handle (OPS_HANDLE, CD_ANSIBLE_HANDLE, ...) is the recipient on every channel: a bus handle, the webhook's
-# `to` field, or an email address. An unknown value stops the broker (a typo must not drop every escalation).
-NOTIFY_BACKEND = os.getenv("NOTIFY_BACKEND", "zbus").strip().lower()
-NOTIFY_BACKENDS = ("zbus", "webhook", "email")
+# Where escalations and hand-off DMs go: "log" (the default: the broker's own log, nothing is sent), "webhook",
+# "email" or "zbus" (everything above). The handle (OPS_HANDLE, CD_ANSIBLE_HANDLE, ...) is the recipient on every
+# channel: a bus handle, the webhook's `to` field, or an email address. An unknown value stops the broker (a typo
+# must not drop every escalation).
+NOTIFY_BACKEND = os.getenv("NOTIFY_BACKEND", "log").strip().lower()
+NOTIFY_BACKENDS = ("log", "zbus", "webhook", "email")
 if NOTIFY_BACKEND not in NOTIFY_BACKENDS:
     raise ValueError(f"NOTIFY_BACKEND={NOTIFY_BACKEND!r}: expected one of {', '.join(NOTIFY_BACKENDS)}")
 # webhook: POST {"to", "kind", "text"} as JSON. https, or http to a loopback host only. With the secret set (env
@@ -141,9 +143,17 @@ def _send_email(handle, text, kind):
     return True
 
 
+def _send_log(handle, text, kind):
+    """NOTIFY_BACKEND=log: the message goes to the broker's log only. False, because nobody received it: a caller
+    that keeps an obligation until delivery (see `delivered`) must not drop it for a log line."""
+    log.warning("notify: %s for %s (NOTIFY_BACKEND=log, not sent): %s", kind, handle, str(text)[:2000])
+    return False
+
+
 def _send_other(handle, text, kind):
     """The non-zbus channels. Same contract as the zbus paths: True on apparent success, never raises."""
-    return (_send_webhook if NOTIFY_BACKEND == "webhook" else _send_email)(handle, text, kind)
+    send = {"log": _send_log, "webhook": _send_webhook, "email": _send_email}[NOTIFY_BACKEND]
+    return send(handle, text, kind)
 
 # ------------------------------------------------------------------------------------------------
 # Hardening: rate-limit and dedupe wake_ops so a FLAPPING subject can't burst-DM the escalation handle.

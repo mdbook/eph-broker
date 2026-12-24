@@ -37,7 +37,8 @@ REFUSED_RC = 126
 PROMPT_NOTE = (
     "\n\n## Live-write calls (codex harness)\n"
     "A write wrapper call can outlast your first `exec_command` wait, so give it a long `yield_time_ms`. Never run "
-    "a write again because its output is missing: check what happened with `mcp-ro.sh` first.\n")
+    "a write again because its output is missing: check what happened"
+    + (f" with `{_cc._READ_WRAPPER}`" if _cc._READ_WRAPPER else "") + " first.\n")
 
 # The stand-in a worker's shell finds under a wrapper's name. Stdlib only; runs inside Codex's sandbox.
 _STAND_IN = '''#!%(python)s -I
@@ -97,6 +98,7 @@ class WriteRelay:
             raise ValueError("granted codex writes need the broker's own copy of the grant")
         # Operator-owned, never a route env, request argument or worker-edited .git pointer.
         # A broken setup refuses only the sync (docker_sync_refusal); an overlap still refuses the turn.
+        self.docker_sync_wrapper = write_grant.docker_sync_wrapper()    # "" matches no wrapper: nobody gets the mounts
         self.docker_sync_repo = os.getenv("EPH_WRITE_DOCKER_SYNC_REPO", "")
         self.docker_sync_refusal = None if self.docker_sync_repo else write_grant.DOCKER_SYNC_UNCONFIGURED
         if self.docker_sync_repo and not os.path.isabs(os.path.expanduser(self.docker_sync_repo)):
@@ -187,7 +189,7 @@ class WriteRelay:
             return "wrong grant nonce"
         if not expires > (time.time() if now is None else now):
             return "the write grant has expired"
-        if name == "docker-rw.sh" and args == ["sync"] and self.docker_sync_refusal:
+        if name == self.docker_sync_wrapper and args == ["sync"] and self.docker_sync_refusal:
             return self.docker_sync_refusal
         if name not in self.wrappers:
             return "wrapper is not installed on the broker host"
@@ -226,13 +228,14 @@ class WriteRelay:
                 out[:OUTPUT_MAX].decode("utf-8", "replace"), err[:OUTPUT_MAX].decode("utf-8", "replace"))
 
     def _write_contract(self, name, args):
-        """Only docker-rw's exact sync call may update the configured live checkout.
+        """Only the docker sync wrapper's exact sync call may update the configured live checkout.
 
         Fetch writes .git; fast-forward also creates/removes/renames working-tree entries, including at
         the checkout root. Secret mounts remain last, including the shared secret-file deny floor.
         Re-read authority on each call so removing a bundle cannot leave a cached writable mount.
         """
-        if name != "docker-rw.sh" or args != ["sync"] or not self.docker_sync_repo:
+        if (not self.docker_sync_wrapper or name != self.docker_sync_wrapper or args != ["sync"]
+                or not self.docker_sync_repo):
             return (), ()
         try:
             with open(self.grant_path, encoding="utf-8") as f:

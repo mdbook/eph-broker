@@ -38,8 +38,11 @@ GitLab bot user in it ([configuration.md](configuration.md#who-counts-as-an-agen
 
 All five keys are required (empty lists are fine); `config/provenance.example.json` explains each one.
 
-These go in `config/site.conf`, with your own values in place of the examples. This is a complete working set for
-the GitLab path; every other setting has a default.
+Now set these in `config/site.conf`, with your own values in place of the examples. The copied file already has a
+line for each one, so edit those lines instead of pasting this block: `GITLAB_WEB_URL` and `BROKER_PUSH_HOSTS` are
+already set to example values, and the others are commented out (remove the `#`). If a key appears twice, the first
+one wins and the second is silently ignored. This is a complete working set for the GitLab path; every other
+setting has a default.
 
 ```sh
 GITLAB_WEB_URL=https://gitlab.example.com

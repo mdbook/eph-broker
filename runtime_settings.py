@@ -126,7 +126,7 @@ GLOBALS = {
     },
     "gitlab_mr": {"GITLAB_MR_TIMEOUT": ("_HTTP_TIMEOUT", positive)},
     "cd": {"CD_WORKER_BRANCH_PREFIX": ("WORKER_BRANCH_PREFIX", text), "CD_RETRY_MAX": ("_RETRY_MAX", integer)},
-    "notify": {"NOTIFY_BACKEND": ("NOTIFY_BACKEND", choice("zbus", "webhook", "email")),
+    "notify": {"NOTIFY_BACKEND": ("NOTIFY_BACKEND", choice("log", "zbus", "webhook", "email")),
         "NOTIFY_SMTP_STARTTLS": ("NOTIFY_SMTP_STARTTLS", flag)},
     "adapters.codex": {"CODEX_REASONING_SUMMARY": ("REASONING_SUMMARY",
         choice("", "auto", "concise", "detailed", "none"))},

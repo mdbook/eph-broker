@@ -743,7 +743,7 @@ def _worker_mcp_granted(route, explicit_only=False):
         grant = _with_site_rules(grant, capability, site_capability)
     allowed = grant[grant.index("--allowedTools") + 1] if "--allowedTools" in grant else ""
     denied = grant[grant.index("--disallowedTools") + 1] if "--disallowedTools" in grant else ""
-    wrappers = ("Bash(mcp-ro.sh:*)", "Bash(mcp-rw.sh:*)", "Bash(mcp.sh:*)")
+    wrappers = ("Bash(mcp-ro.sh:*)", "Bash(mcp-rw.sh:*)", "Bash(mcp.sh:*)", *_MCP_RO)
     if any(rule in allowed and rule not in denied for rule in wrappers):
         return True
     if explicit_only:
@@ -1227,8 +1227,9 @@ def code_test_hint(test_runner, repo=None):
 #     tool-call, so the worker still cannot curl an arbitrary URL itself.
 # NOT a directly-loaded MCP: keeping this an mcp-ro.sh-over-Bash grant (not a --mcp-config server) means a
 # code/inbox worker's directly-loaded MCP surface stays empty, so no strict-mcp-config plumbing needed here.
-_MCP_RO = ["Bash(mcp-ro.sh:*)"]
-_CODE_MEMORY = _MCP_RO
+# The wrapper's name is the WORKER_READ_WRAPPER setting (`mcp-ro.sh` above is one site's name for it), unset by
+# default: no grant. _MCP_RO is built after the write wrappers below, once the deny floors that a configured name
+# is checked against exist.
 
 # ============================================================================================
 # The code lane's OPT-IN browser (playwright MCP): let a code worker DRIVE a real browser so it can VERIFY
@@ -1639,6 +1640,29 @@ for _floor in (_WRITE_DENIED, _GENERAL_DENIED, _CODE_ADJUDICATED_DENIED):
     # _CODE_DENIED aliases _WRITE_DENIED; extend in place so it keeps the same floor.
     _floor.extend(d for d in _WRITE_WRAPPER_DENIED + _MCP_ABS_DENIED if d not in _floor)
 
+
+def _read_wrapper(name, protected):
+    """The WORKER_READ_WRAPPER value when it may be granted, else "" (no grant). It becomes an allow rule for every
+    code and general worker, so a path, shell syntax, a shell or command runner, a deny-floor command or a write
+    wrapper is refused and logged (fail closed)."""
+    name = name.strip()
+    if not name:
+        return ""
+    if (not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name) or name in protected
+            or routing._allows_a_shell(f"Bash({name}:*)")):
+        log.error("WORKER_READ_WRAPPER: %r is not a bare script name that may be granted; no read wrapper granted", name)
+        return ""
+    return name
+
+
+_READ_WRAPPER = _read_wrapper(os.getenv("WORKER_READ_WRAPPER", ""),
+                              _WRITE_PROTECTED_COMMANDS | set(_WRITE_WRAPPER_NAMES))
+_MCP_RO = [f"Bash({_READ_WRAPPER}:*)"] if _READ_WRAPPER else []
+_CODE_MEMORY = _MCP_RO
+# The chat rows never get the wrapper. As with the write wrappers, the original name stays denied when replaced.
+_READ_WRAPPER_NAMES = tuple(dict.fromkeys(("mcp-ro.sh",) + ((_READ_WRAPPER,) if _READ_WRAPPER else ())))
+_READ_WRAPPER_DENIED = [f"Bash({name}:*)" for name in _READ_WRAPPER_NAMES] + _mcp_abs(*_READ_WRAPPER_NAMES)
+
 # ============================================================================================
 # The "inbox" capability: a Gmail-MUTATION-capable triage worker (SECURITY-CRITICAL).
 # ============================================================================================
@@ -1706,7 +1730,7 @@ _INBOX_HOOK_SETTINGS = {
             {
                 "matcher": "Bash",
                 "hooks": [{"type": "command", "command": " ".join(shlex.quote(a) for a in
-                           (sys.executable, "-I", _INBOX_HINDSIGHT_GUARD))}],
+                           (sys.executable, "-I", _INBOX_HINDSIGHT_GUARD, *([_READ_WRAPPER] if _READ_WRAPPER else [])))}],
             },
         ]
     }
@@ -1842,7 +1866,7 @@ _INBOX_CHAT_HOOK_SETTINGS = {
 _INBOX_CHAT_ALLOWED = _READ_ALLOWED + _INBOX_GIT + _inbox_chat_gmail_allowed()
 _INBOX_CHAT_DENIED = (_INBOX_DENIED + _inbox_chat_gmail_denied()
                       + ["NotebookEdit", "MultiEdit", "Bash(zbus say:*)"] + _ZBUS[1:] + _ZBUS_ANY_DENIED
-                      + ["Bash(mcp-ro.sh:*)"] + _mcp_abs("mcp-ro.sh")
+                      + _READ_WRAPPER_DENIED
                       + _SECRET_READ_DENIED)
 # (No zulip MCP deny: --strict-mcp-config + the per-account config expose ONLY google-workspace(-<account>),
 # so there is no zulip tool to deny, a wildcard here would match nothing and fake a stronger floor, see
@@ -2128,7 +2152,8 @@ def capability_tool_grant(capability, test_runner=None, bypass_classifier=False,
                 mail_allowed = [f"Bash({command} list)", f"Bash({command} read *)"]
                 if archive:
                     mail_allowed += [f"Bash({command} archive *)"]
-        grant[i] = " ".join(_READ_ALLOWED + _INBOX_GIT + ["Bash(mcp-ro.sh hindsight:*)"] + mail_allowed)
+        memory = [f"Bash({_READ_WRAPPER} hindsight:*)"] if _READ_WRAPPER else []
+        grant[i] = " ".join(_READ_ALLOWED + _INBOX_GIT + memory + mail_allowed)
         # Empty strict MCP config below is the containment; deny direct MCP tools too.
         grant[grant.index("--disallowedTools") + 1] += " mcp__*"
     elif mail_account is not None:
@@ -6247,14 +6272,17 @@ class CCAdapter(Adapter):
         _wt_src = os.path.join(worker.worktree or "", "src")
         if test_runner == "venv" and worker.worktree and os.path.isdir(_wt_src):
             env["PYTHONPATH"] = os.pathsep.join(filter(None, (_wt_src, env.get("PYTHONPATH"))))
-        # A worker granted mcp-ro.sh reaches Hindsight/memory by BARE NAME, which only
+        # A worker granted the read wrapper (WORKER_READ_WRAPPER) reaches Hindsight/memory by BARE NAME, which only
         # resolves via scrub_worker_env's PATH prepend. If that prepend ever regresses, the worker
         # silently 127s and memory dies quietly. Loud-guard (non-fatal; memory is best-effort, don't kill
-        # the task): if the grant includes mcp-ro.sh but it's not resolvable on the worker PATH, alert loudly.
-        if any("mcp-ro.sh" in tok for tok in argv) and not shutil.which("mcp-ro.sh", path=env.get("PATH", "")):
-            log.error("worker %s: granted mcp-ro.sh but it is NOT resolvable on the worker PATH "
-                      "(silent-127 risk, memory broken) - check scrub_worker_env PATH prepend", worker.key)
-            self._alert_ops(f"worker {worker.key}: mcp-ro.sh granted but unresolvable on worker PATH "
+        # the task): if the grant includes the wrapper but it's not resolvable on the worker PATH, alert loudly.
+        # No wrapper configured: nothing was granted, so nothing to check.
+        if (_READ_WRAPPER and any(_READ_WRAPPER in tok for tok in argv)
+                and not shutil.which(_READ_WRAPPER, path=env.get("PATH", ""))):
+            log.error("worker %s: granted %s but it is NOT resolvable on the worker PATH "
+                      "(silent-127 risk, memory broken) - check scrub_worker_env PATH prepend",
+                      worker.key, _READ_WRAPPER)
+            self._alert_ops(f"worker {worker.key}: {_READ_WRAPPER} granted but unresolvable on worker PATH "
                             f"(silent-127 / memory-broken tripwire)", subject=f"worker:{worker.key}")
         wall_clock_s = self.route_wall_clock(route, capability)
         # The RESOLVED backend for this turn (native/cloud unchanged; a kind:"local" vLLM rung is

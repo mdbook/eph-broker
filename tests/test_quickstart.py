@@ -307,6 +307,11 @@ def test_first_merge_request_guide_starts_the_broker():
         _public_tree(tree)
         assert not _broken_links(tree), _broken_links(tree)
         assert len(list((tree / "prompts").rglob("*.md"))) == 4, "the guide and docs/prompts.md say four prompts ship"
+        prompts_doc = (tree / "docs/prompts.md").read_text()
+        shipped = {str(p.relative_to(tree / "modules")) for p in (tree / "modules").rglob("*.md")}
+        module_tree = prompts_doc.split("```text\nmodules/\n", 1)[1].split("```", 1)[0]
+        assert {line.split()[0] for line in module_tree.splitlines()} == shipped, "docs/prompts.md module tree"
+        assert f"| `modules/` | {len(shipped)} Markdown fragments" in prompts_doc, len(shipped)
         home.mkdir()
         tools.mkdir()
         for name in ("sh", "git", "mkdir", "chmod", "touch"):
@@ -327,8 +332,15 @@ def test_first_merge_request_guide_starts_the_broker():
         for _, source, target in copies:
             shutil.copyfile(tree / source, tree / target)
         (tree / "config/provenance.json").write_text(next(b for kind, b in blocks if kind == "json"))
-        with open(tree / "config/site.conf", "a") as conf:
-            conf.write(settings.replace("/home/owner", str(home)))
+        # As the guide says: change the line that is already there (commented out or not), never add a second one.
+        site = tree / "config/site.conf"
+        text = site.read_text()
+        for line in settings.replace("/home/owner", str(home)).splitlines():
+            if line.startswith("#"):
+                continue
+            text, edited = re.subn(rf"^#?{line.split('=')[0]}=.*$", lambda _: line, text, flags=re.M)
+            assert edited == 1, f"config/site.example.conf must hold {line.split('=')[0]} exactly once, found {edited}"
+        site.write_text(text)
         subprocess.run(["sh", "-ec", secrets_dir], env=env, cwd=tree, check=True)
         secrets = home / ".config/eph-broker/eph-broker.env"
         assert secrets.stat().st_mode & 0o777 == 0o600 and secrets.parent.stat().st_mode & 0o777 == 0o700

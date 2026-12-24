@@ -23,8 +23,10 @@ os.environ["BROKER_PROVENANCE_PATH"] = os.path.join(HERE, "fixtures", "provenanc
 import site_env  # noqa: F401
 
 import coalescer
+import label_row  # noqa: F401
 import notify
 import routing
+import unittest
 import routing_overrides
 from adapters import cc
 
@@ -542,6 +544,8 @@ if __name__ == "__main__":
     for t in tests:
         try:
             t()
+        except unittest.SkipTest as e:
+            print(f"  SKIP  {t.__name__}: {e}")
         except BaseException as e:   # noqa: BLE001 (keep going past one failing test, like test_broker.py)
             FAILURES.append((t.__name__, e))
             print(f"  FAIL  {t.__name__}: {type(e).__name__}: {e}")

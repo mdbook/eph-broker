@@ -23,6 +23,8 @@ from coalescer import Coalescer
 import adapters.cc as CC
 from adapters.cc import CCAdapter, Worker
 from adapters import hermes as H
+import label_row  # noqa: F401
+import unittest
 _GATE_TERMS = "gate-home"
 # Tests must NEVER reach a live exec gate (its decision log, allow-once dir, operator DMs). Force the
 # portcullis provider onto paths that cannot exist, whatever the real env says; a test that needs a judge builds a fake.
@@ -848,6 +850,8 @@ if __name__ == "__main__":
     for t in tests:
         try:
             t()
+        except unittest.SkipTest as e:
+            print(f"  SKIP  {t.__name__}: {e}")
         except BaseException as e:   # noqa: BLE001 - keep going, report all
             FAILURES.append((t.__name__, e))
             print(f"  FAIL  {t.__name__}: {type(e).__name__}: {e}")

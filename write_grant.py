@@ -35,6 +35,7 @@ OPT_OUT_LABEL = "write:none"
 AUDIT_TAG = "mcp-rw"                     # default journal SYSLOG_IDENTIFIER
 AUDIT_MAX_LINES = 50                     # cap on audit lines carried into the closing comment
 DOCKER_SYNC_UNCONFIGURED = "docker-sync is unavailable: EPH_WRITE_DOCKER_SYNC_REPO is unset"
+DOCKER_SYNC_NO_WRAPPER = "docker-sync is unavailable: EPH_WRITE_DOCKER_SYNC_WRAPPER is unset"
 _UNTRUSTED_AUTHORS = provenance._UNTRUSTED_AUTHORS   # roster "untrusted_authors"
 
 

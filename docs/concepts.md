@@ -82,9 +82,8 @@ Rows from `config/routes.json` ([routes.md](routes.md)) go after every built-in 
 general catch-alls (`eph`, `eph:general`). Their label and assignee match exactly, and the broker
 won't start if a built-in row or an earlier config row would also match one.
 
-`routing.py` also has rows for other kinds of worker (an infrastructure proposer, a docs-wiki writer, mail
-triage and a few more). No prompts for them ship, so they're off until you name their trigger, and then a ticket
-that matches one still fails at the prompt check until you add and sign its prompt. The launcher row
+Any other kind of worker (an infrastructure proposer, a docs writer, mail triage) is a row you add in
+`config/routes.json`, with a prompt you wrote and signed. The launcher row
 (`FLEET_ASSIGNEE_ALT`) is the odd one out: it hands the ticket to an external script (`SPAWN_SH`) instead of
 starting a worker, and only logs a failure while that's unset.
 

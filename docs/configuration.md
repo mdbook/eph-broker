@@ -324,24 +324,28 @@ names or merge/deploy policy are embedded in this setting.
 ## Built-in rows
 
 Each built-in row starts on one trigger, and each trigger is a setting. An empty value takes the row out of the
-routing table, so nothing goes there. The rows that ship a signed prompt start on; the rest need things only your
-site has (a repo, mail accounts, a launcher script, their own prompt), so they stay off until you name a trigger.
+routing table, so nothing goes there. The worker rows all ship a signed prompt and start on. The external launcher
+needs a script of yours, so it stays off until you name its trigger.
 
 | Row | Trigger setting | Default |
 |---|---|---|
 | code worker | `CODE_ROW_LABEL` (label), `DEV_ASSIGNEE` (assignee) | `eph:code-change`, `eph-code` |
 | general worker | `FLEET_ASSIGNEE` (assignee), `GENERAL_ROW_LABEL` (label) | `eph`, `eph:general` |
 | MR reviewer, issue intake | `MR_REVIEW_ROW_SOURCE`, `GITHUB_ISSUE_SOURCE`, `GITLAB_ISSUE_SOURCE` (event sources) | `mr`, `github`, `gitlab` |
-| read-only report (ansible repo) | `ANSIBLE_ROW_LABEL` | off |
-| docs-wiki writer | `WIKI_ROW_LABEL` | off |
-| infra proposer, infra generalist | `INFRA_ASSIGNEE`, plus `INFRA_GENERAL_LABEL` for the generalist | off, `infra:general` |
 | external launcher (`SPAWN_SH`) | `FLEET_ASSIGNEE_ALT` | off |
-| mail triage, chat inbox | `INBOX_ROW_SOURCE`, `ZULIP_ROW_SOURCE` (event sources) | off |
 
-Label triggers match as a substring of the ticket's labels and assignees; assignee triggers match exactly. A ticket
-that reaches routing with no label or assignee at all only goes to the read-only report row, and with that row
-off it isn't routed (normally it never gets that far: intake drops it). To add a kind of worker of your own, use
-[routes.md](routes.md) instead.
+Label triggers match as a substring of the ticket's labels and assignees; assignee triggers match exactly. To add a
+kind of worker of your own (an infrastructure proposer, a docs writer, mail triage), use [routes.md](routes.md).
+
+A worker row refuses to start when its prompt isn't signed, or when a script in `hooks/` that its tool checks run is
+missing.
+
+The external launcher runs your `SPAWN_SH` script with a kickoff text and leaves the session to it.
+`LAUNCHER_PROMPT_FILE` names a file with your own text. If the script leases a name for each agent, print it as
+`leased pool bot <name>` and set `LAUNCHER_LEASE_PATTERN` to a regex for those names (for example `agent-[0-9]+`).
+Then the broker assigns the ticket to that name (ids in `config/pool-vikunja-ids.json`), and treats its later edits
+as an agent's. Without the pattern those names count as people, whose edits start workers; startup warns about it.
+See [settings.md](settings.md#other-built-in-rows).
 
 ## The general worker
 
@@ -823,13 +827,10 @@ Every built-in worker row reads its own harness setting, `cc` (Claude Code) unle
 | code worker, issue intake | `CODE_CHANGE_ADAPTER`, `ISSUE_CODE_ADAPTER` |
 | general worker | `GENERAL_ADAPTER` |
 | MR reviewer | `MR_REVIEW_ADAPTER` |
-| infra proposer, infra generalist | `INFRA_ADAPTER`, `INFRA_GENERAL_ADAPTER` (defaults to the infra proposer's value) |
-| docs-wiki writer, read-only report | `WIKI_DOCS_ADAPTER`, `ANSIBLE_ADAPTER` |
-| mail triage, chat inbox | `INBOX_TRIAGE_ADAPTER`, `INBOX_CHAT_ADAPTER` |
 
 A harness that can't run a row's capability refuses every spawn on that row and alerts; it never falls back to
-`cc`. Today hermes and Codex run `mr-review`, `write`, `code` and `general`, so the read-only report and the two
-inbox rows stay on `cc`. Rows from `config/routes.json` always run on `cc`. Built-in row harness settings
+`cc`. Hermes and Codex run every built-in worker row. Rows from `config/routes.json` always run on `cc`. Built-in
+row harness settings
 in broker config apply on SIGHUP for new routes.
 
 For one ticket instead of a whole row, a `hermes` or `codex` label moves that ticket's worker, under the same
@@ -851,7 +852,7 @@ worktree, branch, MR, test runner and result envelope are the same as on `cc`. H
 | `CODEX_BACKEND` | The registry backend whose `codex` block gives the model when the row's own backend has none (see below). | The row's backend must have one |
 | `CODEX_BIN` | The `codex` executable. | `codex` on `PATH` |
 | `CODEX_HOME_ROOT` | Where the per-worker private `CODEX_HOME` directories go. Local disk: Codex keeps its thread files there. | `~/.cache/eph-codex-homes` |
-| `CODEX_SANDBOX_NETWORK` | `1` gives write, code and general workers network access inside Codex's sandbox. An explicit allow rule for the `WORKER_READ_WRAPPER` script, `Bash(mcp-ro.sh:*)`, `Bash(mcp-rw.sh:*)` or `Bash(mcp.sh:*)` allow rule also enables it unless denied. Auto grants and recall-only grants do not. The gate still judges every command. | Network off without an explicit MCP wrapper allow rule |
+| `CODEX_SANDBOX_NETWORK` | `1` gives write, code and general workers network access inside Codex's sandbox. An explicit allow rule for the `WORKER_READ_WRAPPER` script, `mcp-ro.sh`, `mcp-rw.sh` or `mcp.sh` also enables it unless denied. Auto grants and recall-only grants do not. The gate still judges every command. | Network off without an explicit MCP wrapper allow rule |
 
 The model and reasoning effort come from a `codex` block on a backend in the registry file
 ([Models and backends](#models-and-backends)):
@@ -1193,8 +1194,8 @@ own, so put an authenticating proxy in front of it.
 ## Other examples in `config/`
 
 - `routes.example.json`: a starting point for `routes.json`, your own agent types ([routes.md](routes.md)).
-- `inbox-accounts.example.json`: for the mail-triage row. It also needs `INBOX_MCP_CONFIG_DIR/<account>.json`,
-  and no inbox prompt ships, so that row won't run until you write and sign one.
+- `inbox-accounts.example.json`: mail accounts for a mail-triage row. No such row or prompt ships, so nothing reads
+  mail until you build one.
 - `deploy-paths.example.json`: maps repos to a deploy hand-off; only read when `CD_ENABLED` is on
   ([cd-deploy-paths.md](cd-deploy-paths.md)).
 - `cd-tier.json`: path globs that force the strictest review tier (no auto-merge) in `cd.py`.

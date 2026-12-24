@@ -6,7 +6,7 @@ CODEX_HOME's hooks.json + config.toml trust entries (like the real one: untruste
 `codex exec --json` records its argv / stdin / env names / home, runs the REAL eph-gate hook command on a few tool
 calls, and prints `--json` events. No real Codex, model, login or network.
 """
-import gc, hashlib, json, os, shlex, shutil, signal, stat, subprocess, sys, tempfile, threading, time
+import gc, hashlib, json, os, shlex, shutil, signal, stat, subprocess, sys, tempfile, threading, time, unittest
 
 os.environ.setdefault("WORKER_SANDBOX", "off")   # fake CLI; kernel boundary is tested in test_sandbox.py
 from unittest.mock import MagicMock, patch
@@ -25,6 +25,7 @@ from adapters import codex as X
 from adapters import codex_gate as G
 from adapters import hermes as H
 from adapters.hermes_gate import gate as GATE
+import label_row  # noqa: F401
 import routing as R
 import dash
 import sync_clone as SC
@@ -344,6 +345,8 @@ def _allowed(policy, event):
 def test_release_canary_codex_launch_gate_and_receipt():
     from unittest.mock import Mock
     from prompts import PromptLoader
+    if not os.path.exists(os.path.join(ROOT, "prompts", "ansible", "read-report.md")):
+        raise unittest.SkipTest("the read-only canary's prompt is not in this tree")
     with tempfile.TemporaryDirectory(dir=ROOT) as d, _Codex(d), \
             _Env(CODE_TEST_DEPS_CONFIG="", BROKER_STREAM_ENABLED="0"):
         gate = os.path.join(d, "gate")
@@ -943,6 +946,7 @@ def test_selector_and_row_knobs():
     assert ADAPTERS == ("cc", "hermes", "codex")
     assert all(t.adapter == "cc" for *_x, t in R.Router().rows), "every row stays on cc until its knob is set"
     assert _route().with_model().adapter == "codex"
+    R._INFRA_GENERAL_ROW      # skipped where the tree has no such row
     code = "import routing as R; print(R._CODE_ROW.adapter, R._GENERAL_ROW.adapter, R._MR_REVIEW_ROW.adapter, " \
            "R._INFRA_GENERAL_ROW.adapter)"
     base = {k: v for k, v in os.environ.items() if not k.endswith("_ADAPTER")}
@@ -2333,6 +2337,16 @@ def test_codex_docker_sync_unconfigured_relay_answers_without_running():
             try:
                 assert relay._write_contract("docker-rw.sh", ["sync"])[0] == paths, setting
                 assert relay._write_contract("", ["sync"]) == ((), ()), setting
+                # Unset with the bundle and the checkout set: refused by name, and only for the sync.
+                req = {"wrapper": "docker-rw.sh", "args": ["sync"], "nonce": grant["nonce"]}
+                other = {**req, "args": ["status"]}
+                missing = "docker-sync is unavailable: EPH_WRITE_DOCKER_SYNC_WRAPPER is unset"
+                assert (relay.refusal(req) == missing) is (setting == ""), (setting, relay.refusal(req))
+                assert relay.refusal(other) != missing, setting
+                if setting == "":
+                    X.write_grant.write_grant_file({**grant, "bundles": ["grafana-edit"]})
+                    assert relay.refusal(req) != missing, "no docker-sync bundle, nothing to refuse"
+                    X.write_grant.write_grant_file(grant)
             finally:
                 relay.close()
     ok("docker sync: unset checkout produces a clear relay answer without invoking the wrapper; only the wrapper "
@@ -3627,6 +3641,8 @@ if __name__ == "__main__":
     for t in tests:
         try:
             t()
+        except unittest.SkipTest as e:
+            print(f"  SKIP  {t.__name__}: {e}")
         except BaseException as e:   # noqa: BLE001 - keep going, report all
             FAILURES.append((t.__name__, e))
             print(f"  FAIL  {t.__name__}: {type(e).__name__}: {e}")

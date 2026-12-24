@@ -27,7 +27,7 @@ handoff**. It is admitted only when **all** of these hold:
 | # | Condition | Where |
 |---|-----------|-------|
 | 1 | No `run_id` on the event that belongs to an active run (a stamped side-effect is always an echo) | `echo_guard.is_echo` |
-| 2 | `doer` is in `_HANDOFF_DOERS` (case-insensitive): `svc-agent` or an exact Vikunja username from your configured agent roster (for example `agent-a`, `agent-b`). `-bot` / bus-address forms and `pool-NN` never qualify | `provenance.is_handoff_event` |
+| 2 | `doer` is in `_HANDOFF_DOERS` (case-insensitive): `svc-agent` or an exact Vikunja username from your configured agent roster (for example `agent-a`, `agent-b`). `-bot` / bus-address forms and names matching `LAUNCHER_LEASE_PATTERN` never qualify | `provenance.is_handoff_event` |
 | 3 | `source == "vikunja"` and `event_name` is `task.created` or `task.updated`. **Comments (`task.comment.created`) never qualify** | same |
 | 4 | `task_id` is present, the event has **no `run_id` at all** (a stale one counts too), and `done` is not `true` | same |
 | 5 | None of the event's `labels` (titles) is in `handoff_parked_labels` (config/provenance.json; e.g. `awaiting-input`, `deferred`, `blocked`) | same |

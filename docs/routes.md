@@ -1,7 +1,7 @@
 # Your own agent types (routes.json)
 
-The broker ships with a fixed set of rows in `routing.py`. You can add your own in `config/routes.json`
-without touching code. Each row says which tickets it picks up, which signed prompt the worker runs, and
+The broker ships with a fixed set of rows in `routing.py`. You can add your own (an infrastructure proposer, a docs
+writer, a read-only report) in `config/routes.json` without touching code. Each row says which tickets it picks up, which signed prompt the worker runs, and
 which of the built-in capabilities it gets. Start from `config/routes.example.json`. The same rows can go in the
 `routes:` list of `config/broker.yaml` instead ([configuration.md](configuration.md#the-config-file)).
 
@@ -29,7 +29,7 @@ which of the built-in capabilities it gets. Start from `config/routes.example.js
 | `capability` | yes | `read`, `code` or `general` (below), or one of your own [site capabilities](#site-capabilities). |
 | `repo` | yes, unless `workdir` is set | Absolute path to the repo the worker gets a throwaway worktree of. It has to be in `CODE_REPO_ALLOWLIST` or `GENERAL_REPO_ALLOWLIST` (see below). |
 | `workdir` | no | Run a `read` row in this fixed directory instead of a worktree, loading its own `CLAUDE.md` and `.claude/` ([below](#running-in-an-agents-home-directory)). Replaces `repo`; set one or the other. |
-| `agent` | no | Name passed to `FLEET_MODEL_SH` to pick a model. Defaults to the built-in worker of the same capability (`CODE_AGENT`, `GENERAL_AGENT`, or the ansible row's agent for `read`). |
+| `agent` | no | Name passed to `FLEET_MODEL_SH` to pick a model. Defaults to the built-in worker of the same capability (`CODE_AGENT`, `GENERAL_AGENT`, or the built-in read-only row's agent name for `read`). |
 | `model` | no | Pin a model for this row (for example `opus`), skipping `FLEET_MODEL_SH`. |
 | `repo_lock_scope` | no | `phases` (default): same-repo workers edit/test in parallel, while cut, publish and removal are mutually exclusive. `run`: serialize the whole worker run for that repo. Applies to publishing routes. |
 | `wall_clock_s` | no | Positive, finite seconds for this row; absent or `null` inherits the capability/global constraint. Applies to all harnesses. |
@@ -147,7 +147,7 @@ Rules:
 - The path must be absolute and normalized (no trailing `/`, no `..`), and it must be listed in
   `ROUTE_WORKDIR_ALLOWLIST` ([settings.md](settings.md#process-and-files)). Unset, no row may use a workdir.
 - The allowlist and the directory's existence are checked again at every spawn. A miss rejects the ticket and
-  alerts ops.
+  alerts the operator.
 - A ticket `repo:` line is ignored on these rows.
 
 The directory's project settings are trusted the way `broker.yaml` is. Its hooks run as the broker's user, and
@@ -164,8 +164,8 @@ match in file order wins.
 
 So that every row can actually run, the broker refuses a file where a row's own label or assignee is also
 matched by a built-in row that is on, or by an earlier config row. Some built-in rows match by substring: with
-`WIKI_ROW_LABEL=wiki` set, a label like `wiki-audit` or an assignee like `wikibot` is refused because the
-built-in wiki row would take those tickets. A config row can't claim the fallback triggers either (the `eph`
+`CODE_ROW_LABEL=code` set, a label like `code-audit` or an assignee like `codebot` is refused because the
+built-in code row would take those tickets. A config row can't claim the fallback triggers either (the `eph`
 assignee, the launcher assignee and the `eph:general` label). If you have a narrow row and a broad one on the same label, list the narrow one (assignee and label)
 first.
 

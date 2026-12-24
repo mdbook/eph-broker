@@ -177,8 +177,10 @@ Its brief requests separate `git status --short`, `git log -1 --oneline`,
 `git diff --stat`, and an ordinary read of `README.md`, then a report. Claude Code
 uses `Read`; Codex uses a separate prefixed `cat README.md` shell call. The brief
 names the exact worktree and absolute file path. A missing README fails the canary,
-not a substitute directory listing. It uses the existing signed `ansible/read-report` prompt to avoid
-the change-proposer's commit requirement. It does not publish, commit or open an
+not a substitute directory listing. It uses the signed `ansible/read-report` prompt to avoid
+the change-proposer's commit requirement.
+That prompt doesn't ship: write and sign one, or use the commit canary below, which needs no extra prompt.
+It does not publish, commit or open an
 MR. The configured code row still supplies its model, backend, capability, test
 grant and environment. Launch uses the same `_one_turn`, `worker_env`, sandbox,
 floor guards and live `CODE_PORTCULLIS_HOOK` / `CODE_PORTCULLIS_GATE_DIR` as ordinary

@@ -85,7 +85,7 @@ MR_REVIEWER_OF_RECORD = os.getenv("MR_REVIEWER_OF_RECORD", "the reviewer of reco
 # Zulip-wake chat reply: Zulip caps a message at 10000 chars; the fallback covers a turn with no envelope.
 CHAT_REPLY_MAX_CHARS = 9000
 CHAT_FALLBACK_REPLY = ("Sorry, I couldn't finish that one (the worker produced no usable reply). "
-                       "Ops has been notified; try again in a bit.")
+                       "The operator has been notified; try again in a bit.")
 # A chat worker that hits max-forwards or dies mid-conversation tells the sender (via the same
 # guarded broker reply path) instead of going silent.
 CHAT_LIMIT_REPLY = ("I've hit my limit for this conversation, so I've stopped here. "
@@ -415,7 +415,7 @@ def _gate_denials_html(denials, cap=20):
         rows.append("<li><code>%s</code> [%s] %s%s</li>" % (
             html.escape(str(d.get("tool") or "")), html.escape(str(d.get("kind") or "")),
             html.escape(str(d.get("reason") or "")[:300]),
-            " - allow-once sha <code>%s</code> (ops mints)" % html.escape(sha) if sha else ""))
+            " - allow-once sha <code>%s</code> (the operator mints it)" % html.escape(sha) if sha else ""))
     more = " (+%d more)" % (len(denials) - cap) if len(denials) > cap else ""
     return "<p><b>eph-gate denied %d call(s)%s</b> (deny-and-report):</p><ul>%s</ul>" % (
         len(denials), more, "".join(rows))
@@ -1644,11 +1644,13 @@ for _floor in (_WRITE_DENIED, _GENERAL_DENIED, _CODE_ADJUDICATED_DENIED):
 def _read_wrapper(name, protected):
     """The WORKER_READ_WRAPPER value when it may be granted, else "" (no grant). It becomes an allow rule for every
     code and general worker, so a path, shell syntax, a shell or command runner, a deny-floor command or a write
-    wrapper is refused and logged (fail closed)."""
+    wrapper is refused and logged (fail closed). The allow rule takes any arguments, so a tool that is a runner only
+    with a subcommand (`npm run`, `uv run`) is refused by its name alone."""
     name = name.strip()
     if not name:
         return ""
     if (not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name) or name in protected
+            or name.lower() in {head for head, _ in routing._SHELL_RUNNERS}
             or routing._allows_a_shell(f"Bash({name}:*)")):
         log.error("WORKER_READ_WRAPPER: %r is not a bare script name that may be granted; no read wrapper granted", name)
         return ""
@@ -1735,6 +1737,20 @@ _INBOX_HOOK_SETTINGS = {
         ]
     }
 }
+
+_HOOKS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hooks")
+
+
+def _require_hook_files(settings, capability):
+    """Refuse the spawn (ValueError) when a guard script from the broker's own hooks/ that `settings` names is not on
+    disk. Claude Code carries on when a hook command can't run, so a missing guard would silently drop its rule."""
+    missing = sorted({token for entries in (settings.get("hooks") or {}).values() for entry in entries
+                      for hook in entry["hooks"] for token in shlex.split(hook["command"])
+                      if os.path.dirname(token) == _HOOKS_DIR and not os.path.isfile(token)})
+    if missing:
+        raise ValueError(f"refusing to spawn {capability} worker: hook file(s) {', '.join(missing)} missing "
+                         "(fail-closed)")
+
 
 # Gmail READ tools (search/fetch/labels/filters-read) an inbox worker may use.
 _GMAIL_READ = ["mcp__google-workspace__search_gmail_messages",
@@ -3039,7 +3055,7 @@ class CCAdapter(Adapter):
             f"<p>Last try: {html.escape(reason or 'unknown')}. A failed try is a worker run that crashed, hit the "
             "wall-clock timeout, or ended without a result (a PASS, a verdict or a done/blocked envelope), "
             "including a turn-cap stop. A run that returns any result is not a failure and clears the count. "
-            "A rerun ops starts on purpose with a reset is not counted against earlier tries.</p>"
+            "A rerun the operator starts on purpose with a reset is not counted against earlier tries.</p>"
             "<p>Next step: rewrite the ticket, fix what blocks it, or drop it. To run it again on purpose, use "
             "<i>Reset and run again</i> on the dashboard, or POST /rerun with <code>reset_tries</code> (or "
             "<code>try_limit</code> for this ticket's own limit). That rerun starts a fresh count.</p>")
@@ -3569,7 +3585,7 @@ class CCAdapter(Adapter):
     MR_REVIEW_SKIPPED_NOTE = (
         "ℹ️ **Review skipped: diff unavailable.** The broker could not compute this MR's diff ({reason}), so "
         "no reviewer was run. This is NOT a PASS or a BLOCK. The review was left re-armable (not marked "
-        "completed), so a fresh `mr.opened` event for this MR re-runs it; ops has been notified.")
+        "completed), so a fresh `mr.opened` event for this MR re-runs it; the operator has been notified.")
 
     def _skip_mr_review_no_diff(self, mr, key, run_id, harness="cc", reason="empty after every retry"):
         """No trustworthy MR diff (empty after all mr_diff retries, the cut is the merge-base, or the
@@ -3591,7 +3607,7 @@ class CCAdapter(Adapter):
             try:
                 self._tracker_comment(ref, (
                     "<p><b>MR review skipped: diff unavailable</b> ("
-                    f"<a href=\"{html.escape(web_url or '')}\">MR</a>, no verdict; ops notified)</p>"), run_id)
+                    f"<a href=\"{html.escape(web_url or '')}\">MR</a>, no verdict; the operator was notified)</p>"), run_id)
             except Exception as e:                         # never let a poster failure wedge the worker
                 log.warning("mr-skipped ticket comment failed task_id=%s run_id=%s: %s", task_id, run_id, e)
         ticket_link = self._ticket_link(ref)
@@ -3637,7 +3653,7 @@ class CCAdapter(Adapter):
         _run_worker already sends. Neutral wording: NOT a PASS or a BLOCK. Never raises."""
         why = html.escape(str(err))
         body = (f"ℹ️ **Worker failed to start:** `{str(err)}`. No worker ran, so there is no result. This is "
-                "NOT a PASS or a BLOCK; ops has been notified and must re-trigger once fixed.")
+                "NOT a PASS or a BLOCK; the operator has been notified and must re-trigger once fixed.")
         if mr is not None:
             if mr.get("mr_iid"):
                 try:
@@ -3650,7 +3666,7 @@ class CCAdapter(Adapter):
                 try:
                     self._tracker_comment(tickets.vikunja_ref(task_id), (
                         f"<p><b>MR review failed to start</b> (<a href=\"{html.escape(mr.get('web_url') or '')}\">"
-                        f"MR</a>): <code>{why}</code>. No verdict; ops notified.</p>"), run_id)
+                        f"MR</a>): <code>{why}</code>. No verdict; the operator was notified.</p>"), run_id)
                 except Exception as e:                     # never let a poster failure wedge the worker
                     log.warning("spawn-failed ticket comment failed task_id=%s run_id=%s: %s", task_id, run_id, e)
             return
@@ -3660,7 +3676,7 @@ class CCAdapter(Adapter):
             try:
                 self._tracker_comment(ref, (
                     f"<p><b>Worker failed to start:</b> <code>{why}</code>. No worker ran, so there is no result; "
-                    "ops has been notified and must re-trigger once fixed.</p>"), run_id)
+                    "the operator has been notified and must re-trigger once fixed.</p>"), run_id)
             except Exception as e:
                 log.warning("spawn-failed ticket comment failed ref=%s run_id=%s: %s", ref, run_id, e)
 
@@ -3922,6 +3938,7 @@ class CCAdapter(Adapter):
                                  "PostToolUse": settings.get("hooks", {}).get("PostToolUse", []) +
                                  [{"matcher": "*", "hooks": [{"type": "command", "command": steer_hook,
                                                                            "timeout": 5}]}]}
+        _require_hook_files(settings, capability)
         argv += ["--settings", json.dumps(settings)]
         if resume_session:
             argv += ["--resume", resume_session]          # warm turn (session rotation drops this)
@@ -3958,7 +3975,7 @@ class CCAdapter(Adapter):
             "Ticket labels/creator could not be trusted; refusing to use the row default.</p>"
             f"<p>Cause: {html.escape(reason)}.</p>"
             "<p>Resolve the rendering issue or shorten the description (or adjust "
-            "<code>MAX_TICKET_TEXT</code> and restart), then re-trigger. Ops has been notified.</p>"),
+            "<code>MAX_TICKET_TEXT</code> and restart), then re-trigger. The operator has been notified.</p>"),
             run_id, parked=True)
         self._alert_ops(f"eph worker {key} parked: {reason}{self._dash_url(ticket.ref)}",
                         subject=f"reject:{key}")
@@ -3998,7 +4015,7 @@ class CCAdapter(Adapter):
         log.warning("code spawn REJECTED key=%s: %s (fail-closed, no worker cut)", key, reason)
         self._post_ticket_note(key, (
             f"<p><b>Blocked:</b> no worker was spawned (fail-closed).</p><p>{html.escape(reason)}.</p>"
-            "<p>Granted workers for this repo start from a separate clone. Ops has been notified; re-trigger once "
+            "<p>Granted workers for this repo start from a separate clone. The operator has been notified; re-trigger once "
             "the remote or the clone is fixed.</p>"), run_id)
         self._alert_ops(f"code worker {key} rejected: {reason}", subject=f"reject:{key}")
 
@@ -4304,7 +4321,7 @@ class CCAdapter(Adapter):
 
     def canary_route(self, repo, harness=None):
         """Use the code row's normal grants/config, optionally selecting only its harness."""
-        if not repo or repo != routing._ANSIBLE_ROW.repo:
+        if not repo or repo != routing._READ_ROW.repo:
             raise ValueError("canary only supports the configured ANSIBLE_REPO with ansible/read-report")
         if not isinstance(repo, str) or not os.path.isabs(repo) or not routing.code_repo_allowed(repo):
             raise ValueError("canary repo must be an allowlisted absolute code repo path")

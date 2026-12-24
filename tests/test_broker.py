@@ -7,6 +7,7 @@ echo-filter; envelope parse and escalation; prompt sha256 hash-gate mechanism; c
 charter-strip; the HELD guard; and one full spawn end-to-end through the seam with a FAKE claude CLI.
 """
 import hashlib, json, os, pathlib, re, stat, subprocess, sys, tempfile, threading, time, shutil, importlib, uuid
+import unittest
 
 # Fake CLI tests verify harness behavior, not the host's namespace support (test_sandbox.py does).
 os.environ.setdefault("WORKER_SANDBOX", "off")
@@ -28,6 +29,7 @@ for _k, _f in (("BROKER_SITE_ENV", "site.test.conf"), ("BROKER_PROVENANCE_PATH",
 # belt-and-suspenders so the suite can NEVER touch the real directory even if that changes.
 os.environ.setdefault("INBOX_MCP_CONFIG_DIR", tempfile.mkdtemp(prefix="eph-test-inbox-mcp-"))
 import site_env  # noqa: F401
+import label_row  # noqa: F401
 
 import coalescer as C
 import dash
@@ -2291,6 +2293,7 @@ def test_g1_m1_parked_dev_tickets_do_not_spawn():
     ok("svc-account @dev event on an awaiting-input/blocked/deferred ticket -> drops")
 
 
+@_needs("workers/wiki/docs.json")
 def test_g1_m3_handoff_must_route_to_code():
     """The Router is first-match, so a dev-assigned ticket carrying the ansible/wiki label routes
     to THAT row; a handoff-admitted event must drop unless it routes to code. No classifier -> drop."""
@@ -2340,6 +2343,7 @@ def test_named_agent_handoff_to_dispatch_rows():
     ok("named-agent doers hand off to @dev/@eph/@fleet; pool-NN, comments, in-flight, parked drop")
 
 
+@_needs("workers/infra/stack-proposer.json")
 def test_agent_handoff_to_infra_eph():
     """An AGENT (ops/infra via mcp.sh) assigning @infra-eph is a handoff to the infra rows,
     not an echo; an agent assigning a non-dispatch user still drops as echo."""
@@ -2579,6 +2583,30 @@ def test_docker_sync_unconfigured_warns_once_at_startup():
                     line = call.args[0] % call.args[1:]
                     assert "EPH_WRITE_DOCKER_SYNC_REPO is unset" in line and "sync will be refused" in line, line
     ok("docker sync: broker startup warns once only when the bundle is enabled without a checkout")
+
+
+def test_write_grant_startup_warnings_no_bundle_and_no_sync_wrapper():
+    import write_grant as WG
+
+    def lines(**env):
+        full = {"EPH_WRITE_GRANTS_ENABLED": "1", "EPH_WRITE_DOCKER_SYNC_REPO": "/srv/containers", **env}
+        with patch.dict(os.environ, {k: v for k, v in full.items() if v is not None}), \
+                patch.object(WG.log, "warning") as warning:
+            for name in [k for k, v in full.items() if v is None]:   # None: unset (patch.dict puts it back)
+                os.environ.pop(name, None)
+            WG.log_startup()
+        return [c.args[0] % c.args[1:] for c in warning.call_args_list]
+
+    for value in (None, "", " , "):                       # grants on, no bundle named
+        got = lines(EPH_WRITE_BUNDLES=value)
+        assert len(got) == 1 and "EPH_WRITE_BUNDLES names no bundle" in got[0], (value, got)
+    assert lines(EPH_WRITE_BUNDLES=None, EPH_WRITE_GRANTS_ENABLED="0") == []
+    for value in (None, "", " "):                         # the bundle and the checkout, but no wrapper named
+        got = lines(EPH_WRITE_BUNDLES="docker-sync", EPH_WRITE_DOCKER_SYNC_WRAPPER=value)
+        assert len(got) == 1 and "EPH_WRITE_DOCKER_SYNC_WRAPPER is unset" in got[0], (value, got)
+    assert lines(EPH_WRITE_BUNDLES="docker-sync", EPH_WRITE_DOCKER_SYNC_WRAPPER="docker-rw.sh") == []
+    assert lines(EPH_WRITE_BUNDLES="grafana-edit", EPH_WRITE_DOCKER_SYNC_WRAPPER=None) == []
+    ok("write grants: startup warns when no bundle is named, and when docker-sync has no wrapper; quiet otherwise")
 
 
 def test_phase2b_multidomain_load_threads_route_domain():
@@ -5131,6 +5159,7 @@ def test_phase2b_a_enforcement_is_nonvacuous_red_green():
        "(non-vacuous) and PASS on the real one")
 
 
+@_needs("workers/wiki/docs.json")
 def test_phase2b_a_wiki_profile_routes_write():
     """(iv) the shipped wiki PROFILE routes a wiki-labelled subject to the wiki-docs worker with
     capability=write, proven on the REAL default Router (built from routing.PROFILES), not a hand-built
@@ -5758,6 +5787,7 @@ def test_g2_code_repo_runners_env_round_trip():
     finally:
         del os.environ["CODE_REPO_RUNNERS"]
         importlib.reload(routing)   # restore module-level default for later tests
+        label_row.install()
     ok("G2: CODE_REPO_RUNNERS env round-trip -> mapped repo picks env runner; unmapped repo falls back")
 
 
@@ -7612,6 +7642,7 @@ def test_phase2c_normalize_gmail_per_account_key():
     ok("normalize gmail -> per-account 'gmail:<account>' key (+ 'gmail:unknown' fail-closed sentinel)")
 
 
+@_needs("workers/inbox/triage.json")
 def test_phase2c_inbox_profile_routes_mail_tap_no_label():
     """The inbox PROFILES row routes a mail-tap event (source=gmail, NO labels/assignees) to
     domain=inbox/class=triage/capability=inbox, and ADMITS it at classify; a label-signalled predicate
@@ -7634,6 +7665,7 @@ def test_phase2c_inbox_profile_routes_mail_tap_no_label():
        "capability=inbox (source-signal admits what a label-signal would reject)")
 
 
+@_needs("workers/inbox/triage.json")
 def test_phase2c_inbox_zbus_env_is_absolute_path_not_bare_slug():
     """REGRESSION GUARD: zbus reads $ZBUS_ENV as a LITERAL path to the per-handle bot-env file (it does
     NOT resolve a bare slug). A bare-slug default ("mail-agent") silently fails -> the inbox worker's zbus
@@ -7655,6 +7687,7 @@ def test_phase2c_inbox_zbus_env_is_absolute_path_not_bare_slug():
        "bare slug - so the worker's zbus escalation resolves and it can emit its final envelope")
 
 
+@_needs("workers/inbox/triage.json")
 def test_phase2c_ansible_wiki_routing_unchanged_by_inbox_row():
     """HARD REQUIREMENT: adding the inbox (source-signalled) row must leave the ansible + wiki (label-
     signalled) rows' behaviour byte-unchanged. First-match order preserved (ansible first, wiki second, inbox third),
@@ -10073,6 +10106,7 @@ def test_general_repo_allowlist_fail_closed():
     finally:
         os.environ["GENERAL_REPO_ALLOWLIST"] = prior
         importlib.reload(routing)   # restore module-level default for later tests
+        label_row.install()
     ok("general: repo allowlist is exact-membership fail-closed (allowlisted passes, anything else refused)")
 
 
@@ -10614,13 +10648,6 @@ def test_forge_allowlist_is_forge_scoped_vikunja_gmail_mr_unaffected():
           "labels": [ANSIBLE_ROW_LABEL]}
     assert r.classify(C.normalize(vk), vk) == "ansible", \
         "vikunja ansible task must be UNAFFECTED by the forge allowlist gate"
-    # gmail inbox event: source-signalled, non-issue event_name, must remain admitted
-    from inbox_accounts import ACCOUNTS
-    acct = sorted(ACCOUNTS)[0]
-    gm = {"source": "gmail", "event_name": "mail.received", "account": acct, "msg_id": "m1",
-          "subject": "s", "from": "a@b.c"}
-    assert r.classify(C.normalize(gm), gm) is not None, \
-        "gmail inbox event must be UNAFFECTED by the forge allowlist gate"
     # mr-review event: source='mr', non-issue event_name, must remain admitted
     mr = {"source": "mr", "event_name": "mr.opened", "project": "owner/sample-app", "mr_iid": 7,
           "repo_path": "/srv/git/sample-app"}
@@ -11882,6 +11909,7 @@ def test_code_rows_ignore_retired_repo_environment():
             assert len(inherited) == 5, inherited
     finally:
         importlib.reload(routing)
+        label_row.install()
     ok("built-in tracker, MR-note and issue code rows ignore all four retired repo environment defaults")
 
 
@@ -12871,6 +12899,7 @@ _ROW_BACKEND_ENVS = {
 }
 
 
+@_needs("workers/infra/general.json")
 def test_per_row_backend_env_override_default_off():
     # the knob is read at import (same as GENERAL_BACKEND) -> probe a FRESH interpreter per var so this
     # process's already-imported routing module is untouched.
@@ -19917,6 +19946,7 @@ def _respawn_blob(assignees=(), labels=(), creator="svc-account", done=False):
             f'**created_by:** {{\n  "id": 6,\n  "username": "{creator}"\n}}\n')
 
 
+@_needs("workers/infra/general.json")
 def test_routing_comment_respawn_domains_and_domain():
     """Pure routing.py unit tests for the comment-respawn generalization helpers."""
     import routing
@@ -20450,8 +20480,8 @@ def test_full_tier_no_merge_dms_ops():
         assert out == "full", out
         assert not any(m == "PUT" for m, _p, _b in gl.calls), gl.calls        # NO merge
         assert len(ops) == 1 and _CD_MR["web_url"] in ops[0] and "tasks/9341" in ops[0] \
-            and "WAITING ON OPS" in ops[0], ops
-        assert len(comments) == 1 and comments[0][0] == 9341 and "waiting on ops" in comments[0][1], comments
+            and "WAITING ON THE OPERATOR" in ops[0], ops
+        assert len(comments) == 1 and comments[0][0] == 9341 and "waiting on the operator" in comments[0][1], comments
         # reviewer-stated Full on a docs-only diff -> also no merge
         comments.clear(); ops.clear()
         gl = _cd_gl(("README.md",))
@@ -22400,8 +22430,8 @@ def test_engine_code_is_full_by_default():
         gl = _cd_gl(("adapters/cc.py", "tests/test_broker.py"))
         assert cd.on_review_verdict(_CD_MR, _CD_PASS, "r", comment=c, dm_ops=o, api=gl) == "full"
         assert not any(m == "PUT" for m, _p, _b in gl.calls), gl.calls
-        assert len(ops) == 1 and "engine:adapters/cc.py" in ops[0] and "WAITING ON OPS" in ops[0], ops
-        assert len(comments) == 1 and "waiting on ops" in comments[0][1], comments
+        assert len(ops) == 1 and "engine:adapters/cc.py" in ops[0] and "WAITING ON THE OPERATOR" in ops[0], ops
+        assert len(comments) == 1 and "waiting on the operator" in comments[0][1], comments
     finally:
         restore()
     ok("eph-broker engine code (adapters/*, app/routing/coalescer/..., prompts, hooks, packaging, workers) "
@@ -23279,6 +23309,7 @@ def test_listener_passes_env_path_only_and_feeds_handle():
        "initialize/initialized handshake, channel notifications feed the guard pipeline, junk lines ignored")
 
 
+@_needs("workers/inbox/chat.json")
 def test_normalize_collapse_route_untrusted_brief():
     from routing import Router
     evt = {"source": "zulip", "event_name": "zulip.dm", "bot": "mail-bot", "sender_id": "99",
@@ -24007,6 +24038,7 @@ def test_rotated_chat_forward_reattaches_dm_history_plain_resume_does_not():
        "(same format as the cold start); a plain --resume forward does not")
 
 
+@_needs("workers/inbox/chat.json")
 def test_triage_forward_reattaches_posture_every_turn_inbox_chat_does_not():
     """the "inbox" (triage, gmail:<account> keys) capability's
     signed prompt requires the posture/fact block in EVERY wake's payload, resumed session or not,
@@ -25115,6 +25147,7 @@ def test_infra_general_routes_on_assignee_plus_label():
     ok("infra-eph + infra:general (both exact) -> infra/general; bare infra-eph -> stack-proposer")
 
 
+@_needs("workers/infra/general.json")
 def test_stamp_routes_to_the_right_infra_row():
     import routing as R
     stamps = {}
@@ -27996,7 +28029,8 @@ def test_worker_read_wrapper_refuses_unsafe_names():
         assert CC._read_wrapper(name, protected) == name.strip()
     with patch.object(CC.log, "error") as error:
         bad = ("/opt/x/read.sh", "./read.sh", "read.sh --all", "a:*)", "read*", "$SHELL", "a,b", "a;b", "-c",
-               "bash", "sh", "python3.11", "env", "xargs", "make", "git", "curl", "sudo", "mcp.sh", "mcp-rw.sh")
+               "bash", "sh", "python3.11", "env", "xargs", "make", "git", "curl", "sudo", "mcp.sh", "mcp-rw.sh",
+               "npm", "NPM", "uv", "pnpm", "yarn", "bun", "poetry", "pipenv", "pdm", "cargo", "go")
         for name in bad:
             assert CC._read_wrapper(name, protected) == "", name
         assert error.call_count == len(bad), error.call_args_list
@@ -28204,6 +28238,7 @@ with tempfile.TemporaryDirectory() as d:
     fake = T._write_fake_claude(d)
     mcp = os.path.join(d, 'mcp.json'); open(mcp, 'w').write(json.dumps({'mcpServers': {}}))
     for name in ('_GENERAL_ROW', '_CODE_ROW', '_INFRA_ROW', '_WIKI_DOCS_ROW'):
+        if name not in vars(routing): continue      # the public tree has only the first two
         calls = []
         route = dataclasses.replace(getattr(routing, name), mcp_config_path=mcp, model='claude-sonnet-5')
         class _WT:
@@ -28235,8 +28270,8 @@ print(json.dumps(out))
                          env={**keep, "BROKER_SITE_ENV": os.devnull, "PYTHONPATH": ROOT, **_FIXTURE_ROSTERS})
     assert out.returncode == 0, out.stderr[-2000:]
     got = json.loads(out.stdout.strip().splitlines()[-1])
-    assert got == {"_GENERAL_ROW": [["ALERT"], 0], "_CODE_ROW": [["ALERT"], 0], "_INFRA_ROW": [["ALERT"], 0],
-                   "_WIKI_DOCS_ROW": [["ALERT"], 0], "wt": "refused"}, got
+    want = {"_GENERAL_ROW": [["ALERT"], 0], "_CODE_ROW": [["ALERT"], 0], "wt": "refused"}
+    assert got == want, got
     ok("B1: unset general/code/infra/wiki row repo -> spawn refused + ops alert, no worktree cut")
 
 
@@ -28451,24 +28486,6 @@ def test_builtin_rows_are_neutral_without_a_site():
         ["vikunja:task", "eph:general", "general", "agent"],
     ], out.stdout
     import routing as R
-    assert [[e[0], list(e[1]) if isinstance(e[1], tuple) else e[1], e[2].row_key, e[2].prompt_class] for e in R._BASE_PROFILES] == [
-        ["vikunja:task", "ansible", "ansible", "read-report"],
-        ["vikunja:task", "wiki", "wiki", "docs"],
-        ["gmail", "gmail", "inbox", "triage"],
-        ["vikunja:task", "eph:code-ui", "code/ui", "change-proposer"],
-        ["vikunja:task", "eph:code-change", "code", "change-proposer"],
-        ["vikunja:task", "dev", "code", "change-proposer"],
-        ["vikunja:task", ["infra-eph", "infra:general"], "infra/general", "general"],
-        ["vikunja:task", "infra-eph", "infra", "stack-proposer"],
-        ["vikunja:task", "eph", "general", "agent"],
-        ["vikunja:task", "fleet", "tfa", "n/a"],
-        ["mr:note:", "mr", "code", "change-proposer"],
-        ["mr", "mr", "mr-review", "agent"],
-        ["github", "github", "code", "change-proposer"],
-        ["gitlab", "gitlab", "code", "change-proposer"],
-        ["zulip", "zulip", "inbox", "chat"],
-        ["vikunja:task", "eph:general", "general", "agent"],
-    ]
     rp, cp = R._label_signal_predicates("")
     assert not rp({"labels": ["x"]}) and not cp({"labels": ["x"]}) and not rp({})
     ok("built-in rows: only the shipped classes without a site (code assignee eph-code); the overlay's "
@@ -28508,6 +28525,58 @@ def test_off_knobs_match_nothing_and_blind_fallback_only_reads():
     assert R.Router(rows=[("vikunja:task", rp, cp, R._ANSIBLE_ROW)]).route("vikunja:task:9001", {}).row_key == "ansible"
     ok("off trigger knobs match nothing (source, assignee, assignee+label); a blind unstamped fallback only takes "
        "a read row (NoRoute without the site rows, ansible with them); source rows still route on their source")
+
+
+def test_launcher_prompt_and_lease_settings():
+    import app
+    import provenance
+    with patch.object(notify, "OPS_HANDLE", ""):
+        body = app._launcher_kickoff(9302, "native", "please keep {ticket_id} and {contact} as written",
+                                     app._load_launcher_prompt(""))
+        blind = app._launcher_kickoff(9302, "native", "  ", app._load_launcher_prompt(""))
+    assert "please keep {ticket_id} and {contact} as written" in body, "the ticket's own text must not be filled in"
+    assert "=== TICKET #{} ===".format(9302) in body and "Ask the operator about" in body, body
+    assert "the fetch failed" in blind and "#{} yourself".format(9302) in blind, blind
+    with tempfile.TemporaryDirectory() as d, patch.object(app, "CONFIG_DIR", d):
+        path = pathlib.Path(d, "kickoff.txt")
+        path.write_text("Go on {backend}: {ticket}\n=== WHEN THE TICKET CANNOT BE READ ===\nread {ticket_id}\n")
+        texts = app._load_launcher_prompt("kickoff.txt")     # relative to the config directory
+        assert app._launcher_kickoff(9302, "gw", "T", texts) == "Go on gw: T"
+        assert app._launcher_kickoff(9302, "gw", "", texts) == "Go on gw: read 9302"
+        path.write_text("no placeholder")
+        for bad in ("kickoff.txt", "absent.txt"):
+            try:
+                app._load_launcher_prompt(bad)
+            except RuntimeError as e:
+                assert "LAUNCHER_PROMPT_FILE" in str(e), e
+            else:
+                raise AssertionError(f"{bad} must refuse startup")
+    assert provenance._load_lease_pattern(" ") == ("", None)
+    assert provenance._load_lease_pattern("agent-[0-9]+")[1].fullmatch("AGENT-12")
+    for bad in ("agent-[", ".*", "[a-z]+"):
+        try:
+            provenance._load_lease_pattern(bad)
+        except RuntimeError as e:
+            assert "LAUNCHER_LEASE_PATTERN" in str(e), e
+        else:
+            raise AssertionError(f"{bad} must refuse startup")
+    ok("launcher prompt and lease pattern: neutral defaults, site file, one-pass fill, bad values refuse startup")
+
+
+def test_missing_hook_file_refuses_the_spawn():
+    a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=None)
+    kwargs = {"capability": "code", "test_runner": "pytest"}
+    a.build_argv("P", "m", "SYS", **kwargs)
+    real = os.path.isfile
+    with patch.object(cc.os.path, "isfile", lambda p: os.path.basename(str(p)) != "code_rm_guard.py" and real(p)):
+        try:
+            a.build_argv("P", "m", "SYS", **kwargs)
+        except ValueError as e:
+            assert "code_rm_guard.py" in str(e) and "code worker" in str(e), e
+        else:
+            raise AssertionError("a missing hook file must refuse the spawn")
+        a.build_argv("P", "m", "SYS", capability="mr-review")     # a row that doesn't use it still starts
+    ok("a row whose hook file is missing refuses to start; other rows are unaffected")
 
 
 def test_review_nits_stalled_stream_reader_and_deep_unsigned_body():
@@ -32133,7 +32202,8 @@ def _hold_event(**extra):
 
 def test_hold_assignment_and_release_use_normal_dispatch():
     import app as A
-    for assignee in ("dev", "eph", "infra-eph", "fleet"):
+    assignees = ["dev", "eph", "fleet"]
+    for assignee in assignees:
         with _hold_test_broker() as (b, calls), patch.object(A.log, "info") as info, \
                 patch.object(b, "_launch_tfa", return_value="tfa") as tfa:
             held = _hold_event(assignees=[assignee], labels=["blocked"])
@@ -32374,6 +32444,7 @@ def test_mail_normalize_and_fenced_brief():
     ok("mail normalizes per account; every field fenced/neutralized/capped and redacted from event/spawn logs")
 
 
+@_needs("workers/inbox/triage.json")
 def test_mail_account_config_kind_validation():
     import inbox_accounts as IA
     good = _external_mail_facts()
@@ -33772,6 +33843,9 @@ if __name__ == "__main__":
     for t in tests:
         try:
             t()
+        except unittest.SkipTest as e:
+            SKIPPED.append(t.__name__)
+            print(f"  SKIP  {t.__name__}: {e}")
         except BaseException as e:   # noqa: BLE001 (a test may raise AssertionError or anything; keep going)
             FAILURES.append((t.__name__, e))
             print(f"  FAIL  {t.__name__}: {type(e).__name__}: {e}")

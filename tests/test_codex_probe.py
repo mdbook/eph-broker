@@ -41,8 +41,10 @@ os.environ.setdefault("BROKER_SITE_ENV", os.path.join(HERE, "fixtures", "site.te
 os.environ.setdefault("BROKER_CONFIG", os.path.join(HERE, "fixtures", "broker.test.json"))
 os.environ.setdefault("BROKER_PROVENANCE_PATH", os.path.join(HERE, "fixtures", "provenance.test.json"))
 import site_env  # noqa: F401
+import unittest
 from unittest.mock import patch
 
+import label_row  # noqa: F401
 import routing as R
 import sandbox as S
 from adapters import cc as CC
@@ -807,6 +809,8 @@ if __name__ == "__main__":
     for t in tests:
         try:
             t()
+        except unittest.SkipTest as e:
+            print(f"  SKIP  {t.__name__}: {e}")
         except BaseException as e:   # noqa: BLE001 - report all
             FAILURES.append((t.__name__, e))
             print(f"  FAIL  {t.__name__}: {type(e).__name__}: {e}")

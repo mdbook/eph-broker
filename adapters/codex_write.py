@@ -100,6 +100,8 @@ class WriteRelay:
         # A broken setup refuses only the sync (docker_sync_refusal); an overlap still refuses the turn.
         self.docker_sync_wrapper = write_grant.docker_sync_wrapper()    # "" matches no wrapper: nobody gets the mounts
         self.docker_sync_repo = os.getenv("EPH_WRITE_DOCKER_SYNC_REPO", "")
+        # A checkout with no wrapper named: any wrapper's `sync` is refused, since it could only fail without the mounts.
+        self.docker_sync_no_wrapper = bool(self.docker_sync_repo) and not self.docker_sync_wrapper
         self.docker_sync_refusal = None if self.docker_sync_repo else write_grant.DOCKER_SYNC_UNCONFIGURED
         if self.docker_sync_repo and not os.path.isabs(os.path.expanduser(self.docker_sync_repo)):
             self._refuse_docker_sync("EPH_WRITE_DOCKER_SYNC_REPO must be an absolute path")
@@ -191,6 +193,8 @@ class WriteRelay:
             return "the write grant has expired"
         if name == self.docker_sync_wrapper and args == ["sync"] and self.docker_sync_refusal:
             return self.docker_sync_refusal
+        if self.docker_sync_no_wrapper and args == ["sync"] and "docker-sync" in (grant.get("bundles") or ()):
+            return write_grant.DOCKER_SYNC_NO_WRAPPER
         if name not in self.wrappers:
             return "wrapper is not installed on the broker host"
         return None

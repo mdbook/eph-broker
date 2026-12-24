@@ -1411,7 +1411,8 @@ def test_settings_row_defaults():
     """Each formerly ambiguous row has its own code-matching default."""
     reference = Path(ROOT, "docs/settings.md").read_text(encoding="utf-8")
     tree = ast.parse(Path(ROOT, "routing.py").read_text(encoding="utf-8"))
-    for name in ("DEV_ASSIGNEE", "INFRA_AGENT", "INFRA_MR_TARGET_REF", "INBOX_AGENT"):
+    names = ("DEV_ASSIGNEE",)
+    for name in names:
         defaults = {n.args[1].value for n in ast.walk(tree)
                     if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
                     and n.func.attr == "getenv" and len(n.args) > 1

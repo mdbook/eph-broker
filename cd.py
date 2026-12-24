@@ -396,7 +396,7 @@ def on_review_verdict(mr, env, run_id=None, *, comment, dm_ops, api=None, tier_c
         m = mr if isinstance(mr, dict) else {}
         try:
             dm_ops(f"[CD] auto-merge check crashed for {m.get('project')}!{m.get('mr_iid')} "
-                   f"({type(e).__name__}) - NOT merged, ops please review", subject="cd:error")
+                   f"({type(e).__name__}) - NOT merged, the operator should review it", subject="cd:error")
         except Exception as e2:
             log.warning("cd: ops DM failed: %s", e2)
         return "error"
@@ -467,10 +467,10 @@ def _on_review_verdict(mr, env, run_id, comment, dm_ops, api, tier_cfg, redispat
     if harness not in trusted:
         names = ", ".join(repr(h) for h in trusted)
         say(f"not auto-merging {ref}: reviewer verdict came from harness {harness or 'unknown'!r} "
-            f"(only {names} auto-merges), ops please review",
+            f"(only {names} auto-merges), the operator should review it",
             f"<p>⚠️ <b>CD:</b> reviewer PASS on {link}, but the verdict came from the "
             f"<code>{html.escape(harness or 'unknown')}</code> harness (auto-merge only trusts "
-            f"{', '.join(f'<code>{h}</code>' for h in trusted)}); not merging, ops notified.</p>")
+            f"{', '.join(f'<code>{h}</code>' for h in trusted)}); not merging, the operator was notified.</p>")
         return "non-cc-harness"
     via = " (hermes verdict)" if harness == "hermes" else ""
     if not _expected_author():     # fail closed: no bot identity means no merge; DM the operator once, not per MR
@@ -481,23 +481,23 @@ def _on_review_verdict(mr, env, run_id, comment, dm_ops, api, tier_cfg, redispat
         if first:
             say(f"CD_MR_AUTHOR is unset - auto-merge is OFF until it is set (first hit: {ref})",
                 f"<p>⏳ <b>CD:</b> reviewer PASS on {link}, but the broker's bot identity "
-                f"(<code>CD_MR_AUTHOR</code>) is not configured - not merging; ops notified.</p>")
+                f"(<code>CD_MR_AUTHOR</code>) is not configured - not merging; the operator was notified.</p>")
         else:
             note(f"<p>⏳ <b>CD:</b> reviewer PASS on {link}, but <code>CD_MR_AUTHOR</code> is not configured "
-                 f"- not merging; waiting on ops.</p>")
+                 f"- not merging; waiting on the operator.</p>")
         return "no-author"
     token = _token()
     if not token:
-        say(f"cannot auto-merge {ref}: no merge token ({GITLAB_MERGE_TOKEN_ENV} / fallback unset) - ops, "
-            f"please merge by hand",
-            f"<p>⏳ <b>CD:</b> reviewer PASS on {link}, but the broker has no merge token - waiting on ops "
-            f"to merge.</p>")
+        say(f"cannot auto-merge {ref}: no merge token ({GITLAB_MERGE_TOKEN_ENV} / fallback unset) - "
+            f"the operator should merge it by hand",
+            f"<p>⏳ <b>CD:</b> reviewer PASS on {link}, but the broker has no merge token - waiting on the "
+            f"operator to merge.</p>")
         return "no-token"
     reviewed = str(mr.get("reviewed_sha") or "")
     if not reviewed:
-        say(f"not auto-merging {ref}: no reviewed SHA recorded (the reviewer saw no diff) - ops please review",
+        say(f"not auto-merging {ref}: no reviewed SHA recorded (the reviewer saw no diff) - the operator should review it",
             f"<p>⚠️ <b>CD:</b> reviewer PASS on {link}, but no reviewed commit was recorded (empty review "
-            f"diff) - not merging; ops notified.</p>")
+            f"diff) - not merging; the operator was notified.</p>")
         return "unpinned"
     try:
         info = api("GET", f"/projects/{_pid(project)}/merge_requests/{iid}", token) or {}
@@ -505,25 +505,25 @@ def _on_review_verdict(mr, env, run_id, comment, dm_ops, api, tier_cfg, redispat
     except Exception as e:
         problem = f"MR lookup failed: {_err(e)}"
     if problem:
-        say(f"not auto-merging {ref}: {problem} - ops please review",
+        say(f"not auto-merging {ref}: {problem} - the operator should review it",
             f"<p>⚠️ <b>CD:</b> reviewer PASS on {link}, but GitLab's view of the MR does not match what was "
-            f"reviewed (<code>{html.escape(problem)}</code>) - not merging; ops notified.</p>")
+            f"reviewed (<code>{html.escape(problem)}</code>) - not merging; the operator was notified.</p>")
         return "identity-mismatch"
     try:
         paths = _mr_paths(api, token, project, iid)
     except Exception as e:
         err = _err(e)
-        say(f"cannot classify {ref} (diff fetch failed: {err}) - not merging, ops please review",
+        say(f"cannot classify {ref} (diff fetch failed: {err}) - not merging, the operator should review it",
             f"<p>⚠️ <b>CD:</b> could not fetch the diff of {link} to classify its tier "
-            f"(<code>{html.escape(err)}</code>) - not merging; ops notified.</p>")
+            f"(<code>{html.escape(err)}</code>) - not merging; the operator was notified.</p>")
         return "classify-failed"
     path_tier, hits = classify_paths(paths, tier_cfg, project)
     tier = max_tier(reviewer_tier(env), path_tier)
     if tier == "full":
         why = ", ".join(f"{c}:{p}" for c, p in hits[:6]) or "reviewer-stated Full"
-        say(f"Full-tier, reviewer PASS, WAITING ON OPS to merge: {ref} (why: {why})",
-            f"<p>⏳ <b>CD: waiting on ops</b>: {link} passed review but is <b>Full</b>-tier "
-            f"({html.escape(why)}), so the broker will not auto-merge it. Ops has been DMed.</p>")
+        say(f"Full-tier, reviewer PASS, WAITING ON THE OPERATOR to merge: {ref} (why: {why})",
+            f"<p>⏳ <b>CD: waiting on the operator</b>: {link} passed review but is <b>Full</b>-tier "
+            f"({html.escape(why)}), so the broker will not auto-merge it. The operator has been DMed.</p>")
         return "full"
     try:
         pl = info.get("head_pipeline") or info.get("pipeline") or {}
@@ -551,16 +551,16 @@ def _on_review_verdict(mr, env, run_id, comment, dm_ops, api, tier_cfg, redispat
             body["merge_when_pipeline_succeeds"] = True
         else:
             state = pipe or "no pipeline"
-            say(f"not auto-merging {ref}: MR pipeline is '{state}' (needs green) - ops please look",
+            say(f"not auto-merging {ref}: MR pipeline is '{state}' (needs green) - the operator should look",
                 f"<p>⚠️ <b>CD:</b> {link} passed review ({tier}-tier) but its pipeline is "
-                f"<code>{html.escape(state)}</code>, so the broker did not merge it. Ops notified.</p>")
+                f"<code>{html.escape(state)}</code>, so the broker did not merge it. The operator was notified.</p>")
             return "pipeline-not-green"
         res = api("PUT", f"/projects/{_pid(project)}/merge_requests/{iid}/merge", token, body) or {}
     except Exception as e:
         err = _err(e)
-        say(f"auto-merge FAILED for {ref}: {err} - ops please merge by hand",
+        say(f"auto-merge FAILED for {ref}: {err} - the operator should merge it by hand",
             f"<p>⚠️ <b>CD: auto-merge failed</b> for {link}: <code>{html.escape(err)}</code>. "
-            f"Ops notified.</p>")
+            f"The operator was notified.</p>")
         return "merge-failed"
     with _lock:
         _BY_MR[(project, iid)] = tid
@@ -592,7 +592,7 @@ def _escalate(link, env, why, say, store, key, record, ref, msg=None):
     except Exception as e:
         log.warning("cd: block-escalation marker write failed for %s: %s (in-memory guard holds)", ref, e)
     REVERTED_F6 = None
-    say(msg or f"reviewer BLOCK on {ref} - escalating to ops ({why})",
+    say(msg or f"reviewer BLOCK on {ref} - escalating to the operator ({why})",
         _block_escalation_html(link, env, why))
 
 
@@ -613,7 +613,7 @@ def _on_block_verdict(mr, env, project, iid, tid, url, ref, rid, say, redispatch
             record = _retry_record(retry_store, key)
         except Exception as e:
             log.warning("cd: block-retry marker read failed for %s: %s", ref, e)
-            say(f"reviewer BLOCK on {ref} but the retry marker is unreadable ({_err(e)}) - escalating to ops "
+            say(f"reviewer BLOCK on {ref} but the retry marker is unreadable ({_err(e)}) - escalating to the operator "
                 f"(fail closed)", _block_escalation_html(link, env, "the retry marker is unreadable"))
             return "block-marker-error"
         if record.get("retried"):
@@ -623,11 +623,11 @@ def _on_block_verdict(mr, env, project, iid, tid, url, ref, rid, say, redispatch
                 log.info("cd: block on %s already escalated -> no-op", ref)
                 return "block-escalated"
             _escalate(link, env, "a second reviewer blocked it", say, retry_store, key, record, ref,
-                      msg=f"SECOND reviewer BLOCK on {ref} - no further retry, escalating to ops")
+                      msg=f"SECOND reviewer BLOCK on {ref} - no further retry, escalating to the operator")
             return "block-escalated"
         # First block for this MR: dispatch ONE informed re-review.
         if redispatch is None:
-            say(f"reviewer BLOCK on {ref} but no retry sink is configured - escalating to ops",
+            say(f"reviewer BLOCK on {ref} but no retry sink is configured - escalating to the operator",
                 _block_escalation_html(link, env, "the retry sink is not wired"))
             return "block-no-sink"
         try:
@@ -636,7 +636,7 @@ def _on_block_verdict(mr, env, project, iid, tid, url, ref, rid, say, redispatch
             log.warning("cd: block re-review dispatch failed for %s: %s", ref, e)
             ok = False
         if not ok:
-            say(f"reviewer BLOCK on {ref} but the informed re-review could not be dispatched - escalating to ops",
+            say(f"reviewer BLOCK on {ref} but the informed re-review could not be dispatched - escalating to the operator",
                 _block_escalation_html(link, env, "the informed re-review could not be dispatched"))
             return "block-redispatch-failed"
         # F1: the one-retry guard MUST be durable before we treat the retry as spent. A marker write failure
@@ -665,7 +665,7 @@ def _retry_findings_html(env):
 
 def _block_escalation_html(link, env, why):
     findings = html.escape(str(env.get("summary") or "").strip())
-    return (f"<p>🛑 <b>CD: reviewer BLOCK on {link}, escalating to ops</b> ({html.escape(why)}). The MR is "
+    return (f"<p>🛑 <b>CD: reviewer BLOCK on {link}, escalating to the operator</b> ({html.escape(why)}). The MR is "
             f"not merged and will not be retried again automatically; a human must decide.</p>"
             f"<p><b>Reviewer findings:</b></p><pre>{findings}</pre>")
 
@@ -706,7 +706,7 @@ def _auto_merge_safe(*args):
         log.exception("cd: auto-merge crashed: %s", e)
         try:
             args[5](f"[CD] auto-merge check crashed for {args[0].get('project')}!{args[0].get('iid')} "
-                    f"({type(e).__name__}) - NOT merged, ops please review", subject="cd:error")
+                    f"({type(e).__name__}) - NOT merged, the operator should review it", subject="cd:error")
         except Exception as e2:
             log.warning("cd: ops DM failed: %s", e2)
         return "error"
@@ -731,8 +731,8 @@ def _auto_merge(opened, branch, tid, run_id, comment, dm_ops, api, sleep):
                 log.warning("cd: ticket comment failed task_id=%s: %s", tid, e)
 
     def refuse(outcome, why):
-        say(f"not auto-merging {ref}: {why} - ops please review",
-            f"<p>⚠️ <b>Auto-merge:</b> {link} was not merged (<code>{html.escape(why)}</code>); ops notified.</p>")
+        say(f"not auto-merging {ref}: {why} - the operator should review it",
+            f"<p>⚠️ <b>Auto-merge:</b> {link} was not merged (<code>{html.escape(why)}</code>); the operator was notified.</p>")
         return outcome
 
     if not project or iid is None or not str(branch or "").startswith(WORKER_BRANCH_PREFIX):
@@ -1039,13 +1039,13 @@ def _hand_off(payload, repo, sha, entry, kind, attrs, comment, dm, dm_ops, api):
             except Exception as e:
                 log.warning("cd: ops DM failed: %s", e)
             note(f"<p>⚠️ <b>CD:</b> <a href=\"{html.escape(pipe_url)}\">publish pipeline</a> succeeded "
-                 f"(<code>{html.escape(ver)}</code>) but the deploy hand-off DM to ansible failed - ops "
-                 f"notified.</p>")
+                 f"(<code>{html.escape(ver)}</code>) but the deploy hand-off DM to the deployer "
+                 f"failed - the operator was notified.</p>")
             return "handoff-failed"
         posted = note(f"<p>🚚 <b>CD: published</b> <code>{html.escape(ver)}</code> "
              f"(<a href=\"{html.escape(pipe_url)}\">pipeline</a>, <code>{sha[:8]}</code>); deploy hand-off "
-             f"sent to ansible (play <code>{html.escape(str(entry.get('play', '?')))}</code>, pin "
-             f"<code>{html.escape(str(entry.get('pin_var', '?')))}</code>). Ansible closes this ticket on "
+             f"sent to the deployer (play<code>{html.escape(str(entry.get('play', '?')))}</code>, pin "
+             f"<code>{html.escape(str(entry.get('pin_var', '?')))}</code>). The deployer closes this ticket on "
              f"live-verify.</p>")
         return "handoff-sent" if posted else "comment-failed"
     expected = entry.get("expected_live") or _EXPECTED_LIVE.get(kind, "on the repo's normal deploy path")

@@ -273,10 +273,10 @@ def wake_ops(text, subject=None, zbus=ZBUS):
         log.warning("notify: zbus exec failed: %s", e)
         return False
     if out.returncode != 0:
-        log.warning("notify: zbus dm ops exit=%d stderr=%s",
+        log.warning("notify: zbus dm to the operator exit=%d stderr=%s",
                     out.returncode, (out.stderr or "").strip()[:500])
         return False
-    log.info("notify: woke ops (len=%d)", len(body))
+    log.info("notify: woke the operator (len=%d)", len(body))
     return True
 
 
@@ -318,7 +318,7 @@ def flush_subject(subject=None, zbus=ZBUS):
             log.warning("notify: flush zbus exec failed subject=%s: %s", subj, e)
             continue
         if out.returncode != 0:
-            log.warning("notify: flush zbus dm ops exit=%d subject=%s stderr=%s",
+            log.warning("notify: flush zbus dm to the operator exit=%d subject=%s stderr=%s",
                         out.returncode, subj, (out.stderr or "").strip()[:500])
             continue
         log.info("notify: flushed %d suppressed escalation(s) for %s", n, subj)

@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from test_drain import DrainTests as _DrainFixture, app, C, event, ticket
 from test_drain_boundaries import BoundaryTests as _BoundaryFixture
+import label_row  # noqa: F401
 from adapters.stub import StubAdapter
 from adapters import cc
 from dataclasses import replace

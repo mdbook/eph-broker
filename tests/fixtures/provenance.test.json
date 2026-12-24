@@ -17,7 +17,8 @@
     "repo-a",
     "inbox",
     "mail",
-    "coder"
+    "coder",
+    "wiki"
   ],
   "handoff_doers": [
     "svc-account",

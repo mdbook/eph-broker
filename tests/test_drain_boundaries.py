@@ -2,7 +2,7 @@
 import sqlite3
 from unittest.mock import patch
 
-from test_drain import DrainTests, StateError, app, event, os, raises, ticket
+from test_drain import DrainTests, StateError, app, event, needs_mail_and_chat_rows, os, raises, ticket
 
 
 class Interrupted(BaseException):
@@ -74,6 +74,8 @@ class BoundaryTests(DrainTests):
         assert b.drain_status()['queued'] == 0
 
     def _buffered_retirement(self, source, method):
+        if source in ('gmail', 'zulip'):
+            needs_mail_and_chat_rows()
         b = self.broker()
         if source == 'gmail':
             first = {'source': 'gmail', 'account': 'primary', 'event_name': 'gmail.new', 'doer': 'owner'}

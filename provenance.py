@@ -45,11 +45,11 @@ _OVERRIDE_PATH = os.getenv("BROKER_PROVENANCE_PATH") or os.path.join(
 #                          Required, not defaulted: a forgotten key would silently widen trust / spawning.
 #   agent / system   optional extra exact identities.  _comment: ignored.  Any other key RAISES (typo guard).
 # Explicit empty lists are a deliberate choice and allowed. A missing file RAISES unless BROKER_PROVENANCE_NEUTRAL=1
-# (then: row identities, pool-NN, -bot only). Both raise at import: a classifier that silently lost its roster
-# would read agent writes as human ones (echo loops, forged comment-forward admission).
-# The code keeps only the broker's own row/worker identities. pool-NN: _POOL_RE below.
+# (then: row identities, leased launcher names, -bot only). Both raise at import: a classifier that silently lost its
+# roster would read agent writes as human ones (echo loops, forged comment-forward admission).
+# The code keeps only the broker's own row/worker identities. Leased names: LAUNCHER_LEASE_PATTERN below.
 _ROW_BASENAMES = frozenset(filter(None, {
-    "eph", "wiki", "code-worker", "general-worker", "mr-reviewer",
+    "eph", "code-worker", "general-worker", "mr-reviewer",
     # the dispatch-row assignees (same knobs and defaults as routing.DEV_ASSIGNEE / FLEET_ASSIGNEE /
     # FLEET_ASSIGNEE_ALT): a bot the site named, never a human
     os.getenv("DEV_ASSIGNEE", "eph-code").strip().lower(),
@@ -97,7 +97,7 @@ def _load_roster(path=None):
             raise RuntimeError(f"provenance roster {path} missing, refusing to start (copy config/provenance."
                                "example.json, or set BROKER_PROVENANCE_NEUTRAL=1 for no site agents)")
         log.warning("provenance: no roster at %s (BROKER_PROVENANCE_NEUTRAL=1); only broker row identities, "
-                    "pool-NN and %s classify as agent", path, _DEFAULT_AGENT_PATTERN)
+                    "LAUNCHER_LEASE_PATTERN and %s classify as agent", path, _DEFAULT_AGENT_PATTERN)
         return _neutral_roster()
     try:
         if data is None:
@@ -139,13 +139,29 @@ _AGENT_BASENAMES = _ROW_BASENAMES | _ROSTER["agent_basenames"]
 _AGENT_IDENTITIES = _agent_identity_forms(_AGENT_BASENAMES) | _ROSTER["agent"]
 # Catch-all for any other agent/bus-address doer not named above: `-bot\b` OR the roster's agent_pattern.
 _AGENT_PATTERN_RE = _ROSTER["agent_pattern"]
-# The pooled TFA identities (pool-NN, Vikunja users) are workers, never humans.
-# RESIDUAL RISK (documented, not fixed): pool users have NO Vikunja API tokens, so TFAs write Vikunja
-# via `mcp.sh vikunja-bridge` AS svc-agent, indistinguishable from any other agent. _POOL_RE (and the handoff's
-# run_id check below) therefore never match live traffic, and a TFA that assigns @dev passes
-# is_agent_handoff and starts one code-worker run. Bounded to ONE hop: code workers cannot write Vikunja.
-# Real fix: per-pool Vikunja tokens, so pool writes carry a pool-NN doer and _POOL_RE becomes live.
-_POOL_RE = re.compile(r"^pool-\d+$")
+# The names the external launcher leases to its agents (tracker users) are workers, never humans.
+# RESIDUAL RISK (documented, not fixed): an agent without a tracker token of its own writes tickets through the shared
+# service account, indistinguishable from any other agent. _LEASE_RE (and the handoff's run_id check below) then never
+# match live traffic, and a launched agent that assigns @dev passes is_agent_handoff and starts one code-worker run.
+# Bounded to ONE hop: code workers cannot write tickets. Real fix: a tracker token per leased name.
+
+
+def _load_lease_pattern(raw):
+    """LAUNCHER_LEASE_PATTERN: a regex for one leased name, matched whole (`agent-[0-9]+`). -> (pattern, compiled), or
+    ("", None) when unset. RuntimeError on a bad regex or one that also matches plain human names."""
+    raw = raw.strip()
+    if not raw:
+        return "", None
+    try:
+        compiled = re.compile(raw, re.IGNORECASE)
+    except re.error as e:
+        raise RuntimeError(f"LAUNCHER_LEASE_PATTERN {raw!r} is not a valid regex, refusing to start: {e}") from e
+    if any(compiled.fullmatch(h) for h in _HUMAN_PROBES):
+        raise RuntimeError(f"LAUNCHER_LEASE_PATTERN {raw!r} matches everything / plain human names, refusing to start")
+    return raw, compiled
+
+
+LEASE_PATTERN, _LEASE_RE = _load_lease_pattern(os.getenv("LAUNCHER_LEASE_PATTERN", ""))
 _SYSTEM_IDENTITIES = _ROSTER["system"]   # designated system identities (roster "system")
 
 
@@ -156,7 +172,7 @@ def classify(doer):
     d = str(doer).strip().lower()
     if d in _SYSTEM_IDENTITIES:
         return "system"
-    if d in _AGENT_IDENTITIES or _AGENT_PATTERN_RE.search(d) or _POOL_RE.match(d):
+    if d in _AGENT_IDENTITIES or _AGENT_PATTERN_RE.search(d) or (_LEASE_RE and _LEASE_RE.fullmatch(d)):
         return "agent"
     return "user"
 
@@ -184,7 +200,7 @@ def is_system(doer):
 # broker's own posts are comments (which are dropped).
 # Standing fleet agents now write Vikunja as their OWN users, so the handoff doer set is
 # the shared service account + the named standing agents, by EXACT Vikunja username (roster "handoff_doers"). A
-# fixed set on purpose: no -bot / @<bus-domain> pattern forms, and never a pool-NN (worker/TFA echo) doer.
+# fixed set on purpose: no -bot / @<bus-domain> pattern forms, and never a leased launcher name (worker echo).
 _HANDOFF_DOERS = _ROSTER["handoff_doers"]   # from the roster; empty (no roster) means no agent handoffs admitted
 _HANDOFF_EVENTS = frozenset({"task.created", "task.updated"})
 _HANDOFF_ASSIGNEE = os.getenv("DEV_ASSIGNEE", "eph-code").strip().lower()   # same knob as routing.DEV_ASSIGNEE
@@ -195,8 +211,6 @@ _HANDOFF_ASSIGNEES = frozenset(filter(None, (
     _HANDOFF_ASSIGNEE,
     os.getenv("FLEET_ASSIGNEE", "eph").strip().lower(),
     os.getenv("FLEET_ASSIGNEE_ALT", "").strip().lower(),
-    # @infra-eph (infra/infra-general rows): same knob and default as routing.INFRA_ASSIGNEE
-    os.getenv("INFRA_ASSIGNEE", "").strip().lower(),
 )))
 # Parked tickets never spawn (tap sends label TITLES; roster "handoff_parked_labels").
 _HANDOFF_PARKED_LABELS = _ROSTER["handoff_parked_labels"]

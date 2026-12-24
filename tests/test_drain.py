@@ -38,6 +38,11 @@ def raises(error):
         return
     raise AssertionError(f'expected {error.__name__}')
 
+def needs_mail_and_chat_rows():
+    """Skip where routing.py has no mail or chat row (the public tree): nothing routes a gmail or zulip event."""
+    if 'INBOX_ROW_SOURCE' not in vars(app.routing):
+        raise unittest.SkipTest('no built-in mail or chat row in this tree')
+
 class DrainTests:
 
     def setUp(self):
@@ -127,6 +132,7 @@ class DrainTests:
                 time.sleep(0.001)
 
     def test_scheduled_inbox_wakes_stay_idle_across_drained_restart(self):
+        needs_mail_and_chat_rows()
         for policy in ('fifo', 'reviews-first'):
             with patch.dict(os.environ, {'DISPATCH_PRIORITY': policy}):
                 self.path = os.path.join(self.tmp.name, policy + '.sqlite3')
@@ -156,6 +162,7 @@ class DrainTests:
                 assert not b.coalescer.pending and not b.coalescer.recovery
 
     def test_scheduled_inbox_wakes_do_not_reopen_idle_window_after_live_exit(self):
+        needs_mail_and_chat_rows()
         for policy in ('fifo', 'reviews-first'):
             with patch.dict(os.environ, {'DISPATCH_PRIORITY': policy}):
                 self.path = os.path.join(self.tmp.name, policy + '.sqlite3')
@@ -184,6 +191,7 @@ class DrainTests:
                 assert not b.coalescer.pending and not b.coalescer.recovery
 
     def test_all_sources_deferred_private_dm_and_guards_preserved(self):
+        needs_mail_and_chat_rows()
         b = self.broker()
         b.set_drain(True)
         events = [event(8), {'source': 'mr', 'project': 'owner/repo', 'mr_iid': 1, 'event_name': 'mr.opened', 'doer': 'owner'}, {'source': 'gmail', 'account': 'primary', 'event_name': 'gmail.new', 'doer': 'owner'}, {'source': 'zulip', 'bot': 'test-chat', 'sender_id': '9', 'msg_id': '101', 'content': 'synthetic private body', 'event_name': 'zulip.dm', 'doer': 'zulip:9'}, {'source': 'gitlab', 'project': 'owner/repo', 'issue_iid': 2, 'event_name': 'issue.opened', 'doer': 'owner'}]
@@ -598,7 +606,7 @@ class CanaryTests(unittest.TestCase):
                 result = b.canary_result(request['request_id'])[1]['canary']
                 assert result['completed'] and result['harness'] == harness and result['commit'] is True
                 assert result['commit_sha'] == 'a' * 40
-                select.assert_called_once_with(app.routing._ANSIBLE_ROW.repo, harness)
+                select.assert_called_once_with(app.routing._READ_ROW.repo, harness)
                 assert launch.call_count == 1
                 assert b.start_canary(request)[0] == 200
                 assert b.start_canary({**request, 'harness': 'cc' if harness == 'codex' else 'codex'})[0] == 409
@@ -622,7 +630,7 @@ class CanaryTests(unittest.TestCase):
                     'started_at': time.time(), 'finished_at': time.time(), 'error': None})
             finished.set()
 
-        with patch.object(routing._ANSIBLE_ROW, 'repo', repo), \
+        with patch.object(routing._READ_ROW, 'repo', repo), \
                 patch.object(routing, 'code_repo_allowed', return_value=True), \
                 patch.object(routing, 'code_portcullis', return_value=('configured-hook', '/srv/gate')), \
                 patch.object(b.adapter, 'run_canary', side_effect=run) as launch, \

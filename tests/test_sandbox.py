@@ -322,6 +322,7 @@ class SandboxTests(unittest.TestCase):
         if not shutil.which("bwrap"):
             self.skipTest("bubblewrap is not installed; real default sandbox mail integration requires bwrap")
         import inbox_accounts
+        import label_row  # noqa: F401 (skips this where routing.py has no mail row)
         from adapters import cc
         from routing import _MAIL_ROW
         import shlex

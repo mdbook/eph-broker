@@ -29,6 +29,7 @@ from dispatch import PrioritySlots
 from echo_guard import EchoGuard, RunRegistry
 from routing import Router, NON_TRIGGERING_EVENTS
 import routing
+import provenance
 from prompts import PromptLoader, warn_ignored_site_copies
 from envelope import EnvelopeParser
 from worktree import WorktreeManager
@@ -241,17 +242,68 @@ def _live_tfa_session(task_id) -> bool:
     return any(pat.search(name.strip()) for name in out.splitlines())
 
 
+# ---------------- launcher kickoff text ----------------
+# What an agent started by SPAWN_SH is told. LAUNCHER_PROMPT_FILE names a site's own text; these are the defaults.
+LAUNCHER_PROMPT = (
+    "You are an agent started by eph-broker to work ticket #{ticket_id}. The operator can attach to your session and "
+    "talk to you directly.\n\n"
+    "=== TICKET #{ticket_id} ===\n{ticket}\n\n"
+    "Work this ticket to completion. Ask {contact} about any decision or blocker. When you are done or stuck, post a "
+    "clear result comment on the ticket. Never close the ticket yourself: recommend it to the operator. If the ticket "
+    "isn't assigned to you, don't block on that: keep working.")
+LAUNCHER_NO_TICKET = "(ticket body unavailable: the fetch failed. Read ticket #{ticket_id} yourself before you start.)"
+# A line of its own in the file; the text after it replaces LAUNCHER_NO_TICKET.
+LAUNCHER_NO_TICKET_MARK = "=== WHEN THE TICKET CANNOT BE READ ==="
+
+
+def _load_launcher_prompt(path):
+    """LAUNCHER_PROMPT_FILE -> (prompt, text for a ticket that could not be read). A relative path is under the config
+    directory; unset means the neutral defaults. A file that can't be read, or that leaves out {ticket}, stops the
+    broker (RuntimeError): an agent must not start on the wrong instructions."""
+    if not path.strip():
+        return LAUNCHER_PROMPT, LAUNCHER_NO_TICKET
+    path = os.path.join(CONFIG_DIR, os.path.expanduser(path.strip()))
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except (OSError, UnicodeDecodeError) as e:
+        raise RuntimeError(f"LAUNCHER_PROMPT_FILE {path} is unreadable, refusing to start: {e}") from e
+    prompt, _, no_ticket = text.partition(f"\n{LAUNCHER_NO_TICKET_MARK}\n")
+    if "{ticket}" not in prompt:
+        raise RuntimeError(f"LAUNCHER_PROMPT_FILE {path} has no {{ticket}} placeholder, refusing to start")
+    return prompt.rstrip("\n"), no_ticket.rstrip("\n") or LAUNCHER_NO_TICKET
+
+
+_LAUNCHER_TEXTS = _load_launcher_prompt(os.getenv("LAUNCHER_PROMPT_FILE", ""))
+
+
+def _launcher_kickoff(task_id, backend, ticket, texts=None):
+    """The kickoff text: {ticket_id}, {backend}, {contact} (OPS_HANDLE, else "the operator") and {ticket} filled in.
+    One pass, so a placeholder inside the ticket's own text stays as written."""
+    prompt, no_ticket = texts or _LAUNCHER_TEXTS
+    values = {"ticket_id": str(task_id), "backend": backend, "contact": notify.OPS_HANDLE or "the operator"}
+
+    def fill(text):
+        return re.sub(r"\{(ticket_id|backend|contact|ticket)\}", lambda m: values.get(m.group(1), m.group(0)), text)
+
+    # An empty ticket is how a broken fetch once went unnoticed: always say so.
+    values["ticket"] = ticket if ticket.strip() or not task_id else fill(no_ticket)
+    return fill(prompt)
+
+
 # ---------------- TFA self-assign ----------------
-# the spawner echoes "leased pool bot pool-NN → <env>" (POOL lease) on stdout before it launches tmux, so
-# the broker learns the TFA's pool handle from spawn.sh's own output, with no pool-registry coupling.
-_POOL_LEASE_RE = re.compile(r"\b(?:leased|claimed) pool bot (pool-\d+)\b")
+# the launcher prints "leased pool bot <name>" (or "claimed pool bot <name>") on stdout before it starts the session,
+# so the broker learns the agent's leased name from its output, with no pool-registry coupling. LAUNCHER_LEASE_PATTERN
+# (checked in provenance.py) says what a name looks like; unset, no output is read as a lease.
+_POOL_LEASE_RE = (re.compile(rf"\b(?:leased|claimed) pool bot ({provenance.LEASE_PATTERN})\b")
+                  if provenance.LEASE_PATTERN else None)
 TFA_SPAWN_WAIT_S = 120   # spawn.sh exits in ~1s once tmux is up (tmux and the backgrounded clearer don't hold the pipe)
 
 
 def _tfa_self_assign(proc, task_id, pool_ids, tracker=None):
     """Assign the ticket to the Vikunja user of the pool bot the TFA leased. Runs on a daemon thread
     (never the ingest thread): drains and reaps spawn.sh, parses the leased handle, maps it to a numeric
-    Vikunja user id via config/pool-vikunja-ids.json (`{"pool-NN": <id>}`; the assignee tool takes ids
+    Vikunja user id via config/pool-vikunja-ids.json (`{"<leased name>": <id>}`; the assignee tool takes ids
     only and the bridge has no user search), then assigns. Best-effort by design: no lease line, no mapped
     id (pool users not minted yet), or a failed assign all log and return False. NEVER raises; the launched
     TFA is never touched. Module-level so tests can call/monkeypatch it. `tracker` is the ticket's Tracker
@@ -262,6 +314,9 @@ def _tfa_self_assign(proc, task_id, pool_ids, tracker=None):
             return False
         if proc.returncode:   # leased, then failed to launch: don't pin the ticket on a bot that isn't working it
             log.warning("TFA self-assign: spawn.sh exited rc=%s -> skip (task=%s)", proc.returncode, task_id)
+            return False
+        if _POOL_LEASE_RE is None:
+            log.info("TFA self-assign: LAUNCHER_LEASE_PATTERN is unset -> skip (task=%s)", task_id)
             return False
         m = _POOL_LEASE_RE.search(out or "")
         if not m:
@@ -647,7 +702,7 @@ class Broker:
                 or (commit and body.get("harness") not in ("cc", "codex"))
                 or body.get("canary") is not True):
             return 400, {"ok": False, "error": "expected canary=true, request_id UUID, optionally commit=true and harness=cc/codex"}
-        repo = routing._ANSIBLE_ROW.repo
+        repo = routing._READ_ROW.repo
         request_id = body["request_id"]
         try:
             valid_id = isinstance(request_id, str) and str(uuid.UUID(request_id)) == request_id
@@ -1165,7 +1220,7 @@ class Broker:
         try:
             return notify.delivered(notify.wake_ops(
                 f"[CD] the informed re-review of {key} could not be dispatched ({why}) - "
-                f"ops please re-review by hand", subject=f"cd:{key}"))
+                f"the operator should re-review it by hand", subject=f"cd:{key}"))
         except Exception as e:
             log.warning("cd: retry-delivery escalation DM raised: %s", e)
             return False
@@ -1179,7 +1234,7 @@ class Broker:
         try:
             return bool(poster.post_comment(
                 tid, "<p>🛑 <b>CD:</b> the reviewer BLOCK on this MR was queued for one informed re-review, "
-                     "but the re-review could not be dispatched - ops must re-review by hand. No further "
+                     "but the re-review could not be dispatched - the operator must re-review by hand. No further "
                      "automatic retry.</p>", "cd-retry"))
         except Exception as e:
             log.warning("cd: retry-delivery escalation comment raised task_id=%s: %s", tid, e)
@@ -1683,27 +1738,7 @@ class Broker:
                 brief = (ticket.text if ticket is not None else None) or ""
             except Exception as e:
                 log.warning("TFA ticket fetch failed key=%s: %s", key, e)
-            if not brief.strip():
-                # An empty brief is how the fetch rotted unnoticed: it silently degraded to "" (or worse,
-                # to error text that read like a ticket body) and the worker had no way to tell. Say so.
-                brief = (f"(ticket body unavailable - the fetch failed. Read it yourself:\n"
-                         f"  mcp.sh vikunja-bridge tools/call "
-                         f"'{{\"name\":\"vikunja_task_crud\",\"arguments\":{{\"operation\":\"get\","
-                         f"\"id\":{task_id}}}}}')")
-        kickoff = (
-            f"You are a temporary fleet agent (TFA) spawned by the eph-broker to work Vikunja ticket #{task_id}. "
-            f"You are a FULL fleet agent: pooled bus identity, your user-level rules loaded (~/.claude/CLAUDE.md), "
-            f"running on the {backend} backend. The operator can attach to your tmux session and interact with you directly.\n\n"
-            f"=== TICKET #{task_id} ===\n{brief}\n\n"
-            f"Work this ticket to completion. Coordinate with ops"
-            f"{f' (zbus dm {notify.OPS_HANDLE})' if notify.OPS_HANDLE else ''} for any "
-            f"decision, gate, or blocker. When done or parked, post a clear result comment on the ticket and "
-            f"DM ops a one-line status. Follow your site's ticket rules; never close the ticket yourself: "
-            f"recommend closure to the operator.\n\n"
-            f"Ticket-tracking: you run under a leased pool bus identity (pool-NN; `zbus whoami`). The broker "
-            f"assigns this ticket to your matching pool-NN Vikunja user for you, best-effort - if it isn't "
-            f"assigned to you (e.g. that Vikunja user isn't minted yet), don't block on it: keep working the ticket."
-        )
+        kickoff = _launcher_kickoff(task_id, backend, brief)
         try:
             # SCRUB the TFA launch env: do NOT inherit the broker's full os.environ.
             # An unscrubbed Popen leaked GITLAB_MR_TOKEN (and BROKER_HMAC_SECRET / any *TOKEN*/*SECRET*/*KEY*)
@@ -2205,6 +2240,9 @@ def main():
     if site_env.bad_push_hosts():   # e.g. "https://h" or "h:443" never equals a URL hostname, so it allows nothing
         log.warning("BROKER_PUSH_HOSTS entries %s are not bare hostnames and will never match a push URL",
                     site_env.bad_push_hosts())
+    if routing.FLEET_ASSIGNEE_ALT and not provenance.LEASE_PATTERN:
+        log.warning("LAUNCHER_LEASE_PATTERN unset: agents the launcher starts are not assigned to their tickets, and "
+                    "edits by their leased names count as a person's")
     if routing.bad_runner_seed_paths():   # a seed keyed on a path that no longer exists silently misses (2026-10-31)
         log.warning("CODE_REPO_RUNNER_SEEDS/CODE_REPO_RUNNERS key(s) %s do not exist as directories, so their "
                     "runner never applies and those repos fall through to the route default",

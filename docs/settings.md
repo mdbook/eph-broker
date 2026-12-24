@@ -580,38 +580,18 @@ The optional [agent directory](agent-directory.md#listeners-and-authentication) 
 
 ## Other built-in rows
 
-These rows ship without prompts. They stay off until you set their trigger, and then still need a signed
-prompt ([configuration.md](configuration.md#built-in-rows)). Each one has `*_REPO`, `*_BACKEND`, `*_AGENT`,
-`*_ZBUS_ENV` and branch and worktree settings like the code worker's.
+Rows for other jobs (an infrastructure proposer, a docs writer, mail triage) are yours to add in
+[routes.json](routes.md), with a prompt you wrote and signed. The settings below belong to the external launcher and
+to parts of the broker such rows can use. Setting an old trigger (`ANSIBLE_ROW_LABEL`, `WIKI_ROW_LABEL`,
+`INFRA_ASSIGNEE`, `INBOX_ROW_SOURCE`, `ZULIP_ROW_SOURCE`) starts nothing and logs a warning.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ANSIBLE_ROW_LABEL`, `ANSIBLE_REPO`, `ANSIBLE_BACKEND`, `ANSIBLE_ZBUS_ENV` | unset | A read-only report row. |
-| `WIKI_ROW_LABEL` | unset | Label enabling the docs writer. |
-| `WIKI_REPO` | unset | Docs writer's repository reference. |
-| `WIKI_REPO_PATH` | unset | Local wiki checkout. |
-| `WIKI_CONTENT_SUBDIR` | `content` | Writable wiki content subtree. |
-| `WIKI_PUBLISH_REF` | `main` | Branch published directly, without an MR. |
-| `WIKI_WORKTREE_BASE` | `~/.cache/eph-wiki-worktrees` | Wiki worktree root. |
-| `WIKI_AGENT` | `wiki-agent` | Agent name passed to `FLEET_MODEL_SH`. |
-| `WIKI_DOCS_BACKEND` | unset | Default wiki backend. |
-| `WIKI_ZBUS_ENV` | unset | Wiki worker's chat identity file. |
-| `INFRA_ASSIGNEE` | unset | Assignee enabling the infrastructure proposer. |
-| `INFRA_GENERAL_LABEL` | `infra:general` | Label enabling the infrastructure generalist. |
-| `INFRA_REPO` | unset | Infrastructure repository reference. |
-| `INFRA_REPO_PATH` | unset | Local infrastructure checkout. |
+| `ANSIBLE_REPO` | unset | Repo the release canary runs in ([drain.md](drain.md)). |
+| `ANSIBLE_BACKEND`, `ANSIBLE_PIN` | unset, `false` | Default backend and pin of `read` rows in `routes.json`. |
 | `INFRA_REPO_MAP` | unset | Comma-separated `<gitlab-slug>=<absolute-path>` entries (e.g. `group/ansible=/srv/ansible`) so an infrastructure ticket can name its repo by slug (`repo: group/ansible`). A slug that is not mapped parks the ticket with a comment instead of falling back to `INFRA_REPO_PATH`. The resolved path must still pass `CODE_REPO_ALLOWLIST`. |
-| `INFRA_TEST_RUNNER` | `none` | Proposer's granted test runner. |
-| `INFRA_MR_TARGET_REF` | `master` | Fallback MR target, resolved per repo at spawn. |
-| `INFRA_BRANCH_PREFIX` | `eph/infra` | Infrastructure feature branch prefix. |
-| `INFRA_WORKTREE_BASE` | `~/.cache/eph-infra-worktrees` | Infrastructure worktree root. |
-| `INFRA_AGENT` | `infra-worker` | Proposer agent name passed to `FLEET_MODEL_SH`. |
-| `INFRA_BACKEND` | unset | Default proposer backend. |
-| `INFRA_GENERAL_AGENT` | `INFRA_AGENT` | Generalist agent name. |
-| `INFRA_GENERAL_BACKEND` | `INFRA_BACKEND` | Generalist backend. |
 | `INFRA_GENERAL_NETWORK_PROBES` | `Bash(openssl s_client:*),Bash(ssh-keyscan:*),Bash(nmap:*),Bash(curl:*)` | Comma-separated read-only network probe rules for the generalist (Claude Code harness). They are added to its allow-list, so Claude Code's own permission check stops asking about them; the gate below still sees each one. The probes are granted only when an armed Portcullis judges each call (`CODE_PORTCULLIS_HOOK` and `CODE_PORTCULLIS_GATE_DIR` set, gate in `mode=enforce` and `full=on`); without one the row keeps its restricted grant (logged at info). `ssh` always stays denied for this row, in the grant and the floor hooks (`ssh-keyscan` is not caught by it), whether or not probes are set, because the worker holds the broker user's keys and `ssh host cmd` is remote execution; measure SSH key exchange with `ssh-keyscan`. The one exception is the exact command `ssh -V`, which prints the client version and reaches no host. `openssl s_client -connect <host>:<port>` with `-servername`, `-brief`, `-showcerts` and stdin from `/dev/null` passes the floor hook. The same floor denies the rest of that class (`scp`, `sftp`, `rsync`, `sshfs`, `slogin`, `autossh`, `mosh`, `pdsh`, `pssh`, `parallel-ssh`, git's `--upload-pack`/`--receive-pack`/`--exec`/`clone -u`/`ls-remote -u`, and `GIT_SSH*`, `GIT_PROXY_COMMAND`, `GIT_CONFIG*`) and keeps nmap read-only: its Lua options (`--script` in any spelling, `-sC`, `-A`, `--resume`) are denied, bundled short options included (`nmap -sVC`). It over-matches on purpose: the ACK scan `-sA` and ping `-PA` are denied too, so probe with a plain nmap port or version scan. curl is held to the allowlist in `INFRA_GENERAL_CURL_PROBE_OPTIONS` below. Empty disables the probes (the floor stays). A shell, a broad rule or another floored rule refuses the spawn. |
 | `INFRA_GENERAL_CURL_PROBE_OPTIONS` | `--silent,--show-error,--fail,--head,--location,--max-time,--connect-timeout,--header,--output,--write-out,--insecure,--verbose,--resolve` | Comma-separated curl options the generalist's curl probe may use (`-s` or `--silent` both name the same option). When curl is reachable on this row, the floor hook accepts only `curl -q <these options> <http(s) URL>...`: `-q` (or `--disable`) must be the first argument so curl skips its startup config file (`~/.curlrc`), and any other option, any abbreviation of a long option (`--upl`, `--data-b`), a `--no-` form, a wrapper (`env curl`), a redirection or a non-http(s) URL is denied. The call must also be shell-literal: no `$`, backtick, backslash, glob, brace or redirection the shell would apply before curl runs, so put headers and `-w` formats in single or double quotes (no `$` or backtick inside). A command line that mentions curl anywhere must be exactly one simple curl call: no group or subshell, pipe, `;`, `&&` or newline, and nothing before or after it, so `(curl -q ...) > f` and `curl -q ... | tee f` are denied, and so is a line that only mentions curl as data (`grep -rn curl docs`, a commit message). Some options are limited further: `-o` takes only `/dev/null`, `-w` and `-H` never read a `@file` and `-w` never uses `%output{}`, `-m` and `--connect-timeout` take a number. Options a site may add: `--include`, `--ipv4`, `--ipv6`, `--compressed`, `--user-agent`. An unknown option refuses the spawn. Empty allows only `curl -q URL`. Example probes: `curl -q -sI https://host.example/`, `curl -q -s -o /dev/null -w '%{http_code}' https://host.example/`. |
-| `INFRA_ZBUS_ENV` | unset | Infrastructure workers' chat identity file. |
 | `EPH_WRITE_GRANTS_ENABLED`, `EPH_WRITE_GRANT_DIR`, `EPH_WRITE_GRANT_TTL_S` | off, `~/.local/state/eph-broker/write-grants`, `3600` | Time-limited live-write grant files for the infrastructure rows. |
 | `EPH_WRITE_GRANT_CODEX_ENABLED` | off | `1` lets a granted worker run on Codex: the broker runs the write wrapper outside Codex's sandbox. Needs `WORKER_SANDBOX=bwrap`. Turns the fallback below off. Reloadable; see [security.md](security.md#granted-writes-on-codex). |
 | `EPH_WRITE_DOCKER_SYNC_WRAPPER` | unset (none) | Bare name of the write wrapper (also listed in `EPH_WRITE_WRAPPERS`) whose exact `sync` call may update the checkout below on the Codex relay, for example `docker-rw.sh`. Unset: no wrapper gets the writable mounts, and startup warns if the `docker-sync` bundle is enabled. Restart after a change. See [security.md](security.md#docker-sync-relay-contract). |
@@ -623,22 +603,16 @@ prompt ([configuration.md](configuration.md#built-in-rows)). Each one has `*_REP
 | `EPH_WRITE_WRAPPERS` | `mcp-rw.sh` | Comma-separated bare script names. Allow-listed only for granted code routes; path forms always denied. Independent deny-floor command collisions reject the override, log an error and use the default list. Restart required. |
 | `EPH_WRITE_WRAPPER_USAGE` | unset | JSON object giving each extra write wrapper a one-line `usage` and the `bundles` it owns, so the infra prompts name it. Read at prompt render time; re-render and re-sign after a change. See [configuration.md](configuration.md#naming-extra-wrappers-in-the-infra-prompts). |
 | `EPH_WRITE_AUDIT_TAGS` | `mcp-rw` | Comma-separated journal tags read for closing-comment audits; one shared 50-line cap. |
-| `INBOX_ROW_SOURCE` | unset | Event source enabling mail triage. |
-| `INBOX_REPO` | unset | Persistent mail ledger checkout. |
 | `INBOX_MCP_CONFIG_DIR` | `~/.config/eph-broker/inbox-mcp` | One MCP config per mail account. |
-| `INBOX_AGENT` | `mail-agent` | Agent name passed to `FLEET_MODEL_SH`. |
-| `INBOX_TRIAGE_BACKEND` | unset | Default mail triage backend. |
-| `INBOX_CHAT_BACKEND` | unset | Default mail chat backend. |
-| `INBOX_ZBUS_ENV` | unset | Mail workers' chat identity file. |
 | `BROKER_INBOX_ACCOUNTS` | `CONFIG_DIR/inbox-accounts.json` | Mail account configuration. |
 | `BROKER_MAIL_ACCOUNT`, `BROKER_MAIL_TOOL`, `BROKER_MAIL_ARCHIVE` | unset | Broker-generated worker-only facts for a configured `kind: mail` run: account, command path, and archive opt-in (`0` or `1`). Not operator settings or config-file selectors; other rows receive none. |
 | `FLEET_ASSIGNEE_ALT`, `SPAWN_SH`, `TFA_BACKEND`, `TFA_CWD_BASE`, `TFA_DEDUP_S` | unset, unset, unset, `~/.cache/eph-tfa`, `300` | The external launcher row: hands a ticket to your own script instead of starting a worker. |
+| `LAUNCHER_PROMPT_FILE` | unset (short built-in text) | File with the text the launcher's agent starts on. A relative path is under the config directory. It must contain `{ticket}`; `{ticket_id}`, `{backend}` and `{contact}` (`OPS_HANDLE`, else "the operator") are filled in too. Text after a line reading `=== WHEN THE TICKET CANNOT BE READ ===` replaces `{ticket}` when the fetch failed. An unreadable file, or one without `{ticket}`, refuses startup. |
+| `LAUNCHER_LEASE_PATTERN` | unset (no name is a lease) | Regex for the names your launcher leases to agents, for example `agent-[0-9]+`. A matching name counts as an agent everywhere, and one printed as `leased pool bot <name>` gets the ticket assigned to it ([configuration.md](configuration.md#built-in-rows)). An invalid regex, or one that also matches ordinary names, refuses startup. Avoid backslashes when a systemd `EnvironmentFile` loads the setting: it drops them. |
 | `EPH_WIKI_SKILLS_ENABLED`, `EPH_WIKI_SKILLS_DIR` | off, `~/.eph-broker/wiki-skills` | Passes a Claude Code plugin directory of skills to workers. |
 
-Harness selection uses the exact routing names below (all default to `cc` except
-`INFRA_GENERAL_ADAPTER`, which inherits `INFRA_ADAPTER`): `ANSIBLE_ADAPTER`, `WIKI_DOCS_ADAPTER`,
-`INBOX_TRIAGE_ADAPTER`, `INBOX_CHAT_ADAPTER`, `CODE_CHANGE_ADAPTER`, `ISSUE_CODE_ADAPTER`,
-`INFRA_ADAPTER`, `INFRA_GENERAL_ADAPTER`, `GENERAL_ADAPTER` and `MR_REVIEW_ADAPTER`.
+Harness selection uses the exact routing names below (all default to `cc`): `CODE_CHANGE_ADAPTER`,
+`ISSUE_CODE_ADAPTER`, `GENERAL_ADAPTER` and `MR_REVIEW_ADAPTER`.
 
 
 ## Chat wake
@@ -648,7 +622,6 @@ default.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ZULIP_ROW_SOURCE` | unset | Event source of the chat row. |
 | `ZULIP_WAKE_ENABLED`, `ZULIP_AUTOREPLY_ENABLED` | off | A direct message to a mapped bot starts a chat worker; a message to a retired bot gets one canned reply. Enabling either flag on reload starts reconciliation even if both were off at startup. Repeated reloads reuse the same loop; disabling stops listeners on the next reconciliation. |
 | `ZULIP_WAKE_SENDERS`, `ZULIP_WAKE_BOT_SENDERS` | unset | Human user ids, and bot user ids, allowed to wake a bot (comma-separated). Unset means nobody. `*` in `ZULIP_WAKE_BOT_SENDERS` (not in `ZULIP_WAKE_SENDERS`) means any bot the bus lists as a bot, except a wake-mapped bot and the broker's own identities (`NOTIFY_ZBUS_ENV`, `FLEETCTL_BUS_BOT_ENV`). `*` needs `NOTIFY_ZBUS_ENV` to be a path named `.<handle>-env`, where `<handle>` is the part before `@` in the bot's email: if an excluded bot's user id can't be found, every bot `*` would admit is refused and a warning is logged. |
 | `ZULIP_AUTOREPLY_EXCLUDE`, `ZULIP_AUTOREPLY_TEXT`, `ZULIP_AUTOREPLY_WINDOW_S` | unset, a neutral line, `86400` | The auto-reply's exclusions, text (`{bot}` is replaced) and once-per window. |
@@ -793,7 +766,7 @@ variable when it needs it; it says nothing about whether a file reload applies.
 | Row `*_AGENT`, `*_ASSIGNEE`, `*_ROW_LABEL`, `*_ROW_SOURCE`, `*_ZBUS_ENV`, `INFRA_GENERAL_LABEL`, `GITHUB_ISSUE_SOURCE`, `GITLAB_ISSUE_SOURCE`, `GITHUB_BOT_LOGIN`, `<ROW>_GIT_NAME`, `<ROW>_GIT_EMAIL`, `<ROW>_GIT_IDENTITY_ENABLED`, `DEV_VIKUNJA_UID`, `MENTION_HANDOFF_USER`, `MENTION_HANDOFF_UID`, `RERUN_CALLER`, `PARKED_LABEL_ID` | Bootstrap identities | **Needs restart**: routing, provenance and audit identity must stay consistent |
 | `OPS_HANDLE`, `OPERATOR_DM_HANDLE`, `CD_ANSIBLE_HANDLE`, `INFRA_MR_NOTIFY_HANDLE`, `CD_MR_AUTHOR`, `NOTIFY_SMTP_USER`, `NOTIFY_EMAIL_FROM`, `NOTIFY_SMTP_HOST`, `NOTIFY_SMTP_PORT`, `NOTIFY_WEBHOOK_URL`, `EVENTS_WEBHOOK_URL`, `GITLAB_API`, `GITLAB_WEB_URL`, `REPO_CATALOG_NS`, `REPO_INFER_4B_URL`, `BROKER_STREAM_GROUP`, `BROKER_STREAM_USER_HEADER`, `BROKER_STREAM_GROUPS_HEADER`, `BROKER_STREAM_GROUPS_SEP`, `BROKER_ACTIONS_GROUP`, `BROKER_ACTIONS_PROXY_HEADER`, `BROKER_ACTIONS_AUDIT_HANDLE` | Bootstrap endpoints/identities | **Needs restart**: external endpoint and trusted-proxy identity wiring |
 | `REPO_CATALOG_CACHE`, `REPO_CLONE_ROOT`, `REPO_ALIASES_FILE`, `REPO_CRED_FILE`, `REPO_LOCAL_ROOTS`, `REPO_LOCAL_DIRS`, `REPO_LOCAL_MAP`, `REPO_COMPANIONS_FILE`, `REPO_INFER_SHADOW_LOG`, `LAYA_PICK_SOCK`, `EPH_WRITE_GRANT_DIR`, `EPH_WIKI_SKILLS_DIR`, `BROKER_STREAM_HISTORY`, `BROKER_STEER_ROOT`, `FLEET_STATUS_PATH`, `FLEET_MD_PATH`, `SUPERVISOR_STATUS_PATH`, `FLEET_STATUS_GEN` | Bootstrap paths | **Needs restart**: cache, journal, IPC and checkout locations; file contents may have their own reload contract |
-| `WORKER_READ_WRAPPER`, `MODEL_LABEL_ALIASES`, `MODEL_BARE_LABELS`, `EPH_WRITE_DOCKER_SYNC_WRAPPER` | Startup; worker grants and label names are built once | **Needs restart** |
+| `WORKER_READ_WRAPPER`, `LAUNCHER_PROMPT_FILE`, `LAUNCHER_LEASE_PATTERN`, `MODEL_LABEL_ALIASES`, `MODEL_BARE_LABELS`, `EPH_WRITE_DOCKER_SYNC_WRAPPER` | Startup; worker grants and label names are built once | **Needs restart** |
 | `EPH_WRITE_BUNDLES`, `EPH_WRITE_WRAPPERS`, `EPH_WRITE_AUDIT_TAGS` | Infrastructure live-write policy | **Needs restart**: comma lists of grant bundles (default none), bare wrapper names (default `mcp-rw.sh`) and journal tags (default `mcp-rw`); [defaults and examples](configuration.md#infrastructure-live-write-grants) |
 | `EPH_WRITE_WRAPPER_USAGE` | Usage line and owned bundles per extra write wrapper | **Needs re-render and re-sign**: the infra prompts list each granted wrapper with its line; [how to add a wrapper](configuration.md#naming-extra-wrappers-in-the-infra-prompts) |
 | `WORKER_SANDBOX`, `EPH_GATE_NONSECRET_PATHS`, `EPH_GATE_TEST_ENV_ALLOW`, `EPH_GATE_TEST_COMMANDS` | On demand | **Hot** for future launches; unavailable bubblewrap, invalid path-exception policy and invalid test commands are rejected |

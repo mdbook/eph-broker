@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- One site's rows and launcher wording are out of the defaults (ticket 4783). **If you use the external launcher, set
+  these before you upgrade**, in the config your broker actually reads:
+  - `LAUNCHER_PROMPT_FILE` names a file with the launcher's kickoff text. Unset: a short neutral text.
+  - `LAUNCHER_LEASE_PATTERN` is a regex for the names your launcher leases. Unset: they count as people and tickets are
+    not assigned to them. Before, one naming scheme was built in.
+  - `wiki` is no longer always treated as a bot. If you have an agent with that name, add it to `agent_basenames` in
+    `config/provenance.json`.
+- A worker refuses to start when a script in `hooks/` that its tool checks run is missing (ticket 4783). A bare `sync`
+  call on the Codex relay is refused, naming the setting, when the `docker-sync` bundle and checkout are set but
+  `EPH_WRITE_DOCKER_SYNC_WRAPPER` is not. `WORKER_READ_WRAPPER` no longer accepts command runners such as `npm`.
+- Messages say "the operator" and "the deployer" instead of one site's agent names (ticket 4783).
+- `routing.py` no longer has rows whose prompts don't ship (infrastructure, docs wiki, mail). Add your own in
+  `config/routes.json`; see [docs/routes.md](docs/routes.md).
 - A fresh install no longer assumes one site's tools (ticket 4782). **If you relied on the old defaults, set these
   before you upgrade**, in the `site.conf` your broker actually reads (an RPM install reads
   `/etc/eph-broker/site.conf`, which upgrades do not change):

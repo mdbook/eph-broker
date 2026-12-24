@@ -17,8 +17,9 @@ os.environ["ROUTES_PATH"] = "/nonexistent/eph-test/routes.json"   # the import b
 import site_env  # noqa: F401
 
 import coalescer
+import label_row  # noqa: F401
 import routing
-from routing import Router, RoutesConfigError, load_config_routes
+from routing import Router,RoutesConfigError, load_config_routes
 from adapters.cc import CCAdapter
 from echo_guard import EchoGuard, RunRegistry
 from envelope import EnvelopeParser
@@ -384,9 +385,9 @@ def test_config_read_row_cuts_from_its_repo():
 
 def test_builtin_rows_never_shadow_or_get_shadowed_by_config_rows():
     # B1: built-in substring rows ahead of the splice would pre-empt these (some with MORE capability)
-    for match in ({"label": "wiki-audit"}, {"assignee": "wikibot"}, {"label": "eph:code-change-docs"},
-                  {"label": "ansible-notes"}, {"label": "eph:code-change"}, {"assignee": "dev"},
-                  {"assignee": "infra-eph"}, {"assignee": "infra-eph", "label": "infra:general"}):
+    matches = [{"label": "eph:code-change-docs"}, {"label": "ansible-notes"}, {"label": "eph:code-change"},
+               {"assignee": "dev"}]
+    for match in matches:
         refused([row(match=match)], "built-in row")
     # N2: nor may a config row take over a built-in fallback trigger after the splice
     for match in ({"assignee": "eph"}, {"assignee": "fleet"}, {"label": "eph:general"}, {"label": "EPH:General"},

@@ -37,23 +37,11 @@ def _zbus_env(name):
 # public tree ships a signed prompt for (code, general, mr-review, issues) default to eph-named triggers; every
 # other built-in row needs site plumbing (its repo, accounts, launcher, prompt) and defaults to off, so a site
 # turns it on by naming its trigger in site.conf / broker.yaml `settings`.
-# The label/assignee that DEFINES the ansible row. A config knob
-# so the allowlist doesn't hard-code fleet policy. Override via env (or the hot-reload config surface).
-ANSIBLE_ROW_LABEL = os.getenv("ANSIBLE_ROW_LABEL", "")
-
-# The label that DEFINES the wiki-docs write row (same env-override pattern as the
-# ansible row). A ticket carrying this label routes to the FIRST write-capable profile.
-WIKI_ROW_LABEL = os.getenv("WIKI_ROW_LABEL", "")
-
-# The event SOURCE that DEFINES the inbox/triage row. Unlike ansible/wiki (which match
-# a Vikunja label/assignee), mail-tap events carry NO label; they are per-account new-mail sweeps, so
-# the inbox row matches on the event's `source` namespace instead (see _source_signal_predicates). A
-# config knob so the source string isn't hard-coded (same spirit as the *_ROW_LABEL knobs).
-INBOX_ROW_SOURCE = os.getenv("INBOX_ROW_SOURCE", "")
+# Any other kind of worker is a row of your own in routes.json (docs/routes.md), with a prompt you wrote and signed.
 
 # Base dir where per-account inbox MCP config files live (`<dir>/<account>.json`).
 # EXPOSED so per-account google-workspace (and Hindsight) OAuth configs can be filled in out of band; this code
-# NEVER authors those (secret bytes). Wired onto _INBOX_ROW.mcp_config_dir below; cc.build_argv reads it.
+# NEVER authors those (secret bytes). An inbox row carries it as mcp_config_dir; cc.build_argv reads it.
 INBOX_MCP_CONFIG_DIR = os.getenv("INBOX_MCP_CONFIG_DIR", os.path.expanduser("~/.config/eph-broker/inbox-mcp"))
 # Compatibility alias for the operator escalation recipient; fleet DMs use AGENT_DM_RECIPIENTS.
 INBOX_CHAT_OPS_DM = os.getenv("OPS_HANDLE", "")
@@ -72,13 +60,6 @@ CODE_UI_ROW_LABEL = os.getenv("CODE_UI_ROW_LABEL", "eph:code-ui")
 # tier AFTER the narrow-label rows (an explicit label still wins first-match) and BEFORE the general row.
 DEV_ASSIGNEE = os.getenv("DEV_ASSIGNEE", "eph-code")
 
-# The ASSIGNEE username that routes a Vikunja task to the INFRA stack-proposer
-# row (MRs against the infra repo). Same assignee-ONLY, EXACT-membership matcher as DEV_ASSIGNEE (an "infra-eph" LABEL does not
-# admit; the standing "infra" assignee never matches). Env-overridable.
-INFRA_ASSIGNEE = os.getenv("INFRA_ASSIGNEE", "")
-# Assignee INFRA_ASSIGNEE PLUS this exact LABEL gives the GENERALIST infra row (infra/general); the same
-# assignee WITHOUT it stays on the stack-proposer row. Env-overridable.
-INFRA_GENERAL_LABEL = os.getenv("INFRA_GENERAL_LABEL", "infra:general")
 
 # Assignee tier (general mirror of DEV_ASSIGNEE): the ASSIGNEE username that routes a Vikunja
 # task to the GENERAL worker row WITHOUT requiring the eph:general LABEL. Matched assignee-ONLY, by EXACT
@@ -1549,77 +1530,17 @@ def apply_adapter_label(route, labels, creator, capabilities=None):
 # pair for ANY label. Dropping in a second profile is therefore exactly one more PROFILES entry, with no new
 # hand-rolled predicate function required. `Router.__init__` builds its default `rows` from PROFILES via
 # `_profiles_to_rows`.
-_ANSIBLE_ROW = Route(
-    domain="ansible",
+# Not a row of its own (nothing routes here): what a routes.json "read" row copies its agent name and backend pin
+# from, and where the release canary takes its repo (ANSIBLE_REPO).
+_READ_ROW = Route(
+    domain="read",
     repo=os.getenv("ANSIBLE_REPO", ""),
-    prompt_class="read-report",     # read/report-only proving class; CONTENT is operator-gated
-    agent="ansible",                # resolved via fleet-model.sh ansible
+    prompt_class="n/a",             # never spawned: each routes.json row names its own signed prompt
+    agent="read-worker",            # the name FLEET_MODEL_SH is asked about
     read_only=True,
-    # zbus reads $ZBUS_ENV as a LITERAL path to the per-handle bot-env file (it does NOT resolve a bare
-    # slug); a bare slug silently fails, so the worker can't escalate. Default must be the absolute path.
-    env=_zbus_env("ANSIBLE_ZBUS_ENV"),
-    # Per-row inference backend override, SAME pattern/resolution path as GENERAL_BACKEND (cc.load_backend
-    # / spawn-models registry, cc._one_turn). Empty (default) = native Claude, UNCHANGED.
     backend=os.getenv("ANSIBLE_BACKEND", ""),
     pin=_row_pin("ANSIBLE_PIN"),
-    backend_from_mode=True,             # every row follows FLEET_MODE; a pin wins
-    adapter=_row_adapter("ANSIBLE_ADAPTER"),   # harness knob, default cc (see ADAPTERS / _row_adapter)
-)
-
-# The FIRST write-capable profile: wiki-docs. Routes a `wiki`-labelled ticket to the
-# wiki-docs worker class (domain=wiki, prompt_class=docs, which maps to
-# prompts/wiki/docs.md, worker manifest workers/wiki/docs.json). capability="write" is what gives
-# build_argv teeth: this worker is granted acceptEdits (auto-approve edits within its cwd) + git add/commit
-# (see cc.capability_tool_grant); NO git push (the worker is cred-free; the BROKER does the ONLY
-# push, cred-side), no arbitrary Bash, no ref/remote/history mutation, no other repo.
-#
-# ┌─ SEAM: the git plumbing is owned elsewhere ──────────────────────────────────────────────────────────────────┐
-# │ This file and cc.build_argv enforce WHAT the worker may do and WHICH worker a wiki ticket routes to.         │
-# │ The git plumbing belongs to the publishing side: cut the worktree off origin/main, SUPPRESS the wiki         │
-# │ post-commit hook (the broker sets core.hooksPath=/dev/null in the worktree's git config at creation),        │
-# │ and do the ONLY push (push <branch>:main, fast-forward local main, teardown), single-flighted under a        │
-# │ per-repo lock. This file does NOT implement any of that; it EXPOSES the config fields below to FILL.         │
-# │                                                                                                              │
-# │ `publish` uses these field names:                                                                            │
-# │   - wiki_repo_path : the live wiki repo the broker cuts the worktree from (set by the deployment)            │
-# │   - publish_ref    : the ref the broker publishes to / cuts from (main)                                      │
-# │   - worktree_base  : box-local scratch root for the cut worktree, NOT /tmp-on-root. The broker already       │
-# │       has a worktree-root convention: app.py `WORKTREES_ROOT` (env, default $TMPDIR/eph-broker-worktrees).   │
-# │       The deployment can reuse WORKTREES_ROOT or set this to a dedicated home dir (candidate                 │
-# │       ~/.cache/eph-wiki-worktrees/); left empty here.                                                        │
-# │   - content_subdir : SECURITY REQUIREMENT. capability=write runs under `--permission-mode acceptEdits`,      │
-# │       which confines edits to the process CWD but does NOT honour allow-list path patterns (verified         │
-# │       live). So "edit ONLY the content tree" holds ONLY IF the worker cwd is <worktree>/<content_subdir>     │
-# │       (git add/commit still operate on the whole repo from a subdir, so publish is unaffected). If cwd       │
-# │       were the worktree ROOT, the worker could edit quartz.config.ts / .gitlab-ci.yml too. Default           │
-# │       "content"; the publisher sets the cwd.                                                                 │
-# │ COUPLED SURFACE: `agent` selects the fleet-model.sh model tier via the explicit `wiki-agent` arm (it was     │
-# │   a placeholder "coder-agent" before). Change the tier in fleet-model.sh and the fleet model table together. │
-# └──────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
-_WIKI_DOCS_ROW = Route(
-    domain="wiki",
-    repo=os.getenv("WIKI_REPO", ""),      # base repo reference (the publisher cuts the worktree)
-    prompt_class="docs",            # prompts/wiki/docs.md; CONTENT is operator-gated (sha256 sign-off)
-    agent=os.getenv("WIKI_AGENT", "wiki-agent"),        # used by fleet-model.sh; the tier is an operator call
-    read_only=False,
-    capability="write",             # ENFORCED by cc.build_argv: acceptEdits + git-commit, NO push
-    repo_lock_scope="run",           # shared-branch writer keeps whole-run single-flight by default
-    # zbus reads $ZBUS_ENV as a LITERAL path (no slug resolution); the wiki worker's bus identity is its own
-    # bot-env file. Default must be that absolute path, not the bare slug.
-    env=_zbus_env("WIKI_ZBUS_ENV"),
-    publish={                       # field names the publisher expects, build-time defaults, env-overridable
-        "wiki_repo_path": os.getenv("WIKI_REPO_PATH", ""),   # the shared wiki checkout on the broker host
-        "publish_ref": os.getenv("WIKI_PUBLISH_REF", "main"),            # push to / cut off origin/main
-        # box-local scratch off the broker host's home, NOT the WORKTREES_ROOT $TMPDIR/=/tmp default that fills root.
-        "worktree_base": os.getenv("WIKI_WORKTREE_BASE", os.path.expanduser("~/.cache/eph-wiki-worktrees")),
-        "content_subdir": os.getenv("WIKI_CONTENT_SUBDIR", "content"),  # containment cwd subtree
-    },
-    # Per-row inference backend override (same pattern/resolution path as GENERAL_BACKEND). Empty
-    # (default) = native Claude, UNCHANGED.
-    backend=os.getenv("WIKI_DOCS_BACKEND", ""),
-    pin=_row_pin("WIKI_DOCS_PIN"),
-    backend_from_mode=True,             # every row follows FLEET_MODE; a pin wins
-    adapter=_row_adapter("WIKI_DOCS_ADAPTER"),
+    backend_from_mode=True,
 )
 
 # Matcher FACTORY for SOURCE/namespace-signalled rows. Defined here (ahead of PROFILES,
@@ -1727,103 +1648,9 @@ def _assignee_label_signal_predicates(signal):
     return route_pred, classify_pred
 
 
-# The FIRST inbox/triage profile: a Gmail-mutation-capable worker. Routes a mail-tap
-# event (`source=gmail`, per-account `gmail:<account>` key) to the account-agnostic signed inbox/triage
-# prompt (domain=inbox, class=triage). capability="inbox" is what gives build_argv teeth (see
-# cc.capability_tool_grant): the worker is granted Gmail READ/search/label/archive/draft + Hindsight
-# recall/retain + zbus + git add/commit (ledger + rules.md grooming), and HARD-DENIED Gmail send +
-# manage_gmail_filter (creation) + git push/remote/config + destructive shell + web fetch.
-#
-# ┌─ SEAM: capability=inbox is SECURITY-CRITICAL (spawns a Gmail-mutation worker) ───────────────────────────────┐
-# │ This file, cc.build_argv and cc._run_worker enforce WHAT the worker may do and WHICH worker a mail-tap       │
-# │ event routes to, plus the SPAWN-TIME fail-closed (an unknown account cuts no worker).                        │
-# │ The DENY-FLOOR is the core: the only send tool (send_gmail_message) is hard-denied (and excluded at          │
-# │ OAuth scope), so a triage worker can archive (remove INBOX) and draft but can NEVER send. TRASH is           │
-# │ blocked at the SIGNED-PROMPT layer, not the grant: there is no trash tool; trash shares                      │
-# │ modify_gmail_message_labels (add TRASH) with archive (remove INBOX), so it can't be grant-separated          │
-# │ (see the cc.py TRASH note). Cred-free: no git push/remote/config, no network.                                │
-# │                                                                                                              │
-# │ `mcp_config_dir` is EXPOSED to be FILLED out of band. Per account, <mcp_config_dir>/<account>.json           │
-# │ carries ONLY that ONE account's google-workspace (Gmail-scoped) + Hindsight OAuth (NOT Calendar; zbus        │
-# │ rides ZBUS_ENV/CLI, not MCP), which gives hard per-account credential isolation. This code never             │
-# │ writes those files (secret bytes). cc.build_argv turns the path into `--mcp-config                           │
-# │ <dir>/<account>.json --strict-mcp-config` (load ONLY that config, ignore the ambient .mcp.json) and          │
-# │ FAILS CLOSED (refuses to spawn) if the file is absent. SERVER-NAME CONTRACT: those per-account configs       │
-# │ MUST name their `mcpServers` keys `google-workspace` and `hindsight` (the names the live                     │
-# │ google-workspace-mcp uses) so the `mcp__<server>__<tool>` allow/deny tokens in                               │
-# │ cc.capability_tool_grant match. NOT the claude.ai account-connector names.                                   │
-# │ COUPLED SURFACE: `agent="mail-agent"` selects the fleet-model.sh model tier. mail-agent is already in        │
-# │   fleet-model.sh's table (sonnet in normal); keep the two in sync if it is retiered.                         │
-# │                                                                                                              │
-# │ The SIBLING "inbox-chat" row (below) reads these SAME per-account files but RENAMES each one's               │
-# │ `google-workspace` server to `google-workspace-<account>` when it combines all of them into one chat        │
-# │ session's --mcp-config (cc._merge_inbox_chat_mcp_config); it never writes a per-account file itself.        │
-# └──────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
-_INBOX_ROW = Route(
-    domain="inbox",
-    repo=os.getenv("INBOX_REPO", ""),   # cwd for the worker (ledger + rules must persist)
-    prompt_class="triage",          # prompts/inbox/triage.md: account-agnostic, sha256-signed
-    agent=os.getenv("INBOX_AGENT", "mail-agent"),           # fleet-model.sh mail-agent (sonnet in normal)
-    read_only=False,
-    capability="inbox",             # ENFORCED by cc: Gmail read/label/archive/draft + HS + zbus + git-commit
-    # zbus reads $ZBUS_ENV as a LITERAL path to the per-handle bot-env file (it does NOT resolve a bare
-    # slug); a bare slug silently fails, so the worker can't escalate. Default must be the absolute path.
-    env=_zbus_env("INBOX_ZBUS_ENV"),
-    mcp_config_dir=INBOX_MCP_CONFIG_DIR,   # <dir>/<account>.json is filled out of band; build_argv fails closed if absent
-    # Per-row inference backend override (same pattern/resolution path as GENERAL_BACKEND). Empty
-    # (default) = native Claude, UNCHANGED.
-    backend=os.getenv("INBOX_TRIAGE_BACKEND", ""),
-    pin=_row_pin("INBOX_TRIAGE_PIN"),
-    backend_from_mode=True,             # every row follows FLEET_MODE; a pin wins
-    adapter=_row_adapter("INBOX_TRIAGE_ADAPTER"),   # hermes and codex both refuse inbox today (fail-closed)
-)
-
-# Account configuration is the opt-in. No connector config is needed or loaded for this source.
-_MAIL_ROW = replace(_INBOX_ROW, mcp_config_dir="", mail_event_only=True)
-
-# Zulip-wake: a 1:1 DM from an allowlisted human to a wake-mapped bot (config/zulip-wake.json, first:
-# mail-bot) gives an ephemeral inbox CHAT worker. Source-signalled like the gmail row (zulip_wake.py
-# ingests {source:"zulip"} only after its guards pass). Same per-account MCP config FILES as triage (each
-# still named `google-workspace` on disk), but cc._merge_inbox_chat_mcp_config combines EVERY account in
-# inbox_accounts.ACCOUNTS (not just the bot map's named one) into ONE combined --mcp-config, renaming each
-# account's server `google-workspace-<account>` so a single chat session can hold all of them at once. Its
-# OWN capability "inbox-chat" (cc.capability_tool_grant): Gmail read/label/archive/draft + read-only
-# Hindsight + cwd repo edits / git stage+commit + fleet DMs using triage's bus identity.
-# The BROKER posts the envelope summary back to the original sender as the DMed bot. The bot map's
-# `account` field (zulip-wake.json) still gates admission (fail closed: an unmapped bot, or an account not in
-# ACCOUNTS, still refuses the spawn); it just no longer limits WHICH accounts the admitted worker can see.
-ZULIP_ROW_SOURCE = os.getenv("ZULIP_ROW_SOURCE", "")
-
-_ZULIP_INBOX_ROW = Route(
-    domain="inbox",
-    repo=os.getenv("INBOX_REPO", ""),   # cwd for rules.md / STATE.md / ledger stewardship, same as triage
-    prompt_class="chat",            # prompts/inbox/chat.md; sha256-signed
-    agent=os.getenv("INBOX_AGENT", "mail-agent"),           # fleet-model.sh mail-agent (same tier as triage)
-    read_only=False,                # Gmail label/archive/draft + repo stewardship (see capability)
-    capability="inbox-chat",        # ENFORCED by cc: Gmail + HS read + repo edits/git-commit + ops DM; NO push
-    env=_zbus_env("INBOX_ZBUS_ENV"),  # same identity as triage; broker still delivers the operator reply
-    # Still the SAME per-account <dir>/<account>.json files as triage; cc merges ALL of them (not just one)
-    # into a combined --mcp-config at spawn (_merge_inbox_chat_mcp_config), fail closed if any is absent.
-    mcp_config_dir=INBOX_MCP_CONFIG_DIR,
-    # Per-row inference backend override (same pattern/resolution path as GENERAL_BACKEND). Empty
-    # (default) = native Claude, UNCHANGED.
-    backend=os.getenv("INBOX_CHAT_BACKEND", ""),
-    pin=_row_pin("INBOX_CHAT_PIN"),
-    backend_from_mode=True,             # every row follows FLEET_MODE; a pin wins
-    adapter=_row_adapter("INBOX_CHAT_ADAPTER"),
-)
-
-# PROFILES entry = (namespace_prefix, trigger_label, Route-template). `trigger_label` is the
-# assignee/label string that DEFINES the row, with the same env-override pattern as ANSIBLE_ROW_LABEL
-# (a config knob rather than hard-coded fleet policy; see the ansible row label above). The
-# ansible entry is first, UNCHANGED behavior (same label, same Route, same predicate semantics); the wiki
-# entry is second, the first write-capable row. First match wins, so read/ansible is unaffected.
-# A PROFILES entry is (namespace_prefix, signal, Route-template[, predicate_factory]). The optional 4th
-# element is the matcher FACTORY; it DEFAULTS to `_label_signal_predicates` so the two existing (ansible,
-# wiki) rows are byte-identical in behaviour; they stay 3-tuples and keep their strict/lenient label
-# semantics UNCHANGED. The inbox row carries an explicit factory (`_source_signal_predicates`) because
-# mail-tap events have no label; `signal` there is the event SOURCE, not a label. First-match-wins order
-# is preserved: ansible, then wiki, then inbox.
+# A PROFILES entry is (namespace_prefix, signal, Route-template[, predicate_factory]); the first match wins. `signal`
+# is the label, assignee or event source that DEFINES the row (a config knob), and the optional 4th element is the
+# matcher FACTORY for it, `_label_signal_predicates` by default.
 # Only the label-routed UI row gets the playwright MCP. Ordinary code/issue rows must stay browser-free,
 # even when they use codex and this knob is set (ticket 2960). An unset knob parks UI tickets at spawn,
 # not at import: the neutral quick start and every other row still work without a browser config.
@@ -1916,74 +1743,6 @@ _ISSUE_CODE_ROW = Route(
     adapter=_row_adapter("ISSUE_CODE_ADAPTER"),
 )
 
-# The INFRA stack-proposer row, triggered by assignee INFRA_ASSIGNEE. It REUSES the code lane's capability ("code":
-# acceptEdits + git-commit + Hindsight + the _CODE_DENIED floor incl. the .*-env read-deny, NO push/bus) and the
-# code publish path (broker pushes a FEATURE branch + opens the MR; mr-review reviews; never merges/deploys), with
-# its own SIGNED prompt (prompts/infra/stack-proposer.md: /srv/infra gotcha list and the investigate-only no-commit path).
-# Differences from _CODE_ROW, all on purpose:
-#   * target repo defaults to /srv/infra WITHOUT a `repo:` token (resolve_infra_repo), still CODE_REPO_ALLOWLIST-gated
-#     (an operator adds /srv/infra to the live allowlist); no repo-inference ladder.
-#   * branch eph/infra/<ticket>; worktree off ~/.cache/eph-infra-worktrees (never the live NFS /srv/infra checkout).
-#   * test_runner "none" by default (no /srv/infra validator is granted; validation happens before deploy).
-#   * publish["mr_notify_handle"]: the broker DMs the configured handle the MR link on open. The worker
-#     itself has no bus (code grant), so the DM is broker-side.
-# COUPLED SURFACE: agent="infra-worker" needs a fleet-model.sh entry and a fleet model table row.
-_INFRA_ROW = Route(
-    domain="infra",
-    repo=os.getenv("INFRA_REPO", ""),
-    prompt_class="stack-proposer",      # prompts/infra/stack-proposer.md; SIGNED (hash-gated; unsigned until the operator signs)
-    agent=os.getenv("INFRA_AGENT", "infra-worker"),
-    read_only=False,
-    capability="code",                  # ENFORCED by cc.build_argv: acceptEdits + git-commit + Hindsight, NO push
-    test_runner=os.getenv("INFRA_TEST_RUNNER", "none"),
-    env=_zbus_env("INFRA_ZBUS_ENV"),   # LITERAL path
-    publish={
-        "code_repo_path": os.getenv("INFRA_REPO_PATH", ""),
-        "mr_target_ref": os.getenv("INFRA_MR_TARGET_REF", "master"),   # resolved per-repo at spawn anyway
-        "branch_prefix": os.getenv("INFRA_BRANCH_PREFIX", "eph/infra"),
-        "worktree_base": os.getenv("INFRA_WORKTREE_BASE", os.path.expanduser("~/.cache/eph-infra-worktrees")),
-        "mr_notify_handle": os.getenv("INFRA_MR_NOTIFY_HANDLE", ""),   # from site.conf; "" means no DM
-    },
-    backend=os.getenv("INFRA_BACKEND", ""),
-    pin=_row_pin("INFRA_PIN"),
-    backend_from_mode=True,
-    adapter=_row_adapter("INFRA_ADAPTER"),
-)
-
-# The GENERALIST infra row, infra/general, triggered by assignee INFRA_ASSIGNEE + label INFRA_GENERAL_LABEL (the
-# plain assignee keeps the signed stack-proposer, unchanged). Same grant + publish path as _INFRA_ROW
-# (capability "code": acceptEdits + git-commit + mcp-ro.sh, NO push/bus; broker pushes eph/infra/<ticket>,
-# opens the MR, DMs the configured handle), with its own SIGNED prompt (prompts/infra/general.md) that adds:
-#   * live READ-ONLY diagnosis over the mcp-ro.sh read arms (grafana/loki, proxmox, unifi). The
-#     wrapper denies every write tool itself; the raw mcp.sh stays hard-denied by the code floor.
-#   * more target repos, one per ticket via `repo:` (default /srv/infra): /srv/ansible (playbooks/yaml only;
-#     per-repo runner "ansible-syntax" = `ansible-playbook --syntax-check -i /dev/null`) and /srv/git/wiki
-#     runbooks. Every target is still CODE_REPO_ALLOWLIST-gated (resolve_infra_repo, fail-closed): an operator adds
-#     /srv/ansible and /srv/git/wiki to the live allowlist to enable them.
-# row_id "infra/general" keeps its ingest stamp distinct from _INFRA_ROW's (both are domain "infra").
-# COUPLED SURFACE: agent defaults to "infra-worker" (same fleet-model.sh entry and model table row).
-_INFRA_GENERAL_ROW = Route(
-    domain="infra",
-    repo=_INFRA_ROW.repo,
-    prompt_class="general",             # prompts/infra/general.md; SIGNED (hash-gated; unsigned until the operator signs)
-    agent=os.getenv("INFRA_GENERAL_AGENT", _INFRA_ROW.agent),
-    read_only=False,
-    capability="code",                  # ENFORCED by cc.build_argv: acceptEdits + git-commit + mcp-ro.sh, NO push
-    test_runner=_INFRA_ROW.test_runner, # per-repo seed wins (resolve_test_runner): /srv/ansible uses ansible-syntax
-    env=dict(_INFRA_ROW.env),
-    publish=dict(_INFRA_ROW.publish),
-    backend=os.getenv("INFRA_GENERAL_BACKEND", _INFRA_ROW.backend),
-    pin=_row_pin("INFRA_GENERAL_PIN", _INFRA_ROW.pin),
-    backend_from_mode=True,
-    adapter=_row_adapter("INFRA_GENERAL_ADAPTER", _INFRA_ROW.adapter),
-    row_id="infra/general",
-    # Read-only live diagnosis needs to measure the network: openssl s_client / ssh-keyscan / nmap / curl are
-    # allowed (adjudicated turns only); ssh and the rest of the remote-exec class stay floored whatever the probe
-    # setting (ssh_floored).
-    network_probes=_row_network_probes("INFRA_GENERAL_NETWORK_PROBES", INFRA_GENERAL_DEFAULT_NETWORK_PROBES),
-    ssh_floored=True,
-    curl_probe_options=_row_curl_probe_options("INFRA_GENERAL_CURL_PROBE_OPTIONS"),
-)
 
 # The event SOURCE strings that DEFINE the two issue rows (env-overridable, same spirit as MR_REVIEW_ROW_SOURCE).
 GITHUB_ISSUE_SOURCE = os.getenv("GITHUB_ISSUE_SOURCE", "github")
@@ -2581,12 +2340,12 @@ _TFA_ROW = Route(
 
 # Every row now carries a per-row inference backend override, resolved through the SAME path as
 # GENERAL_BACKEND (cc.load_backend / spawn-models registry, cc._one_turn); empty (default) = native Claude,
-# unchanged. Env knobs: ANSIBLE_BACKEND, WIKI_DOCS_BACKEND, INBOX_TRIAGE_BACKEND, INBOX_CHAT_BACKEND,
-# CODE_CHANGE_BACKEND, ISSUE_CODE_BACKEND, MR_REVIEWER_BACKEND, GENERAL_BACKEND (mode-driven), TFA_BACKEND.
+# unchanged.
+# Env knobs: CODE_CHANGE_BACKEND, CODE_UI_BACKEND, ISSUE_CODE_BACKEND, MR_REVIEWER_BACKEND, GENERAL_BACKEND
+# (mode-driven), TFA_BACKEND, and ANSIBLE_BACKEND for routes.json "read" rows.
 # MR_REVIEWER_MODEL pins the reviewer to a native Claude model (see _MR_REVIEW_ROW).
-# Harness knobs, same rows (default cc, see _row_adapter): ANSIBLE_ADAPTER, WIKI_DOCS_ADAPTER, INBOX_TRIAGE_ADAPTER,
-# INBOX_CHAT_ADAPTER, CODE_CHANGE_ADAPTER, ISSUE_CODE_ADAPTER, INFRA_ADAPTER, INFRA_GENERAL_ADAPTER, MR_REVIEW_ADAPTER,
-# GENERAL_ADAPTER, DIVING_ADAPTER. A harness that can't run a row's capability refuses the spawn (fail-closed).
+# Harness knobs, same rows (default cc, see _row_adapter): CODE_CHANGE_ADAPTER, ISSUE_CODE_ADAPTER, MR_REVIEW_ADAPTER,
+# GENERAL_ADAPTER. A harness that can't run a row's capability refuses the spawn (fail-closed).
 
 def _build_profiles():
     """The PROFILES table."""
@@ -2619,22 +2378,12 @@ def _exact_label_signal_predicates(label):
 
 
 _BASE_PROFILES = [
-    ("vikunja:task", ANSIBLE_ROW_LABEL, _ANSIBLE_ROW),
-    ("vikunja:task", WIKI_ROW_LABEL, _WIKI_DOCS_ROW),
-    ("gmail", INBOX_ROW_SOURCE, _INBOX_ROW, _source_signal_predicates),
-    ("mail:", "mail" if any(f.get("kind") == "mail" for f in inbox_accounts.ACCOUNTS.values()) else "",
-     _MAIL_ROW, _source_signal_predicates),
     ("vikunja:task", CODE_UI_ROW_LABEL, _CODE_UI_ROW, _exact_label_signal_predicates),
     ("vikunja:task", CODE_ROW_LABEL, _CODE_ROW),
     # @dev ASSIGNEE (no label) routes to the SAME code change-proposer row. Assignee-ONLY, exact
     # membership (_assignee_signal_predicates). Placed AFTER the narrow-label rows so an explicit label
     # still wins first-match, and BEFORE the general row so assignee is the FALLBACK tier, not the catch-all.
     ("vikunja:task", DEV_ASSIGNEE, _CODE_ROW, _assignee_signal_predicates),
-    # @infra-eph ASSIGNEE plus infra:general LABEL gives the generalist infra row. MUST sit BEFORE the plain
-    # @infra-eph row (first match wins; without the label the ticket falls through to stack-proposer).
-    ("vikunja:task", (INFRA_ASSIGNEE, INFRA_GENERAL_LABEL), _INFRA_GENERAL_ROW, _assignee_label_signal_predicates),
-    # @infra-eph ASSIGNEE gives the infra stack-proposer row (/srv/infra MRs). Same tier/ordering as @dev.
-    ("vikunja:task", INFRA_ASSIGNEE, _INFRA_ROW, _assignee_signal_predicates),
     # FLEET_ASSIGNEE (@eph, no label) gives the general worker row. Assignee-ONLY, exact membership
     # (_assignee_signal_predicates), the general mirror of the @dev row above. Placed AFTER the @dev assignee
     # row and BEFORE the eph:general LABEL row (both give the identical _GENERAL_ROW, so order between them is
@@ -2652,8 +2401,6 @@ _BASE_PROFILES = [
     # order for the vikunja rows is untouched.
     ("github", GITHUB_ISSUE_SOURCE, _ISSUE_CODE_ROW, _source_signal_predicates),
     ("gitlab", GITLAB_ISSUE_SOURCE, _ISSUE_CODE_ROW, _source_signal_predicates),
-    # Own namespace, so its position changes no existing first-match; kept above the general row (LAST).
-    ("zulip", ZULIP_ROW_SOURCE, _ZULIP_INBOX_ROW, _source_signal_predicates),
     ("vikunja:task", GENERAL_ROW_LABEL, _GENERAL_ROW),   # routed LAST: narrow labels win first
 ]
 
@@ -2665,14 +2412,19 @@ def _trigger_on(entry):
 
 
 _BASE_PROFILES = [e for e in _BASE_PROFILES if _trigger_on(e)]
+# An older config may still name the trigger of a row that is not part of this tree. Say so: nothing would start.
+for _knob in ("ANSIBLE_ROW_LABEL", "WIKI_ROW_LABEL", "INFRA_ASSIGNEE", "INBOX_ROW_SOURCE", "ZULIP_ROW_SOURCE"):
+    if os.getenv(_knob, "").strip():
+        log.warning("routing: %s is set, but there is no built-in row for it; add your own in routes.json "
+                    "(docs/routes.md)", _knob)
 # routes.json: site-defined agent types. A deployment adds its own rows in CONFIG_DIR/routes.json without
 # touching this file: each row names a trigger (an exact label and/or assignee on a tracker ticket), a signed
 # prompt and one of the capabilities below (or a site capability built on one, see load_site_capabilities). Tool
 # grants stay in code (cc.capability_tool_grant); a row can only pick from this menu, and each entry's plumbing (publish target, MCP config, setting sources, bus env) is copied
 # from the built-in row that already runs that capability. "read" = the read-only grant in a throwaway worktree
-# of the row's repo (agent and backend pin from the ansible row). Other capabilities need per-row code (inbox
+# of the row's repo (agent and backend pin from _READ_ROW). Other capabilities need per-row code (inbox
 # accounts, wiki publish, MR events) and are refused.
-CONFIG_ROUTE_CAPABILITIES = {"read": _ANSIBLE_ROW, "code": _CODE_ROW, "general": _GENERAL_ROW}
+CONFIG_ROUTE_CAPABILITIES = {"read": _READ_ROW, "code": _CODE_ROW, "general": _GENERAL_ROW}
 # prompt domains cc.py/app.py branch on by name (tfa launch, inbox account gate, infra grants): a config row
 # reusing one would inherit that special handling, so they are refused.
 CONFIG_ROUTE_RESERVED_DOMAINS = frozenset({"tfa", "inbox", "infra"})
@@ -3041,11 +2793,6 @@ def _profiles_to_rows(profiles):
         rows.append((ns, *factory(signal), tmpl))
     return rows
 
-
-# Back-compat: keep these two names importable at module level, bound to the ansible profile's
-# generated predicates, so existing callers/tests (`from routing import _assigned_or_labelled_ansible`)
-# keep working unchanged.
-_assigned_or_labelled_ansible, _has_ansible_signal = _label_signal_predicates(ANSIBLE_ROW_LABEL)
 
 # routes.json: built here, below every matcher factory, because load_config_routes() runs them at import.
 SITE_CAPABILITIES = load_site_capabilities()

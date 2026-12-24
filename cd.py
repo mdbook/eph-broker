@@ -34,6 +34,8 @@ read at CALL time), so an unset flag is byte-identical to a broker without this 
    green default-branch pipeline of a listed repo, hand-pushed and operator-merged Full ones included, unless
    every changed path since the last hand-off matches that repo's optional no_deploy_paths. Any uncertainty
    in that comparison keeps the hand-off. Merging to the default branch IS the deploy sign-off once CD_ENABLED.
+   A pipeline GitLab doesn't back, or whose sha is not the branch head, is refused with an ops DM; if GitLab
+   confirms the sha is an ancestor of the head (a newer merge overtook it), it is only logged.
 
 Secrets: the merge token is read at runtime from the env var NAMED by GITLAB_MERGE_TOKEN_ENV (default
 GITLAB_MERGE_TOKEN), falling back to the MR-open token (gitlab_mr.GITLAB_MR_TOKEN_ENV). Its value is never
@@ -908,24 +910,42 @@ def _handle_pipeline(payload, deploy_paths, comment, dm, dm_ops, api):
     return out
 
 
+def _is_ancestor(api, token, repo, sha, head):
+    """True only when GitLab confirms `sha` is an ancestor of `head` (their merge base is `sha` itself).
+    An unreadable head or a failed lookup is False, so the caller stays loud."""
+    if not head:
+        return False
+    try:
+        query = urllib.parse.urlencode([("refs[]", sha), ("refs[]", head)])
+        base = api("GET", f"/projects/{_pid(repo)}/repository/merge_base?{query}", token) or {}
+        return base.get("id") == sha
+    except Exception as e:
+        log.warning("cd: ancestor check failed %s@%s: %s", repo, sha[:8], _err(e))
+        return False
+
+
 def _verify_pipeline(api, token, repo, sha, attrs):
-    """Re-read the pipeline + project from GitLab (the hook payload is not trusted). Returns None if it really is a
-    successful default-branch, non-tag pipeline at `sha`; else a short reason."""
+    """Re-read the pipeline + project from GitLab (the hook payload is not trusted). Returns (None, None) if it
+    really is a successful default-branch, non-tag pipeline at `sha`; else (outcome, short reason), where
+    "ignored:superseded" is the harmless case (a newer commit on top of `sha`) and "verify-failed" is the rest."""
     if not token:
-        return "no GitLab token to verify the pipeline"
+        return "verify-failed", "no GitLab token to verify the pipeline"
     p = api("GET", f"/projects/{_pid(repo)}/pipelines/{attrs.get('id')}", token) or {}
     proj = api("GET", f"/projects/{_pid(repo)}", token) or {}
     if p.get("status") != "success" or p.get("sha") != sha or p.get("tag") \
             or not proj.get("default_branch") or p.get("ref") != proj.get("default_branch"):
-        return (f"GitLab says pipeline {attrs.get('id')} is status={p.get('status')!r} ref={p.get('ref')!r} "
-                f"sha={str(p.get('sha'))[:8]} (default {proj.get('default_branch')!r})")
+        return "verify-failed", (
+            f"GitLab says pipeline {attrs.get('id')} is status={p.get('status')!r} ref={p.get('ref')!r} "
+            f"sha={str(p.get('sha'))[:8]} (default {proj.get('default_branch')!r})")
     branch = urllib.parse.quote(proj["default_branch"], safe="")
     head = ((api("GET", f"/projects/{_pid(repo)}/repository/branches/{branch}", token) or {})
             .get("commit") or {}).get("id")
     if head != sha:   # a stale replay (e.g. manual redelivery after a restart) must not roll prod back
-        return (f"stale: {sha[:8]} is no longer the {proj['default_branch']!r} head "
-                f"(head {str(head)[:8]}) - not rolling back")
-    return None
+        # An ancestor of the head was only overtaken by a newer merge, whose own pipeline hands off.
+        outcome = "ignored:superseded" if _is_ancestor(api, token, repo, sha, head) else "verify-failed"
+        return outcome, (f"stale: {sha[:8]} is no longer the {proj['default_branch']!r} head "
+                         f"(head {str(head)[:8]}) - not rolling back")
+    return None, None
 
 
 def _no_deploy_change(api, token, repo, sha, entry):
@@ -969,16 +989,19 @@ def _no_deploy_change(api, token, repo, sha, entry):
 def _hand_off(payload, repo, sha, entry, kind, attrs, comment, dm, dm_ops, api):
     token = _token()
     try:
-        problem = _verify_pipeline(api, token, repo, sha, attrs)
+        outcome, problem = _verify_pipeline(api, token, repo, sha, attrs)
     except Exception as e:
-        problem = f"pipeline lookup failed: {_err(e)}"
-    if problem:
+        outcome, problem = "verify-failed", f"pipeline lookup failed: {_err(e)}"
+    if outcome == "ignored:superseded":
+        log.info("cd: skipped hand-off repo=%s sha=%s (superseded by a newer commit): %s", repo, sha, problem)
+        return outcome
+    if outcome:
         try:
             dm_ops(f"[CD] deploy hand-off NOT sent for {repo}@{sha[:8]}: {problem}",
                    subject=f"cd-handoff:{repo}")
         except Exception as e:
             log.warning("cd: ops DM failed: %s", e)
-        return "verify-failed"
+        return outcome
     if _no_deploy_change(api, token, repo, sha, entry):
         log.info("cd: skipped hand-off repo=%s sha=%s (all paths match no_deploy_paths)", repo, sha)
         return "ignored:no-deploy-paths"

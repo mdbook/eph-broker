@@ -22629,6 +22629,54 @@ def test_enable_stale_pipeline_replay_not_handed_off():
        "stale replay or a failed head lookup -> no DEPLOY-HANDOFF, ops DM")
 
 
+def test_pipeline_superseded_commit_logged_not_escalated():
+    import cd, urllib.parse
+    repo, head, merge_base = "owner/eph-broker", "c" * 40, ("GET", "/repository/merge_base")
+
+    def run(routes):
+        """One hand-off attempt; returns (outcome, hand-off DMs, ticket comments, ops DMs, info log, calls)."""
+        restore = _cd_env()
+        try:
+            comments, dms, ops, c, d, o = _cd_sinks()
+            gl = _FakeGL({**_cd_verify_routes(head=head), **routes})
+            with patch.object(cd.log, "info") as logged:
+                out = cd.handle_pipeline(_cd_pipeline(), _CD_DEPLOY, comment=c, dm=d, dm_ops=o, api=gl)
+            assert (repo, _CD_SHA) not in cd._HANDED_OFF and cd._LAST_HANDOFF == {}
+            return out, dms, comments, ops, logged.call_args_list, gl.calls
+        finally:
+            restore()
+
+    # the merge base of the sha and the head IS the sha -> ancestor: one log line, nothing sent
+    out, dms, comments, ops, logged, calls = run({merge_base: {"id": _CD_SHA}})
+    assert out == "ignored:superseded", out
+    assert dms == comments == ops == []
+    assert len(logged) == 1 and repo in logged[0][0] and _CD_SHA in logged[0][0], logged
+    path = next(p for _m, p, _b in calls if "/merge_base?" in p)
+    assert urllib.parse.parse_qs(urllib.parse.urlsplit(path).query) == {"refs[]": [_CD_SHA, head]}, path
+
+    # not an ancestor (force push), or a failed/empty/malformed check -> today's DM, still no hand-off
+    for resp in ({"id": "d" * 40}, {"id": head}, _http_error(500, b"x"), _http_error(404, b"nf"), None, {}, []):
+        out, dms, comments, ops, logged, _calls = run({merge_base: resp})
+        assert out == "verify-failed", (resp, out)
+        assert dms == comments == logged == [], resp
+        assert len(ops) == 1 and "NOT sent" in ops[0] and "stale" in ops[0], (resp, ops)
+
+    # an unreadable head is never harmless, and is not worth an ancestor lookup
+    for branch in (None, {}, {"commit": None}, {"commit": {}}):
+        out, dms, comments, ops, _logged, calls = run({("GET", "/repository/branches/main"): branch,
+                                                       merge_base: {"id": _CD_SHA}})
+        assert out == "verify-failed" and dms == comments == [] and len(ops) == 1, (branch, out, ops)
+        assert not any("/merge_base" in p for _m, p, _b in calls), calls
+
+    # any other refusal reason still DMs, even when the ancestor check would say yes
+    out, dms, comments, ops, _logged, _calls = run({**_cd_verify_routes(status="failed", head=head),
+                                                    merge_base: {"id": _CD_SHA}})
+    assert out == "verify-failed" and dms == comments == [], out
+    assert len(ops) == 1 and "status='failed'" in ops[0], ops
+    ok("a sha GitLab confirms is an ancestor of the head -> one log line, no hand-off, no DM; not an ancestor, "
+       "failed check, unreadable head or any other reason -> ops DM as before")
+
+
 def test_enable_cd_mr_author_required_no_user_fallback():
     import cd
     restore = _cd_env()

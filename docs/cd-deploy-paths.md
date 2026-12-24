@@ -32,7 +32,10 @@ Default **off**. Set `CD_ENABLED=1` in the broker env to enable.
    re-reads the pipeline (status, sha, ref, tag) and the project's default branch from the GitLab API and
    sends nothing (it DMs the escalation target instead) if they don't back the hook payload. The pipeline's sha must also still
    be the **current head** of the default branch: a stale replay (e.g. a manual redelivery after a restart,
-   or an older pipeline finishing after a newer merge) is refused so it can't roll prod back.
+   or an older pipeline finishing after a newer merge) is refused so it can't roll prod back. If GitLab confirms
+   the sha is an ancestor of the current head, a newer commit simply replaced it and gets its own hand-off, so
+   the broker writes one log line and sends no DM. If it is not an ancestor (a force push), or the head or the
+   ancestor check can't be read, the DM still goes out.
 
    With `CD_ENABLED=1`, every green default-branch pipeline of a listed repo is handed off, including
    hand-pushed commits and Full-tier MRs a human merged, unless its optional `no_deploy_paths` rule applies

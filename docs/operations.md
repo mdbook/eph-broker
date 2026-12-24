@@ -109,7 +109,7 @@ systemctl kill -s HUP eph-broker
 | Runtime `settings`, `model_denylist` in broker config | Applies to future requests/turns/routes; environment values are startup defaults |
 | `constraints.json` or `constraints` section | Applies to adapter/coalescer/liveness; fractional durations stay fractional, running invocations keep their timeout |
 | `approved-prompts.json` | Read at every worker start, so no reload or restart needed |
-| Bootstrap settings, `routes.json`, provenance, inbox accounts, `config/site.conf` and the environment | Restart the broker. See [the lifecycle inventory](../README.md#runtime-settings-and-reload-inventory) |
+| Bootstrap settings, `routes.json`, provenance, inbox accounts, `config/site.conf` and the environment | Restart the broker. See [the lifecycle inventory](settings.md#runtime-settings-and-reload-inventory) |
 
 A bad edit never takes the broker down. A file that can't be read or parsed, or a `windows` value that isn't a
 number of seconds, is logged as an error and the broker keeps the last good copy of that file. A broken

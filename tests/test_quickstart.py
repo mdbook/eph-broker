@@ -1,13 +1,18 @@
 """The source and Docker previews use neutral config without account or socket access."""
 from contextlib import contextmanager
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.error
+import urllib.request
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -225,6 +230,142 @@ def test_quickstart_document_links_exist():
                 assert (page.parent / link.split("#", 1)[0]).exists(), (page, link)
 
 
+def _anchors(page):
+    """GitHub-style heading anchors of a Markdown page, fenced code left out."""
+    anchors, counts = set(), {}
+    for heading in re.findall(r"^#{1,6} +(.+?)\s*$", re.sub(r"^```.*?^```", "", page.read_text(), flags=re.S | re.M),
+                              re.M):
+        slug = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", heading).lower()
+        slug = re.sub(r"[^\w\- ]", "", slug).replace(" ", "-")
+        n = counts.get(slug, 0)
+        counts[slug] = n + 1
+        anchors.add(f"{slug}-{n}" if n else slug)
+    return anchors
+
+
+def _broken_links(root):
+    broken = []
+    for page in [*root.glob("*.md"), *(root / "docs").glob("*.md")]:
+        text = re.sub(r"^```.*?^```", "", page.read_text(), flags=re.S | re.M)
+        for link in re.findall(r"\]\(([^)\s]+)\)", text):
+            if re.match(r"[a-z]+:", link):
+                continue
+            path, _, anchor = link.partition("#")
+            target = page.parent / path if path else page
+            if target.resolve() == root / "AGENTS.md" and not target.exists():
+                continue        # the broker strips root charters from its workers' worktrees
+            if not target.exists() or (anchor and target.suffix == ".md" and anchor not in _anchors(target)):
+                broken.append((page.name, link))
+    return broken
+
+
+def test_relative_doc_links_and_anchors_resolve():
+    assert not _broken_links(ROOT), _broken_links(ROOT)
+
+
+def test_first_merge_request_guide_keeps_secrets_hidden():
+    # The secrets file must sit where the worker sandbox hides it, and saved state must not.
+    import sandbox
+    from unittest.mock import patch
+
+    guide = (ROOT / "docs/first-merge-request.md").read_text()
+    with _preview_directory() as home, patch.dict(os.environ, {"HOME": str(home), "WORKER_SANDBOX_HIDE": ""}):
+        def hidden(path):
+            path = os.path.realpath(os.path.expanduser(path))
+            return any(path == p or path.startswith(p + os.sep) for p in sandbox.hidden_paths())
+        secrets = set(re.findall(r"~/[\w./-]+\.env\b", guide))
+        assert secrets and all(hidden(p) for p in secrets), secrets
+        events = re.search(r"^EVENTS_LOG=(/\S+)$", guide, re.M).group(1)
+        assert not hidden(events.replace("/home/owner", "~", 1)) and not events.startswith("/tmp/"), events
+
+
+def _public_tree(out):
+    """The tree a reader of the guide clones: a copy of this one, without anyone's own settings."""
+    ignored = [".git", "quickstart-*", "__pycache__", ".pytest_cache", ".eph"]
+    ignored += ["site.conf", "site.env", "broker.yaml", "broker.json"]
+    shutil.copytree(ROOT, out, ignore=shutil.ignore_patterns(*ignored))
+
+
+def _request(port, path, body=None, token=None):
+    headers = {"X-Gitlab-Event": "Issue Hook", "Content-Type": "application/json"}
+    if token:
+        headers["X-Gitlab-Token"] = token
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=5) as reply:
+            return reply.status, json.loads(reply.read())
+    except urllib.error.HTTPError as error:
+        return error.code, None
+
+
+def test_first_merge_request_guide_starts_the_broker():
+    """Follow the guide's own blocks in the public tree, up to the first issue (no GitLab or agent account here)."""
+    with _preview_directory() as state:
+        tree, home, tools = state / "public", state / "home", state / "bin"
+        _public_tree(tree)
+        assert not _broken_links(tree), _broken_links(tree)
+        assert len(list((tree / "prompts").rglob("*.md"))) == 4, "the guide and docs/prompts.md say four prompts ship"
+        home.mkdir()
+        tools.mkdir()
+        for name in ("sh", "git", "mkdir", "chmod", "touch"):
+            (tools / name).symlink_to(shutil.which(name))
+        (tools / "python3").symlink_to(sys.executable)
+        guide = (tree / "docs/first-merge-request.md").read_text()
+        blocks = re.findall(r"^```(sh|json)\n(.*?)^```", guide, re.S | re.M)
+        copies = [line.split() for line in blocks[0][1].splitlines() if line.startswith("cp ")]
+        settings = next(b for _, b in blocks if b.startswith("GITLAB_WEB_URL="))
+        secrets_dir = next(b for _, b in blocks if "mkdir -p" in b)
+        start = re.search(r"`(set -a; .*?python3 app\.py)`", guide).group(1)
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        env = {"PATH": str(tools), "HOME": str(home), "TMPDIR": str(state), "PORT": str(port),
+               "PYTHONDONTWRITEBYTECODE": "1"}
+        assert len(copies) == 2, copies
+        for _, source, target in copies:
+            shutil.copyfile(tree / source, tree / target)
+        (tree / "config/provenance.json").write_text(next(b for kind, b in blocks if kind == "json"))
+        with open(tree / "config/site.conf", "a") as conf:
+            conf.write(settings.replace("/home/owner", str(home)))
+        subprocess.run(["sh", "-ec", secrets_dir], env=env, cwd=tree, check=True)
+        secrets = home / ".config/eph-broker/eph-broker.env"
+        assert secrets.stat().st_mode & 0o777 == 0o600 and secrets.parent.stat().st_mode & 0o777 == 0o700
+        secrets.write_text("GITLAB_MR_TOKEN=example\nGITLAB_WEBHOOK_TOKEN=example-hook\n")
+
+        # The prerequisite is real: no bwrap on the PATH, no broker.
+        refused = subprocess.run(["sh", "-c", start], env=env, cwd=tree, capture_output=True, text=True, timeout=30)
+        assert refused.returncode and "requires bubblewrap" in refused.stderr, refused.stderr
+        # Startup only looks bwrap up, so a stand-in is enough on a host without it.
+        (tools / "bwrap").symlink_to(shutil.which("bwrap") or shutil.which("true"))
+        with open(state / "broker.log", "w") as log:
+            broker = subprocess.Popen(["sh", "-c", start.replace("python3 app.py", "exec python3 app.py")],
+                                      env=env, cwd=tree, stdout=log, stderr=log)
+        try:
+            for _ in range(100):
+                assert broker.poll() is None, (state / "broker.log").read_text()
+                try:
+                    status, health = _request(port, "/health")
+                    break
+                except OSError:
+                    time.sleep(0.2)
+            else:
+                raise AssertionError((state / "broker.log").read_text())
+            assert status == 200 and health["ok"] is True, health
+            assert health["issue_author_allowlist"] == ["your-gitlab-username"], health
+            issue = {"object_kind": "issue", "user": {"username": "stranger"},
+                     "project": {"path_with_namespace": "group/app"},
+                     "object_attributes": {"iid": 9001, "action": "open", "title": "Example", "description": ""}}
+            assert _request(port, "/webhooks/gitlab", issue, "wrong")[0] == 401
+            status, reply = _request(port, "/webhooks/gitlab", issue, "example-hook")
+            assert status == 200 and "ignored" in reply, (status, reply)
+        finally:
+            broker.terminate()
+            broker.wait(timeout=20)
+        assert (home / ".local/state/eph-broker/broker-state.sqlite3").is_file()
+
+
 def test_screenshot_demo_is_synthetic_and_read_only():
     with _preview_directory() as state:
         probe = r'''
@@ -381,6 +522,9 @@ if __name__ == "__main__":
     test_docker_smoke_isolated_and_cleans_up()
     test_docker_smoke_failures_report_logs_and_clean_up()
     test_quickstart_document_links_exist()
+    test_relative_doc_links_and_anchors_resolve()
+    test_first_merge_request_guide_keeps_secrets_hidden()
+    test_first_merge_request_guide_starts_the_broker()
     test_screenshot_demo_is_synthetic_and_read_only()
     test_screenshot_broker_cleanup_on_capture_failure()
     test_screenshot_capture_views_and_browser_cleanup()

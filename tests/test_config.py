@@ -1308,7 +1308,10 @@ def test_settings_environment_inventory():
                 names.add(key.value)
 
     reference = (root / "docs/settings.md").read_text(encoding="utf-8")
-    documented = set(re.findall(r"`([A-Z][A-Z0-9_]*)`", reference))
+    # The reload inventory at the end names settings without defaults, so a mention there is not documentation.
+    tables, heading, _ = reference.partition("\n## Runtime settings and reload inventory\n")
+    assert heading, "docs/settings.md lost its reload inventory"
+    documented = set(re.findall(r"`([A-Z][A-Z0-9_]*)`", tables))
     assert not names - documented, "missing settings: " + ", ".join(sorted(names - documented))
     for suffix in ("CMD", "UPSTREAM", "SOCKET", "MAX_STREAMS", "LABEL", "GROUP", "VERSION_FILE", "DISABLED_FILE"):
         assert "`BROKER_MODULE_<NAME>_" + suffix + "`" in reference

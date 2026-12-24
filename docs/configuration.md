@@ -150,7 +150,7 @@ Which value wins:
 and `pool-vikunja-ids` are applied on `SIGHUP`. Runtime settings in the file then win over startup defaults,
 including environment values. Bad settings/constraints keep their last good applied values (logged).
 Paths, ports, identities and other bootstrap definitions still require restart. The classification inventory
-is in [README](../README.md#runtime-settings-and-reload-inventory). The section table is in
+is in [settings.md](settings.md#runtime-settings-and-reload-inventory). The section table is in
 [operations.md](operations.md#reloading-config). Quote dates and times (`"2026-10-18"`): YAML reads them as dates, and the
 broker only takes strings, numbers, true/false, lists and mappings. Never put secrets in it, see
 [Secrets](#secrets).

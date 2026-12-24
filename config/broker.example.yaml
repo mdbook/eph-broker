@@ -15,7 +15,8 @@ hold_labels: [blocked]
 # Environment settings, the same keys as config/site.example.conf. The real environment wins over these,
 # and these win over site.conf. Values are strings, numbers or true/false (true becomes "1"). Quote anything
 # YAML might read as something else (on, off, 0755). On SIGHUP, runtime settings below override the startup
-# defaults (including env); paths, ports and identities still require restart. See README's inventory.
+# defaults (including env); paths, ports and identities still require restart. See the
+# reload inventory in docs/settings.md.
 # Never put secrets here, see docs/configuration.md#secrets.
 settings:
   TICKET_URL_TEMPLATE: "https://tracker.example.com/tasks/{}"

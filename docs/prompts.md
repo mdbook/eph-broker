@@ -48,7 +48,7 @@ No differences means you can delete the site copies. If you changed a prompt and
 | Path | What it is |
 |---|---|
 | `modules/` | 12 Markdown fragments, one concern each |
-| `workers/<domain>/<class>.json` | One manifest per worker class; three ship |
+| `workers/<domain>/<class>.json` | One manifest per worker class; four ship |
 | `prompts/<domain>/<class>.md` | The rendered prompts, committed so you can read and diff them |
 | `approved-prompts.json` | The sha256 you approved for each rendered prompt |
 | `tools/render-prompts.py` | The renderer (standard library only) |
@@ -76,7 +76,8 @@ modules/
   outputs/mr-review.md
 ```
 
-The three manifests combine them as follows.
+The manifests combine them as follows. The fourth, `mr-review/quick`, is `mr-review/agent` with the lighter
+`scopes/mr-review-quick` in place of `scopes/mr-review`.
 
 | Class | Sections, in order |
 |---|---|

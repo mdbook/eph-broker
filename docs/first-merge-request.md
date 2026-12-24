@@ -2,9 +2,18 @@
 
 The shortest path uses a GitLab issue as the ticket, so you don't need tracker glue yet. Allow 30 to 60
 minutes for configuration once accounts and the CLI are ready, plus the agent's run time.
-This is an estimate from reading the steps, not a timed install. You need four things first: a Linux host with
-Python 3.9+ and git, a GitLab project, a GitLab bot user with a token (below), and a checkout of that project on
-the host with an https `origin`.
+This is an estimate from reading the steps, not a timed install. You need these first:
+
+- a Linux host with Python 3.9+, git and [bubblewrap](https://github.com/containers/bubblewrap) (package
+  `bubblewrap`, command `bwrap`). It sandboxes the workers, and the broker refuses to start without it. The host
+  must allow user and PID namespaces ([security.md](security.md#os-boundary-on-by-default));
+- [Claude Code](https://www.anthropic.com/claude-code) installed, on the `PATH` of the user the broker will run as
+  and logged in as that user (run `claude` once and sign in), on an account that can pay for workers. An API key in
+  the broker's environment is not passed to workers;
+- a GitLab project, and a GitLab bot user with a token (below);
+- a checkout of that project on the host with an https `origin` (the second clone below).
+
+Run everything below as the user the broker will run as.
 
 ```sh
 git clone https://github.com/mdbook/eph-broker
@@ -40,10 +49,26 @@ ISSUE_REPO_MAP=gitlab:group/app=/srv/git/app
 ISSUE_AUTHOR_ALLOWLIST=your-gitlab-username
 # optional: lets the worker run this repo's tests (pytest, npm, go, ...)
 CODE_REPO_RUNNER_SEEDS=/srv/git/app=pytest
+# the event log; the broker's saved state goes in the same directory
+EVENTS_LOG=/home/owner/.local/state/eph-broker/events.jsonl
 ```
 
-Two secrets go in the broker's environment rather than `site.conf`. Put them in a file only you can read, for
-example `~/eph-broker.env` (`chmod 600`):
+Set `EVENTS_LOG` to a path that survives a reboot: the default is in a temp folder, and without it the broker
+forgets which tickets it already finished when it restarts. Write the full path, because `~` and `$HOME` are not
+expanded in `site.conf`. Keep it out of `~/.config/eph-broker`, which is for secrets.
+
+Two secrets go in the broker's environment rather than `site.conf`. Put them in `~/.config/eph-broker/`, which the
+worker sandbox hides by default. A file elsewhere in your home directory would be readable by workers. Create it
+so only you can read it:
+
+```sh
+mkdir -p ~/.config/eph-broker
+chmod 700 ~/.config/eph-broker
+touch ~/.config/eph-broker/eph-broker.env
+chmod 600 ~/.config/eph-broker/eph-broker.env
+```
+
+Then put these two lines in it:
 
 ```sh
 GITLAB_MR_TOKEN=<the bot token above>
@@ -62,9 +87,9 @@ Then set up the user the broker runs as:
 - a git identity for the worker's commits (`git config --global user.name` and `user.email`);
 - write access to the checkout's `.git`, because each worker gets a `git worktree` of it.
 
-Read the three shipped prompts in `prompts/`. The public source already includes their hashes in
+Read the four shipped prompts in `prompts/`. The public source already includes their hashes in
 `approved-prompts.json`; keep those hashes if the prompts are unchanged, or sign your own ([docs/prompts.md](prompts.md)). Start the broker with the secrets in its environment
-(`set -a; . ~/eph-broker.env; set +a; python3 app.py`), put a reverse proxy in front of
+(`set -a; . ~/.config/eph-broker/eph-broker.env; set +a; python3 app.py`), put a reverse proxy in front of
 `127.0.0.1:8787`, and add a GitLab project webhook for issue events pointing at `/webhooks/gitlab` with the same
 secret token. Open an issue. A few seconds later a worker starts; when it finishes you get an `eph/issue/...`
 branch, an MR that closes the issue when you merge it, a review note on the MR, and the worker's summary as a
@@ -80,7 +105,7 @@ n8n flow in [docs/n8n-vikunja-tap.json](n8n-vikunja-tap.json) ([docs/n8n.md](n8n
 1. In Vikunja, make an API token (Settings, API Tokens) with task read and write access, and a user for the bot.
 2. Add to `config/site.conf`: `BROKER_MCP_SH=/abs/path/to/eph-broker/tools/mcp.sh` (a wrapper around the bridge; point at `mcp.sh`, not at
    `vikunja_bridge.py`, because the worker deny floor matches the name `mcp.sh`).
-3. Add to `~/eph-broker.env`: `VIKUNJA_URL=https://vikunja.example.com`, `VIKUNJA_TOKEN=<the API token>` and
+3. Add to `~/.config/eph-broker/eph-broker.env`: `VIKUNJA_URL=https://vikunja.example.com`, `VIKUNJA_TOKEN=<the API token>` and
    `BROKER_HMAC_SECRET=<a random string>` (the same one goes in the tap's signing step), then restart the broker.
 4. Import and activate the linked n8n flow, configuring its broker URL and signing secret as described in
    [n8n.md](n8n.md).

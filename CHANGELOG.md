@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Setting `EPH_WRITE_DOCKER_SYNC_REPO` no longer stops granted workers on that repo (ticket 4374). They are cut from a
+  separate clone under the new `EPH_WRITE_DOCKER_SYNC_CLONE_ROOT` (default `~/.cache/ew/s`), so nothing they can write
+  is shared with the live checkout. A missing or non-git live checkout now refuses only the sync. See
+  [docs/security.md](docs/security.md#separate-clone-for-granted-workers).
 - The Agents tab shows model and context size for every Claude Code and Codex agent with a live transcript, on any host
   (ticket 4762). Before, only agents this host's fleet file measured had them. Codex agents need the new
   `agentdir tail` too; update the viewer first.

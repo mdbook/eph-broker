@@ -38,6 +38,7 @@ import events                         # outbound mr.opened (EVENTS_WEBHOOK_URL; 
 import notify                         # notify.delivered: ack a try-stop alert only on a real delivery
 import test_environment
 import sandbox
+import sync_clone                     # granted workers are cut apart from the docker sync target
 from worktree import PushTargetRefused   # fail-closed push target (BROKER_PUSH_HOSTS only)
 from worktree import format_wip_skipped, WIP_SKIPPED_LIST_MAX   # turn-cap WIP: name new files left out
 import tickets                        # ticket ref grammar (ref_from_key, vikunja_ref, vikunja_id)
@@ -3967,6 +3968,15 @@ class CCAdapter(Adapter):
             "<code>base:</code> line to work from the default branch, then re-trigger.</p>"), run_id)
         self._alert_ops(f"code worker {key} rejected: {reason}", subject=f"reject:{key}")
 
+    def _refuse_sync_clone(self, key, run_id, reason):
+        """A granted worker's separate clone could not give a fresh cut -> no worker, never old code. Never raises."""
+        log.warning("code spawn REJECTED key=%s: %s (fail-closed, no worker cut)", key, reason)
+        self._post_ticket_note(key, (
+            f"<p><b>Blocked:</b> no worker was spawned (fail-closed).</p><p>{html.escape(reason)}.</p>"
+            "<p>Granted workers for this repo start from a separate clone. Ops has been notified; re-trigger once "
+            "the remote or the clone is fixed.</p>"), run_id)
+        self._alert_ops(f"code worker {key} rejected: {reason}", subject=f"reject:{key}")
+
     def _refuse_declared_repo(self, key, run_id, kind, ticket_text, declared, reason, alert):
         """A `repo:` line whose first token does not resolve -> no worker (fail closed). Post one ticket comment
         naming the line it read and why it failed (instead of a journal-only reject), then send the same ops
@@ -4989,10 +4999,14 @@ class CCAdapter(Adapter):
                 if getattr(route, "repo_lock_scope", "phases") == "run":
                     self._acquire_wait(key, repo_lock, "repo_lock")
                     repo_lock_held = True
+                cut_repo, cut_root = target_repo, pub["worktree_base"]
                 try:
                     with self._repo_operation(key, repo_lock, repo_lock_held):
+                        if infra_grant is not None:      # never share a .git or folder with the docker sync target
+                            cut_repo, cut_root = sync_clone.cut_base(target_repo, cut_root)
                         worktree = self.worktree_mgr.make(
-                            key, base_repo=target_repo, worktrees_root=pub["worktree_base"],
+                            key, base_repo=cut_repo, worktrees_root=cut_root,
+                            **({"identity_repo": target_repo} if cut_repo != target_repo else {}),
                             publish_ref=(continuation["branch"] if continuation else
                                          continue_branch or publish["mr_target_ref"]),
                             suppress_hooks=True,
@@ -5001,8 +5015,16 @@ class CCAdapter(Adapter):
                             git_identity=routing.worker_git_identity(route),
                             **({"also_fetch": (publish["mr_target_ref"], default_branch)}
                                if continuation else {"also_fetch": (default_branch,)} if base_branch else {}))
+                except sync_clone.SyncCloneError as e:
+                    if continuation:
+                        raise
+                    attempted = False                    # nothing was cut; a later trigger may succeed
+                    self._refuse_sync_clone(key, run_id, str(e))
+                    return
                 except subprocess.CalledProcessError as e:
                     why = (e.stderr or '').strip()[:200] or e
+                    if cut_repo != target_repo:
+                        why = sync_clone.redact(why)
                     if continuation:
                         raise                           # Report the saved WIP failure, not the ticket's base
                     elif continue_branch:
@@ -5011,6 +5033,10 @@ class CCAdapter(Adapter):
                     elif base_branch:
                         self._refuse_base_branch(key, run_id, f"could not fetch base branch {base_branch!r} "
                                                  f"from origin ({why})", base_line, base_branch)
+                    elif cut_repo != target_repo:
+                        attempted = False
+                        self._refuse_sync_clone(key, run_id, "could not cut the worktree from a freshly fetched "
+                                                f"origin/{publish['mr_target_ref']} ({why})")
                     else:
                         raise
                     return

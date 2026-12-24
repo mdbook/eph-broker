@@ -24908,9 +24908,10 @@ def test_infra_branch_naming_eph_infra():
 
 
 def _run_infra_worker(publish_result, allowed=True, ticket="**title:** t\n**description:** <p>x</p>\n",
-                          row=None, labels=None):
+                          row=None, labels=None, repo=None, manager=None):
     """Drive _run_worker end-to-end on the infra row (or `row`) with a fake claude (one done turn).
-    Returns (calls, made_kw, dms, alerts, comments); pass a `labels` list to collect parked-label task ids."""
+    Returns (calls, made_kw, dms, alerts, comments); pass a `labels` list to collect parked-label task ids.
+    `repo` + `manager`: a real fixture repo and WorktreeManager, with worktrees under <repo>/.worktrees."""
     import adapters.cc as CCM
     import routing as RT
     row = row or RT._INFRA_ROW
@@ -24925,12 +24926,13 @@ def _run_infra_worker(publish_result, allowed=True, ticket="**title:** t\n**desc
             def save_wip(self, k): calls.append("save_wip")
             def remove(self, k): calls.append("remove")
         route = Route(**{**row.__dict__, "model": "m", "env": {},
-                         "publish": {**row.publish, "code_repo_path": d, "worktree_base": d}})
+                         "publish": {**row.publish, "code_repo_path": repo or d,
+                                     "worktree_base": os.path.join(repo, ".worktrees") if repo else d}})
         class _Router:
             def route(self, k, b): return route
         class _PL:
             def load(self, *a): return "SYS"
-        a = CCAdapter(router=_Router(), worktree_mgr=_WM(), prompt_loader=_PL(),
+        a = CCAdapter(router=_Router(), worktree_mgr=manager or _WM(), prompt_loader=_PL(),
                       envelope_parser=EnvelopeParser(), claude_bin=fake, cmd_poll_s=0.05,
                       ticket_fetcher=lambda tid: ticket,
                       comment_poster=lambda tid, html_, rid: comments.append((tid, html_)),
@@ -24938,7 +24940,7 @@ def _run_infra_worker(publish_result, allowed=True, ticket="**title:** t\n**desc
                       alert_ops=lambda msg, subject=None: alerts.append(msg),
                       agent_dm=lambda handle, text: dms.append((handle, text)))
         saved = (RT.code_repo_allowed, CCM.resolve_default_branch, CCM.open_mr)
-        RT.code_repo_allowed = lambda r: allowed and r == d
+        RT.code_repo_allowed = lambda r: allowed and r == (repo or d)
         CCM.resolve_default_branch = lambda repo, fallback="main": "master"
         def _open(repo, branch, target, key=None, **kw):
             calls.append(("open_mr", repo, branch, target))
@@ -26259,6 +26261,66 @@ def test_infra_spawn_writes_grant_and_revokes_at_teardown():
         assert left == [] and comments and "mcp-rw audit" not in comments[0][1]
     ok("trusted infra spawn writes the grant + mcp-rw.sh + brief write_grant, revoked at teardown, audit "
        "appended; untrusted / write:none / flag off / untrusted assigner -> no grant")
+
+
+def test_infra_docker_sync_cuts_only_granted_workers_from_separate_clone():
+    """The spawn path on a real fixture: which clone each worker is cut from, published under and removed from."""
+    import worktree as W
+    with tempfile.TemporaryDirectory() as d:
+        d = os.path.realpath(d)
+        upstream, live, clones = (os.path.join(d, n) for n in ("upstream", "live", "clones"))
+
+        def git(*args):
+            return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.test", *args],
+                                  check=True, capture_output=True, text=True).stdout.strip()
+        git("init", "-q", "-b", "master", upstream)
+        git("-C", upstream, "commit", "-q", "--allow-empty", "-m", "one")
+        git("clone", "-q", upstream, live)
+        git("-C", upstream, "commit", "-q", "--allow-empty", "-m", "two")
+        head = git("-C", upstream, "rev-parse", "HEAD")
+        cuts, published = [], []
+
+        class _Manager(W.WorktreeManager):
+            def make(self, key, **kw):
+                path = super().make(key, **kw)
+                cuts.append((self._made[key][0], path, self.cut_sha(key), self._policy_repo(key, None)))
+                return path
+
+            def publish_mr(self, key, **kw):           # a commit was pushed; only the network is stubbed
+                published.append(self._policy_repo(key, self._made[key][0]))
+                return "eph/infra/x"
+
+        def run(labels=(), **env):
+            cuts.clear(), published.clear()
+            with _Env(EPH_WRITE_GRANTS_ENABLED="1", EPH_WRITE_GRANT_DIR=os.path.join(d, "grants"),
+                      MODEL_LABEL_TRUSTED_CREATORS="owner,ops", EPH_WRITE_DOCKER_SYNC_CLONE_ROOT=clones,
+                      **{"EPH_WRITE_DOCKER_SYNC_REPO": live, **env}):
+                return _run_infra_worker("eph/infra/x", ticket=_ticket("owner", labels), repo=live,
+                                         manager=_Manager(live, os.path.join(live, ".worktrees")))
+
+        own = os.path.join(live, ".worktrees")
+        for labels, env in (((), {"EPH_WRITE_DOCKER_SYNC_REPO": None}), (["write:none"], {})):
+            run(labels, **env)
+            assert len(cuts) == 1 and cuts[0][0] == live and os.path.dirname(cuts[0][1]) == own, cuts
+            assert cuts[0][3] is None and not os.path.exists(clones), "unset or ungranted: exactly as before"
+        calls = run()[0]
+        (repo, path, sha, policy), = cuts
+        assert os.path.dirname(repo) == clones and path.startswith(os.path.join(clones, "w") + os.sep), cuts
+        assert sha == head and policy == live and published == [live], (cuts, published)
+        assert [c for c in calls if c[0] == "open_mr"] == [("open_mr", live, "eph/infra/x", "master")], calls
+        assert not os.path.exists(path), "worktree removed at teardown"
+        assert git("-C", repo, "worktree", "list", "--porcelain").count("worktree ") == 1, "from the right clone"
+
+        os.rename(upstream, upstream + "-gone")
+        calls, _, _, alerts, comments = run()          # the clone exists, but its remote cannot be fetched
+        assert cuts == [] and len(comments) == 1, (cuts, comments)
+        assert "no worker was spawned" in comments[0][1] and "freshly fetched origin/master" in comments[0][1], comments
+        assert any("freshly fetched origin/master" in m for m in alerts), alerts
+        shutil.rmtree(clones)
+        calls, _, _, alerts, comments = run()          # nor can it be cloned
+        assert cuts == [] and "separate clone for granted workers is unavailable" in comments[0][1], comments
+    ok("infra docker sync: only a granted worker is cut from the separate clone; publish and removal follow; a failed "
+       "fetch or clone refuses with the reason on the ticket")
 
 
 def test_infra_codex_write_grant_refuses_with_ticket_note():

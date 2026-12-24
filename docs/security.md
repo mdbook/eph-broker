@@ -128,8 +128,31 @@ the wrapper updates, for example `/srv/containers`. There is no built-in site pa
 filesystem read-only and the relay refuses `docker-rw.sh sync` with the missing setting's name, before
 running the wrapper. If the `docker-sync` bundle is enabled without this setting, broker startup logs one
 warning. This is operator configuration, not a route environment override or a worker argument.
-The checkout must have a real `.git` directory, not a worktree pointer or symlink, and must not overlap
-worker-writable paths. The relay snapshots the configured location at setup and refuses redirected paths.
+The checkout must have a real `.git` directory, not a worktree pointer or symlink. If it is missing or has no
+usable `.git`, only the sync is refused, with the reason in the relay's answer; the worker and its other writes
+carry on. The checkout must not overlap worker-writable paths: an overlap refuses the whole turn. The relay
+snapshots the configured location at setup and refuses redirected paths.
+
+##### Separate clone for granted workers
+
+A worktree shares the `.git` of the repo it is cut from, so a worker cut from the live checkout could write the
+hooks and config the sync trusts. While `EPH_WRITE_DOCKER_SYNC_REPO` is set, a worker with a write grant (on any
+harness) whose repo overlaps that checkout is cut from a separate clone under
+`EPH_WRITE_DOCKER_SYNC_CLONE_ROOT` (default `~/.cache/ew/s`). Its worktree also goes there, under `w/`, if the
+row's worktree root is inside the live checkout. Without the setting, and for workers without a grant or on
+another repo outside the checkout, nothing changes.
+
+- The clone is made from the checkout's `origin` on first use, never from the checkout itself, whose object files
+  git would hardlink. Each cut copies `origin`'s fetch and push URLs and the commit identity from the live
+  checkout. No other repo-local git config is copied.
+- Each worktree starts from a freshly fetched `origin/<base>`. If the clone or the fetch fails, no worker starts
+  and the ticket says why.
+- A clone that is no longer a usable git directory is renamed to `<name>.broken-<time>`, logged, and cloned
+  again. Delete the renamed copy once you have looked at it.
+- Push credentials and the CI policy are still looked up by the live checkout's path, and cleanup removes the
+  worktree from the clone.
+
+Workers without a grant are still cut from the live checkout and can write its `.git`, as before.
 
 Only `docker-rw.sh sync` with exactly that one argument and a current `docker-sync` grant bundle gets the
 additional writable mounts: the checkout's `.git` and working tree. Fetch needs to write git metadata;

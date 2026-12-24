@@ -515,6 +515,7 @@ class WorktreeManager:
         # key -> the worktree's `.git` gitdir pointer as make() created it (see _checked()).
         self._gitdirs = {}
         self._git_identities = {}        # key -> row identity for broker WIP commits and wiki rebases
+        self._identity_repos = {}        # key -> the checkout whose push policy applies, when cut from its clone
         self._wip_skipped = {}           # key -> [(path, reason)] new files the last save_wip left out
 
     def path_for(self, key, worktrees_root=None):
@@ -523,11 +524,14 @@ class WorktreeManager:
         return os.path.join(worktrees_root or self.worktrees_root, name)
 
     def make(self, key, *, base_repo=None, worktrees_root=None, publish_ref=None, suppress_hooks=False,
-             expect_sha=None, sleep=None, also_fetch=(), git_identity=None):
+             expect_sha=None, sleep=None, also_fetch=(), git_identity=None, identity_repo=None):
         """Create a worktree for `key` (see _make_once), return the path.
 
         git_identity = the row's GIT_AUTHOR_*/GIT_COMMITTER_* environment, retained for WIP commits
         and wiki rebase retries. Empty/unset preserves the legacy global identity fallback.
+
+        identity_repo = the configured checkout when base_repo is a separate clone of it (sync_clone.py). Push
+        credentials and the CI policy are looked up by that path; all git work stays in base_repo.
 
         also_fetch = extra branch names whose origin/<branch> tracking refs are refreshed (explicit refspec,
         best-effort: a failure only logs) before the cut, so a worker cut from a `base:` branch can
@@ -551,7 +555,8 @@ class WorktreeManager:
         want = (expect_sha or "").strip().lower()
         if not want:
             return self._make_once(key, base_repo=base_repo, worktrees_root=worktrees_root,
-                                   publish_ref=publish_ref, suppress_hooks=suppress_hooks, git_identity=git_identity)
+                                   publish_ref=publish_ref, suppress_hooks=suppress_hooks, git_identity=git_identity,
+                                   identity_repo=identity_repo)
         if not _SHA_RE.match(want):
             raise CutShaMismatch(f"worktree {key}: expected head {want!r} is not a 7-40 hex sha")
         sleep = sleep or time.sleep
@@ -561,7 +566,8 @@ class WorktreeManager:
                 sleep(delay)
             try:
                 path = self._make_once(key, base_repo=base_repo, worktrees_root=worktrees_root,
-                                       publish_ref=publish_ref, suppress_hooks=suppress_hooks, git_identity=git_identity)
+                                       publish_ref=publish_ref, suppress_hooks=suppress_hooks, git_identity=git_identity,
+                                       identity_repo=identity_repo)
             except subprocess.CalledProcessError as e:
                 got = f"<git error: {(e.stderr or '').strip() or e}>"
                 log.warning("worktree make key=%s: cut failed (attempt %d/%d): %s -> retry",
@@ -578,7 +584,7 @@ class WorktreeManager:
                              f"{len(CUT_SHA_RETRY_S) + 1} attempts")
 
     def _make_once(self, key, *, base_repo=None, worktrees_root=None, publish_ref=None, suppress_hooks=False,
-                   git_identity=None):
+                   git_identity=None, identity_repo=None):
         """Create a worktree for `key`, strip its charter, return the path.
 
         Default (read domain): a detached worktree off self.base_repo @ current HEAD, in
@@ -614,6 +620,7 @@ class WorktreeManager:
         self._made.pop(key, None)                # drop any stale in-process tracking for this key
         self._gitdirs.pop(key, None)
         self._git_identities.pop(key, None)
+        self._identity_repos.pop(key, None)
         if publish_ref:
             # freshen the upstream tip before the cut; cut from the SHA THIS fetch stored (explicit
             # refspec), never the shared, raceable FETCH_HEAD
@@ -656,6 +663,8 @@ class WorktreeManager:
         self._gitdirs[key] = _gitdir_pointer(path)   # recorded BEFORE the worker ever runs in `path`
         self._made[key] = (repo, path, cut_sha)
         self._git_identities[key] = dict(git_identity or {})
+        if identity_repo:
+            self._identity_repos[key] = identity_repo
         log.info("worktree cut key=%s base=%s sha=%s path=%s", key, _cut_desc, cut_sha, path)
         return path
 
@@ -663,6 +672,7 @@ class WorktreeManager:
         repo, path, _ = self._made.pop(key, (self.base_repo, self.path_for(key), None))
         self._gitdirs.pop(key, None)
         self._git_identities.pop(key, None)
+        self._identity_repos.pop(key, None)
         self._wip_skipped.pop(key, None)
         import repo_companions
         repo_companions.prepare_remove(path)
@@ -671,6 +681,10 @@ class WorktreeManager:
                        capture_output=True, text=True)
         if os.path.exists(path):
             shutil.rmtree(path, ignore_errors=True)
+
+    def _policy_repo(self, key, repo):
+        """The checkout whose push credentials and CI policy apply: `repo`, unless it is a separate clone."""
+        return self._identity_repos.get(key, repo)
 
     def _checked(self, key):
         """(repo, path, cut_sha) for `key`, but only after verifying the worktree's `.git` pointer is
@@ -733,7 +747,7 @@ class WorktreeManager:
         if head == cut_sha and not include_inherited:
             return None
         push_url = _gitlab_push_url(path, "origin")
-        cred = _wt_cred_args(repo)
+        cred = _wt_cred_args(self._policy_repo(key, repo))
         # An explicit fetch must succeed: a missing branch is NOT a new-branch publish. Check ancestry
         # broker-side too; a worker that replaced HEAD must never turn a forced update into an iteration.
         _git(path, *cred, "fetch", push_url, f"refs/heads/{branch}", env=env)
@@ -742,7 +756,8 @@ class WorktreeManager:
         # Bind the update to the exact fetched tip, not a mutable remote-tracking ref. An ordinary
         # push could recreate a branch deleted after fetch, or overwrite a concurrent rewind. The
         # lease rejects BOTH; the ancestry check above still forbids non-fast-forward updates.
-        ci = _ci_skip_opts(repo, path, f"refs/remotes/origin/{mr_target_ref}" if mr_target_ref else None, push_url)
+        ci = _ci_skip_opts(self._policy_repo(key, repo), path,
+                           f"refs/remotes/origin/{mr_target_ref}" if mr_target_ref else None, push_url)
         r = subprocess.run(_wt_argv(path, *cred, "push", *ci,
                                     f"--force-with-lease=refs/heads/{branch}:{fetched}", push_url,
                                     f"HEAD:refs/heads/{branch}"), capture_output=True, text=True, env=env)
@@ -804,6 +819,7 @@ class WorktreeManager:
         assert branch != mr_target_ref and not mr_target_ref.endswith(f"/{branch}"), \
             f"refusing to publish onto the MR target ref {mr_target_ref!r} (code MRs push a feature branch only)"
         push_url = _gitlab_push_url(path, remote)        # fail closed unless https://<BROKER_PUSH_HOSTS>/
+        repo = self._policy_repo(key, repo)
         ci = _ci_skip_opts(repo, path, f"refs/remotes/{remote}/{mr_target_ref}", push_url)
         r = subprocess.run(_wt_argv(path, *_wt_cred_args(repo), "push", *ci, push_url,
                                     f"HEAD:refs/heads/{branch}"), capture_output=True, text=True, env=env)
@@ -879,7 +895,7 @@ class WorktreeManager:
         ref = f"refs/heads/{branch}"
         try:
             push_url = _gitlab_push_url(path, remote)
-            cred = _wt_cred_args(repo)
+            cred = _wt_cred_args(self._policy_repo(key, repo))
             existing = subprocess.run(_wt_argv(path, *cred, "ls-remote", "--heads", push_url, ref),
                                       check=True, capture_output=True, text=True, env=env, timeout=60).stdout.strip()
             if existing and existing.split() != [head, ref]:
@@ -1011,7 +1027,8 @@ class WorktreeManager:
             return None
         branch = f"eph/{_safe(key)}-wip-{head[:8]}"
         push_url = _gitlab_push_url(path, remote)        # fail closed unless https://<BROKER_PUSH_HOSTS>/
-        r = subprocess.run(_wt_argv(path, *_wt_cred_args(repo), "push", *_ci_skip_opts(), push_url,
+        cred = _wt_cred_args(self._policy_repo(key, repo))
+        r = subprocess.run(_wt_argv(path, *cred, "push", *_ci_skip_opts(), push_url,
                                     f"HEAD:refs/heads/{branch}"), capture_output=True, text=True, env=env)
         if r.returncode != 0:
             raise RuntimeError(f"save_wip key={key}: WIP branch push failed: {r.stderr.strip()}")

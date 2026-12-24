@@ -27,6 +27,8 @@ from adapters import hermes as H
 from adapters.hermes_gate import gate as GATE
 import routing as R
 import dash
+import sync_clone as SC
+from worktree import WorktreeManager
 from routing import Route, ADAPTERS
 from envelope import EnvelopeParser
 
@@ -2308,6 +2310,237 @@ def test_codex_docker_sync_unconfigured_relay_answers_without_running():
         finally:
             relay.close()
     ok("docker sync: unset checkout produces a clear relay answer without invoking the wrapper")
+
+
+class _SyncFixture:
+    """An upstream, a live checkout one commit behind it, and the settings that point the broker at both."""
+    def __init__(self, d):
+        self.d = os.path.realpath(d)
+        self.upstream, self.live, self.root = (os.path.join(self.d, n) for n in ("upstream", "live", "clones"))
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        self.env.update(GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.test",
+                        GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.test")
+        subprocess.run(["git", "init", "-q", "-b", "master", self.upstream], check=True, env=self.env)
+        self.advance("first")
+        self.git(self.d, "clone", "-q", self.upstream, self.live)
+        self.old, self.new = self.git(self.live, "rev-parse", "HEAD"), self.advance("second")
+        self.settings = {"EPH_WRITE_DOCKER_SYNC_REPO": self.live, "EPH_WRITE_DOCKER_SYNC_CLONE_ROOT": self.root}
+
+    def git(self, repo, *args):
+        return subprocess.run(["git", "-C", repo, *args], env=self.env, capture_output=True, text=True, check=True,
+                              timeout=30).stdout.strip()
+
+    def advance(self, name):
+        with open(os.path.join(self.upstream, name), "w") as f:
+            f.write(name)
+        self.git(self.upstream, "add", ".")
+        self.git(self.upstream, "commit", "-qm", name)
+        return self.git(self.upstream, "rev-parse", "HEAD")
+
+    def cut(self, key="vikunja:task:9320"):
+        """What the spawn path does for a granted worker -> (manager, clone, worktree)."""
+        repo, root = SC.cut_base(self.live, os.path.join(self.live, ".worktrees"))
+        wm = WorktreeManager(self.live, os.path.join(self.live, ".worktrees"))
+        return wm, repo, wm.make(key, base_repo=repo, worktrees_root=root, publish_ref="master",
+                                 suppress_hooks=True, identity_repo=self.live)
+
+
+def test_codex_docker_sync_granted_worker_commits_apart_and_sync_fast_forwards():
+    if not shutil.which("bwrap"):
+        return ok("docker sync separate clone boundary SKIPPED (no bwrap installed)")
+    with tempfile.TemporaryDirectory(dir=ROOT) as d:
+        fx = _SyncFixture(d)
+        tools, shim = os.path.join(fx.d, "tools"), os.path.join(fx.d, "shim")
+        os.mkdir(tools)
+        os.mkdir(shim)
+        wrapper = os.path.join(tools, "docker-rw.sh")
+        q = shlex.quote(fx.live)
+        with open(wrapper, "w") as f:
+            f.write("#!/bin/sh\nset -e\n"
+                    f"git -c core.hooksPath=/dev/null -C {q} fetch -q origin master\n"
+                    f"git -c core.hooksPath=/dev/null -C {q} merge -q --ff-only FETCH_HEAD\necho SYNCED\n")
+        os.chmod(wrapper, 0o700)
+        with patch.dict(os.environ, {**fx.settings, "WORKER_SANDBOX": "off",
+                                     "EPH_WRITE_GRANT_DIR": os.path.join(fx.d, "grants"),
+                                     "PATH": tools + os.pathsep + os.environ["PATH"]}), \
+                patch.object(CC, "_MCP_DIR", ""), patch.object(CC, "_WRITE_WRAPPERS", ("docker-rw.sh",)):
+            wm, clone, path = fx.cut()
+            assert fx.git(path, "rev-parse", "HEAD") == fx.new, "cut from the freshly fetched remote tip"
+            assert fx.git(fx.live, "rev-parse", "HEAD") == fx.old
+            w = Worker("vikunja:task:9320", "sync-apart", path, required_sandbox=True)
+            assert w.sandbox_gitdir == os.path.join(clone, ".git")
+
+            def inodes(repo):
+                return {(s.st_dev, s.st_ino) for top, _, files in os.walk(os.path.join(repo, ".git"))
+                        for s in (os.lstat(os.path.join(top, n)) for n in files)}
+            assert not inodes(clone) & inodes(fx.live), "a hardlinked object would be writable from both sides"
+            grant = {"ticket": 9320, "bundles": ["docker-sync"], "nonce": "apart-nonce", "expires": time.time() + 600}
+            w.write_grant, w.write_grant_path = grant, X.write_grant.write_grant_file(grant)
+            relay = X.codex_write.WriteRelay(os.path.join(fx.d, "relay"), w, _route(),
+                                             writable_by_worker=(path, w.sandbox_gitdir))
+            relay.install(shim)
+            relay.start()
+            try:
+                script = ('set -e; echo work > work; git add work; git commit -qm work; live=$1; stand_in=$2\n'
+                          'for f in "$live/first" "$live/new" "$live/.git/config" "$live/.git/HEAD" '
+                          '"$live/.git/hooks/pre-merge-commit" "$live/.git/objects/x"; do\n'
+                          '  if (echo planted >> "$f") 2>/dev/null; then echo "WROTE $f"; fi\ndone\n'
+                          'exec "$stand_in" sync')
+                argv = CC.sandbox.wrap(["/bin/sh", "-c", script, "sh", fx.live, os.path.join(shim, "docker-rw.sh")],
+                                       path, w.sandbox_gitdir,
+                                       masked=X.codex_write.masked_paths(os.path.join(fx.d, "relay")),
+                                       exposed=(relay.spool,), required=True)
+                r = subprocess.run(argv, cwd=path, env=dict(fx.env, EPH_WRITE_GRANT_NONCE=grant["nonce"]),
+                                   capture_output=True, text=True, timeout=60)
+            finally:
+                relay.close()
+            assert (r.returncode, r.stdout) == (0, "SYNCED\n"), (r.returncode, r.stdout, r.stderr)
+            assert fx.git(fx.live, "rev-parse", "HEAD") == fx.new, "the sync fast-forwarded the live checkout"
+            assert fx.git(path, "rev-parse", "HEAD~1") == fx.new and wm.capped_commit_ready("vikunja:task:9320")
+            wm.remove("vikunja:task:9320")
+            assert not os.path.exists(path)
+            assert fx.git(clone, "worktree", "list", "--porcelain").count("worktree ") == 1, "removed from the clone"
+    ok("docker sync: a granted worker commits in the separate clone, cannot write the live checkout, and syncs it")
+
+
+def test_codex_docker_sync_worktree_from_target_still_refused():
+    with tempfile.TemporaryDirectory() as d, _Writes(d) as ws:
+        fx = _SyncFixture(os.path.join(ws.d, "fx"))
+        wm = WorktreeManager(fx.live, os.path.join(ws.d, "outside"))
+        path = wm.make("vikunja:task:9320", publish_ref="master")
+        w = Worker("vikunja:task:9320", "sync-shared", path, required_sandbox=True)
+        ws.grant(w)
+        with patch.dict(os.environ, fx.settings):
+            for writable in ((path, w.sandbox_gitdir), (os.path.join(fx.live, ".worktrees", "x"),)):
+                # An overlap refuses the turn even when the checkout's .git is unusable as well.
+                for broken in (False, True):
+                    if broken:
+                        os.rename(os.path.join(fx.live, ".git"), os.path.join(fx.live, "gone"))
+                    try:
+                        X.codex_write.WriteRelay(ws.root, w, _route(), writable_by_worker=writable)
+                        raise AssertionError("a worktree that shares the sync target must be refused")
+                    except CC.sandbox.SandboxError as e:
+                        assert "must be separate from worker-writable paths" in str(e), e
+                    finally:
+                        if broken:
+                            os.rename(os.path.join(fx.live, "gone"), os.path.join(fx.live, ".git"))
+    ok("docker sync: a worktree cut from the sync target itself is still refused, with or without a usable .git")
+
+
+def test_codex_docker_sync_broken_target_refuses_only_the_sync():
+    with tempfile.TemporaryDirectory() as d, _Writes(d) as ws, \
+            patch.object(CC, "_WRITE_WRAPPERS", ("mcp-rw.sh", "docker-rw.sh")):
+        shutil.copy(os.path.join(ws.tools, "mcp-rw.sh"), os.path.join(ws.tools, "docker-rw.sh"))
+        targets = {n: os.path.join(ws.d, n) for n in ("missing", "pointer", "linked", "empty")}
+        for name in ("pointer", "linked", "empty"):
+            os.mkdir(targets[name])
+        with open(os.path.join(targets["pointer"], ".git"), "w") as f:
+            f.write("gitdir: /nonexistent\n")
+        os.symlink(ws.tools, os.path.join(targets["linked"], ".git"))
+        os.mkdir(os.path.join(targets["empty"], ".git"))      # a directory, but not a git one
+        w = Worker("vikunja:task:9320", "sync-broken", d)
+        grant = ws.grant(w)
+        grant["bundles"].append("docker-sync")
+        X.write_grant.write_grant_file(grant)
+        for target, reason in ((targets["missing"], "real .git directory"), (targets["pointer"], "real .git directory"),
+                               (targets["linked"], "real .git directory"), ("relative/path", "absolute path"),
+                               (targets["empty"], "cannot list ignored docker sync paths")):
+            with patch.dict(os.environ, {"EPH_WRITE_DOCKER_SYNC_REPO": target}):
+                relay = X.codex_write.WriteRelay(ws.root, w, _route(), writable_by_worker=(os.path.join(ws.d, "wt"),))
+            try:
+                for name, args in (("sync", ["sync"]), ("other", ["status"])):
+                    with open(os.path.join(relay.spool, name + ".req"), "w") as f:
+                        json.dump({"wrapper": "docker-rw.sh", "args": args, "nonce": grant["nonce"]}, f)
+                relay.serve_once()
+                answers = {}
+                for name in ("sync", "other"):
+                    with open(os.path.join(relay.spool, name + ".res")) as f:
+                        answers[name] = json.load(f)
+            finally:
+                relay.close()
+            assert answers["sync"]["rc"] == 126 and reason in answers["sync"]["stderr"], (target, answers)
+            assert "no write was made" in answers["sync"]["stderr"], answers
+            assert answers["other"]["rc"] == 0 and answers["other"]["stdout"] == "WROTE status\n", (target, answers)
+        assert ws.read(ws.writes) == "status\n" * 5, "no sync reached the wrapper"
+    ok("docker sync: a missing or non-git target refuses only the sync, with the reason; other writes still run")
+
+
+def test_docker_sync_cut_base_moves_only_what_overlaps():
+    with tempfile.TemporaryDirectory() as d:
+        fx = _SyncFixture(d)
+        outside, inside = os.path.join(fx.d, "wt"), os.path.join(fx.live, ".worktrees")
+        other = _git_repo(os.path.join(fx.d, "other"))
+        with patch.dict(os.environ, dict(fx.settings, EPH_WRITE_DOCKER_SYNC_REPO="")):
+            assert SC.cut_base(fx.live, inside) == (fx.live, inside), "setting unset: unchanged"
+        assert not os.path.exists(fx.root)
+        with patch.dict(os.environ, fx.settings):
+            assert SC.cut_base(other, outside) == (other, outside), "another repo is unchanged"
+            assert not os.path.exists(fx.root)
+            clone, root = SC.cut_base(fx.live, outside)
+            assert root == outside and os.path.dirname(clone) == fx.root, (clone, root)
+            assert SC.cut_base(fx.live, inside) == (clone, os.path.join(fx.root, "w")), "clone reused, root moved"
+            # A linked worktree elsewhere shares the target's .git, so it needs the clone too.
+            linked = os.path.join(fx.d, "linked")
+            fx.git(fx.live, "worktree", "add", "-q", "--detach", linked)
+            assert SC.cut_base(linked, outside)[0].startswith(fx.root + os.sep)
+            with patch.dict(os.environ, {"EPH_WRITE_DOCKER_SYNC_CLONE_ROOT": os.path.join(fx.live, "clones")}):
+                try:
+                    SC.cut_base(fx.live, outside)
+                    raise AssertionError("a clone inside the sync target must be refused")
+                except SC.SyncCloneError as e:
+                    assert "must be outside" in str(e), e
+    ok("docker sync cut base: only a repo or worktree root that overlaps the target moves; the rest is unchanged")
+
+
+def test_docker_sync_clone_missing_broken_and_failed_fetch():
+    with tempfile.TemporaryDirectory() as d:
+        fx = _SyncFixture(d)
+        gone = fx.upstream + "-gone"
+        with patch.dict(os.environ, fx.settings), patch.object(SC.log, "warning") as warning:
+            os.rename(fx.upstream, gone)
+            try:
+                fx.cut()
+                raise AssertionError("no clone and no remote: refuse")
+            except SC.SyncCloneError as e:
+                assert "separate clone for granted workers is unavailable" in str(e), e
+            assert os.listdir(fx.root) == [], "a failed clone leaves nothing behind"
+            os.rename(gone, fx.upstream)
+            wm, clone, path = fx.cut()                       # a missing clone is created
+            wm.remove("vikunja:task:9320")
+            warning.assert_not_called()
+
+            def pointer(dotgit):
+                shutil.rmtree(dotgit)
+                with open(dotgit, "w") as f:
+                    f.write("gitdir: %s\n" % os.path.join(fx.live, ".git"))
+
+            def symlink(dotgit):
+                shutil.rmtree(dotgit)
+                os.symlink(os.path.join(fx.live, ".git"), dotgit)
+
+            def commondir(dotgit):
+                with open(os.path.join(dotgit, "commondir"), "w") as f:
+                    f.write(os.path.join(fx.live, ".git"))
+
+            def headless(dotgit):
+                os.unlink(os.path.join(dotgit, "HEAD"))
+            for n, damage in enumerate((pointer, symlink, commondir, headless), 1):
+                damage(os.path.join(clone, ".git"))
+                wm, again, path = fx.cut()
+                assert again == clone and fx.git(path, "rev-parse", "HEAD") == fx.new, damage.__name__
+                assert CC.sandbox.gitdir(path) == os.path.join(clone, ".git"), damage.__name__
+                wm.remove("vikunja:task:9320")
+                assert warning.call_count == n, "each replacement is logged"
+                assert len([e for e in os.listdir(fx.root) if ".broken-" in e]) == n, "set aside, never deleted"
+            os.rename(fx.upstream, gone)
+            try:
+                fx.cut()
+                raise AssertionError("a failed fetch must refuse, not cut from the clone's old refs")
+            except subprocess.CalledProcessError as e:
+                assert "fetch" in e.cmd, e.cmd
+            assert os.listdir(os.path.join(fx.root, "w")) == []
+        assert SC.redact("fatal: https://user:fixture@git.example.test/a/b") == "fatal: https://git.example.test/a/b"
+    ok("docker sync clone: created when missing, replaced when broken; a failed clone or fetch refuses the cut")
 
 
 def test_codex_write_relay_logs_requests_and_outcomes_without_payloads():

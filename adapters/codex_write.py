@@ -96,17 +96,22 @@ class WriteRelay:
         if not self.nonce:
             raise ValueError("granted codex writes need the broker's own copy of the grant")
         # Operator-owned, never a route env, request argument or worker-edited .git pointer.
+        # A broken setup refuses only the sync (docker_sync_refusal); an overlap still refuses the turn.
         self.docker_sync_repo = os.getenv("EPH_WRITE_DOCKER_SYNC_REPO", "")
+        self.docker_sync_refusal = None if self.docker_sync_repo else write_grant.DOCKER_SYNC_UNCONFIGURED
+        if self.docker_sync_repo and not os.path.isabs(os.path.expanduser(self.docker_sync_repo)):
+            self._refuse_docker_sync("EPH_WRITE_DOCKER_SYNC_REPO must be an absolute path")
         if self.docker_sync_repo:
             self.docker_sync_repo = sandbox._path(self.docker_sync_repo)
-            dotgit = os.path.join(self.docker_sync_repo, ".git")
-            if os.path.islink(dotgit) or not os.path.isdir(dotgit):
-                raise sandbox.SandboxError("docker sync needs a standalone checkout with a real .git directory")
             for path in (p for p in writable_by_worker if p):
                 root = os.path.realpath(path)
                 if (self.docker_sync_repo == root or self.docker_sync_repo.startswith(root + os.sep)
                         or root.startswith(self.docker_sync_repo + os.sep)):
                     raise sandbox.SandboxError("docker sync checkout must be separate from worker-writable paths")
+            dotgit = os.path.join(self.docker_sync_repo, ".git")
+            if os.path.islink(dotgit) or not os.path.isdir(dotgit):
+                self._refuse_docker_sync("EPH_WRITE_DOCKER_SYNC_REPO is not a standalone checkout with a real "
+                                         ".git directory")
         os.makedirs(write_root, mode=0o700, exist_ok=True)
         self.base = tempfile.mkdtemp(prefix=f"{worker.run_id}-", dir=write_root)
         weakref.finalize(self, shutil.rmtree, self.base, True)
@@ -138,6 +143,11 @@ class WriteRelay:
         self._killed = False
         self._stand_ins = []
         self._failed_requests = set()
+
+    def _refuse_docker_sync(self, why):
+        """Turn the sync off for this turn: no checkout is trusted or mounted, and the relay answers with `why`."""
+        self.docker_sync_repo, self.docker_sync_refusal = "", "docker-sync is unavailable: " + why
+        log.warning("write relay: key=%s %s", self.worker.key, self.docker_sync_refusal)
 
     def install(self, bin_dir):
         """Write one stand-in per granted wrapper into `bin_dir` (broker-owned, read-only to the worker)."""
@@ -177,8 +187,8 @@ class WriteRelay:
             return "wrong grant nonce"
         if not expires > (time.time() if now is None else now):
             return "the write grant has expired"
-        if name == "docker-rw.sh" and args == ["sync"] and not self.docker_sync_repo:
-            return write_grant.DOCKER_SYNC_UNCONFIGURED
+        if name == "docker-rw.sh" and args == ["sync"] and self.docker_sync_refusal:
+            return self.docker_sync_refusal
         if name not in self.wrappers:
             return "wrapper is not installed on the broker host"
         return None
@@ -317,9 +327,15 @@ class WriteRelay:
                                 self.worker.key, self.worker.run_id, self.ticket, why)
                     rc, out, err = REFUSED_RC, "", f"write refused: {why}; no write was made\n"
                 else:
-                    rc, out, err = self._run(req["wrapper"], req["args"])
-                    log.info("write relay: key=%s run_id=%s ticket=%s wrapper=%s phase=result rc=%s",
-                             self.worker.key, self.worker.run_id, self.ticket, req["wrapper"], rc)
+                    try:
+                        rc, out, err = self._run(req["wrapper"], req["args"])
+                    except sandbox.SandboxError as e:   # only raised before the wrapper starts: say why at once
+                        log.warning("write relay: key=%s run_id=%s ticket=%s phase=error exception=SandboxError",
+                                    self.worker.key, self.worker.run_id, self.ticket)
+                        rc, out, err = REFUSED_RC, "", f"write refused: {e}; no write was made\n"
+                    else:
+                        log.info("write relay: key=%s run_id=%s ticket=%s wrapper=%s phase=result rc=%s",
+                                 self.worker.key, self.worker.run_id, self.ticket, req["wrapper"], rc)
                 base = os.path.join(self.spool, entry[:-len(".req")])
                 fd = os.open(base + ".res.tmp", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as f:

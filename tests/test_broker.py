@@ -24955,7 +24955,7 @@ def test_resolve_infra_repo_slug_maps_or_parks():
             assert False, "an unmapped slug must raise, never fall back to the default"
         except ValueError as e:
             assert "INFRA_REPO_MAP" in str(e)
-    # FR1: a PRESENT repo: line whose value is unsupported (a URL, empty, garbage) raises too; only a ticket
+    # A PRESENT repo: line whose value is unsupported (a URL, empty, garbage) raises too; only a ticket
     # with no repo: line at all gets the row default. The first repo: line decides, a later one cannot rescue it.
     for val in ("https://gitlab.example.com/group/ansible", "", "!!", "https://x/y</p><p>repo: /srv/ansible"):
         try:

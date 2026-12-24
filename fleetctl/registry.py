@@ -21,6 +21,8 @@ is one standing agent session. Schema, checked on every read (a session supervis
               configured FLEETCTL_TMUX_SOCKET server)
   tmux_cmd    optional, argv string run in place of `tmux` for this row (a sudo wrapper into the agent's
               account); requires an absolute tmux_socket
+  inbox_cmd   optional, argv string run as the stall check's inbox listener for this row, in place of the default
+              one with the row's bot_env (a sudo wrapper into the agent's account); bot_env is then not needed
   other keys  allowed and passed through untouched
 
 One bad row fails the whole read. A supervisor that silently dropped a mistyped row would stop watching that
@@ -155,6 +157,8 @@ def validate(data):
             if not os.path.isabs(row.get("tmux_socket") or ""):
                 raise RegistryError("registry: row %d (%s): tmux_cmd requires an absolute tmux_socket path"
                                     % (i, name))
+        if "inbox_cmd" in row and not _is_argv(row["inbox_cmd"]):
+            raise RegistryError("registry: row %d (%s): inbox_cmd must be an argv string" % (i, name))
         for key in ("codex_state_dir", "codex_socket"):
             if row.get(key) is not None and not isinstance(row[key], str):
                 raise RegistryError("registry: row %d (%s): %s must be a string or null" % (i, name, key))

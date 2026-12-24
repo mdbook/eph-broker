@@ -524,7 +524,8 @@ class Supervisor:
         """Judge every session whose pane the classifier can read. `clock` gives the current time."""
         self._send_restart_reports(clock())
         watched = {r["name"]: r for r in rows if self._has_pane(r) and r.get("stood_down") is not True}
-        self.bus.watch_inboxes({name: row.get("bot_env") for name, row in watched.items()})
+        self.bus.watch_inboxes({name: shlex.split(row["inbox_cmd"]) if "inbox_cmd" in row else row.get("bot_env")
+                                for name, row in watched.items()})
         for name in set(self._stalls) - set(watched):
             self._end_stall(name)
         at = clock()                                     # after every pane read, before any restart below

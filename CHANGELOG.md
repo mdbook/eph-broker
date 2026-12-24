@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The fleetctl stall check can watch an agent's inbox as the agent's own account. The new registry row key `inbox_cmd`
+  names the command to run as the listener, for example `sudo -n -u agent-helper /usr/local/libexec/inbox-listener`.
+  Such a row needs no `bot_env`, and the broker's account needs no read access to the agent's bot file. Rows with only
+  `bot_env` work as before. An example wrapper is in [docs/fleetctl.md](docs/fleetctl.md#watching-an-inbox-as-the-agents-own-account).
 - The docker sync relay no longer masks regular files that git tracks, such as a versioned `config.env`. The mask
   made a clean checkout look modified, so the sync was refused. Untracked and ignored secret files stay masked.
 - A merge request review ignores the model and harness labels (`model:`, `hermes`, `codex`) on its source ticket and

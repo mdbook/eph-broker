@@ -19,14 +19,18 @@ INBOX WATCH (watch_inboxes / waiting_dm, for the supervise loop's stall check): 
 agent, as that agent's own bot, next to the one the agent runs itself. It only notes when a 1:1 DM from someone
 else arrived; sender, text and message id are dropped at once. The agent's bot env PATH goes to the child as ZBUS_ENV
 and the broker never opens the file. No path, an unreadable file or a child that is not running: "cannot tell".
+An agent given as an argv (its row's `inbox_cmd`) runs that instead, usually a sudo wrapper into the agent's own
+account, which sets ZBUS_ENV itself: the broker neither has nor passes a path.
 
 The transport is injectable (`transport=`): anything with listen(on_event), send(address, text) and stop(), plus
-watch(bot_env, on_event) for the inbox watch. Tests use a fake one; the default is ZbusTransport.
+watch(bot_env, on_event) and watch_cmd(name, argv, on_event) for the inbox watch. Tests use a fake one; the default
+is ZbusTransport.
 """
 import collections, logging, math, os, subprocess, threading, time
 
 import notify
 import zulip_wake
+from adapters.cc import scrub_worker_env
 from fleetctl.bus import Bus, BusMessage
 
 log = logging.getLogger("eph-broker.fleetctl.zulip_bus")
@@ -51,6 +55,53 @@ def _max_age_s():
                   raw, DEFAULT_MAX_AGE_S)
         return DEFAULT_MAX_AGE_S
     return v
+
+
+class _CommandListener(zulip_wake._Listener):
+    """The shared listener with a row's own command as its child: same protocol, restart and backoff. The child may
+    belong to another account (sudo), so a signal can be refused; the end of its input is what tells it to exit."""
+
+    def __init__(self, name, argv, on_event, popen):
+        super().__init__("inbox-" + name, None, "autoreply", on_event, popen, None)
+        self.command = list(argv)
+
+    def argv(self):
+        return list(self.command)
+
+    def env(self):
+        # No bot env path and none of the site's extra names: the command sets what its listener needs.
+        return scrub_worker_env(os.environ, passthrough=())
+
+    def _spawn(self):
+        # From "/", like the account launcher: Popen would chdir as this account, before sudo.
+        return self.popen(self.argv(), env=self.env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True, bufsize=1, cwd="/")
+
+    @staticmethod
+    def _hang_up(p):
+        for step in (p.stdin.close, p.terminate):
+            try:
+                step()
+            except Exception:                           # already gone, or not ours to signal
+                pass
+
+    def stop(self):
+        """Never waits for the child: the supervise sweep calls this."""
+        self.stop_evt.set()
+        p = self.proc
+        if p is not None:
+            self._hang_up(p)
+
+    def _end(self, p):
+        self.proc = None                                # nobody reads it any more, so it does not count as running
+        self._hang_up(p)
+        try:
+            p.wait(timeout=10)
+            return
+        except subprocess.TimeoutExpired:
+            log.warning("fleetctl bus: %s child pid=%s stays alive after its input was closed", self.bot, p.pid)
+        while p.poll() is None and not self.stop_evt.wait(5):
+            pass                                        # no second child next to one that cannot be ended
 
 
 class ZbusTransport:
@@ -78,6 +129,12 @@ class ZbusTransport:
         li.start()
         return li
 
+    def watch_cmd(self, name, argv, on_event):
+        """A started listener whose child is `argv`, for the agent registered as `name`."""
+        li = _CommandListener(name, argv, lambda _bot, params: on_event(params), self.popen)
+        li.start()
+        return li
+
     def send(self, address, text):
         """`zbus dm <address> --stdin` as the control-plane bot. True on exit 0, False on any failure (logged).
         Deliberately not notify.dm: that follows NOTIFY_BACKEND, and a bus DM must stay on the bus."""
@@ -100,10 +157,12 @@ class ZbusTransport:
 
 
 class _Inbox:
-    """One watched agent: its bot env path, its listener, and when DMs reached it. Nothing else about a DM is kept."""
+    """One watched agent: its source (bot env path, or the argv to run), its listener, and when DMs reached it.
+    Nothing else about a DM is kept."""
 
-    def __init__(self, bot_env):
-        self.bot_env, self.listener = bot_env, None
+    def __init__(self, source):
+        self.source, self.listener = source, None
+        self.handle = zulip_wake.bot_handle(source) if isinstance(source, str) else ""
         self.arrivals = collections.deque(maxlen=MAX_ARRIVALS)
 
     def up(self):
@@ -156,25 +215,30 @@ class ZulipBus(Bus):
     # ---- inbox watch (see module docstring) ----
     def watch_inboxes(self, inboxes):
         usable = {}
-        for name, bot_env in inboxes.items():
+        for name, source in inboxes.items():
             # os.access asks about the file without opening it. The child would source a bad path and run on
             # without an identity, which looks like an inbox nobody writes to.
-            if isinstance(bot_env, str) and os.path.isabs(bot_env) and os.path.isfile(bot_env) \
-                    and os.access(bot_env, os.R_OK):
-                usable[name] = bot_env
+            if (isinstance(source, list) and source) or (
+                    isinstance(source, str) and os.path.isabs(source) and os.path.isfile(source)
+                    and os.access(source, os.R_OK)):
+                usable[name] = source
                 self._unwatched.discard(name)
             elif name not in self._unwatched:
                 self._unwatched.add(name)
-                log.warning("fleetctl bus: %s has no readable bot_env, its waiting messages are unknown", name)
+                log.warning("fleetctl bus: %s has no inbox_cmd and no readable bot_env, its waiting messages are "
+                            "unknown", name)
         self._unwatched &= set(inboxes)
         for name in list(self._inboxes):
-            if usable.get(name) != self._inboxes[name].bot_env:
+            if usable.get(name) != self._inboxes[name].source:
                 self._inboxes.pop(name).listener.stop()
-        for name, bot_env in usable.items():
+        for name, source in usable.items():
             if name not in self._inboxes:
-                box = _Inbox(bot_env)
-                box.listener = self.transport.watch(
-                    bot_env, lambda params, name=name, box=box: self._arrived(name, box, params))
+                box = _Inbox(source)
+
+                def on_event(params, name=name, box=box):
+                    self._arrived(name, box, params)
+                box.listener = (self.transport.watch_cmd(name, source, on_event) if isinstance(source, list)
+                                else self.transport.watch(source, on_event))
                 self._inboxes[name] = box
 
     def _arrived(self, name, box, params):
@@ -182,7 +246,7 @@ class ZulipBus(Bus):
         address = str(meta.get("sender") or "").strip().lower()
         if meta.get("kind") != "dm" or meta.get("recipients") or not address:
             return
-        if self.sender_map.name_for(address) == name or address.split("@")[0] == zulip_wake.bot_handle(box.bot_env):
+        if self.sender_map.name_for(address) == name or address.split("@")[0] == box.handle:
             return                                      # the agent's own message
         age = zulip_wake.parse_age(meta.get("age"))
         if age is None or age > _max_age_s():

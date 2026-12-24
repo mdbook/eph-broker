@@ -465,6 +465,11 @@ def test_unreadable_source_means_no_page_and_no_restart():
     s = Stall(row=_row("helper-b", bot_env="/etc/agents/.helper-b-env"))
     s.run(30)
     assert s.bus.watched == {"helper-b": "/etc/agents/.helper-b-env"}
+    s.sup.loader.rows = [_row("helper-b", inbox_cmd="sudo -n -u agent-helper '/opt/inbox listener'"),
+                         _row("both", bot_env="/etc/agents/.both-env", inbox_cmd="/opt/listen")]
+    s.run(30)
+    assert s.bus.watched == {"helper-b": ["sudo", "-n", "-u", "agent-helper", "/opt/inbox listener"],
+                             "both": ["/opt/listen"]}           # the command wins over the path
     s.sup.loader.rows = [_row("helper-b", stood_down=True), _row("cdx", harness="codex")]
     s.run(30)
     assert s.bus.watched == {} and s.sup._stalls == {}

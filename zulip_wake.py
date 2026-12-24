@@ -416,14 +416,25 @@ class _Listener:
             except Exception:
                 pass
 
+    # The two steps a listener with another kind of child replaces (fleetctl/zulip_bus.py).
+    def _spawn(self):
+        return self.popen(self.argv(), env=self.env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True, bufsize=1)
+
+    def _end(self, p):
+        """On the listener's own thread, once it is done reading from `p`."""
+        try:
+            p.terminate(); p.wait(timeout=10)
+        except Exception:
+            pass
+
     def _run(self):
         backoff = 2.0
         while not self.stop_evt.is_set():
             started = time.time()
             self.proc = None
             try:
-                self.proc = self.popen(self.argv(), env=self.env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                       stderr=subprocess.DEVNULL, text=True, bufsize=1)
+                self.proc = self._spawn()
                 if self.stop_evt.is_set():
                     # stop() ran between the loop check and popen (it saw proc=None, so it could
                     # not terminate this child), so never handshake; the finally below terminates it.
@@ -440,10 +451,7 @@ class _Listener:
             finally:
                 p = self.proc
                 if p is not None:
-                    try:
-                        p.terminate(); p.wait(timeout=10)
-                    except Exception:
-                        pass
+                    self._end(p)
             if self.stop_evt.is_set():
                 break
             backoff = 2.0 if time.time() - started > 300 else min(backoff * 2, 300.0)

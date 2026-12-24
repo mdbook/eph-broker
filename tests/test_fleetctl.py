@@ -221,6 +221,19 @@ def test_per_row_tmux_schema_fails_closed():
     ok("tmux_socket is a name or absolute path; tmux_cmd is argv and needs an absolute tmux_socket")
 
 
+def test_inbox_cmd_schema_fails_closed():
+    row = _row("agent-a", inbox_cmd="sudo -n -u agent-a /usr/local/libexec/inbox-listener")
+    assert R.validate([row]) == [row]                              # no bot_env needed
+    for bad in ("", "  ", "'broken", "-n sudo", "sudo a\0b", ["sudo"], None, 3):
+        try:
+            R.validate([_row("agent-a", inbox_cmd=bad)])
+        except R.RegistryError as e:
+            assert "inbox_cmd" in str(e), e
+        else:
+            raise AssertionError("accepted %r" % (bad,))
+    ok("inbox_cmd is an argv string and needs no bot_env; anything else fails the read")
+
+
 def test_last_good_never_crosses_host_or_path():
     a = _write([_row("alpha", host="box-a"), _row("beta", host="box-b")], name="key-a.json")
     b = _write([_row("gamma", host="box-a")], name="key-b.json")

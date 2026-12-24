@@ -301,6 +301,131 @@ def test_inbox_listener_is_the_shared_one_and_env_file_stays_closed():
     ok("the inbox watch runs the zulip_wake listener with the path only")
 
 
+def _until(cond, seconds=10):
+    import time
+    end = time.monotonic() + seconds
+    while not cond() and time.monotonic() < end:
+        time.sleep(0.02)
+    return cond()
+
+
+def _command_bus():
+    """A Zulip bus over the real transport, and the list of (Popen, kwargs) it started."""
+    started = []
+
+    def popen(argv, **kw):
+        started.append((subprocess.Popen(argv, **kw), kw))
+        return started[-1][0]
+    return Z.ZulipBus(smap(), Z.ZbusTransport("/nonexistent/.ctl-bot-env", popen=popen, zbus="zbus")), started
+
+
+# Answers like the listener script: waits for both handshake lines, then hands over one DM.
+_CHILD = """import json, sys
+assert "initialize" in sys.stdin.readline() and "initialized" in sys.stdin.readline()
+print(json.dumps({"jsonrpc": "2.0", "method": "notifications/claude/channel", "params": {"content": "hi", "meta": {
+    "kind": "dm", "sender": "watcher-bot@bus.example.com", "msg_id": "9501", "age": "1s ago"}}}), flush=True)
+"""
+
+
+def test_inbox_cmd_child_speaks_the_protocol_and_gets_no_key_path():
+    from unittest.mock import patch
+    import adapters.cc as cc
+    zb, started = _command_bus()
+    argv = [sys.executable, "-c", _CHILD + "sys.stdin.read()"]
+    with _Env(ZBUS_ENV="/etc/agents/.ctl-bot-env", FLEETCTL_BUS_BOT_ENV="/etc/agents/.ctl-bot-env"), \
+            patch.object(cc, "_WORKER_ENV_PASSTHROUGH", ("ZBUS_ENV",)):
+        zb.watch_inboxes({"builder": argv})
+        assert _until(lambda: zb.waiting_dm("builder", 0))
+        zb.watch_inboxes({"builder": list(argv)})              # the same command: the same child
+    (proc, kw), = started
+    assert proc.args == argv and kw["cwd"] == "/"
+    assert "ZBUS_ENV" not in kw["env"] and "bot-env" not in repr(kw["env"]), sorted(kw["env"])
+    li = zb._inboxes["builder"].listener
+    zb.watch_inboxes({"builder": argv + ["other"]})            # another command: a new child
+    assert _until(lambda: proc.poll() is not None) and zb._inboxes["builder"].listener is not li
+    zb.stop()
+    ok("inbox_cmd runs as the listener from /, without ZBUS_ENV or any key path, and its DMs count")
+
+
+def test_dead_inbox_cmd_child_cannot_tell_and_is_restarted():
+    from unittest.mock import patch
+    zb, started = _command_bus()
+    zb.watch_inboxes({"builder": [sys.executable, "-c", _CHILD]})     # exits after one DM
+    box = zb._inboxes["builder"]
+    try:
+        assert _until(lambda: box.arrivals and box.listener.proc is None)
+        assert zb.waiting_dm("builder", 0) is None
+        assert _until(lambda: len(started) >= 2, 15)           # the shared backoff: 4 s after the first exit
+    finally:
+        zb.stop()
+    zb, started = _command_bus()
+    with patch.object(Z.zulip_wake.log, "warning"):
+        zb.watch_inboxes({"builder": ["/nonexistent/wrapper"]})
+        assert zb.waiting_dm("builder", 0) is None and started == []
+        zb.stop()
+    ok("a dead inbox_cmd child, or one that cannot start, is 'cannot tell'; a dead one is started again")
+
+
+def test_stop_does_not_wait_for_an_inbox_cmd_child_that_stays():
+    import time
+    from unittest.mock import patch
+    stubborn = "import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n" + _CHILD + "time.sleep(60)"
+    zb, started = _command_bus()
+    zb.watch_inboxes({"builder": [sys.executable, "-c", stubborn]})
+    proc = None
+    try:
+        assert _until(lambda: zb.waiting_dm("builder", 0))
+        proc = started[0][0]
+        at = time.monotonic()
+        with patch.object(proc, "terminate", side_effect=PermissionError("not ours")) as term:
+            zb.watch_inboxes({})
+        assert time.monotonic() - at < 2 and term.called
+        assert proc.stdin.closed and proc.poll() is None and zb.waiting_dm("builder", 0) is None
+    finally:
+        zb.stop()
+        for p, _ in started:
+            p.kill()
+    assert _until(lambda: proc.poll() is not None) and len(started) == 1
+    ok("stop closes the child's input and returns at once, also when the child cannot be signalled")
+
+
+def test_deaf_inbox_cmd_child_is_unknown_and_gets_no_twin():
+    waits = []
+
+    class Proc:
+        pid, code = 7, None
+
+        def __init__(self):
+            import io
+            self.stdin, self.stdout = io.StringIO(), iter(())  # closed its output, but lives on
+
+        def poll(self):
+            return self.code
+
+        def terminate(self):
+            raise PermissionError("not ours")
+
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            raise subprocess.TimeoutExpired("wrapper", timeout)
+    from unittest.mock import patch
+    procs = []
+
+    def popen(argv, **kw):
+        procs.append(Proc())
+        return procs[-1]
+    zb = Z.ZulipBus(smap(), Z.ZbusTransport("/nonexistent/.ctl-bot-env", popen=popen, zbus="zbus"))
+    with patch.object(Z.log, "warning") as warned:
+        zb.watch_inboxes({"builder": ["wrapper"]})
+        thread = zb._inboxes["builder"].listener.thread
+        assert _until(lambda: warned.called)
+        assert zb.waiting_dm("builder", 0) is None and procs[0].stdin.closed
+        zb.stop()
+        thread.join(5)
+    assert not thread.is_alive() and len(procs) == 1 and waits == [10]
+    ok("a child that closed its output but stays alive is 'cannot tell', and no second one is started beside it")
+
+
 def test_bus_without_inbox_support_cannot_tell():
     class Plain(B.Bus):
         def send_dm(self, name, text):

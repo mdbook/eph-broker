@@ -64,7 +64,8 @@ A bare list of rows also works. Each row:
 | `run_as` | no | Account name matching `[A-Za-z_][A-Za-z0-9_-]{0,63}[$]?`. Requires an explicit `harness`: `codex`, `hermes`, or `claude-code` with `tmux_cmd` and `tmux_socket`. Launches through non-interactive sudo into that account's own tmux (Hermes: its service), never the broker's server. See [Codex](#codex-under-a-separate-account), [Claude Code](#claude-code-under-a-separate-account) and [Hermes](#hermes). |
 | `tmux_socket` | no | This row's own tmux server: a socket name, or an absolute path. Unset means the configured `FLEETCTL_TMUX_SOCKET` server. See [Agents on their own tmux server](#agents-on-their-own-tmux-server). |
 | `tmux_cmd` | no | Argv string run in place of `tmux` for this row, usually a sudo wrapper into the agent's account. Requires an absolute `tmux_socket`. |
-| `bot_env` | no | Absolute path of the env file of the agent's own chat bot. The [stalled-session check](#stalled-sessions) needs it to see waiting messages. |
+| `bot_env` | no | Absolute path of the env file of the agent's own chat bot. The [stalled-session check](#stalled-sessions) needs it, or `inbox_cmd`, to see waiting messages. |
+| `inbox_cmd` | no | Argv string run as the stalled-session check's inbox listener for this row, usually a sudo wrapper into the agent's account. Used instead of `bot_env`, which the row then does not need. See [Watching an inbox as the agent's own account](#watching-an-inbox-as-the-agents-own-account). |
 | `codex_state_dir` | no | Codex driver's state directory, containing `status.json` and, by default, `codex-driver.sock`. |
 | `codex_socket` | no | Override the Codex command socket path. A non-empty `<socket>.path` pointer takes precedence. |
 | `hermes_peer_uid` | no | Optional non-negative integer peer uid allowed in addition to the broker's uid for the command socket (Codex and Hermes). |
@@ -432,8 +433,8 @@ A `Bus` (`fleetctl/bus.py`) does three things:
   `sender` (a registry name), `address`, `text` and `msg_id`.
 - `stop()`.
 
-Two more calls are optional and serve the [stalled-session check](#stalled-sessions). `watch_inboxes({name: bot_env})`
-names the agents whose own inboxes to watch, and `waiting_dm(name, since)` answers when the oldest DM to that agent
+Two more calls are optional and serve the [stalled-session check](#stalled-sessions). `watch_inboxes({name: source})`
+names the agents whose own inboxes to watch (a source is the row's `bot_env` path, or its `inbox_cmd` as a list), and `waiting_dm(name, since)` answers when the oldest DM to that agent
 after `since` arrived: `0.0` for none, None when the bus cannot tell. A bus without them answers None, so nobody is
 judged stalled.
 
@@ -466,7 +467,8 @@ sender is refused. Sends use the same mapping, so a DM can only go to a register
   the file.
 - Watching inboxes runs one more listener child per watched agent, as that agent's bot (its row's `bot_env`), at the
   `ZULIP_AUTOREPLY_POLL` rate. The broker keeps only the times messages arrived. The listener script's own debug log
-  is `zulip-channel-inbox-<bot>.log` in the temp directory.
+  is `zulip-channel-inbox-<bot>.log` in the temp directory. A row with `inbox_cmd` runs that command as the child
+  instead, and the command sets the bot env path, the poll rate and the debug log itself.
 
 Each received event goes through these checks in order, and the first failure drops it: a 1:1 DM only (no
 streams, no group DMs), a sender that maps to a registry name, a message id not seen in the last hour, and an
@@ -608,6 +610,9 @@ Each agent to watch also needs its own bot's env file in its registry row:
  "bot_env": "/etc/agents/bots/.helper-bot-env"}
 ```
 
+An agent under its own account can name an [`inbox_cmd`](#watching-an-inbox-as-the-agents-own-account) instead, so the
+broker's account never needs to read that file.
+
 A session is stalled when all of these hold:
 
 - It is alive and its pane reads `idle`. A `busy`, `dialog`, `unsent` or `unknown` pane never counts.
@@ -631,16 +636,16 @@ nothing. The wait must be longer than the longest such hold, with room to spare,
 restarted.
 
 **Test it on one agent first.** To learn when a message arrives, the bus runs a second listener as the agent's own
-bot, next to the one the agent runs itself. Before you turn this on everywhere, give one agent a `bot_env`, and
-check that it still gets every message once and that the chat server accepts both listeners. Rows without a
-`bot_env` are not judged, so you can add agents one by one. With chat wake in use, a row's `bot_env` also marks that
+bot, next to the one the agent runs itself. Before you turn this on everywhere, give one agent a `bot_env` or an
+`inbox_cmd`, and check that it still gets every message once and that the chat server accepts both listeners. Rows
+with neither are not judged, so you can add agents one by one. With chat wake in use, a row's `bot_env` also marks that
 bot as live ([Chat wake and hosts](#chat-wake-and-hosts)).
 
-When a source cannot be read, the answer is "unknown": no page and no restart. That covers a row without a
-`bot_env`, a file the broker's account cannot read (logged once per agent), a listener that is not running, and a
-pane that cannot be read. The broker passes the file's path to the listener and never opens the file itself. An
-agent under its own account usually keeps that file private, so give the broker's account read access to it or the
-agent is never judged. That lets the broker's account act as the agent's bot, so weigh it.
+When a source cannot be read, the answer is "unknown": no page and no restart. That covers a row with
+neither `bot_env` nor `inbox_cmd`, a `bot_env` file the broker's account cannot read (logged once per agent), a
+listener that is not running, and a pane that cannot be read. The broker passes the file's path to the listener and
+never opens the file itself. An agent under its own account usually keeps that file private. Use `inbox_cmd` for it:
+read access to the file would let the broker's account act as the agent's bot.
 
 The check prefers to miss a stall over paging a healthy agent. It does not see:
 
@@ -651,6 +656,40 @@ The check prefers to miss a stall over paging a healthy agent. It does not see:
 
 An agent that answers within one sweep period, and leaves exactly the same lines above the prompt as before, looks
 as if it did nothing. Keep `FLEETCTL_SUPERVISE_PERIOD_S` short.
+
+#### Watching an inbox as the agent's own account
+
+With `inbox_cmd` the listener runs under the agent's account, and the bot's key stays there:
+
+```json
+{"name": "helper", "host": "box-a", "cwd": "/srv/agents/helper", "launch_cmd": "run-agent helper",
+ "inbox_cmd": "sudo -n -u agent-helper /usr/local/libexec/inbox-listener"}
+```
+
+The broker splits it into argv and runs it without a shell, from `/`. It passes no `ZBUS_ENV` and no path, so the
+wrapper sets everything its listener needs. An example, with placeholder paths:
+
+```sh
+#!/bin/sh
+export ZBUS_ENV=/etc/agents/bots/.helper-bot-env
+export ZULIP_CHANNEL_POLL=10
+export CHANNEL_DEBUG_LOG=/dev/null
+set -a; . "$ZBUS_ENV"; set +a
+exec /usr/local/bin/uv run /usr/local/lib/chat-listener.py --channel
+```
+
+```sudoers
+fleet-control ALL=(agent-helper) NOPASSWD: /usr/local/libexec/inbox-listener ""
+```
+
+- Install the wrapper owned by root and not writable by either account. The `""` in sudoers means "no arguments".
+- It must speak the listener's protocol on stdin and stdout (MCP over stdio, as `ZULIP_MCP_SCRIPT` does). Nothing else
+  may go to stdout. `exec` keeps the listener on the pipes the broker opened.
+- **The listener must exit when its stdin closes.** The broker often may not signal a process of another account, so it
+  closes stdin to stop one, and does not wait for it. A listener that stays alive keeps running until you end it. If it
+  only closed its output, that is logged, and no second one is started until it is gone.
+- A command that fails or exits is started again with the same growing delay as any other listener. Until it runs, the
+  agent's waiting messages are unknown, so nobody is paged.
 
 #### Restarting a stalled session
 
@@ -709,7 +748,7 @@ and `unsent` as **Needs you at the pane** ([configuration.md](configuration.md#t
 | `FLEETCTL_SUPERVISE_ESCALATE_AFTER` | `3` | Attempts without becoming stable before a crash loop is escalated. |
 | `FLEETCTL_SUPERVISE_ESCALATE_TO` | unset (log only) | Name to DM escalations to over the bus. Without a bus, escalations stay in the log. |
 | `FLEETCTL_SUPERVISE_DIALOG_PAGE_S` | `180` | Seconds a session's pane must read `dialog` before one page goes out ([Stuck dialogs](#stuck-dialogs)). `0` turns it off. |
-| `FLEETCTL_SUPERVISE_STALL_S` | `0` (off) | Seconds a DM may wait for an idle agent that does nothing before it is paged ([Stalled sessions](#stalled-sessions)). Must be longer than any time a message bridge holds messages. Needs a bus and `bot_env` in the row. |
+| `FLEETCTL_SUPERVISE_STALL_S` | `0` (off) | Seconds a DM may wait for an idle agent that does nothing before it is paged ([Stalled sessions](#stalled-sessions)). Must be longer than any time a message bridge holds messages. Needs a bus and `bot_env` or `inbox_cmd` in the row. |
 | `FLEETCTL_SUPERVISE_STALL_RESTART` | unset (off) | `1`, `true`, `yes` or `on` also restarts a stalled session, once per episode. No effect while `FLEETCTL_SUPERVISE_STALL_S` is `0`. |
 | `FLEETCTL_SUPERVISE_STATUS_PATH` | unset (no file) | JSON status file, replaced every sweep. |
 | `FLEETCTL_WATCHDOG` | unset (off) | `1`, `true`, `yes` or `on` sends systemd `READY=1` after the first sweep and `WATCHDOG=1` after every sweep, from the sweep thread only ([Watchdog](#watchdog-systemd)). Needs `FLEETCTL_SUPERVISE` and a `Type=notify` unit. |

@@ -163,9 +163,10 @@ still goes to the built-in code worker even if it also carries one of your label
 match in file order wins.
 
 So that every row can actually run, the broker refuses a file where a row's own label or assignee is also
-matched by a built-in row that is on, or by an earlier config row. Some built-in rows match by substring: with
-`CODE_ROW_LABEL=code` set, a label like `code-audit` or an assignee like `codebot` is refused because the
-built-in code row would take those tickets. A config row can't claim the fallback triggers either (the `eph`
+matched by a built-in row that is on, or by an earlier config row. Names match whole, in any letter case, and most
+built-in label rows also match an assignee of that name: with `CODE_ROW_LABEL=code` set, the label `code` and the
+assignee `code` are both refused because the built-in code row would take those tickets, while `code-audit` is
+free to use. A config row can't claim the fallback triggers either (the `eph`
 assignee, the launcher assignee and the `eph:general` label). If you have a narrow row and a broad one on the same label, list the narrow one (assignee and label)
 first.
 

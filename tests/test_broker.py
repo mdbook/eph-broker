@@ -3952,6 +3952,29 @@ def test_phase2a_second_profile_drops_in_cleanly():
        "ansible row's behavior is byte-identical, unknown label still rejected, no-signal still rejected")
 
 
+def test_label_rows_match_whole_names_only():
+    """A label row matches a whole label or assignee name in any letter case, never part of one: a `team-wiki`
+    ticket must not start the `wiki` worker, which can write. The no-signal fallback of route_pred stays."""
+    import routing as R
+    route_pred, classify_pred = R._label_signal_predicates("wiki")
+    for evt in ({"labels": ["wiki"]}, {"labels": ["other", " Wiki "]}, {"labels": "wiki"}, {"assignees": ["wiki"]},
+                {"assignees": ["WIKI"], "labels": ["other"]}):
+        assert route_pred(evt) is True and classify_pred(evt) is True, evt
+    for evt in ({"labels": ["team-wiki"]}, {"labels": ["wiki-audit"]}, {"assignees": ["wikibot"]},
+                {"labels": ["wi", "ki"]}, {"labels": ["team wiki"]}):
+        assert route_pred(evt) is False and classify_pred(evt) is False, evt
+    # a trigger with a space is one name too, never two neighbours
+    assert R._label_signal_predicates("docs wiki")[1]({"labels": ["docs", "wiki"]}) is False
+    assert route_pred({}) is True and classify_pred({}) is False
+    # the shipped table
+    r = Router()
+    for evt, want in (({"labels": ["eph:code-change"]}, "code"), ({"labels": ["eph:code-change-docs"]}, None),
+                      ({"labels": ["eph:general"]}, "general"), ({"labels": ["eph:general-docs"]}, None)):
+        assert r.classify("vikunja:task:9382", evt) == want, evt
+    ok("label rows match whole label or assignee names: team-wiki starts no wiki worker, wiki and an ansible "
+       "assignee still route")
+
+
 # =====================================================================================
 # Broker-side "one completed run per subject" dedup. The raw event payload carries no
 # done/provenance, so we can't tell a close/edit from a fresh assign: once a subject has

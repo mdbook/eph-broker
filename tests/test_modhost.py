@@ -470,7 +470,9 @@ def test_real_stubborn_descendant_dies_even_when_leader_exits(configured, monkey
     monkeypatch.setattr(modhost, "STOP_GRACE_S", 0.1)
     # The descendant keeps stdout open after the leader exits. EOF proves it
     # stopped, without confusing an unreaped orphan zombie with a live process.
-    descendant = "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(60)"
+    # One write, not print(): under PYTHONUNBUFFERED print writes the newline
+    # separately, and the single os.read below could miss it.
+    descendant = "import signal,sys,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); sys.stdout.write('ready\\n'); sys.stdout.flush(); time.sleep(60)"
     leader_code = "import subprocess,sys,time; subprocess.Popen([sys.executable, '-c', sys.argv[1]]); time.sleep(60)"
     module = configured.modules["agents"]
     leader = modhost.subprocess.Popen([sys.executable, "-c", leader_code, descendant],

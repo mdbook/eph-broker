@@ -7,6 +7,11 @@
   back a force-clear, the log says why, once until the reason changes. New setting `FLEETCTL_CONTEXT_IGNORE_FILES`
   (default empty): files, such as a status file, whose changed content is not unsaved work. See
   [docs/fleetctl.md](docs/fleetctl.md#the-context-watcher).
+- A label trigger such as `CODE_ROW_LABEL` matches a whole label or assignee name, in any letter case. Before, part of
+  a name was enough, so a ticket labelled `team-wiki` started the `wiki` worker. **If you relied on a partial match,
+  use the full name.** A `config/routes.json` row may now use a name that only contains a built-in trigger.
+- CI runs the browser tests of the Agents page and the panes, and fails when one skips. `tools/check-skips.py` now
+  counts a missing Playwright or Chromium as a needed tool.
 - The message box on a run page keeps one draft per run. Before, text typed for one run was still in the box when you
   opened another, and could go to the wrong one. Enter does nothing while a message is being sent, so it no longer goes
   out twice, and text you change during the send stays in the box.

@@ -384,15 +384,22 @@ def test_config_read_row_cuts_from_its_repo():
 
 
 def test_builtin_rows_never_shadow_or_get_shadowed_by_config_rows():
-    # B1: built-in substring rows ahead of the splice would pre-empt these (some with MORE capability)
-    matches = [{"label": "eph:code-change-docs"}, {"label": "ansible-notes"}, {"label": "eph:code-change"},
+    # B1: built-in rows ahead of the splice would pre-empt these (some with MORE capability)
+    matches = [{"label": "eph:code-change"}, {"label": "EPH:Code-Change"}, {"assignee": "eph:code-change"},
                {"assignee": "dev"}]
     for match in matches:
         refused([row(match=match)], "built-in row")
     # N2: nor may a config row take over a built-in fallback trigger after the splice
-    for match in ({"assignee": "eph"}, {"assignee": "fleet"}, {"label": "eph:general"}, {"label": "EPH:General"},
-                  {"label": "eph:general-docs"}):
+    for match in ({"assignee": "eph"}, {"assignee": "fleet"}, {"label": "eph:general"}, {"label": "EPH:General"}):
         refused([row(match=match)], "built-in row")
+    # a name that only contains a built-in trigger is free: built-in rows match whole names
+    for match in ({"label": "eph:code-change-docs"}, {"label": "ansible-notes"}, {"label": "wiki-audit"},
+                  {"assignee": "wikibot"}, {"label": "eph:general-docs"}):
+        s = Site([row(match=match)])
+        try:
+            assert [e[2].row_key for e in s.load()] == ["docs"], match
+        finally:
+            s.close()
     # N7: a config row an earlier config row already covers would never run
     refused([row(), row(id="docs2")], "already taken")
     refused([row(), row(id="docs2", match={"assignee": "helper", "label": "eph:docs"})], "already taken")

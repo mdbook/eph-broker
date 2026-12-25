@@ -36,6 +36,8 @@ def test_needed_skips_are_found_in_every_format():
             "  SKIP  test_modhost.py: pytest unavailable",
             "SKIPPED [1] tests/test_modhost.py:9: node is required to execute the browser import retry regression",
             "SKIPPED [1] tests/test_modhost.py:9: sandbox blocks Unix socket creation/bind: denied",
+            "setUpClass (test_viewer_ui.Pages) ... skipped 'Playwright unavailable; page checks not run'",
+            "setUpClass (test_viewer_ui.Pages) ... skipped 'Chromium unavailable: no binary'",
             "  PASS  codex write masks SKIPPED (no bwrap)",
             "  PASS  codex relay real logger SKIPPED (no /usr/bin/logger installed)",
             "  PASS  real tmux session_state (skipped: no tmux)",
@@ -46,8 +48,7 @@ def test_needed_skips_are_found_in_every_format():
 
 def test_optional_skips_and_ordinary_lines_pass():
     for line in (
-            "test_x (test_viewer_ui.T) ... skipped 'Playwright unavailable; browser view check not run'",
-            "The page runs its node and socket code in a browser ... skipped 'Chromium unavailable: no binary'",
+            "The page runs its node and socket code in Chromium ... skipped 'no codex binary'",
             "  SKIP  test_row: routing.ROW is not in this tree",
             "  PASS  codex offline probe SKIPPED (no codex binary on PATH; set CODEX_BIN)",
             "  PASS  YAML parity skipped (no PyYAML)",
@@ -119,6 +120,13 @@ def test_broker_suite_names_node_in_every_skip():
         assert re.search(r"node (?:unavailable|absent|not installed)", block), block
 
 
+def test_browser_suites_name_the_browser_in_every_skip():
+    reasons = re.findall(r"SkipTest\((.*)\)", _read("tests", "viewer_support.py"))
+    assert reasons
+    for reason in reasons:
+        assert check_skips.needed_skip("setUpClass (test_viewer_ui.Pages) ... skipped " + reason), reason
+
+
 def test_ci_installs_the_tools_and_refuses_skips():
     if not os.path.exists(os.path.join(ROOT, ".gitlab-ci.yml")):
         raise unittest.SkipTest(".gitlab-ci.yml is not in this tree")
@@ -129,12 +137,15 @@ def test_ci_installs_the_tools_and_refuses_skips():
     # the runner refuses user namespaces, and an installed but refused bwrap fails tests instead of skipping them
     assert "bubblewrap" not in install and not any(ln.startswith("- bwrap ") for ln in lines), job
     assert any("pip install" in ln and "pytest==" in ln for ln in lines), job
+    assert any("pip install" in ln and "playwright==" in ln for ln in lines), job
+    assert any("playwright install --with-deps" in ln and ln.endswith(" chromium") for ln in lines), job
     gate = shlex.split(next(ln for ln in lines if "tools/check-skips.py" in ln))
     assert gate[:4] == ["-", "python3", "tools/check-skips.py", "--allow"] and gate[5:] == ["sh", "tools/check.sh"], gate
     allow = re.compile(gate[4], re.I)
     for why in ("bubblewrap not installed", "no bwrap installed", "host disallows bubblewrap namespaces: denied"):
         assert not check_skips.needed_skip(f"  SKIP  x: {why}", allow), why
     for why in ("no tmux", "node unavailable", "pytest unavailable", "no /usr/bin/logger installed",
+                "Playwright unavailable; page checks not run", "Chromium unavailable: no binary",
                 "host disallows Unix socket binding: denied", "loopback sockets unavailable: denied"):
         assert check_skips.needed_skip(f"  SKIP  x: {why}", allow), why
     # without bwrap the real logger test skips over bwrap before it looks for the logger, so it is covered too

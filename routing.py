@@ -55,7 +55,7 @@ CODE_UI_ROW_LABEL = os.getenv("CODE_UI_ROW_LABEL", "eph:code-ui")
 
 # Assignee tier: the ASSIGNEE username that routes a Vikunja task to the code change-proposer
 # row WITHOUT requiring the eph:code-change LABEL. Unlike the *_ROW_LABEL knobs (matched against the
-# assignee+label UNION, substring), this is matched against the event's ASSIGNEES ONLY, by EXACT membership
+# assignee+label UNION), this is matched against the event's ASSIGNEES ONLY, by EXACT membership
 # (see _assignee_signal_predicates). Env-overridable, same spirit as the label knobs. Routed as a FALLBACK
 # tier AFTER the narrow-label rows (an explicit label still wins first-match) and BEFORE the general row.
 DEV_ASSIGNEE = os.getenv("DEV_ASSIGNEE", "eph-code")
@@ -320,7 +320,7 @@ def comment_respawn_domain(assignees, labels, rows=None):
     assignees/labels routes to, or None if it matches none of them (including "no row at all"). `assignees`
     /`labels` are read off a ticket fetch taken AT RESPAWN time; the comment event itself carries neither
     (see app.Broker._comment_respawn). Reuses each row's own STRICT classify_pred against a synthetic evt,
-    so the exact routing rule (assignee exact-membership / label substring) is defined ONCE in PROFILES,
+    so the exact routing rule (whole assignee or label names) is defined ONCE in PROFILES,
     never duplicated here. `rows` is threadable for tests; default = the live PROFILES table."""
     eligible = comment_respawn_domains()
     evt = {"assignees": list(assignees or []), "labels": list(labels or [])}
@@ -1576,10 +1576,10 @@ def _source_signal_predicates(source):
 # Assignee tier: matcher FACTORY for an ASSIGNEE-ONLY row. Defined here (ahead of PROFILES,
 # which references it at module-load time). Mirrors `_label_signal_predicates`'s lenient/strict split
 # EXACTLY (route_pred: no signal gives the namespace fallback True; classify_pred: no signal gives a reject, False),
-# but differs in the field set + match rule: it matches ONLY against the event's ASSIGNEES (never labels)
-# and by EXACT membership (a lowercased-username set test), NOT the label factory's substring join. Kept
-# SEPARATE (not a widening of `_label_signal_predicates`) so (a) a LABEL that happens to equal the username
-# never routes here, and (b) the label rows' substring-over-union semantics stay byte-unchanged.
+# but differs in the field set: it matches ONLY against the event's ASSIGNEES (never labels), by EXACT
+# membership (a lowercased-username set test). Kept SEPARATE (not a widening of `_label_signal_predicates`) so
+# (a) a LABEL that happens to equal the username never routes here, and (b) the label rows still match over
+# the assignee+label union.
 def _assignee_fields(evt):
     """The ASSIGNEE signal on this event/brief, coerced to a list (labels are NOT included; parallel to
     _routing_fields but assignee-ONLY, for the assignee-tier matcher)."""
@@ -1592,7 +1592,7 @@ def _assignee_fields(evt):
 def _assignee_signal_predicates(username):
     """Matcher FACTORY: given a trigger ASSIGNEE username, return the (lenient route_pred, strict
     classify_pred) pair with the SAME lenient/strict semantics as `_label_signal_predicates`, but matching
-    ONLY the event's ASSIGNEES by EXACT (lowercased) membership rather than a substring over assignees+labels.
+    ONLY the event's ASSIGNEES by EXACT (lowercased) membership rather than assignees+labels.
 
     NOTE: "No signal" here means NO routing signal AT ALL, i.e. the ASSIGNEES+LABELS union is empty (the same
     notion `_label_signal_predicates` uses, via `_routing_fields`), NOT merely "no assignee". This matters
@@ -2592,7 +2592,7 @@ def load_config_routes(path=None, prompts_dir=None, approved_path=None, site_cap
                           approved_path or config_paths.approved_path())
     reserved_ids, seen, entries = _builtin_row_keys(), set(), []
     # every built-in tracker row, wherever it sits: a config row whose own signal one of them also matches would
-    # be pre-empted (narrow substring rows ahead of the splice, possibly with MORE capability) or would take over a
+    # be pre-empted (narrow rows ahead of the splice, possibly with MORE capability) or would take over a
     # built-in fallback trigger (@eph, @fleet, eph:general) after it.
     builtin_rows = [r for r in _profiles_to_rows(_build_profiles()) if r[0] == "vikunja:task"]
     for n, row in enumerate(doc["routes"]):
@@ -2760,32 +2760,37 @@ def _label_signal_predicates(label):
 
     route_pred: LENIENT, used ONLY by Router.route() when unstamped: no signal on `evt` gives True
     (namespace fallback: an unstamped test caller, or a legitimately-collapsed post-ingest brief that
-    already lost its signal after ingest correctly classified it); else label present in
-    assignees+labels gives True.
+    already lost its signal after ingest correctly classified it); else `label` is the whole name of
+    one of the assignees or labels (any letter case) gives True.
 
     classify_pred: STRICT, used ONLY by Router.classify() at INGEST admission (the allowlist):
     no signal on `evt` gives False (reject, e.g. a bare pre-assign `task.created` webhook,
-    fired before the label/assignee is attached, must NOT be admitted); else label present gives True.
+    fired before the label/assignee is attached, must NOT be admitted); else the same whole-name match.
 
     Do not conflate the two: using the lenient predicate for ingest admission would wrongly admit a
     no-signal event; using the strict predicate for route() would break the unstamped fallback
     for unstamped/collapsed callers.
 
-    An empty label (a row whose trigger knob is off) matches nothing: substring "" would match every event."""
-    if not str(label).strip():
+    Never part of a name: a `team-wiki` label must not start the `wiki` row, which can write.
+    An empty label (a row whose trigger knob is off) matches nothing, not even the no-signal fallback."""
+    want = str(label).strip().lower()
+    if not want:
         return (lambda evt: False), (lambda evt: False)
+
+    def _match(fields):
+        return want in [str(x).strip().lower() for x in fields]
 
     def route_pred(evt):
         fields = _routing_fields(evt)
         if not fields:
             return True                       # no stamp, no signal: route by namespace (fallback)
-        return label.lower() in " ".join(str(x).lower() for x in fields)
+        return _match(fields)
 
     def classify_pred(evt):
         fields = _routing_fields(evt)
         if not fields:
             return False                      # no signal at ingest: do NOT admit
-        return label.lower() in " ".join(str(x).lower() for x in fields)
+        return _match(fields)
 
     route_pred.namespace_fallback = True   # no signal = True; Router.route only lets that pick a read row
     return route_pred, classify_pred

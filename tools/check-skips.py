@@ -3,10 +3,10 @@
 
     python3 tools/check-skips.py sh tools/check.sh
 
-The suites skip (and pass) where bubblewrap, tmux, Node or pytest is missing or the host refuses namespaces or
-sockets. That suits a laptop, but in CI it hides tests that never run. This streams the command's output, keeps its
-exit status, and exits 1 when a skip names one of those. Skips over optional extras (a browser, an agent CLI, PyYAML,
-files the public tree doesn't have) stay allowed.
+The suites skip (and pass) where bubblewrap, tmux, Node, pytest, Playwright or its Chromium is missing or the host
+refuses namespaces or sockets. That suits a laptop, but in CI it hides tests that never run. This streams the
+command's output, keeps its exit status, and exits 1 when a skip names one of those. Skips over optional extras (an
+agent CLI, PyYAML, files the public tree doesn't have) stay allowed.
 
     python3 tools/check-skips.py --allow 'bubblewrap|bwrap|namespaces?' sh tools/check.sh
 
@@ -22,7 +22,8 @@ import sys
 # unittest -v's `skipped 'why'`, and the "JS execution skipped" notes of test_broker.py.
 SKIP_RE = re.compile(r"^\s*SKIP(?:PED)?\b.*|\bSKIPPED \(.*|\(skipped: .*|\bskipped ['\"].*"
                      r"|\([^()]*JS execution skipped\)")
-NEEDED_RE = re.compile(r"\b(?:bubblewrap|bwrap|tmux|node|pytest|logger|namespaces?|sockets?)\b", re.I)
+NEEDED_RE = re.compile(r"\b(?:bubblewrap|bwrap|tmux|node|pytest|playwright|chromium|logger|namespaces?|sockets?)\b",
+                       re.I)
 
 
 def needed_skip(line, allow=None):

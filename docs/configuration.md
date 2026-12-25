@@ -334,8 +334,9 @@ needs a script of yours, so it stays off until you name its trigger.
 | MR reviewer, issue intake | `MR_REVIEW_ROW_SOURCE`, `GITHUB_ISSUE_SOURCE`, `GITLAB_ISSUE_SOURCE` (event sources) | `mr`, `github`, `gitlab` |
 | external launcher (`SPAWN_SH`) | `FLEET_ASSIGNEE_ALT` | off |
 
-Label triggers match as a substring of the ticket's labels and assignees; assignee triggers match exactly. To add a
-kind of worker of your own (an infrastructure proposer, a docs writer, mail triage), use [routes.md](routes.md).
+A label trigger matches the whole name of one of the ticket's labels or assignees, in any letter case; an assignee
+trigger matches a whole assignee name only. To add a kind of worker of your own (an infrastructure proposer, a docs
+writer, mail triage), use [routes.md](routes.md).
 
 A worker row refuses to start when its prompt isn't signed, or when a script in `hooks/` that its tool checks run is
 missing.

@@ -7492,9 +7492,42 @@ def _fake_gitlab(n_missing):
     return fake_api, calls
 
 
-def _missing_run(n_missing):
+def _outage_run(failures, created_by_timeout=False):
+    """open_mr against a GitLab whose create raises each of `failures` in turn, then works."""
+    calls = {"post": 0}
+    mr = {"web_url": "https://gitlab.example.test/owner/eph-broker/-/merge_requests/9", "iid": 9}
+    def fake_api(method, path, token, body=None):
+        if method == "GET":
+            return [mr] if created_by_timeout and calls["post"] else []
+        calls["post"] += 1
+        if failures:
+            raise failures.pop(0)
+        return mr
+    return _missing_run(0, (fake_api, calls))
+
+
+def test_open_mr_retries_a_gitlab_outage():
+    import urllib.error
+    res, calls, sleeps, dms = _outage_run([_http_error(500), TimeoutError("timed out"),
+                                           urllib.error.URLError("refused")])
+    assert res and res["iid"] == 9 and calls["post"] == 4 and sleeps == [2, 5, 15] and dms == [], (res, sleeps, dms)
+    # The create that timed out had worked: the retry finds that MR and never makes a second one.
+    res, calls, sleeps, dms = _outage_run([TimeoutError("timed out")], created_by_timeout=True)
+    assert res and res["iid"] == 9 and calls["post"] == 1 and dms == [], (res, calls, dms)
+    ok("open_mr retries 5xx, timeouts and refused connections, and reuses an MR a timed-out create made")
+
+
+def test_open_mr_alerts_with_the_branch_when_it_gives_up():
+    for failures, posts in (([_http_error(500) for _ in range(9)], 5), ([_http_error(403)], 1)):
+        res, calls, sleeps, dms = _outage_run(failures)
+        assert res is None and calls["post"] == posts and len(sleeps) == posts - 1, (calls, sleeps)
+        assert len(dms) == 1 and "eph/code-change/vikunja_task_9375-69a06695" in dms[0][0], dms
+    ok("open_mr alerts ops once with the branch name: a long outage after its retries, a 403 at once")
+
+
+def _missing_run(n_missing, fake=None):
     import gitlab_mr as G, notify
-    fake_api, calls = _fake_gitlab(n_missing)
+    fake_api, calls = fake or _fake_gitlab(n_missing)
     sleeps, dms = [], []
     orig = (G._api, G._project_path, G._sleep, notify.wake_ops)
     G._api, G._project_path, G._sleep = fake_api, (lambda rp: "owner/eph-broker"), sleeps.append
@@ -13828,15 +13861,16 @@ def test_save_patch_handles_non_utf8_file():
     ok("save_patch captures a non-UTF-8 (latin-1) file as bytes without UnicodeDecodeError")
 
 
-def _run_code_worker(d, turn):
-    """Drive _run_worker on a code route with `turn` as CCAdapter._turn; return the worktree_mgr call log."""
+def _run_code_worker(d, turn, branch=None, comments=None):
+    """Drive _run_worker on a code route with `turn` as CCAdapter._turn; return the worktree_mgr call log.
+    `branch` is what publish_mr pushed (open_mr then fails); ticket comments are appended to `comments`."""
     import adapters.cc as CCM
     import routing as RT
     key = "vikunja:task:9372"
     calls = []
     class _WM:
         def make(self, key, **kw): calls.append("make"); return d
-        def publish_mr(self, key, **kw): calls.append("publish_mr"); return None
+        def publish_mr(self, key, **kw): calls.append("publish_mr"); return branch
         def save_patch(self, key): calls.append("save_patch"); return os.path.join(d, "_patches", "p.patch")
         def save_wip(self, key): calls.append("save_wip"); return None
         def save_commits(self, key): calls.append("save_commits"); return None
@@ -13851,7 +13885,8 @@ def _run_code_worker(d, turn):
     a = CCAdapter(router=_Router(), worktree_mgr=_WM(), prompt_loader=_PL(),
                   envelope_parser=EnvelopeParser(), cmd_poll_s=0.05,
                   ticket_fetcher=lambda tid: f"**title:** t\nrepo:{d}\n",
-                  comment_poster=lambda *x: None, label_poster=lambda tid: None,
+                  comment_poster=lambda *x: comments.append(x) if comments is not None else None,
+                  label_poster=lambda tid: None,
                   alert_ops=lambda msg, subject=None: None)
     a._turn = turn
     saved = (RT.parse_repo_token, RT.resolve_target_repo, RT.code_repo_allowed,
@@ -13872,6 +13907,19 @@ def _run_code_worker(d, turn):
         (RT.parse_repo_token, RT.resolve_target_repo, RT.code_repo_allowed,
          CCM.resolve_default_branch, CCM.open_mr) = saved
     return calls
+
+
+def test_unopened_mr_names_the_branch_on_the_ticket():
+    comments, branch = [], "eph/code-change/vikunja_task_9372-0a1b2c3d"
+    def turn(worker, *a, **k):
+        worker.done = True
+        return {"status": "done", "summary": "<p>built it</p>", "wake": []}
+    with tempfile.TemporaryDirectory() as d:
+        calls = _run_code_worker(d, turn, branch=branch, comments=comments)
+    assert "open_mr" in calls, calls
+    lost = [c for c in comments if "No merge request opened" in c[1]]
+    assert len(lost) == 1 and lost[0][0] == 9372 and branch in lost[0][1], comments
+    ok("a pushed branch whose MR could not be opened is named on the ticket")
 
 
 def test_crashed_turn_saves_patch_before_worktree_removal():
@@ -24704,6 +24752,32 @@ def test_review_dm_content_redacted_in_logs():
     finally:
         C.log.removeHandler(cap); C.log.setLevel(saved_level); C.EVENTS_LOG = saved
     ok("zulip DM bodies redacted in events.jsonl + the SPAWN log brief (ids/metadata kept)")
+
+
+def test_events_log_is_private_and_rotates_by_size():
+    import coalescer as C
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "events.jsonl")
+        with open(path, "w") as f:
+            f.write("old\n")
+        os.chmod(path, 0o644)                                  # as an earlier version left it
+        mode = lambda p: os.stat(p).st_mode & 0o777
+        with patch.object(C, "EVENTS_LOG", path), patch.object(C, "EVENTS_LOG_MAX_BYTES", 200):
+            C._append_raw("vikunja:task:9001", {"n": 0})
+            assert mode(path) == 0o600, oct(mode(path))
+            for n in range(1, 30):
+                C._append_raw("vikunja:task:9001", {"n": n})
+            assert sorted(os.listdir(d)) == ["events.jsonl", "events.jsonl.1"], os.listdir(d)
+            assert mode(path) == mode(path + ".1") == 0o600
+            assert max(os.path.getsize(p) for p in (path, path + ".1")) < 400
+            kept = [json.loads(line)["n"] for p in (path + ".1", path) for line in open(p)]
+            assert kept == list(range(kept[0], 30)), kept       # nothing lost around a rotation
+        with patch.object(C, "EVENTS_LOG", path), patch.object(C, "EVENTS_LOG_MAX_BYTES", 0):
+            for n in range(20):
+                C._append_raw("vikunja:task:9001", {"n": n})
+            assert os.path.getsize(path) > 400
+    ok("events.jsonl is 0600, also one from before, and rotates to .1 at EVENTS_LOG_MAX_BYTES (0 = never)")
 
 
 def test_review_listener_stop_race_terminates_child():

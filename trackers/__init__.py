@@ -50,6 +50,10 @@ class Tracker:
         return ""
 
     # write back
+    def can_comment(self, ref):
+        """False when a comment can't post however often it is tried (no credentials), so nothing is queued for it."""
+        return True
+
     def comment(self, ref, html_body, run_id):
         return False
 

@@ -32,7 +32,8 @@ Removing an entry restores its startup value. Bootstrap paths, ports and identit
 | `ROUTE_WORKDIR_ALLOWLIST` | unset | Colon list of directories a `read` row in routes.json may run in as its `workdir`, loading that directory's own project settings ([routes.md](routes.md#running-in-an-agents-home-directory)). Unset: none. |
 | `ROUTING_OVERRIDES_FILE` | `CONFIG_DIR/routing-overrides.json` | Atomic, last-good dashboard routing overrides. |
 | `REPO_COMPANIONS_FILE` | `CONFIG_DIR/repo-companions.json` | Optional per-code-repo read-only source checkouts. Re-read on each cut; an explicit missing file refuses the run. See [configuration.md](configuration.md#companion-source-repositories). |
-| `EVENTS_LOG` | `$TMPDIR/eph-broker/events.jsonl` | Every accepted event, one JSON line each. Its directory also holds the state files below. |
+| `EVENTS_LOG` | `$TMPDIR/eph-broker/events.jsonl` | Every accepted event, one JSON line each. Its directory also holds the state files below. Only the broker's own user can read it (mode 0600). |
+| `EVENTS_LOG_MAX_BYTES` | `52428800` | Size at which the events log is renamed to `events.jsonl.1`, replacing the previous one, and a new file starts. `0` never rotates. |
 | `COMPLETED_PATH` | `completed.json` next to `EVENTS_LOG` | Tickets that finished a run. In memory only when `EVENTS_LOG` isn't set. |
 | `BROKER_STATE_PATH` | `broker-state.sqlite3` beside an explicit `COMPLETED_PATH` | Private local journal for durable drain, FIFO intake and scheduler state. Without either path drain control returns 503. See [drain.md](drain.md). |
 | `BROKER_DRAIN_ON_NEW_JOURNAL` | off | Startup-only bootstrap for a logically uninitialized journal. Commits initial drain with its schema before scheduling/listeners. Accepts `1/true/yes/on` or `0/false/no/off`, case-insensitive with surrounding whitespace ignored; unset is off, any other value (including empty) refuses startup. Enabled without durable storage also refuses startup. Existing journals retain their drain state, including implicit false when absent. See [drain.md](drain.md#starting-with-a-new-journal). |
@@ -743,7 +744,7 @@ variable when it needs it; it says nothing about whether a file reload applies.
 |---|---|---|
 | `CONCURRENCY` (`app`, `dispatch`) | Fixed gate | **Hot**: in-place resize, next available turn |
 | `BROKER_MAX_BODY`, `TFA_DEDUP_S`, `CD_RETRY_PENDING_TTL_S` (`app`) | Startup snapshots | **Hot** |
-| `INITIAL_DEFAULT`, `RECEIVE_DEFAULT`, `INITIAL_WINDOWS`, `RECEIVE_WINDOWS`, `TICK`, `MAX_SPAWNS_PER_HOUR`, `MAX_COMPLETED`, `DM_HISTORY_MAX_CHARS` (`coalescer`) | Startup snapshots; `windows` section already live | **Hot**; `windows` section takes precedence over window settings |
+| `INITIAL_DEFAULT`, `RECEIVE_DEFAULT`, `INITIAL_WINDOWS`, `RECEIVE_WINDOWS`, `TICK`, `MAX_SPAWNS_PER_HOUR`, `MAX_COMPLETED`, `DM_HISTORY_MAX_CHARS`, `EVENTS_LOG_MAX_BYTES` (`coalescer`) | Startup snapshots; `windows` section already live | **Hot**; `windows` section takes precedence over window settings |
 | `ROW_CONCURRENCY`, `DISPATCH_PRIORITY`, `DISPATCH_METADATA_WAIT` | On demand; group overrides already file/mtime live | **Hot** through settings too; existing row override precedence retained |
 | `constraints`: turn, forward, rotation, inbox usage/price and wall-clock budgets, `progress_timeout_s` | Data re-read, consumers startup-only | **Hot**: applied to adapter/coalescer/liveness; positive fractional seconds preserved |
 | `windows`, `zulip-wake`, `cd-tier`, `deploy-paths`, `pool-vikunja-ids` sections | Already SIGHUP live (`Config.LIVE`) | **Hot**, existing implementation retained |

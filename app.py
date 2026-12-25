@@ -595,6 +595,7 @@ class Broker:
                                 if time.time() - ts < RERUN_SEEN_TTL_S}
         self._rerun_lock = threading.Lock()
         self.adapter.state_store = self.state
+        self.adapter.results.attach(self.state)   # results an earlier process could not post are owed again
         from routing_overrides import OVERRIDES
         OVERRIDES.set_commit_canary_check(self.adapter.has_commit_canary)
         if self.state:
@@ -856,6 +857,7 @@ class Broker:
                      **self.drain_status()}
 
     def tick(self):
+        self.adapter.results.tick()          # finished work: due in a drain or a held scheduler too
         with self.coalescer.lock:
             self._state_ready()
             if self.state and self.state.status()["dispatching"]:

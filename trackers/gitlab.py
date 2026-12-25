@@ -43,6 +43,9 @@ class GitLabTracker(Tracker):
         web = site_env.gitlab_web_url()
         return f"{web}/{p[0]}/-/issues/{p[1]}" if p and web else ""
 
+    def can_comment(self, ref):
+        return parse_ref(ref) is not None and bool(_token())
+
     def comment(self, ref, html_body, run_id):
         """Post `html_body` (GitLab renders the HTML subset the broker writes) as a note on the issue, stamped
         with the broker-run marker. The body's references are broken (gitlab_mr.break_refs) so a worker summary

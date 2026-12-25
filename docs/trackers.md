@@ -80,7 +80,8 @@ class Tracker:
     def url(self, ref) -> str
 
     # write back
-    def comment(self, ref, html, run_id) -> bool
+    def can_comment(self, ref) -> bool   # False without credentials: the result isn't queued for a retry
+    def comment(self, ref, html, run_id) -> bool   # False is retried until it posts (outbox.py)
     def label(self, ref, name) -> bool
     def assign(self, ref, user) -> bool
     def link_mr(self, ref, mr_url, title, run_id) -> bool

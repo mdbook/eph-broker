@@ -105,7 +105,8 @@ GLOBALS = {
     },
     "coalescer": {name: (name, parser) for name, parser in (
         ("INITIAL_DEFAULT", number), ("RECEIVE_DEFAULT", number), ("TICK", positive),
-        ("MAX_SPAWNS_PER_HOUR", integer), ("MAX_COMPLETED", integer), ("DM_HISTORY_MAX_CHARS", integer))},
+        ("MAX_SPAWNS_PER_HOUR", integer), ("MAX_COMPLETED", integer), ("DM_HISTORY_MAX_CHARS", integer),
+        ("EVENTS_LOG_MAX_BYTES", lambda v: number(v, integral=True)))},
     "adapters.cc": {name: (name, parser) for name, parser in (
         ("TURN_CAPTURE_MAX_CHARS", integer), ("TURN_CAPTURE_KEEP", integer), ("TURN_CAPTURE_MAX_AGE_S", positive),
         ("LOCAL_WALL_CLOCK_MULT", positive), ("HARDKILL_REPROMPT_CAP_S", positive),

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- A finished result is no longer lost when the tracker or GitLab is down. The summary stays in the journal until its
+  ticket comment posts, with retries and one ops alert. Opening a merge request is retried on a 5xx or a timeout; if it
+  still fails, the ticket and ops get the branch name. See
+  [docs/operations.md](docs/operations.md#when-the-tracker-or-gitlab-is-down).
+- The events log is readable by the broker's user only and rotates at `EVENTS_LOG_MAX_BYTES` (50 MiB, one old file
+  kept). If another account reads `events.jsonl`, it no longer can.
 - The dashboard keeps the Agents page, an open pane and the message being typed when a check of the module's status
   gets no answer. Before, one lost request rebuilt the page and the typed text was gone. The same happened up to
   5 seconds after a page load when the permission check finished late.

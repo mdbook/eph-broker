@@ -55,6 +55,7 @@ RECEIVE_WINDOWS.update({k: float(v) for k, v in json.loads(os.getenv("RECEIVE_WI
 TICK = float(os.getenv("TICK", "1"))                              # s scheduler granularity (1s: initial window is small)
 MAX_SPAWNS_PER_HOUR = int(os.getenv("MAX_SPAWNS_PER_HOUR", "60"))  # spawn-rate breaker
 EVENTS_LOG = os.getenv("EVENTS_LOG", os.path.join(os.getenv("TMPDIR", "/tmp"), "eph-broker", "events.jsonl"))  # unit sets /var/lib/eph-broker
+EVENTS_LOG_MAX_BYTES = int(os.getenv("EVENTS_LOG_MAX_BYTES", "52428800"))   # then it becomes <name>.1; 0 = never
 # Limitation: FIFO-capped; a re-touched evicted subject re-spawns once (bounded), which is acceptable
 # for a one-shot read-report. A precise assign-transition discriminator would need event provenance.
 MAX_COMPLETED = int(os.getenv("MAX_COMPLETED", "2000"))
@@ -1622,11 +1623,26 @@ def collapse(events):
     return brief
 
 
+_events_log_lock = threading.Lock()   # two appends must not both rotate
+
+
 def _append_raw(key, evt):
+    """Append one event, for the owner's eyes only: the log quotes tickets. A file that reached EVENTS_LOG_MAX_BYTES
+    first becomes `<name>.1`, replacing the previous one. A path that is not a regular file is left as it is."""
+    line = json.dumps({"ts": time.time(), "subject_key": key, **_redact_evt(evt)}) + "\n"
     try:
         os.makedirs(os.path.dirname(EVENTS_LOG), exist_ok=True)
-        with open(EVENTS_LOG, "a") as f:
-            f.write(json.dumps({"ts": time.time(), "subject_key": key, **_redact_evt(evt)}) + "\n")
+        with _events_log_lock:
+            if os.path.isfile(EVENTS_LOG):
+                try:
+                    if os.stat(EVENTS_LOG).st_mode & 0o077:   # written before the mode was fixed
+                        os.chmod(EVENTS_LOG, 0o600)
+                    if 0 < EVENTS_LOG_MAX_BYTES <= os.path.getsize(EVENTS_LOG):
+                        os.replace(EVENTS_LOG, EVENTS_LOG + ".1")
+                except OSError as e:              # housekeeping must not cost the event
+                    log.warning("events.jsonl mode or rotation failed: %s", e)
+            with os.fdopen(os.open(EVENTS_LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600), "w") as f:
+                f.write(line)
     except OSError as e:
         log.warning("events.jsonl append failed (measurement only, non-fatal): %s", e)
 

@@ -61,11 +61,24 @@ the channel `NOTIFY_BACKEND` picks (webhook, email or zbus; see
 [configuration.md](configuration.md#notifications)). By default, or without a working channel, they're only in
 the log.
 
+## When the tracker or GitLab is down
+
+A worker's result is written to the journal (`BROKER_STATE_PATH`) before the broker comments it on the ticket, and
+stays there until the comment posts. A failed comment is tried again after 1, 5 and 15 minutes, then every hour, also
+after a restart and during a drain. The third failure alerts ops. A late comment says when its result is from. A
+restart at the wrong moment can post the same comment twice. The log lines start with `result outbox:`. Without a
+journal the queue is in memory only. A GitLab or GitHub issue whose token is not set gets no comment and no retry.
+
+If GitLab answers 5xx or not at all when a merge request is opened, the broker tries four more times in about a
+minute. If that or anything else stops the merge request, ops gets an alert and the ticket a comment, both with the
+branch name. The branch is already pushed: open the merge request by hand. With no GitLab token set, only the ticket
+comment is made.
+
 ## State on disk
 
 | File | What it is |
 |---|---|
-| `EVENTS_LOG` | Every event that passed the echo guard and the routing check, one JSON object per line with `ts` and `subject_key`. Useful for seeing exactly what your tap sent. |
+| `EVENTS_LOG` | Every event that passed the echo guard and the routing check, one JSON object per line with `ts` and `subject_key`. Useful for seeing exactly what your tap sent. Mode 0600; at `EVENTS_LOG_MAX_BYTES` it becomes `events.jsonl.1`, replacing the previous one. |
 | `completed.json` | Tickets that already finished a run. This is what stops agents from re-firing them. |
 | `pending.json` | Workers armed but not yet started, so a restart doesn't lose them. Entries older than an hour are dropped on load. |
 

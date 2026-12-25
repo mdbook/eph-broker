@@ -43,6 +43,7 @@ from worktree import PushTargetRefused   # fail-closed push target (BROKER_PUSH_
 from worktree import format_wip_skipped, WIP_SKIPPED_LIST_MAX   # turn-cap WIP: name new files left out
 import tickets                        # ticket ref grammar (ref_from_key, vikunja_ref, vikunja_id)
 import ticket_fetch                   # fail-closed rendered metadata diagnostics (deny-only)
+from outbox import ResultOutbox       # a result comment stays journaled until the tracker took it
 from trackers import Registry         # ticket reads and write-back by ref (docs/trackers.md)
 # The done predicate lives in the Vikunja tracker now; re-exported here, where the tests import it from
 from trackers.gitlab import GitLabTracker   # GitLab issue notes (write-back only; intake is forge.py)
@@ -2851,6 +2852,10 @@ class CCAdapter(Adapter):
             post_comment=lambda tid, body, run_id: self._comment_poster(tid, body, run_id),
             fetch_text=lambda tid: self._ticket_fetcher(tid),
             apply_label=lambda tid: self._label_poster(tid)), GitLabTracker(), GitHubTracker()])
+        # Finished results on their way to the ticket. Late-bound like the tracker sinks; app.Broker attaches the
+        # journal and calls tick().
+        self.results = ResultOutbox(lambda ref, body, run_id: self._tracker_comment(ref, body, run_id),
+                                    lambda msg, subject=None: self._alert_ops(msg, subject=subject))
         # Fleet CD: post-verdict hook on_mr_verdict(mr, env, run_id) (the real one is cd.on_review_verdict,
         # itself a no-op unless CD_ENABLED). None means nothing runs.
         self._on_mr_verdict = on_mr_verdict
@@ -3154,6 +3159,18 @@ class CCAdapter(Adapter):
         t = self._trackers.get(ref)
         return t.comment(ref, body, run_id) if t is not None else False
 
+    def _post_result(self, ref, body, run_id):
+        """Comment a finished result on its ticket, journaled until it posted (outbox.py). A tracker with no
+        credentials gets the one call, which logs the skip: no retry could ever post there. Never raises."""
+        t = self._trackers.get(ref)
+        if t is not None and t.can_comment(ref):
+            self.results.post(ref, body, run_id)
+            return
+        try:
+            self._tracker_comment(ref, body, run_id)
+        except Exception as e:
+            log.warning("result comment failed ref=%s run_id=%s: %s", ref, run_id, e)
+
     def _tracker_label(self, ref, name):
         t = self._trackers.get(ref)
         return t.label(ref, name) if t is not None else False
@@ -3214,10 +3231,7 @@ class CCAdapter(Adapter):
                 summary = (summary or "") + self._write_audit_html(worker, task_id)
             if env.get("gate_denials"):                     # hermes eph-gate deny-and-report
                 summary = (summary or "") + _gate_denials_html(env["gate_denials"])
-            try:
-                self._tracker_comment(ref, summary, run_id)
-            except Exception as e:                         # never let a poster failure wedge the worker
-                log.warning("comment_poster failed task_id=%s run_id=%s: %s", task_id, run_id, e)
+            self._post_result(ref, summary, run_id)
         mintable = [d for d in env.get("gate_denials") or () if d.get("sha")]
         if mintable:
             # An allow-once is minted by hand only. One DM per turn listing each sha byte-exact plus the exact
@@ -5629,6 +5643,11 @@ class CCAdapter(Adapter):
                                              publish["mr_target_ref"], key=key,
                                              description=_mr_description(key, branch, publish["mr_target_ref"],
                                                                          worker.last_summary))
+                            if not opened:   # open_mr alerted ops; the ticket has to name the branch too
+                                self._post_result(tickets.ref_from_key(key), (
+                                    "<p><b>No merge request opened</b>: the work is pushed on branch "
+                                    f"<code>{html.escape(branch)}</code>, but the broker could not open the merge "
+                                    "request. Open it by hand to get it reviewed.</p>"), run_id)
                             if opened:  # dict {web_url, iid, project}; None when token unset / no MR
                                 # The SOURCE ticket's numeric id, when this
                                 # code worker was spawned off a Vikunja ticket (None for an issue-code

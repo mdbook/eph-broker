@@ -10,6 +10,7 @@ only; no secret bytes live in this file. If the token env is unset, MR-open is s
 branch is already up for manual review), so a first code ticket is never blocked; auto-MR-open just
 lights up once the token is provisioned.
 """
+import http.client
 import json
 import logging
 import os
@@ -103,6 +104,9 @@ def _api(method, path, token, body=None):
 
 # Backoff (seconds) for the push -> API race on a just-pushed source branch (~15s total).
 _SOURCE_BRANCH_RETRY_DELAYS = (1, 2, 4, 8)
+# Backoff (seconds) when GitLab answers 5xx or not at all while an MR is opened. Long enough for a restart; a
+# longer outage goes to a person, because the worker's worktree waits for this.
+_OUTAGE_RETRY_DELAYS = (2, 5, 15, 30)
 
 
 def _sleep(s):
@@ -117,6 +121,14 @@ class _ReadHTTPError(Exception):
         self.code, self.detail = code, detail
 
 
+def _error_body(e):
+    """The start of an HTTPError's body, or "" when the connection died before it could be read."""
+    try:
+        return e.read().decode(errors="replace")[:300]
+    except (OSError, http.client.HTTPException):
+        return ""
+
+
 def _is_missing_source_branch(code, detail):
     return code == 400 and "source_branch" in detail and "does not exist" in detail
 
@@ -125,11 +137,17 @@ def _escalate_lost_mr(project, branch, mr_target_ref, key, detail):
     """Alert the operator so an MR that could not be opened is never silent. NEVER raises."""
     try:
         import notify
-        notify.wake_ops(f"open_mr: MR NOT opened for {project}:{branch} -> {mr_target_ref} (key={key}); "
-                        f"GitLab kept answering 400 source_branch does not exist after retries. The branch "
+        notify.wake_ops(f"open_mr: MR NOT opened for {project}:{branch} -> {mr_target_ref} (key={key}). The branch "
                         f"may be on the remote - open the MR by hand. {detail}", subject=key or branch)
     except Exception as e:
         log.warning("open_mr: escalation DM failed for %s: %s", branch, e)
+
+
+def _is_outage(e):
+    """GitLab is down or unreachable, so the same call can work later: a 5xx, a timeout, a failed connection."""
+    if isinstance(e, (urllib.error.HTTPError, _ReadHTTPError)):
+        return e.code >= 500
+    return isinstance(e, (OSError, http.client.HTTPException))    # URLError and timeouts are OSErrors
 
 
 def open_mr(repo_path, branch, mr_target_ref, *, key=None, title=None, description=None):
@@ -137,8 +155,10 @@ def open_mr(repo_path, branch, mr_target_ref, *, key=None, title=None, descripti
 
     Returns a dict {"web_url", "iid", "project"} on success (both the freshly-created AND the
     idempotent-existing paths), or None if skipped (no token) / on a handled error. The iid and project let
-    a caller drive follow-ups (e.g. the MR reviewer's synthetic mr.opened event / an MR note). Never
-    raises into the broker turn: a failed MR-open must not wedge a run (the branch is already the
+    a caller drive follow-ups (e.g. the MR reviewer's synthetic mr.opened event / an MR note). A GitLab outage
+    is retried (_OUTAGE_RETRY_DELAYS), asking for an existing MR again each time: a create that timed out may
+    have worked. Every failure alerts ops with the branch name; a missing token is a choice and only logged.
+    Never raises into the broker turn: a failed MR-open must not wedge a run (the branch is already the
     durable deliverable)."""
     token = os.getenv(GITLAB_MR_TOKEN_ENV)
     if not token:
@@ -148,59 +168,69 @@ def open_mr(repo_path, branch, mr_target_ref, *, key=None, title=None, descripti
     project = _project_path(repo_path)
     if not project:
         log.error("open_mr: could not derive project from origin of %s -> skipped", repo_path)
+        _escalate_lost_mr(repo_path, branch, mr_target_ref, key, "No GitLab project in the repo's origin URL.")
         return None
+    delays = list(_OUTAGE_RETRY_DELAYS)
+    while True:
+        try:
+            return _open_mr_once(project, branch, mr_target_ref, token, key, title, description)
+        except Exception as e:  # never wedge a broker turn on MR-open
+            if _is_outage(e) and delays:
+                d = delays.pop(0)
+                log.warning("open_mr: GitLab unavailable for %s:%s (%s) -> retry in %ss", project, branch, e, d)
+                _sleep(d)
+                continue
+            if isinstance(e, (urllib.error.HTTPError, _ReadHTTPError)):
+                detail = e.detail if isinstance(e, _ReadHTTPError) else _error_body(e)
+                reason = f"GitLab API {e.code}: {detail}"
+                if e.code == 403:
+                    log.error("open_mr: 403 for %s -> the token lacks MR-create (api/MR-write) scope. "
+                              "Branch %r is up for manual review. %s", project, branch, detail)
+                else:
+                    log.error("open_mr: GitLab API %s for %s:%s -> %s", e.code, project, branch, detail)
+            else:
+                reason = f"{type(e).__name__}: {e}"
+                log.exception("open_mr: unexpected failure for %s:%s -> %s", project, branch, e)
+            _escalate_lost_mr(project, branch, mr_target_ref, key, reason)
+            return None
+
+
+def _open_mr_once(project, branch, mr_target_ref, token, key, title, description):
+    """One pass of open_mr: reuse the open MR or create it. Raises on any API failure."""
     pid = urllib.parse.quote(project, safe="")
     q = urllib.parse.urlencode({"source_branch": branch, "target_branch": mr_target_ref, "state": "opened"})
-    try:
-        existing = _api("GET", f"/projects/{pid}/merge_requests?{q}", token)
-        if existing:  # idempotent: a re-run for the same branch reuses the open MR
-            log.info("open_mr: MR already open for %s:%s -> %s", project, branch, existing[0].get("web_url"))
-            return {"web_url": existing[0].get("web_url"), "iid": existing[0].get("iid"), "project": project}
-        body = {
-            "source_branch": branch,
-            "target_branch": mr_target_ref,
-            "title": title or f"[eph] code change proposal: {key or branch}",
-            "description": description or (
-                f"Automated code-change proposal from the ephemeral code worker (key={key}).\n\n"
-                f"Branch `{branch}` -> `{mr_target_ref}`. Review the diff and merge if good; "
-                f"this MR was opened by the broker but **nothing merges without a human**."),
-            "remove_source_branch": True,
-        }
-        # GitLab can answer 400 {"source_branch":["does not exist"]} for a branch pushed seconds ago
-        # (push -> ref visible to the API is not instant). Retry ONLY that case with a short backoff; if it
-        # never shows up, alert the operator so a lost MR is never silent (the journal alone tends to go unread).
-        delays = list(_SOURCE_BRANCH_RETRY_DELAYS)
-        while True:
-            try:
-                mr = _api("POST", f"/projects/{pid}/merge_requests", token, body)
-                break
-            except urllib.error.HTTPError as e:
-                detail = e.read().decode(errors="replace")[:300]
-                if not _is_missing_source_branch(e.code, detail):
-                    raise _ReadHTTPError(e.code, detail) from e
-                if not delays:
-                    log.error("open_mr: source branch %r still missing on %s after retries -> %s",
-                              branch, project, detail)
-                    _escalate_lost_mr(project, branch, mr_target_ref, key, detail)
-                    return None
-                d = delays.pop(0)
-                log.warning("open_mr: 400 source_branch does not exist for %s:%s (push race?) -> "
-                            "retry in %ss", project, branch, d)
-                _sleep(d)
-        url = mr.get("web_url")
-        log.info("open_mr: opened MR %s:%s -> %s (%s)", project, branch, mr_target_ref, url)
-        return {"web_url": url, "iid": mr.get("iid"), "project": project}
-    except (urllib.error.HTTPError, _ReadHTTPError) as e:
-        detail = e.detail if isinstance(e, _ReadHTTPError) else e.read().decode(errors="replace")[:300]
-        if e.code == 403:
-            log.error("open_mr: 403 for %s -> the token lacks MR-create (api/MR-write) scope. "
-                      "Branch %r is up for manual review. %s", project, branch, detail)
-        else:
-            log.error("open_mr: GitLab API %s for %s:%s -> %s", e.code, project, branch, detail)
-        return None
-    except Exception as e:  # never wedge a broker turn on MR-open
-        log.exception("open_mr: unexpected failure for %s:%s -> %s", project, branch, e)
-        return None
+    existing = _api("GET", f"/projects/{pid}/merge_requests?{q}", token)
+    if existing:  # idempotent: a re-run for the same branch reuses the open MR
+        log.info("open_mr: MR already open for %s:%s -> %s", project, branch, existing[0].get("web_url"))
+        return {"web_url": existing[0].get("web_url"), "iid": existing[0].get("iid"), "project": project}
+    body = {
+        "source_branch": branch,
+        "target_branch": mr_target_ref,
+        "title": title or f"[eph] code change proposal: {key or branch}",
+        "description": description or (
+            f"Automated code-change proposal from the ephemeral code worker (key={key}).\n\n"
+            f"Branch `{branch}` -> `{mr_target_ref}`. Review the diff and merge if good; "
+            f"this MR was opened by the broker but **nothing merges without a human**."),
+        "remove_source_branch": True,
+    }
+    # GitLab can answer 400 {"source_branch":["does not exist"]} for a branch pushed seconds ago
+    # (push -> ref visible to the API is not instant), so that one 4xx gets its own short backoff.
+    delays = list(_SOURCE_BRANCH_RETRY_DELAYS)
+    while True:
+        try:
+            mr = _api("POST", f"/projects/{pid}/merge_requests", token, body)
+            break
+        except urllib.error.HTTPError as e:
+            detail = _error_body(e)
+            if not _is_missing_source_branch(e.code, detail) or not delays:
+                raise _ReadHTTPError(e.code, detail) from e
+            d = delays.pop(0)
+            log.warning("open_mr: 400 source_branch does not exist for %s:%s (push race?) -> "
+                        "retry in %ss", project, branch, d)
+            _sleep(d)
+    url = mr.get("web_url")
+    log.info("open_mr: opened MR %s:%s -> %s (%s)", project, branch, mr_target_ref, url)
+    return {"web_url": url, "iid": mr.get("iid"), "project": project}
 
 
 def mr_head(project, mr_iid):

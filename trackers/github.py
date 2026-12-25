@@ -86,6 +86,9 @@ class GitHubTracker(Tracker):
         p = parse_ref(ref)
         return f"https://github.com/{p[0]}/issues/{p[1]}" if p else ""
 
+    def can_comment(self, ref):
+        return parse_ref(ref) is not None and bool(os.getenv(GITHUB_TOKEN_ENV))
+
     def comment(self, ref, html_body, run_id):
         """Best-effort issue comment. No token, invalid ref or HTTP failure means no write.
 

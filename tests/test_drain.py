@@ -105,6 +105,63 @@ class DrainTests:
         assert [k for (k, _) in self.calls] == [f'vikunja:task:{9000 + i}' for i in (1, 2, 3, 4)]
         assert b.drain_status()['queued'] == 0
 
+    def test_result_survives_a_tracker_outage_and_a_restart(self):
+        """The summary stays in the journal until its comment posts: retried with a delay, ops alerted once."""
+        now, up, tries, alerts = [1000.0], [False], [], []
+
+        def wire(b):
+            b.adapter._comment_poster = lambda tid, body, rid: tries.append((tid, body, rid)) or up[0]
+            b.adapter._alert_ops = lambda msg, subject=None: alerts.append(msg) or True
+            b.adapter.results._clock = lambda: now[0]
+            return b
+
+        def tick(b):
+            b.tick()
+            if b.adapter.results.thread:
+                b.adapter.results.thread.join(5)
+        b = wire(self.broker())
+        b.adapter._post_envelope({'task_id': 9001}, 'run-1', {'status': 'done', 'summary': '<p>made-up result</p>'})
+        assert tries == [(9001, '<p>made-up result</p>', 'run-1')]
+        tick(b)
+        assert len(tries) == 1, 'the retry waits for its delay'
+        b = wire(self.restart(b))
+        assert [v['body'] for v in b.adapter.results.pending().values()] == ['<p>made-up result</p>']
+        for delay in (60, 300, 900, 3600):
+            now[0] += delay
+            tick(b)
+        assert len(tries) == 5 and len(alerts) == 1 and 'vikunja:task:9001' in alerts[0], (tries, alerts)
+        b.set_drain(True)                     # a drain holds new work, never a finished result
+        up[0] = True
+        now[0] += 3600
+        tick(b)
+        assert tries[-1][1].endswith('<p>made-up result</p>') and 'Posted late' in tries[-1][1]
+        assert b.adapter.results.pending() == {} and b.state.get('result_comments') == {}
+        now[0] += 3600
+        tick(b)
+        assert len(tries) == 6
+
+    def test_undelivered_result_alert_is_repeated_and_sink_errors_never_escape(self):
+        b = self.broker()
+        now, alerts = [1000.0], []
+        def down(*a):
+            raise RuntimeError('tracker down')
+        b.adapter._comment_poster = down
+        b.adapter._alert_ops = lambda msg, subject=None: alerts.append(msg) and False   # not delivered
+        b.adapter.results._clock = lambda: now[0]
+        b.adapter._post_envelope({'task_id': 9002}, 'run-2', {'status': 'done', 'summary': 'x'})
+        for _ in range(4):
+            now[0] += 3600
+            b.tick()
+            b.adapter.results.thread.join(5)
+        assert len(alerts) == 3 and len(b.adapter.results.pending()) == 1, alerts
+        # An issue tracker without a token can never post, so nothing piles up for it.
+        with patch.dict(os.environ):
+            for name in ('GITLAB_ISSUE_TOKEN', 'GITLAB_MR_TOKEN', 'GITHUB_TOKEN'):
+                os.environ.pop(name, None)
+            for ref in ('gitlab:example/app#9003', 'github:example/app#9003'):
+                b.adapter._post_result(ref, 'x', 'run-3')
+        assert len(b.adapter.results.pending()) == 1
+
     def test_already_pending_is_held_and_never_ages_out_in_journal(self):
         b = self.broker()
         key = b.ingest(event(7))

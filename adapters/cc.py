@@ -2583,10 +2583,9 @@ class Worker:
         self.sandbox_cwd = None if readonly_cwd else worktree
         self.readonly_cwd = readonly_cwd   # also keeps broker scratch (ssh launcher) out of that dir's parent
         # Snapshot the trusted cut once, including granted Codex runs that require a boundary even in off mode.
-        self.sandbox_gitdir = (sandbox.gitdir(worktree)
-                               if not readonly_cwd and (required_sandbox or
-                                   os.getenv("WORKER_SANDBOX", "bwrap").strip().lower() != "off")
-                               else None)
+        self.required_sandbox = required_sandbox
+        self.sandbox_gitdir = self.sandbox_worktree_gitdir = None
+        self.set_git_root(worktree)
         self.session_id = None      # claude session id, once known (for --resume)
         self.stream_session = None  # Pinned/resumed session -> transcript file for steer replies and the viewer
         self.last_output = None      # Most recent raw worker output (wrapped UNTRUSTED on escalate)
@@ -2660,6 +2659,12 @@ class Worker:
         # Dashboard labels: the ticket title from the spawn-time fetch and the routing domain. Display only.
         self.title = None
         self.route = None
+
+    def set_git_root(self, root):
+        """Snapshot the git directories for the sandbox. Only before the first turn: a worker could redirect them."""
+        if not self.readonly_cwd and (self.required_sandbox or
+                                      os.getenv("WORKER_SANDBOX", "bwrap").strip().lower() != "off"):
+            self.sandbox_gitdir, self.sandbox_worktree_gitdir = sandbox.prepare_git(root)
 
 
 # The model a turn actually dispatches with, recorded ON the Worker at the exec point so the dashboard's
@@ -5352,6 +5357,8 @@ class CCAdapter(Adapter):
                             required_sandbox=bool(infra_grant is not None and write_grant.codex_enabled()
                                                   and route.adapter == "codex"))
             worker.git_worktree = worktree   # None for persistent workdir rows; wiki workers run in content/
+            if worktree and worktree != worker_cwd:
+                worker.set_git_root(worktree)
             worker.model_reason = selection_source
             steer.clear_inbox(key)                       # a previous run's undelivered message never leaks in
             worker.title = (getattr(ticket, "title", "") or "").strip()[:200] or None
@@ -6443,8 +6450,10 @@ class CCAdapter(Adapter):
         claude_state = [os.path.expanduser(p) for p in ("~/.claude", "~/.claude.json")
                         if os.path.exists(os.path.expanduser(p))]
         launch_argv = sandbox.wrap(argv, getattr(worker, "sandbox_cwd", worker.worktree), worker.sandbox_gitdir,
+                                   worktree_gitdir=worker.sandbox_worktree_gitdir,
                                    writable_paths=(*claude_state, worker.test_tmpdir, *steer.sandbox_paths(worker.key)),
-                                   readonly_paths=(worker.ssh_tmpdir,),
+                                   readonly_paths=(worker.ssh_tmpdir, *sandbox.claude_config()),
+                                   visible=("~/.claude/.credentials.json", *sandbox.granted_files(env)),
                                    ssh_config=worker.ssh_config, ssh_control_dir=worker.ssh_control_dir)
         worker.in_turn = True                            # turn-completion signal (liveness consumer)
         worker.turn_started = time.time()                # force-close timing (turn_age)

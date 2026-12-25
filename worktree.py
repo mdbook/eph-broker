@@ -12,6 +12,8 @@ Value-free: git plumbing only, no secrets.
 """
 import os, re, shutil, subprocess, logging, time, hashlib, fnmatch, tempfile
 
+import sandbox
+
 log = logging.getLogger("eph-broker.worktree")
 
 # mr_diff retry backoff (seconds between attempts) for an empty MR diff right after open.
@@ -602,6 +604,7 @@ class WorktreeManager:
         root = worktrees_root or self.worktrees_root
         os.makedirs(root, exist_ok=True)
         path = self.path_for(key, root)
+        sandbox.checkouts.add(os.path.realpath(path))    # before it exists: other launches must not search it
         # Make setup IDEMPOTENT. A
         # KILLED prior run can leave a stale worktree DIR and/or a stale `.git/worktrees` REGISTRATION for
         # this path; the next `git worktree add` then dies exit-128 ("already exists" / "missing but
@@ -681,6 +684,7 @@ class WorktreeManager:
                        capture_output=True, text=True)
         if os.path.exists(path):
             shutil.rmtree(path, ignore_errors=True)
+        sandbox.checkouts.discard(os.path.realpath(path))
 
     def _policy_repo(self, key, repo):
         """The checkout whose push credentials and CI policy apply: `repo`, unless it is a separate clone."""

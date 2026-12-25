@@ -159,7 +159,9 @@ another repo outside the checkout, nothing changes.
 - Push credentials and the CI policy are still looked up by the live checkout's path, and cleanup removes the
   worktree from the clone.
 
-Workers without a grant are still cut from the live checkout and can write its `.git`, as before.
+Workers without a grant are still cut from the live checkout. With the sandbox off they can write its whole `.git`.
+In the sandbox they can write only its data, not the config and hooks
+([what stays read-only](#what-stays-read-only-in-git-and-claude)).
 
 Only `docker-rw.sh sync` with exactly that one argument and a current `docker-sync` grant bundle gets the
 additional writable mounts: the checkout's `.git` and working tree. Fetch needs to write git metadata;
@@ -293,14 +295,15 @@ An unknown value or missing `bwrap` in an enabled or required boundary fails clo
 again. Install the `bubblewrap` package (an RPM requirement). Namespace/mount failures fail the worker; there
 is no unsandboxed retry. Hosts must permit bubblewrap user/PID namespaces.
 
-The wrapper read-only binds `/`, read-write binds the worktree and its base repo's common `.git` directory,
-uses a new PID namespace with a fresh `/proc`, a private `/dev` and `/tmp`, and dies with its parent. Only
-broker-created per-worker scratch and the harness's state are additionally writable: Claude Code's existing
-`~/.claude` and `~/.claude.json` (login/session state is deliberately kept), or the private hermes/Codex home.
-When mid-turn steering is enabled, Claude Code and Codex also get a writable bind of **only their subject's
-delivery directory** (inbox and delivery log), created before launch. Neither the steer root, other subjects'
-inboxes nor the events/state directory is made writable. This works with the default private `/tmp` too.
-The common git directory is snapshotted before the first turn, never re-resolved from a worker-edited pointer.
+The wrapper read-only binds `/`, read-write binds the worktree and the data parts of its base repo's common
+`.git` directory ([below](#what-stays-read-only-in-git-and-claude)), uses a new PID namespace with a fresh `/proc`, a
+private `/dev` and `/tmp`, and dies with its parent. Only broker-created per-worker scratch and the harness's state
+are additionally writable: Claude Code's existing `~/.claude` and `~/.claude.json` (login/session state is
+deliberately kept), or the private hermes/Codex home. When mid-turn steering is enabled, Claude Code and Codex also
+get a writable bind of **only their subject's delivery directory** (inbox and delivery log), created before launch.
+Neither the steer root, other subjects' inboxes nor the events/state directory is made writable. This works with the
+default private `/tmp` too. The common git directory is snapshotted before the first turn, never re-resolved from a
+worker-edited pointer.
 
 Workers granted MCP bridges (including the recall-only helper and classifier-judged bridge calls) also get
 a private per-run SSH ControlPath directory, reused across warm turns and removed at teardown. The managed
@@ -332,17 +335,97 @@ systemd `EnvironmentFile=` is outside these directories, you **must** list its d
 the broker cannot infer systemd's source from inherited environment variables. Also hide sibling bot env files,
 alternate credential stores and any other sensitive paths: this is a denylist of reads, not an allowlist.
 
+Files and directories on the secret-file list (`_SECRET_FILE_GLOBS` in `adapters/cc.py` plus
+`EXTRA_SECRET_FILE_GLOBS`) are hidden too: `~/.ssh`, `~/.netrc`, `~/.npmrc`, `*.env` and the rest. A `**` glob covers
+the whole disk, which can't be searched on every launch, so the search goes four directory levels deep in the
+broker user's home, in the checkout the worktree was cut from, and in each directory of
+`WORKER_SANDBOX_SECRET_ROOTS`. **List the directories that hold your bots' env files there**: outside the searched
+places, and deeper, only the harness's own deny rules apply. Not hidden: anything in the worktree itself or in other
+workers' checkouts, the Claude login file for a Claude Code worker, and the bus identity file the worker's row
+grants. The SSH files named above are put back one by one into the hidden `~/.ssh`, so list every file your SSH
+config includes. A link named like a secret that leads to a directory is left alone unless the list names it as a
+directory.
+
+#### What stays read-only in .git and ~/.claude
+
+A worker needs to commit, but anything it plants in the shared `.git` would later run as the broker. In the
+sandbox that directory is a private, empty one with the real entries mounted into it. `objects`, `refs`, `logs`
+(and `reftable`, `lfs`, `rr-cache` if present) and the worktree's own directory are writable. Everything else is
+read-only: `config`, `hooks`, `info`, `packed-refs`, the other worktrees. So are the worktree's pointer files
+(`.git`, `gitdir`, `commondir`) and its `config.worktree`. New files a worker creates at the top of `.git` vanish
+with the sandbox. This also holds when `git config` replaces the file on the host during a turn. Two effects:
+
+- The broker creates an empty `packed-refs` in a base repo that has none.
+- If git on the host packs the refs during a turn, that worker can no longer resolve the packed names until its
+  next turn. Its commits are not affected.
+
+A row that works in a live checkout (the chat rows) has no separate worktree directory, so the top of `.git` stays
+writable there and `config`, `config.worktree`, `hooks`, `info`, `worktrees` and `modules` are bound read-only over it.
+Each submodule's git directory below `modules` is writable again, with the same names in it read-only, so a worker can
+commit in a submodule but not add one, and it can't add a worktree. Missing ones are created empty. `worktrees` also
+gets a locked entry named `eph-broker-keep`, because git deletes that directory when it is empty; leave it there. A
+symlink among them, or a `commondir` file, refuses the launch. If your git template links `.git/hooks` to a shared
+directory, set `core.hooksPath` to that directory in each live checkout: git then ignores `.git/hooks`, and the launch
+is allowed. A submodule or a `--separate-git-dir` checkout can't be the live checkout itself: the launch is refused
+with that reason.
+
+In `~/.claude`, `settings.json`, `settings.local.json`, `hooks`, `plugins`, `skills`, `agents` and `commands` are
+read-only; the login file and session state stay writable. The broker creates the missing ones, empty, because a
+file that isn't there can't be protected. If one of them is a symlink the launch is refused, naming it. Files in them
+that are on the secret-file list are hidden, down to the search depth above.
+
+What this does not cover:
+
+- For `~/.claude` and live checkouts, a protected file that somebody on the host replaces during a turn loses its
+  protection for the rest of that turn. That is how the kernel treats a mounted file that is renamed over.
+- `~/.claude.json` holds login state and MCP servers in one file and stays writable.
+- `~/.claude/CLAUDE.md` stays writable. A worker could put instructions there that the same user's later Claude Code
+  sessions read.
+- A script elsewhere in `~/.claude` that your settings run, a status line for example, stays writable. Keep it in
+  `hooks`, or list it in `WORKER_SANDBOX_EXTRA_RO`.
+- A worker in a live checkout could create `.git/commondir`. The broker refuses the next launch there, but a
+  person's git in that checkout would follow it.
+- A submodule's `.git` pointer file lies in the working tree and stays writable, so a worker can point it at a git
+  directory of its own.
+- A secret file that is deleted in the moment between the search and the start of bubblewrap fails that launch. The
+  checkouts the broker has cut since it started are never searched, so they can't cause it.
+
+#### Turning the sandbox on: the canary
+
+If you ran with `WORKER_SANDBOX=off`, check one real worker of each harness you use before you remove it. The tests
+cover the mounts, not a model turn.
+
+**Granted Codex writes get the new masks as soon as you upgrade**, also with `WORKER_SANDBOX=off`, because those runs
+and their write relays always use the sandbox. If you use them, do step 2 right after the upgrade. On the broker's
+host:
+
+1. Run `python3 tests/test_sandbox.py -v`. No test may skip.
+2. If `EPH_WRITE_GRANT_CODEX_ENABLED` is on, make one harmless granted write through each write wrapper
+   ([how](#post-release-check-and-rollback)). A wrapper that reads its login from a file on the secret-file list, in
+   a searched place, now finds it empty. Move that file out of the searched places.
+3. While nothing else is running, restart the broker with `WORKER_SANDBOX=bwrap`. A launch that is refused names
+   the path to fix.
+4. Give it a small code ticket. Check that the worker logs in, runs its tests, commits, and that the merge request
+   opens. Check that your hooks and exec gate recorded its calls.
+5. Comment on the ticket while the worker is still warm. It has to resume the same session.
+6. Stop a running worker and check that no process of it is left.
+7. Check that the Claude login still works after its next token refresh.
+
+Set `WORKER_SANDBOX=off` again to go back. That does not turn off the masks for granted Codex writes; for those, set
+`EPH_WRITE_GRANT_CODEX_ENABLED=0`.
+
+#### Hidden paths and deny lists
+
 Keep secret directories separate from code, runtime homes and required MCP configs: hiding a parent hides
 those children too. Knobs are trusted operator configuration, never ticket input; restart after changes.
 With `WORKER_SANDBOX=off`, only granted Codex runs and their write relays require this boundary. Ungranted
 workers and granted Claude Code workers remain unwrapped, running as the same user, and are not covered by
-the masks. This change does not enable the boundary for the whole fleet. Validate a real turn (auth, resume,
-scratch, hooks and hard-kill) before enabling it for other runs.
+the masks.
 
 The built-in list of secret files goes by common names (env files, SSH keys and similar). If your site keeps a
 key under another name, add it with `EXTRA_SECRET_FILE_GLOBS` ([settings.md](settings.md#process-and-files)).
-On Claude Code that covers the file tools, not every shell command, so hide the file with `WORKER_SANDBOX_HIDE`
-as well.
+On Claude Code that covers the file tools, not every shell command. The sandbox hides matching files in the places
+it searches; hide one that lies elsewhere with `WORKER_SANDBOX_HIDE`.
 
 The deny lists (`_READ_DENIED`, `_WRITE_DENIED`, `_CODE_DENIED`, `_GENERAL_DENIED`) cover reading secret files,
 writing under `.git`, `git push` and other ref or remote changes, and destructive shell commands. The code
@@ -432,7 +515,8 @@ filesystem exposure, but does not separate workers from credentials mounted into
 Workers still run as the same OS user as the broker. With `WORKER_SANDBOX=off`, any shell access can read that
 user's secret files and `/proc/<broker-pid>/environ`; harness tool grants alone are not an OS boundary.
 With bubblewrap on, hidden files and the broker process are inaccessible, but other host-readable files remain
-readable. Writable `.git` still permits planted repo-local config that later broker git calls may execute.
+readable. Git config and hooks are read-only, with the limits listed
+[above](#what-stays-read-only-in-git-and-claude).
 Egress is unrestricted: the worker can contact network services (including host services), and a read-only bind
 does not stop connections to visible Unix sockets. Hide sensitive socket paths too. Model login credentials
 intentionally accessible to the harness are not broker credentials and are not protected from that worker.

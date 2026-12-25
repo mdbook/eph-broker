@@ -400,6 +400,30 @@ def test_supervisor_backoff_and_healthy_reset(child):
     m.stop()
 
 
+def test_child_environment_is_an_allowlist(configured, monkeypatch, tmp_path):
+    broker = {"GITLAB_MR_TOKEN": "made-up", "BROKER_HMAC_SECRET": "made-up", "BROKER_RERUN_TOKEN": "made-up",
+              "BROKER_MODULE_OTHER_PASSWORD": "made-up", "SOME_API_KEY": "made-up"}
+    wanted = {"AGENTDIR_STATE_DIR": "/state", "ZBUS_ENV": "/bot.env", "SUPERVISOR_STATUS_PATH": "/status", "LC_ALL": "C.UTF-8",
+              "BROKER_MODULE_AGENTS_THEME": "dark", "WEATHER_URL": "http://127.0.0.1:9000"}
+    for key, value in {**broker, **wanted, "BROKER_MODULE_AGENTS_UPSTREAM": "",
+                       "BROKER_MODULE_AGENTS_CMD": "python viewer.py",
+                       "BROKER_MODULE_AGENTS_SOCKET": str(tmp_path / "viewer.sock"),
+                       "BROKER_MODULE_AGENTS_ENV": "WEATHER_URL, NOT_SET"}.items():
+        monkeypatch.setenv(key, value)
+    seen = []
+    monkeypatch.setattr(modhost.subprocess, "Popen", lambda *a, **kw: seen.append(kw["env"]) or Mock(
+        pid=100, poll=Mock(return_value=None)))
+    monkeypatch.setattr(modhost.os, "killpg", Mock())
+    monkeypatch.setattr(modhost, "STOP_GRACE_S", 0)
+    module = modhost.Module(modhost.configuration()["agents"])
+    module.step(0)
+    module.stop()
+    env = seen[0]
+    assert not set(broker) & set(env) and "BROKER_ACTIONS_PROXY_SECRET" not in env and "NOT_SET" not in env
+    assert {k: env.get(k) for k in wanted} == wanted and env["PATH"] == os.environ["PATH"]
+    assert env["BROKER_MODULE_SOCKET"] == str(tmp_path / "viewer.sock") and env["BROKER_MODULE_NAME"] == "agents"
+
+
 def test_health_three_failures_and_restart(child):
     m, processes = child
     m.step(0)

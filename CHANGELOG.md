@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- The worker sandbox closes three gaps. A worker can commit but no longer change the shared `.git/config`, hooks,
+  attributes or worktree pointers. Its `~/.claude` settings, hooks, plugins, skills, agents and commands are read-only,
+  while the login and sessions stay writable. Files on the secret-file list are hidden in the home directory, the base
+  checkout and the new `WORKER_SANDBOX_SECRET_ROOTS`; list the directories with your bots' env files there. **Before
+  you turn the sandbox on**, replace symlinks among those `~/.claude` entries with the real files, because a launch
+  is refused otherwise, and run the canary in [docs/security.md](docs/security.md#turning-the-sandbox-on-the-canary).
+  **If you use granted Codex writes**, the new masks reach them right after the upgrade, also with
+  `WORKER_SANDBOX=off`: a write wrapper that reads its login from a secret-named file in a searched place finds it
+  empty. Make one test write per wrapper.
+- A worker whose working directory is below the worktree's root can commit inside the sandbox.
+- A dashboard module gets a short list of environment variables instead of the broker's whole environment with its
+  tokens. The Agents module needs no change. **If you run your own module**, name what else it reads in the new
+  `BROKER_MODULE_<NAME>_ENV`. See [docs/modules.md](docs/modules.md#module-server-contract).
 - The fleetctl context watcher force-clears an idle agent whose folder belongs to another account; git used to refuse
   that folder and the agent was never cleared. It runs no program the agent's repo config names. When the tree holds
   back a force-clear, the log says why, once until the reason changes. New setting `FLEETCTL_CONTEXT_IGNORE_FILES`

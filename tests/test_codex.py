@@ -245,7 +245,7 @@ def _fake_sandbox_helper(d):
 
 def _git_repo(d):
     os.makedirs(d, exist_ok=True)
-    subprocess.run(["git", "init", "-q", d], check=True)
+    subprocess.run(["git", "init", "-q", "--template=", d], check=True)   # a host template may link hooks elsewhere
     with open(os.path.join(d, "README.md"), "w") as f:
         f.write("hello\n")
     return os.path.realpath(d)
@@ -2535,6 +2535,8 @@ def test_codex_docker_sync_tracked_env_real_boundary():
         expected = git(upstream, "rev-parse", "HEAD")
         secret = os.path.join(live, "jobs/x/other.env")
         _fixture_files(live, "jobs/x/other.env")
+        work = os.path.join(d, "work")  # beside the checkout, not above it: the search never masks the worker's own
+        os.mkdir(work)
         wrapper = os.path.join(tools, "docker-rw.sh")
         with open(wrapper, "w") as f:
             f.write('#!%s -I\n' % sys.executable +
@@ -2554,9 +2556,10 @@ def test_codex_docker_sync_tracked_env_real_boundary():
         os.chmod(wrapper, 0o700)
         with patch.dict(os.environ, {"WORKER_SANDBOX": "off", "EPH_WRITE_DOCKER_SYNC_REPO": live,
                                      "EPH_WRITE_GRANT_DIR": os.path.join(d, "grants"), "WORKER_SANDBOX_HIDE": "",
+                                     "WORKER_SANDBOX_SECRET_ROOTS": live,   # listed as a root, its files stay
                                      "PATH": tools + os.pathsep + os.environ["PATH"]}), \
                 patch.object(CC, "_MCP_DIR", ""), patch.object(CC, "_WRITE_WRAPPERS", ("docker-rw.sh",)):
-            w = Worker("vikunja:task:9320", "tracked-boundary", d)
+            w = Worker("vikunja:task:9320", "tracked-boundary", work)
             grant = {"ticket": 9320, "bundles": ["docker-sync"], "nonce": "contract-nonce",
                      "expires": time.time() + 600}
             w.write_grant, w.write_grant_path = grant, X.write_grant.write_grant_file(grant)
@@ -2701,7 +2704,7 @@ def test_codex_docker_sync_granted_worker_commits_apart_and_sync_fast_forwards()
                           '  if (echo planted >> "$f") 2>/dev/null; then echo "WROTE $f"; fi\ndone\n'
                           'exec "$stand_in" sync')
                 argv = CC.sandbox.wrap(["/bin/sh", "-c", script, "sh", fx.live, os.path.join(shim, "docker-rw.sh")],
-                                       path, w.sandbox_gitdir,
+                                       path, w.sandbox_gitdir, worktree_gitdir=w.sandbox_worktree_gitdir,
                                        masked=X.codex_write.masked_paths(os.path.join(fx.d, "relay")),
                                        exposed=(relay.spool,), required=True)
                 r = subprocess.run(argv, cwd=path, env=dict(fx.env, EPH_WRITE_GRANT_NONCE=grant["nonce"]),

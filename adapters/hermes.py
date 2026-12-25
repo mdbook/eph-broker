@@ -956,7 +956,8 @@ class HermesHarness:
         _cc.record_launch(worker, model, backend, "hermes")   # dash Worker view: the model this process gets
         argv = _cc.sandbox.wrap(argv, getattr(worker, "sandbox_cwd", worker.worktree), worker.sandbox_gitdir,
                                 writable_paths=(home, worker.test_tmpdir),
-                                readonly_paths=(worker.ssh_tmpdir,),
+                                readonly_paths=(worker.ssh_tmpdir,), visible=_cc.sandbox.granted_files(env),
+                                worktree_gitdir=worker.sandbox_worktree_gitdir,
                                 ssh_config=worker.ssh_config, ssh_control_dir=worker.ssh_control_dir)
         worker.in_turn = True
         worker.turn_started = time.time()

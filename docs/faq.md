@@ -33,11 +33,11 @@ doesn't start. The GitLab issue path needs neither.
 ## Is a worker sandboxed?
 
 Yes, by default: `WORKER_SANDBOX=bwrap` wraps worker launches in bubblewrap. The host filesystem is read-only
-except the worktree, its base repo's `.git` and harness runtime state. A private PID namespace hides the broker's
-process and environment; secret paths are overmounted. Missing bubblewrap refuses startup, never silently
+except the worktree, the data parts of its base repo's `.git` and harness runtime state. A private PID namespace hides
+the broker's process and environment; secret paths are overmounted. Missing bubblewrap refuses startup, never silently
 disables isolation. `WORKER_SANDBOX=off` is an explicit unsafe opt-out, used during staged rollouts.
-`WORKER_SANDBOX_EXTRA_RO` and `WORKER_SANDBOX_HIDE` are colon-separated absolute path lists.
-This is not complete isolation: egress is unrestricted and writable `.git` permits planted config.
+`WORKER_SANDBOX_EXTRA_RO`, `WORKER_SANDBOX_HIDE` and `WORKER_SANDBOX_SECRET_ROOTS` are colon-separated absolute path
+lists. This is not complete isolation: egress is unrestricted and files that are not hidden stay readable.
 [security.md](security.md) describes the boundary and residuals.
 
 ## Can it push to main or merge on its own?

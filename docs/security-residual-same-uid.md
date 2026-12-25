@@ -1,13 +1,15 @@
 # eph-broker security residual: same-uid workers and writable git state
 
 Status: **bubblewrap is on by code default; residuals remain.** `WORKER_SANDBOX=bwrap` hides the broker's PID
-namespace and selected secret paths, makes the host read-only, and leaves the worktree, base `.git` and harness
-runtime state writable. See [security.md](security.md#os-boundary-on-by-default) for knobs and mount semantics.
+namespace and selected secret paths, makes the host read-only, and leaves the worktree, the data parts of the base
+`.git` and harness runtime state writable. See [security.md](security.md#os-boundary-on-by-default) for knobs and
+mount semantics.
 
-Even with bubblewrap, **rw `.git` permits planted config** (section below) and **egress is unrestricted**.
-Unhidden files and Unix sockets remain accessible; alternate stores and sibling secrets must be hidden by
-operator configuration. Harness model login state is intentionally kept. Bubblewrap is not a separate uid,
-does not isolate the broker's later git operations, and is not a complete credential/egress allowlist.
+With bubblewrap the planted git config described below is closed for worktrees and mostly closed for live
+checkouts ([what is left](security.md#what-stays-read-only-in-git-and-claude)). **Egress is unrestricted.** Unhidden
+files and Unix sockets remain accessible; alternate stores and sibling secrets must be hidden by operator
+configuration. Harness model login state is intentionally kept. Bubblewrap is not a separate uid, does not isolate the
+broker's later git operations, and is not a complete credential/egress allowlist.
 
 ## 1. With `WORKER_SANDBOX=off`: a bypass worker can read secrets as the same uid
 
@@ -78,9 +80,9 @@ env (credentials, identity and `safe.directory` are passed explicitly), and a re
 when the worktree's `.git` gitdir pointer is no longer the one `make()` recorded. The file tools are denied
 `Edit/Write` on `.git` / `.git/**` in both the write/code and the general deny floors.
 
-That closes the **file-tool** route (a worker without exec repointing `.git` or planting hooks). It does
-**not** close the **exec** route. A worker with any exec (a granted test runner, a bypass/general worker) runs
-as the broker's uid and can still write git config that the broker's git calls load:
+That closes the **file-tool** route (a worker without exec repointing `.git` or planting hooks). Without
+bubblewrap it does **not** close the **exec** route. A worker with any exec (a granted test runner, a bypass/general
+worker) runs as the broker's uid and can still write git config that the broker's git calls load:
 
 - **the base repo's `.git/config`** and the worktree's **`config.worktree`**: repo-local config, which no
   `GIT_CONFIG_*` env var disables. Still-live keys there include `filter.<name>.clean`/`smudge` (runs on the

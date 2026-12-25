@@ -61,6 +61,7 @@ unique. For `agents`, the prefix below is `BROKER_MODULE_AGENTS`.
 | `<prefix>_LABEL` | Tab text, default title-cased name. |
 | `<prefix>_GROUP` | Required SSO group for this module. Missing config or identity fails closed. Uses the same trusted headers and separator as stream.py. |
 | `<prefix>_MAX_STREAMS` | Maximum simultaneous proxy requests, including SSE, default 8. Independent per module and independent of `BROKER_STREAM_MAX`. Over cap: 503. |
+| `<prefix>_ENV` | Comma list of further broker environment variables to hand to the child, by name. Never list a broker token. |
 | `<prefix>_VERSION_FILE` | Optional deployment marker. Changes to mtime **or content** restart a child. Status version is the file's SHA256, not its contents. Creation and removal count as changes. |
 | `<prefix>_DISABLED_FILE` | While this path exists, stop and stay stopped. Reload does not override it. Removing it starts the child again. Also suppresses external-module health checks. |
 
@@ -93,7 +94,11 @@ owner reloads them. The action only queues a restart, without waiting for it.
 ## Module server contract
 
 `examples/viewer.py` is a complete runnable implementation. The child receives
-`BROKER_MODULE_SOCKET` and `BROKER_MODULE_NAME`. Bind the supplied Unix socket,
+`BROKER_MODULE_SOCKET` and `BROKER_MODULE_NAME`. It does not get the broker's full
+environment, which holds tokens, only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`,
+`LANG`, `TZ`, `TMPDIR`, `PYTHONPATH`, `ZBUS_ENV`, `SUPERVISOR_STATUS_PATH`, names that
+start with `LC_`, `XDG_` or `AGENTDIR_`, its own `<prefix>_*` settings and what
+`<prefix>_ENV` lists. Bind the supplied Unix socket,
 serve HTTP/1.0 or HTTP/1.1 and support:
 
 - `GET /healthz`: 200 when ready. Do not require viewer headers on this endpoint.

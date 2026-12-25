@@ -39,6 +39,21 @@ class UnixConnection(http.client.HTTPConnection):
         self.sock.connect(self.path)
 
 
+# What a child gets from the broker's environment, which also holds the broker's tokens. AGENTDIR_*, ZBUS_ENV (a
+# path) and SUPERVISOR_STATUS_PATH are the shipped viewer's settings; other modules use BROKER_MODULE_<NAME>_ENV.
+_ENV_KEEP = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TZ", "TMPDIR", "PYTHONPATH", "ZBUS_ENV",
+             "SUPERVISOR_STATUS_PATH")
+_ENV_KEEP_PREFIX = ("LC_", "XDG_", "AGENTDIR_")
+
+
+def child_env(config):
+    """The allowlist above, the module's own BROKER_MODULE_<NAME>_* settings and the names its _ENV lists."""
+    prefixes = (*_ENV_KEEP_PREFIX, "BROKER_MODULE_" + config["name"].upper() + "_")
+    env = {k: v for k, v in os.environ.items()
+           if k in _ENV_KEEP or k in config["env"] or k.startswith(prefixes)}
+    return dict(env, BROKER_MODULE_SOCKET=config["endpoint"], BROKER_MODULE_NAME=config["name"])
+
+
 def configuration():
     """Reject ambiguous/unsafe config rather than silently choosing a mode."""
     state = os.path.dirname(os.path.abspath(os.environ["BROKER_STATE_PATH"])) if os.getenv("BROKER_STATE_PATH") else \
@@ -67,7 +82,8 @@ def configuration():
             raise ValueError(f"{prefix}: MAX_STREAMS must be positive")
         out[name] = dict(name=name, label=get("LABEL") or name.title(), group_var=prefix + "_GROUP",
                          cmd=shlex.split(cmd), endpoint=endpoint, host=host, port=port, base=base,
-                         cap=cap, version_file=get("VERSION_FILE"), disabled_file=get("DISABLED_FILE"))
+                         cap=cap, env=tuple(filter(None, (n.strip() for n in get("ENV").split(",")))),
+                         version_file=get("VERSION_FILE"), disabled_file=get("DISABLED_FILE"))
     return out
 
 
@@ -207,8 +223,7 @@ class Module:
                     if not stat.S_ISSOCK(os.lstat(c["endpoint"]).st_mode):
                         raise OSError("module socket path is not a socket")
                     os.unlink(c["endpoint"])
-                env = dict(os.environ, BROKER_MODULE_SOCKET=c["endpoint"], BROKER_MODULE_NAME=c["name"])
-                self.child = subprocess.Popen(c["cmd"], env=env, stdin=subprocess.DEVNULL,
+                self.child = subprocess.Popen(c["cmd"], env=child_env(c), stdin=subprocess.DEVNULL,
                                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                               start_new_session=True, umask=0o177)
                 with self.lock:

@@ -38,8 +38,8 @@ class SandboxTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         for key in ("WORKER_SANDBOX", "WORKER_SANDBOX_EXTRA_RO", "WORKER_SANDBOX_HIDE",
-                    "WORKER_MCP_SSH_CONFIG", "WORKER_MCP_SSH_FILES", "WORKER_MCP_RESOLVER_FILES",
-                    "WORKER_MCP_SSH_CONTROL_BASE"):
+                    "WORKER_SANDBOX_SECRET_ROOTS", "WORKER_MCP_SSH_CONFIG", "WORKER_MCP_SSH_FILES",
+                    "WORKER_MCP_RESOLVER_FILES", "WORKER_MCP_SSH_CONTROL_BASE"):
             os.environ.pop(key, None)
         # Keep the host-root canary outside bwrap's private /tmp, regardless of TMPDIR.
         directory = tempfile.TemporaryDirectory(prefix="sandbox-test-", dir=ROOT)
@@ -704,6 +704,479 @@ else:
 
     def test_bwrap_kernel_boundary_directory(self):
         self.kernel_boundary("directory")
+
+    def linked_worktree(self):
+        """A real repository with a worktree cut the way worktree.py does it, and a git that ignores host config."""
+        shutil.rmtree(self.git.parent)
+        shutil.rmtree(self.wt)
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.home), "GIT_CONFIG_GLOBAL": os.devnull,
+               "GIT_CONFIG_NOSYSTEM": "1", "GIT_EDITOR": "true"}
+        for role in ("AUTHOR", "COMMITTER"):
+            env.update({f"GIT_{role}_NAME": "Test Worker", f"GIT_{role}_EMAIL": "worker@example.test"})
+
+        def git(*args, cwd=self.git.parent):
+            return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True,
+                                  text=True).stdout.strip()
+        self.git.parent.mkdir()
+        git("init", "-q", "-b", "main")
+        (self.git.parent / "file").write_text("base\n")
+        git("add", "file")
+        git("commit", "-qm", "base")
+        for side in ("clean", "conflict"):
+            git("checkout", "-qb", side, "main")
+            (self.git.parent / ("file" if side == "conflict" else side)).write_text(side + "\n")
+            git("add", "-A")
+            git("commit", "-qm", side)
+        git("checkout", "-q", "main")
+        git("worktree", "add", "-q", "--detach", str(self.wt))
+        git("config", "extensions.worktreeConfig", "true")
+        git("config", "--worktree", "core.hooksPath", "/dev/null", cwd=self.wt)
+        return git, env
+
+    def git_launch(self, script, worker, env, **popen):
+        argv = sandbox.wrap(["/bin/sh", "-c", script, "sh", worker.sandbox_gitdir,
+                             worker.sandbox_worktree_gitdir or ""], worker.sandbox_cwd, worker.sandbox_gitdir,
+                            worktree_gitdir=worker.sandbox_worktree_gitdir)
+        return subprocess.Popen(argv, cwd=self.wt, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, **popen)
+
+    def test_bwrap_worker_uses_git_normally(self):
+        """Every git command a code worker is granted still works and lands in the host's repository."""
+        from adapters.cc import Worker
+        self.require_bwrap()
+        git, env = self.linked_worktree()
+        worker = Worker("vikunja:task:9490", "run", str(self.wt))
+        result = self.git_launch("""set -e
+echo work > new; git add new; git commit -qm work
+echo stashed >> new; git stash -q; git stash pop -q; git checkout -q new
+git cherry-pick clean >/dev/null
+echo ours > file; git commit -qam ours
+if git merge -q conflict >/dev/null 2>&1; then exit 9; fi
+echo merged > file; git add file; git commit -qm merged
+if git cherry-pick conflict~0 >/dev/null 2>&1; then exit 8; fi
+echo picked > file; git add file; git commit -qm picked
+git status --porcelain
+""", worker, env)
+        out, err = result.communicate(timeout=60)
+        self.assertEqual((result.returncode, out, err), (0, "", ""))
+        # Read from the host, without the sandbox.
+        self.assertEqual(git("log", "--first-parent", "--format=%s", "main..HEAD", cwd=self.wt).split(),
+                         ["picked", "merged", "ours", "clean", "work"])
+        self.assertEqual(git("status", "--porcelain", cwd=self.wt), "")
+        self.assertFalse(list(Path(worker.sandbox_worktree_gitdir).glob("*_HEAD.lock")))
+        self.assertFalse((Path(worker.sandbox_worktree_gitdir) / "CHERRY_PICK_HEAD").exists())
+        git("fsck", "--strict")
+
+    def test_bwrap_worker_cannot_plant_git_config(self):
+        from adapters.cc import Worker
+        self.require_bwrap()
+        git, env = self.linked_worktree()
+        git("worktree", "add", "-q", "--detach", str(self.root / "sibling"))
+        shutil.rmtree(self.git / "info")          # absent ones must not be creatable either
+        worker = Worker("vikunja:task:9491", "run", str(self.wt))
+        pointer = (self.wt / ".git").read_text()
+        # The sandbox waits until the host has replaced `config`, as each new worktree does. A bind over the file
+        # alone would be gone by then.
+        result = self.git_launch("""
+echo ready; read go
+for f in "$1/config" "$1/config.worktree" "$1/hooks/post-commit" "$1/info/attributes" "$1/commondir" \\
+         "$1/worktrees/sibling/config.worktree" "$1/worktrees/sibling/gitdir" "$1/modules/x/config" \\
+         "$2/config.worktree" "$2/gitdir" "$2/commondir" .git; do
+  mkdir -p "$(dirname "$f")"; echo planted >> "$f"
+  echo planted > "$f.x"; mv -f "$f.x" "$f"; rm -f "$f"
+done 2>/dev/null
+mv "$1/hooks" "$1/hooks.old"; mkdir "$1/hooks"; echo planted > "$1/hooks/post-commit"
+exit 0
+""", worker, env, stdin=subprocess.PIPE)
+        self.assertEqual(result.stdout.readline(), "ready\n")
+        git("config", "test.rewritten", "1")
+        before = {p: p.read_bytes() for p in self.git.rglob("*") if p.is_file()}
+        _, err = result.communicate("go\n", timeout=60)
+        self.assertEqual(result.returncode, 0, err)
+        after = {p: p.read_bytes() for p in self.git.rglob("*") if p.is_file()}
+        changed = {str(p) for p in set(before) | set(after) if before.get(p) != after.get(p)}
+        # A stray new file in the worker's own directory is data; none of the names above may appear or change.
+        self.assertFalse([p for p in changed if not p.endswith(".x")], changed)
+        self.assertEqual((self.wt / ".git").read_text(), pointer)
+        self.assertNotIn("planted", git("config", "--list", cwd=self.wt))
+
+    def test_bwrap_pack_refs_cannot_lose_host_refs(self):
+        from adapters.cc import Worker
+        self.require_bwrap()
+        git, env = self.linked_worktree()
+        self.assertFalse((self.git / "packed-refs").exists())
+        refs = git("for-each-ref")
+        worker = Worker("vikunja:task:9492", "run", str(self.wt))
+        result = self.git_launch("git pack-refs --all --prune; git gc --prune=now; exit 0", worker, env)
+        _, err = result.communicate(timeout=60)
+        self.assertEqual(result.returncode, 0, err)
+        self.assertEqual(git("for-each-ref"), refs)
+        git("fsck", "--strict")
+
+    def test_bwrap_live_checkout_commits_with_protected_config(self):
+        """A chat row works in a standalone checkout: it commits there, config and hooks stay read-only."""
+        from adapters.cc import Worker
+        self.require_bwrap()
+        git, env = self.linked_worktree()
+        self.wt = self.git.parent
+        shutil.rmtree(self.git / "hooks")
+        git("worktree", "add", "-q", "--detach", str(self.root / "sibling"))
+        library = self.root / "library"
+        git("clone", "-q", str(self.wt), str(library))
+        git("-c", "protocol.file.allow=always", "submodule", "add", "-q", "--name", "libs/one", str(library), "sub")
+        git("commit", "-qm", "submodule")
+        worker = Worker("zulip:chat:9493", "run", str(self.wt))
+        self.assertIsNone(worker.sandbox_worktree_gitdir)
+        module = self.git / "modules" / "libs" / "one"
+        protected = [self.git / "config", self.git / "config.worktree", self.git / "worktrees", self.git / "hooks",
+                     self.git / "info", module / "config", module / "config.worktree", module / "hooks"]
+
+        def content():
+            files = [f for p in protected for f in (p.rglob("*") if p.is_dir() else [p]) if f.is_file()]
+            return {str(f): f.read_bytes() for f in files}
+        before = content()
+        self.assertIn(str(self.git / "worktrees" / "sibling" / "gitdir"), before)
+        result = self.git_launch("""echo work > new; git add new; git commit -qm work || exit 9
+(cd sub && echo work > new && git add new && git commit -qm insub) || exit 8
+for f in config config.worktree hooks/post-commit info/attributes worktrees/sibling/config.worktree \\
+         worktrees/sibling/commondir worktrees/sibling/gitdir worktrees/new/config.worktree \\
+         modules/libs/one/config modules/libs/one/config.worktree modules/libs/one/hooks/post-commit \\
+         modules/new/config modules/libs/one/modules/new/config; do
+  mkdir -p "$(dirname "$1/$f")"
+  echo planted >> "$1/$f"; echo planted > "$1/x"; mv -f "$1/x" "$1/$f"
+done 2>/dev/null
+for d in worktrees worktrees/sibling modules modules/libs modules/libs/one modules/libs/one/hooks; do
+  # Not mv: that copies and deletes when a rename is refused.
+  python3 -c 'import os, sys; os.rename(*sys.argv[1:])' "$1/$d" "$1/moved" 2>/dev/null && exit 7
+done
+exit 0""", worker, env)
+        _, err = result.communicate(timeout=60)
+        self.assertEqual(result.returncode, 0, err)
+        self.assertEqual(git("log", "-1", "--format=%s"), "work")
+        self.assertEqual(git("log", "-1", "--format=%s", cwd=self.wt / "sub"), "insub")
+        self.assertEqual(content(), before)
+        self.assertEqual([p.name for p in (self.git / "modules").iterdir()], ["libs"])
+        self.assertEqual(list((module / "modules").iterdir()), [])
+        git("fsck", "--strict")
+        (self.git / "commondir").write_text("/elsewhere\n")
+        with self.assertRaisesRegex(sandbox.SandboxError, "commondir"):
+            sandbox.wrap(["worker"], self.wt, self.git)
+
+    def test_bwrap_live_checkout_protects_a_worktree_cut_during_the_turn(self):
+        """`git worktree prune` deletes an empty .git/worktrees, which would drop its mount from the sandbox."""
+        from adapters.cc import Worker
+        self.require_bwrap()
+        git, env = self.linked_worktree()
+        git("worktree", "remove", "--force", str(self.wt))
+        self.assertFalse((self.git / "worktrees").exists())
+        self.wt = self.git.parent
+        worker = Worker("zulip:chat:9496", "run", str(self.wt))
+        result = self.git_launch("""echo ready; read go
+for f in config.worktree commondir gitdir; do echo planted >> "$1/worktrees/late/$f"; done 2>/dev/null
+exit 0""", worker, env, stdin=subprocess.PIPE)
+        self.assertEqual(result.stdout.readline(), "ready\n")
+        git("worktree", "prune")
+        late = self.root / "late"
+        git("worktree", "add", "-q", "--detach", str(late))
+        _, err = result.communicate("go\n", timeout=60)
+        self.assertEqual(result.returncode, 0, err)
+        config = self.git / "worktrees" / "late" / "config.worktree"        # some git versions create it
+        self.assertNotIn("planted", config.read_text() if config.exists() else "")
+        self.assertEqual((self.git / "worktrees" / "late" / "commondir").read_text(), "../..\n")
+        self.assertEqual((self.git / "worktrees" / "late" / "gitdir").read_text(), f"{late}/.git\n")
+        # The entry that keeps the directory is no worktree to git.
+        self.assertEqual(git("worktree", "list", "--porcelain").count("worktree "), 2)
+        git("gc", "-q")
+        git("fsck", "--strict")
+
+    def test_submodule_and_separate_git_dir_checkouts_are_refused_by_name(self):
+        from adapters.cc import Worker
+        self.fake_bwrap()
+        git, _ = self.linked_worktree()
+        separate = self.root / "separate"
+        git("clone", "-q", "--separate-git-dir", str(self.root / "elsewhere"), str(self.git.parent), str(separate))
+        git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(separate), "sub")
+        for checkout in (separate, self.git.parent / "sub"):
+            with self.subTest(checkout=checkout.name):
+                with self.assertRaisesRegex(sandbox.SandboxError, "submodule or a --separate-git-dir checkout"):
+                    Worker("zulip:chat:9497", "run", str(checkout))
+        self.assertFalse((self.root / "elsewhere" / "config.worktree").exists())
+
+    def test_live_checkout_with_linked_hooks_needs_a_hooks_path(self):
+        """A git template may link .git/hooks to a shared directory. A worker could replace that link."""
+        self.fake_bwrap()
+        git, _ = self.linked_worktree()
+        shared = self.root / "shared-hooks"
+        shared.mkdir()
+        shutil.rmtree(self.git / "hooks")
+        (self.git / "hooks").symlink_to(shared)
+        with self.assertRaisesRegex(sandbox.SandboxError, "set core.hooksPath"):
+            sandbox.wrap(["worker"], self.git.parent, self.git)
+        git("config", "core.hooksPath", str(shared))
+        sandbox.wrap(["worker"], self.git.parent, self.git)
+        # A linked worktree needs nothing: its view of the shared directory gets a copy of the link.
+        git("config", "--unset", "core.hooksPath")
+        common, own = sandbox.prepare_git(self.wt)
+        result = sandbox.wrap(["worker"], self.wt, common, worktree_gitdir=own)
+        self.assertIn(("--symlink", str(shared), str(self.git / "hooks")), list(zip(result, result[1:], result[2:])))
+
+    def test_linked_worktree_without_snapshot_is_refused(self):
+        self.fake_bwrap()
+        self.linked_worktree()
+        with self.assertRaisesRegex(sandbox.SandboxError, "before its first turn"):
+            sandbox.wrap(["worker"], self.wt, self.git)
+        with self.assertRaisesRegex(sandbox.SandboxError, "not below the shared one"):
+            sandbox.wrap(["worker"], self.wt, self.git, worktree_gitdir=self.home)
+
+    def test_bwrap_claude_settings_are_readonly_and_login_is_not(self):
+        self.require_bwrap()
+        claude = self.home / ".claude"
+        (claude / "hooks").mkdir(parents=True)
+        (claude / "hooks" / "check.sh").write_text("original")
+        (claude / "settings.json").write_text('{"model": "test"}')
+        (claude / ".credentials.json").write_text("login")
+        (claude / ".bot-env").write_text("made-up")
+        (claude / "skills" / "deploy").mkdir(parents=True)
+        (claude / "skills" / "deploy" / "SKILL.md").write_text("steps")
+        secrets = [claude / "skills" / "deploy" / "site.env", claude / "hooks" / ".hook-env"]
+        for path in secrets:
+            path.write_text("made-up")
+        readonly = sandbox.claude_config()
+        self.assertEqual((claude / "settings.local.json").read_text(), "{}\n")
+        self.assertEqual((claude / "settings.json").read_text(), '{"model": "test"}')
+        script = """cd "$HOME/.claude" || exit 9
+for f in settings.json settings.local.json hooks/check.sh hooks/new plugins/new skills/new; do
+  echo planted > "$f"; echo planted > x; mv -f x "$f"; rm -f "$f"
+done 2>/dev/null
+[ "$(cat .credentials.json)" = login ] || exit 8
+[ -z "$(cat .bot-env 2>/dev/null)" ] || exit 7
+[ -z "$(cat skills/deploy/site.env hooks/.hook-env 2>/dev/null)" ] || exit 6
+[ "$(cat skills/deploy/SKILL.md)" = steps ] || exit 5
+echo renewed > .credentials.tmp && mv .credentials.tmp .credentials.json && mkdir -p projects/p &&
+  echo turn > projects/p/session.jsonl"""
+        result = subprocess.run(sandbox.wrap(["/bin/sh", "-c", script], self.wt, self.git, writable_paths=(claude,),
+                                             readonly_paths=readonly, visible=("~/.claude/.credentials.json",)),
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((claude / "settings.json").read_text(), '{"model": "test"}')
+        self.assertEqual((claude / "settings.local.json").read_text(), "{}\n")
+        self.assertEqual(sorted(p.name for p in (claude / "hooks").iterdir()), [".hook-env", "check.sh"])
+        self.assertEqual((claude / "hooks" / "check.sh").read_text(), "original")
+        self.assertEqual([p.read_text() for p in secrets], ["made-up"] * 2)
+        self.assertEqual(list((claude / "plugins").iterdir()), [])
+        self.assertEqual([p.name for p in (claude / "skills").iterdir()], ["deploy"])
+        self.assertEqual((claude / ".credentials.json").read_text(), "renewed\n")
+        self.assertEqual((claude / "projects" / "p" / "session.jsonl").read_text(), "turn\n")
+
+    def test_claude_config_refuses_symlinks_and_is_inert_when_off(self):
+        self.fake_bwrap()
+        claude = self.home / ".claude"
+        self.assertEqual(sandbox.claude_config(), ())
+        claude.mkdir()
+        with patch.dict(os.environ, {"WORKER_SANDBOX": "off"}):
+            self.assertEqual(sandbox.claude_config(), ())
+        self.assertEqual(list(claude.iterdir()), [])
+        (claude / "hooks").symlink_to(self.root)
+        with self.assertRaisesRegex(sandbox.SandboxError, "hooks is a symlink"):
+            sandbox.claude_config()
+
+    def test_claude_launch_protects_its_settings(self):
+        """The real launch site passes the read-only list and keeps the login file visible."""
+        from adapters import cc
+        from envelope import EnvelopeParser
+        from routing import Route
+        claude = self.home / ".claude"
+        claude.mkdir()
+        (claude / ".credentials.json").write_text("login")
+        bus = self.home / ".worker-env"
+        bus.write_text("made-up")
+        real_which = shutil.which
+        self.patched(shutil, "which", lambda name, **kw:
+                     "/usr/bin/bwrap" if name == "bwrap" else real_which(name, **kw))
+        adapter = cc.CCAdapter(router=None, worktree_mgr=None, prompt_loader=None,
+                               envelope_parser=EnvelopeParser(), claude_bin="/bin/true")
+        route = Route(domain="test", repo=str(self.wt), prompt_class="p", agent="a", capability="mr-review",
+                      env={"ZBUS_ENV": str(bus)})
+        launches = []
+
+        def stop(argv, **kwargs):
+            launches.append(argv)
+            raise OSError("stop at launch")
+        with patch.object(subprocess, "Popen", stop), self.assertRaisesRegex(OSError, "stop at launch"):
+            adapter._one_turn(cc.Worker("vikunja:task:9494", "run", str(self.wt)), route, "SYS", "P", resume=False)
+        binds = list(zip(launches[-1], launches[-1][1:], launches[-1][2:]))
+        for name in ("settings.json", "settings.local.json", "hooks", "plugins"):
+            self.assertIn(("--ro-bind", str(claude / name), str(claude / name)), binds)
+        self.assertGreater(binds.index(("--ro-bind", str(claude / "settings.json"), str(claude / "settings.json"))),
+                           binds.index(("--bind", str(claude), str(claude))))
+        for kept in (claude / ".credentials.json", bus):
+            self.assertNotIn(("--ro-bind", "/dev/null", str(kept)), binds)
+
+    def test_bwrap_secret_globs_are_hidden_and_ssh_files_work(self):
+        self.require_bwrap()
+        config, key, known, resolver = self.mcp_files()
+        for path in (key, known):
+            path.write_text("made-up")
+        moved = self.root / "moved-key"             # the identity is a symlink out of ~/.ssh
+        key.rename(moved)
+        key.symlink_to(moved)
+        other = self.home / ".ssh" / "other-key"
+        extra = self.root / "bots"
+        checkout = self.git.parent
+        fixed = self.root / "fixed-keys"
+        hidden = [other, self.home / ".netrc", self.home / ".npmrc", self.home / ".docker" / "config.json",
+                  self.home / ".config" / "gh" / "hosts.yml", self.home / "apps" / "site" / "prod.env",
+                  self.home / ".claude" / ".credentials.json", extra / ".chat-env", checkout / "app.env",
+                  fixed / "signing"]
+        tracked = self.wt / "sample.env"
+        shown = [tracked, self.home / "notes.txt", self.home / "granted-env"]
+        for path in hidden + shown:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("made-up")
+        link = self.home / ".vault-password-link"
+        link.symlink_to(self.root / "vault")
+        (self.root / "vault").write_text("made-up")
+        tools = self.home / "tools-env"             # a link to a tool directory is no secret
+        tools.symlink_to(self.root / "tools")
+        (self.root / "tools").mkdir()
+        (self.root / "tools" / "run").write_text("made-up")
+        hidden += [link, self.root / "vault"]
+        shown += [tools / "run", config, key, known]
+        os.environ["WORKER_SANDBOX_SECRET_ROOTS"] = str(extra)
+        from adapters import cc
+        self.patched(cc, "_SECRET_FILE_GLOBS", (*cc._SECRET_FILE_GLOBS, f"/{fixed}/**"))
+        code = """
+import json, pathlib, sys
+def read(name):
+    try:
+        return pathlib.Path(name).read_bytes()
+    except OSError:
+        return b''
+hidden, shown = map(json.loads, sys.argv[1:])
+print(json.dumps([[n for n in hidden if read(n)], [n for n in shown if not read(n)]]))
+"""
+        argv = sandbox.wrap([sys.executable, "-c", code, json.dumps(list(map(str, hidden))),
+                             json.dumps(list(map(str, shown)))], self.wt, self.git, ssh_config=str(config),
+                            visible=(str(self.home / "granted-env"),))
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [[], []], "[still readable, wrongly hidden]")
+        # An operator's hide still beats the restored SSH file, under both of its names.
+        os.environ["WORKER_SANDBOX_HIDE"] = str(moved)
+        argv = sandbox.wrap([sys.executable, "-c", code, json.dumps([str(key), str(moved)]), "[]"],
+                            self.wt, self.git, ssh_config=str(config))
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+        self.assertEqual((result.returncode, result.stdout), (0, "[[], []]\n"), result.stderr)
+
+    def test_secret_named_parent_of_the_worktree_is_searched_not_hidden(self):
+        self.fake_bwrap()
+        parent = self.home / "team-env"
+        worktree = parent / "worktree"
+        worktree.mkdir(parents=True)
+        (parent / "x.env").write_text("made-up")
+        (parent / "other").mkdir()              # another worker's checkout: may be gone by the time bwrap starts
+        (parent / "other" / "y.env").write_text("made-up")
+        self.patched(sandbox, "checkouts", {str(worktree)})
+        result = sandbox.wrap(["worker"], worktree, None)
+        self.assertNotIn(("--tmpfs", str(parent)), list(zip(result, result[1:])))
+        self.assertIn(("--ro-bind", "/dev/null", str(parent / "x.env")), list(zip(result, result[1:], result[2:])))
+        self.assertNotIn(str(parent / "other" / "y.env"), result)
+
+    def test_repos_next_to_a_live_checkout_are_searched(self):
+        self.fake_bwrap()
+        self.patched(sandbox, "checkouts", set())
+        repos = self.root / "srv" / "repos"
+        live, secret = repos / "live", repos / "neighbour" / "prod.env"
+        for path in (live / ".git", secret.parent):
+            path.mkdir(parents=True)
+        tracked = live / "sample.env"
+        for path in (tracked, secret):
+            path.write_text("made-up")
+        os.environ["WORKER_SANDBOX_SECRET_ROOTS"] = str(repos.parent)
+        result = sandbox.wrap(["worker"], live, live / ".git")
+        self.assertIn(("--ro-bind", "/dev/null", str(secret)), list(zip(result, result[1:], result[2:])))
+        self.assertNotIn(str(tracked), result)
+
+    def test_a_search_root_in_a_writable_path_is_not_searched(self):
+        """The docker checkout of a granted sync, listed as a root itself: a masked tracked file looks modified."""
+        self.fake_bwrap()
+        live = self.root / "live"
+        (live / "stack").mkdir(parents=True)
+        tracked = [live / "app.env", live / "stack" / "app.env"]
+        for path in tracked:
+            path.write_text("made-up")
+        for root in (live, live / "stack"):
+            with self.subTest(root=root):
+                os.environ["WORKER_SANDBOX_SECRET_ROOTS"] = str(root)
+                launch = sandbox.wrap(["wrapper"], self.wt, None, writable_paths=(live,))
+                self.assertFalse(set(map(str, tracked)) & set(launch))
+                self.assertIn(str(root / "app.env"), sandbox.wrap(["wrapper"], self.wt, None))
+
+    def test_symlinked_login_file_keeps_the_claude_directory_searched(self):
+        self.fake_bwrap()
+        claude, store = self.home / ".claude", self.root / "store"
+        secret = claude / "skills" / "deploy" / "site.env"
+        for path in (secret.parent, store):
+            path.mkdir(parents=True)
+        (store / "login.json").write_text("made-up")
+        secret.write_text("made-up")
+        (claude / ".credentials.json").symlink_to(store / "login.json")
+        for roots in ("", str(claude)):             # also when it is listed as a root of its own
+            with self.subTest(roots=roots):
+                os.environ["WORKER_SANDBOX_SECRET_ROOTS"] = roots
+                result = sandbox.wrap(["worker"], self.wt, None, writable_paths=(claude,),
+                                      visible=("~/.claude/.credentials.json",))
+                self.assertIn(str(secret), result)
+                self.assertNotIn(str(store / "login.json"), result)
+
+    def test_other_workers_checkouts_are_not_searched(self):
+        """For a worker in content/ and a workdir row too, whose own path says nothing about the others."""
+        from worktree import WorktreeManager
+        self.fake_bwrap()
+        self.patched(sandbox, "checkouts", set())       # other suites in this process leave theirs behind
+        _, env = self.linked_worktree()
+        with patch.dict(os.environ, env):
+            manager = WorktreeManager(str(self.git.parent), str(self.home / "w"))
+            own, other = (Path(manager.make(key)) for key in ("vikunja:task:9498", "vikunja:task:9499"))
+            (own / "content").mkdir()
+            tracked = own / "sample.env"
+            secret = self.home / "w" / "prod.env"       # beside the checkouts, in none of them
+            for path in (tracked, other / "app.env", secret):
+                path.write_text("made-up")
+            for cwd in (own / "content", None):
+                with self.subTest(cwd=cwd):
+                    result = sandbox.wrap(["worker"], cwd, None)
+                    self.assertIn(str(secret), result)
+                    self.assertNotIn(str(other / "app.env"), result)
+                    self.assertNotIn(str(tracked), result)
+            manager.remove("vikunja:task:9499")
+            self.assertEqual(sandbox.checkouts, {str(own)})
+
+    def test_bwrap_secret_gone_since_the_search_does_not_fail_the_launch(self):
+        self.require_bwrap()
+        gone = self.home / "leftover" / "app.env"
+        with patch.object(sandbox, "_secret_masks", return_value=[str(gone)]):
+            argv = sandbox.wrap(["/bin/true"], self.wt, self.git)
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_worker_in_a_worktree_subdirectory_gets_the_git_directories(self):
+        """A worker confined to content/ still commits, although the .git pointer is in the worktree's root."""
+        from adapters.cc import Worker
+        self.require_bwrap()
+        _, env = self.linked_worktree()
+        (self.wt / "content").mkdir()
+        worker = Worker("vikunja:task:9495", "run", str(self.wt / "content"))
+        self.assertIsNone(worker.sandbox_gitdir)
+        worker.set_git_root(str(self.wt))
+        self.assertEqual(worker.sandbox_gitdir, str(self.git))
+        result = self.git_launch("echo x > content/page && git add . && git commit -qm page", worker, env)
+        _, err = result.communicate(timeout=60)
+        self.assertEqual(result.returncode, 0, err)
+        os.environ["WORKER_SANDBOX"] = "off"
+        worker = Worker("vikunja:task:9495", "run", str(self.wt / "content"))
+        worker.set_git_root(str(self.wt))
+        self.assertIsNone(worker.sandbox_gitdir)
 
     def test_bwrap_mcp_symlinks_and_private_tmp(self):
         self.require_bwrap()

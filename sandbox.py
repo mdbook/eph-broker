@@ -3,8 +3,26 @@
 The root is readable, not writable; secrets are overmounted and /proc belongs to a
 new PID namespace. Network access is deliberately unchanged. See docs/security.md.
 """
+import fnmatch
 import os
+import re
 import shutil
+import subprocess
+
+# What a commit, merge, cherry-pick or stash writes in the shared git directory. Data only: nothing here is run.
+_GIT_WRITABLE = ("objects", "refs", "logs", "reftable", "lfs", "rr-cache")
+# What git reads as configuration or runs, and the pointer files that say where to look for it.
+_GIT_PROTECTED = ("config", "config.worktree", "hooks", "info", "gitdir", "commondir", "worktrees")
+# A locked entry without a checkout. `git worktree prune` deletes an empty worktrees directory, and its mount with
+# it, but it keeps a locked entry. Every other git command skips one that has no gitdir file.
+_GIT_KEEP = "eph-broker-keep"
+# What a later Claude Code session of the same user loads or runs. The rest of ~/.claude is login and session state.
+_CLAUDE_FILES = ("settings.json", "settings.local.json")
+_CLAUDE_DIRS = ("hooks", "plugins", "skills", "agents", "commands")
+_SECRET_DEPTH = 4      # directory levels searched below each root for secret-named files, on every launch
+# Resolved paths of the checkouts worktree.py has cut and not removed yet. The secret search stays out of them: they
+# come and go while it runs, and a mask on a path that is gone fails the launch.
+checkouts = set()
 
 
 class SandboxError(OSError):
@@ -48,7 +66,21 @@ def mcp_ssh_config(home):
     return config
 
 
-def _mcp_files(config):
+def _under(path, parents):
+    return any(path == parent or path.startswith(parent.rstrip("/") + "/") for parent in parents)
+
+
+def _create(path, content="", mode=0o666):
+    """Create a missing file, mode under the umask; one that exists is left as it is."""
+    try:
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "w", encoding="utf-8") as f:
+            f.write(content)
+    except FileExistsError:
+        pass
+
+
+def _mcp_files(config, masks=()):
+    """(source, target) binds. `masks`: secret directories hidden before these binds, such as ~/.ssh."""
     import site_env
 
     secrets = {_path(site_env.SITE_ENV), _path(site_env.BROKER_CONFIG)}
@@ -80,8 +112,12 @@ def _mcp_files(config):
         # Outside the private /tmp, bind onto the resolved destination, never a
         # host symlink (bwrap refuses those). Inside /tmp the configured name is
         # fresh: restore the resolved file there, not the host's symlink chain.
-        target = original if original.startswith("/tmp/") else path
+        # A symlink inside a masked directory is gone too, so its own name gets the file back.
+        name = os.path.join(os.path.realpath(os.path.dirname(original)), os.path.basename(original))
+        target = original if original.startswith("/tmp/") else name if _under(name, masks) else path
         yield path, target
+        if target != path and _under(path, masks):
+            yield path, path                    # the config may name it by its real path
 
 
 def gitdir(worktree):
@@ -114,6 +150,236 @@ def gitdir(worktree):
     return _path(os.path.join(directory, common))
 
 
+def _submodules(directory):
+    """The submodule git directories below <directory>/modules. A submodule's name may contain slashes."""
+    pending, found = [os.path.join(directory, "modules")], []
+    while pending:
+        parent = pending.pop()
+        if os.path.islink(parent) or not os.path.isdir(parent):
+            continue
+        for name in sorted(os.listdir(parent)):
+            path = os.path.join(parent, name)
+            if os.path.islink(path):
+                continue                        # stays read-only with its parent
+            (found if os.path.isfile(os.path.join(path, "HEAD")) else pending).append(path)
+    return found
+
+
+def _prepare_live(directory):
+    """Create what _git_mounts() protects in a git directory whose top stays writable, and in its submodules."""
+    for name in ("hooks", "info", "modules", "worktrees"):
+        if not os.path.lexists(os.path.join(directory, name)):
+            os.makedirs(os.path.join(directory, name), exist_ok=True)
+    _create(os.path.join(directory, "config.worktree"))
+    if not os.path.islink(os.path.join(directory, "worktrees")):
+        keep = os.path.join(directory, "worktrees", _GIT_KEEP)
+        os.makedirs(keep, exist_ok=True)
+        _create(os.path.join(keep, "locked"), "keeps this directory, see sandbox.py in eph-broker\n")
+    for path in _submodules(directory):
+        _prepare_live(path)
+
+
+def prepare_git(worktree):
+    """(common, own) git directories for wrap(); `own` is None unless this is a linked worktree.
+
+    Same rule as gitdir(): call it before the worker's first turn, never again. It creates the missing files
+    _git_mounts() needs a mount point for. All are valid empty: git treats them as if they were absent.
+    """
+    common = gitdir(worktree)
+    if common is None:
+        return None, None
+    dotgit = os.path.join(worktree, ".git")
+    if not os.path.isdir(dotgit):
+        with open(dotgit, encoding="utf-8") as f:
+            own = _path(os.path.join(worktree, f.read().strip()[len("gitdir: "):]))
+        if own == common:
+            raise SandboxError(f"{worktree} is a submodule or a --separate-git-dir checkout: its .git file points to "
+                               f"{own}, and the sandbox cannot protect that layout. Use a normal clone, or a "
+                               "worktree of one")
+        _create(os.path.join(common, "packed-refs"))
+        _create(os.path.join(own, "config.worktree"))
+        return common, own
+    _prepare_live(common)
+    return common, None
+
+
+def _hooks_path_set(directory):
+    """Does this git directory's own config set core.hooksPath? Reads one file and runs nothing from it."""
+    result = subprocess.run(["git", "config", "--file", os.path.join(directory, "config"), "--get", "core.hooksPath"],
+                            capture_output=True, text=True, timeout=10)
+    return result.returncode == 0 and bool(result.stdout.strip())
+
+
+def _git_mounts(worktree, common, own):
+    """Let git commit in the worktree without letting the worker change what the broker's git later runs.
+
+    For a linked worktree the shared directory becomes a private tmpfs with the real entries mounted into it:
+    _GIT_WRITABLE and the worktree's own directory writable, all others read-only. A read-only bind over `config`
+    in a writable directory would not hold: the kernel drops it from running sandboxes as soon as somebody on the
+    host replaces the file, which every `git config` does, and a file that does not exist yet cannot be bound.
+    New files in the tmpfs (packed-refs.lock) let git work and never reach the host.
+    """
+    pointer = os.path.join(worktree, ".git") if worktree else None
+    linked = bool(pointer) and os.path.isfile(pointer) and not os.path.islink(pointer)
+    out = []
+
+    def protect(directory):
+        for name in _GIT_PROTECTED:
+            path = os.path.join(directory, name)
+            if os.path.islink(path):            # cannot be mounted over, only replaced by the worker
+                if name == "hooks" and _hooks_path_set(directory):
+                    continue                    # git never looks at it, and the config saying so is read-only
+                raise SandboxError(f"{path} is a symlink, which the sandbox cannot protect" + (
+                    "; set core.hooksPath in that checkout to the directory it points to" if name == "hooks" else ""))
+            if os.path.exists(path):
+                out.extend(("--ro-bind", path, path))
+
+    def live(directory):
+        """Git replaces index and HEAD in the top directory, so that has to stay writable."""
+        if os.path.lexists(os.path.join(directory, "commondir")):
+            raise SandboxError(f"refusing a standalone git directory with a commondir file: {directory}")
+        out.extend(("--bind", directory, directory))
+        protect(directory)
+        modules = os.path.join(directory, "modules")
+        if os.path.islink(modules):
+            raise SandboxError(f"{modules} is a symlink, which the sandbox cannot protect")
+        if os.path.isdir(modules):
+            # Read-only first: a worker could otherwise rename a submodule's directory, with the mounts inside it,
+            # and put its own in that place. A directory that is itself a mount cannot be renamed.
+            out.extend(("--ro-bind", modules, modules))
+            for path in _submodules(directory):
+                live(path)
+
+    if common and not own:
+        if linked:
+            raise SandboxError("a linked worktree needs its git directories from before its first turn")
+        live(common)
+    elif common:
+        if os.path.dirname(own) != os.path.join(common, "worktrees"):
+            raise SandboxError("the worktree's git directory is not below the shared one")
+        packed = os.path.join(common, "packed-refs")
+        if os.path.islink(packed) or not os.path.isfile(packed):
+            # With no mount there, `git pack-refs` would write the tmpfs and then delete the host's loose refs.
+            raise SandboxError("the shared git directory has no regular packed-refs file")
+        out += ["--tmpfs", common]
+        for name in sorted(os.listdir(common)):
+            path = os.path.join(common, name)
+            if os.path.islink(path):
+                out += ["--symlink", os.readlink(path), path]
+            elif name.endswith(".lock") or not (os.path.isdir(path) or os.path.isfile(path)):
+                continue                        # another git's lock, or a socket
+            elif name in _GIT_WRITABLE:
+                out += ["--bind", path, path]
+            else:                               # -try: a git on the host may remove a short-lived file meanwhile
+                out += ["--ro-bind" if path == packed else "--ro-bind-try", path, path]
+        out += ["--bind", own, own]
+        protect(own)
+    if linked:
+        out += ["--ro-bind", pointer, pointer]
+    return out
+
+
+def claude_config():
+    """The parts of ~/.claude to bind read-only over its writable bind. Creates the missing ones, empty.
+
+    A missing settings.json cannot be protected by a mount, and a worker could write one with hooks that the
+    user's next session runs. A symlink cannot be mounted over either, only replaced by the worker: refuse it.
+    """
+    directory = os.path.realpath(os.path.expanduser("~/.claude"))
+    if check() is None or not os.path.isdir(directory):
+        return ()
+    paths = []
+    for name in (*_CLAUDE_FILES, *_CLAUDE_DIRS):
+        path = os.path.join(directory, name)
+        if os.path.islink(path):
+            raise SandboxError(f"~/.claude/{name} is a symlink, which the sandbox cannot protect; "
+                               "replace it with the real file or directory")
+        if name in _CLAUDE_DIRS:
+            os.makedirs(path, mode=0o700, exist_ok=True)
+        else:
+            _create(path, "{}\n", 0o600)
+        paths.append(path)
+    return tuple(paths)
+
+
+def granted_files(env):
+    """Secret-named files a worker is given on purpose: the bus identity its row grants."""
+    return tuple(p for p in (env.get("ZBUS_ENV"),) if p)
+
+
+def _secret_masks(worktree, common, own, writable, readonly, visible):
+    """Existing files and directories on the adapters' secret-file deny list, symlinks resolved.
+
+    A `**` glob covers the whole disk, which nobody can search on every launch. Searched to _SECRET_DEPTH levels:
+    the home directory, the checkout the worktree was cut from and WORKER_SANDBOX_SECRET_ROOTS. A glob with a
+    fixed directory (//srv/example-keys/**) is looked up there. Left alone: the worktree (its tracked files must
+    stay as committed), other workers' checkouts, this launch's own mounted paths, and the `visible` files. The
+    inside of a `readonly` directory is searched: ~/.claude/skills belongs to the user, not to this launch.
+    """
+    from adapters.cc import _SECRET_FILE_GLOBS
+
+    mounted = [p for p in (*writable, common, *readonly) if p]
+    named = [os.path.expanduser(p) for p in visible]
+    visible = {os.path.realpath(p) for p in named}
+    roots = [os.path.realpath(os.path.expanduser("~")), *_paths("WORKER_SANDBOX_SECRET_ROOTS")]
+    if common and os.path.basename(common) == ".git" and os.path.dirname(common) != worktree:
+        roots.append(os.path.dirname(common))
+    masks = set()
+
+    def handled(path, listed_directory):
+        """Mask `path`, or leave it alone on purpose. False: search inside it instead."""
+        target = os.path.realpath(path)
+        if target in visible or not os.path.exists(target) or (worktree and _under(target, [worktree])):
+            return True
+        # A link that only looks like a secret may lead to a whole tool directory (a virtualenv, /usr).
+        if os.path.islink(path) and os.path.isdir(target) and not listed_directory:
+            return True
+        if any(_under(p, [target]) for p in (*mounted, *visible)):
+            return False                        # it holds something this launch needs
+        masks.add(target)
+        return True
+
+    for glob in _SECRET_FILE_GLOBS:
+        parts = glob[2:].split("/")
+        fixed = next((i for i, part in enumerate(parts) if "*" in part or "?" in part), len(parts))
+        if fixed:
+            path = "/" + "/".join(parts[:fixed])
+            if parts[fixed:] not in ([], ["**"]) or not handled(path, True):
+                roots.append(os.path.realpath(path))
+    matches = [re.compile(fnmatch.translate(g)).match for g in _SECRET_FILE_GLOBS]
+    directories = [re.compile(fnmatch.translate(g[:-3])).match for g in _SECRET_FILE_GLOBS if g.endswith("/**")]
+    # A login file in a mounted directory (~/.claude) stays visible, but not its secret-named neighbours.
+    # Both the directory that names it and the one it lies in: the login file may be a symlink.
+    kept = {os.path.dirname(p) for p in visible} | {os.path.realpath(os.path.dirname(p)) for p in named}
+    unsearched = [p for p in writable if p not in kept]
+    skip = {"/proc", "/sys", "/dev", common, *checkouts, *unsearched}
+    # Checkouts next to this one that are not in `checkouts`: left over from before a broker restart. Only next to a
+    # checkout the broker cut: the neighbours of a live checkout are other repos, with secret files of their own.
+    siblings = os.path.dirname(worktree) if worktree and (own or worktree in checkouts) else None
+    if siblings and any(_under(root, [siblings]) for root in roots):
+        siblings = None
+    for root in dict.fromkeys(roots):
+        if _under(root, unsearched):            # a live checkout listed as a root: its tracked files must stay
+            continue
+        pending = [(root, _SECRET_DEPTH)]
+        while pending:
+            directory, depth = pending.pop()
+            try:
+                with os.scandir(directory) as found:
+                    entries = list(found)
+            except OSError:                     # what we cannot read, a worker of the same user cannot either
+                continue
+            for entry in entries:
+                if entry.path in skip:
+                    continue
+                listed = any(match("/" + entry.path) for match in directories)
+                if (listed or any(match("/" + entry.path) for match in matches)) and handled(entry.path, listed):
+                    continue
+                if depth > 1 and directory != siblings and entry.is_dir(follow_symlinks=False):
+                    pending.append((entry.path, depth - 1))
+    return sorted(masks)
+
+
 def hidden_paths():
     """Shared secret masks for launch and broker-side executable validation, including symlink targets."""
     import site_env
@@ -138,10 +404,13 @@ def check_readonly_paths(paths):
                                "check EPH_WRITE_GRANT_DIR and sandbox read-only paths")
 
 
-def wrap(argv, worktree, base_repo_gitdir, *, writable_paths=(), readonly_paths=(),
-         ssh_config=None, ssh_control_dir=None, masked=(), exposed=(), syslog=False, required=False):
+def wrap(argv, worktree, base_repo_gitdir, *, worktree_gitdir=None, writable_paths=(), readonly_paths=(),
+         visible=(), ssh_config=None, ssh_control_dir=None, masked=(), exposed=(), syslog=False, required=False):
     """Return a launch argv (off: an unchanged copy), without mutating the host.
 
+    base_repo_gitdir and worktree_gitdir come from prepare_git(); _git_mounts() says what of them stays writable.
+    `visible` files stay readable although their name is on the secret-file list (_secret_masks): the harness's
+    own login, an identity file the row grants.
     writable_paths/readonly_paths are broker-created per-worker runtime state,
     not arbitrary operator/ticket grants. EXTRA_RO/HIDE are colon-separated paths.
     Hides always win, including over a worktree or an EXTRA_RO entry. Files are
@@ -158,16 +427,26 @@ def wrap(argv, worktree, base_repo_gitdir, *, writable_paths=(), readonly_paths=
         return list(argv)
     out = [binary, "--die-with-parent", "--new-session", "--unshare-user", "--unshare-pid",
            "--cap-drop", "ALL", "--ro-bind", "/", "/", "--tmpfs", "/tmp"]
-    for path in dict.fromkeys(_path(p) for p in (worktree, base_repo_gitdir, *writable_paths,
-                                               ssh_control_dir) if p):
-        if path == "/proc" or path.startswith("/proc/") or path == "/dev" or path.startswith("/dev/"):
-            raise SandboxError("runtime paths must not be under /proc or /dev")
+    worktree, common, own = (_path(p) if p else None for p in (worktree, base_repo_gitdir, worktree_gitdir))
+    writable = list(dict.fromkeys(_path(p) for p in (worktree, *writable_paths, ssh_control_dir) if p))
+    if any(_under(p, ("/proc", "/dev")) for p in (*writable, common, own) if p):
+        raise SandboxError("runtime paths must not be under /proc or /dev")
+    for path in writable:
         out += ["--bind", path, path]
-    for path in [*(_path(p) for p in readonly_paths), *_paths("WORKER_SANDBOX_EXTRA_RO")]:
+    out += _git_mounts(worktree, common, own)
+    readonly = [_path(p) for p in readonly_paths]
+    for path in [*readonly, *_paths("WORKER_SANDBOX_EXTRA_RO")]:
         out += ["--ro-bind", path, path]
+    # After every bind above, before the individual SSH files below: those come back out of a hidden ~/.ssh.
+    secrets = _secret_masks(worktree, common, own, writable, readonly, visible)
+    for path in secrets:
+        if os.path.isdir(path):
+            out += ["--tmpfs", path]
+        elif os.path.exists(path):              # gone since the search: nothing to hide, and no mount point
+            out += ["--ro-bind", "/dev/null", path]
     mcp_binds = []
     if ssh_config:
-        for source, target in _mcp_files(ssh_config):
+        for source, target in _mcp_files(ssh_config, secrets):
             if target.startswith("/tmp/"):
                 out += ["--dir", os.path.dirname(target)]
             out += ["--ro-bind", source, target]

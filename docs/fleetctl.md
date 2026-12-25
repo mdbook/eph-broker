@@ -865,7 +865,7 @@ A `PaneClassifier` reads captured pane text and answers one of:
 | State | Meaning |
 |---|---|
 | `idle` | An empty prompt and nothing running. |
-| `busy` | The agent is working (Claude Code: a spinner line just above the prompt, or `esc to interrupt` in the footer below it), or the footer shows a background task (`1 shell`). Text queued in the prompt while busy is still `busy`. |
+| `busy` | The agent is working (Claude Code: a spinner line above the prompt, with or without a task list under it, or `esc to interrupt` in the footer below it), or the footer shows a background task (`1 shell`). Text queued in the prompt while busy is still `busy`. |
 | `dialog` | A menu or permission prompt is up, so there is no prompt to type into. |
 | `unsent` | An idle prompt with text in it that was never sent. |
 | `unknown` | Anything else: an empty pane, a shell, a screen the classifier does not recognize. |
@@ -876,6 +876,9 @@ hides the prompt while a dialog is up. So a numbered list in the transcript, or 
 is never read as a menu. `esc to interrupt` counts only in the footer or on a spinner line, so the same words in
 the transcript or typed into the prompt do not look busy. The dim `Try "..."` hint in a fresh session's prompt
 counts as empty.
+
+The task list between the spinner and the prompt may be any length. If it runs off the top of the screen, the spinner
+may be out of sight, so the pane is `unknown` unless the footer says it is busy.
 
 A background task in the footer (a shell, monitor or agent still running, or the `↓ to manage` hint) makes the
 pane `busy` for every clear, one the agent asked for included, because clearing could lose track of that work. An
@@ -912,7 +915,8 @@ C-u BSpace`) empty a multiline prompt wherever the cursor is.
   classifies the screen.
 - `wait_idle(name)` polls until two reads in a row agree on `idle` or `unsent`, returns early on a dialog seen
   twice, and answers `timeout` after `FLEETCTL_IDLE_WAIT_S` unless two reads agreed. A single idle read at the
-  deadline is a timeout, and `deliver` refuses and pages on it.
+  deadline is a timeout, and `deliver` refuses and pages on it. Unsent text that changed between two reads means
+  someone is typing, so those reads do not agree and the wait goes on.
 - `force_clear(name)` takes the pane out of copy mode and sends the classifier's fixed clear keys until the prompt
   reads empty. If a pass changes nothing, it refuses.
 - `deliver(name, text)` is the whole sequence: refuse unless `text` is one of the fixed commands (`/clear` by
@@ -923,7 +927,7 @@ C-u BSpace`) empty a multiline prompt wherever the cursor is.
 Every refusal calls `page(name, reason)` once and returns a `GateResult(ok=False, state, reason)`. The default
 `page` only logs; the caller wires it to the bus or a pager. Reasons never include pane text or the refused input.
 
-Unsent text and copy mode never block an action: they are cleared. A dialog, a busy pane that never goes idle, or
+Unsent text that nobody is typing and copy mode never block an action: they are cleared. A dialog, a busy pane that never goes idle, or
 anything unknown always refuses. Nothing read from a pane, a message or the registry is ever typed.
 
 Build one from settings with `fleetctl.panes.pane_gate_from_env(runtime, page=...)`.

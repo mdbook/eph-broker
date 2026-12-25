@@ -37,7 +37,8 @@ TOOL MAPPING (anything else -> DENY, kind unmapped-tool):
                  try to gate write_stdin itself.
     apply_patch  every file the patch adds, updates, deletes or moves to -> gate.decide("write_file") (edits only
                  under acceptEdits, confined to the worker cwd, no .git, secret floor; general also asks the judge
-                 with the patch text as content). The same tool name under code mode, so already covered.
+                 per file, with the list of all files and the patch text as content). Headers are read as Codex
+                 reads them (patch_paths); a line that only resembles one is refused. The same tool name under code mode, so already covered.
     update_plan / clockcurr_time (also clock__curr_time) allowed (no side effects).
     write_stdin  denied outright (see LOW-1 above: this hook may never even be asked, so the bare-interpreter
                  deny above is the real floor; denying the tool here too costs nothing and documents the intent).
@@ -156,8 +157,12 @@ INTERACTIVE_PROGS = frozenset({"bash", "sh", "dash", "ksh", "mksh", "zsh", "csh"
                                "python", "python2", "python3", "node", "nodejs", "irb", "ruby", "perl", "php",
                                "lua"})
 INLINE_CODE_FLAGS = frozenset({"-c", "-e", "-r", "--command", "--eval"})
-_PATCH_FILE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$")
-_PATCH_MOVE = re.compile(r"^\*\*\* Move to: (.+)$")
+# apply_patch file headers, matched on a line trimmed the way Codex trims it. Codex is written in Rust, whose trim()
+# keeps \x1c-\x1f; Python's strip() would drop them and so check another path than the one Codex writes.
+_CODEX_SPACE = "".join(c for c in map(chr, range(0x3001)) if c.isspace() and not "\x1c" <= c <= "\x1f")
+_PATCH_HEADER = re.compile(r"\*\*\* (?:(?:Add|Update|Delete) File|Move to): (\S.*)")
+# Anything close to a header that is not exactly one (spacing, case, no path): refused, never guessed at.
+_PATCH_HEADER_LIKE = re.compile(r"\*\*\*\s*(?:(?:add|update|delete)\s+file|move\s+(?:file\s+)?to)\s*:", re.I)
 # N1 (fail-closed rewrite): the second-cd check used to strip a CLOSED list of specific
 # wrapper words (builtin/command/eval/time/if/elif/else/while/until/do) before looking for cd/pushd/popd. Any
 # word outside that exact list - a reserved word the list happened to omit (`then`, `fi`, `for`, `in`, `case`,
@@ -523,13 +528,20 @@ def _decide_exec(tool, policy, ti):
 
 
 def patch_paths(text):
-    """Every path a Codex apply_patch text adds, updates, deletes or moves to, in order (deduplicated)."""
+    """Every path a Codex apply_patch text adds, updates, deletes or moves to, in order (deduplicated).
+
+    Lines end at a newline only and are trimmed before the match, as in Codex, so an indented header counts. Whether
+    Codex reads an indented one as a header or as hunk context depends on where it stands; here it is always a header.
+    Raises gate.Deny on a line that only resembles a header."""
     out = []
-    for line in (text or "").splitlines():
-        line = line.rstrip("\r")
-        m = _PATCH_FILE.match(line) or _PATCH_MOVE.match(line)
-        if m and m.group(1).strip() and m.group(1).strip() not in out:
-            out.append(m.group(1).strip())
+    for line in (text or "").split("\n"):
+        line = line.strip(_CODEX_SPACE)
+        m = _PATCH_HEADER.fullmatch(line)
+        if m:
+            if m.group(1) not in out:
+                out.append(m.group(1))
+        elif _PATCH_HEADER_LIKE.match(line.strip()):
+            raise _gate.Deny("line %r looks like a file header but is not one Codex defines" % line[:200])
     return out
 
 
@@ -547,14 +559,19 @@ def _patch_text(ti):
 
 def _decide_patch(policy, ti):
     text = _patch_text(ti)
-    paths = patch_paths(text)
+    try:
+        paths = patch_paths(text)
+    except _gate.Deny as e:
+        return "patch", ti, _gate._deny("apply_patch: %s (fail-closed)" % e)
     if not paths:
         return "patch", ti, _gate._deny("apply_patch: no file headers found in the patch (fail-closed)")
+    # The judge is asked once per file. Each question names the whole set, so no answer rests on one path alone.
+    content = text if len(paths) == 1 else "Files in this patch:\n%s\n\n%s" % ("\n".join("- " + p for p in paths), text)
     for p in paths:
-        v = _gate.decide("write_file", {"path": p, "content": text}, policy)
+        v = _gate.decide("write_file", {"path": p, "content": content}, policy)
         if not v.allowed:
             return "patch", {"path": p}, v
-    return "patch", {"path": paths[0]}, _allow()
+    return "patch", {"paths": paths}, _allow()
 
 
 def evaluate(event, policy):

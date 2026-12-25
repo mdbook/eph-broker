@@ -64,7 +64,23 @@ class CLI(ViewerTest):
         with patch.dict(os.environ, {}, clear=True), patch('viewer.clients.agentdir.subprocess.run') as run:
             run.return_value.returncode = 0
             assert alive(tmux='local-session')
-            assert run.call_args.args[0] == ['tmux', 'has-session', '-t', 'local-session']
+            assert run.call_args.args[0] == ['tmux', 'has-session', '-t', '=local-session']
+
+    def test_standalone_tmux_owner_matches_the_whole_session_name(self):
+        sessions = {'dev', 'dev-2'}
+
+        def tmux(argv, **kwargs):
+            # As tmux resolves -t: "=" asks for the exact name, anything else also matches as a prefix.
+            target = argv[argv.index('-t') + 1]
+            found = target[1:] in sessions if target.startswith('=') else any(s.startswith(target) for s in sessions)
+            return subprocess.CompletedProcess(argv, 0 if found else 1)
+
+        with patch.dict(os.environ, {}, clear=True), \
+                patch('viewer.clients.agentdir.subprocess.run', side_effect=tmux):
+            assert alive(tmux='dev') and alive(tmux='dev-2')
+            sessions.remove('dev')
+            assert not alive(tmux='dev')
+            assert alive(tmux='dev-2')
 
     def steer_agent(self, name='demo'):
         directory = Directory(KEY, self.tmp_path, clock=lambda: 100)

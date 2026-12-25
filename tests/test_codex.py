@@ -1154,6 +1154,64 @@ def test_gate_mapping_code():
        "tree walk); other Bash goes through the CC allow-list; apply_patch paths confined; unmapped tools denied")
 
 
+def test_gate_patch_headers_read_like_codex():
+    """Codex trims a line before it looks for a file header and ends lines at a newline only."""
+    def patch(*lines):
+        return {"tool_name": "apply_patch", "tool_input": {
+            "input": "\n".join(("*** Begin Patch", "*** Add File: ok.txt", "+x") + lines + ("*** End Patch", ""))}}
+    with tempfile.TemporaryDirectory() as d, _Env(EXEC_GATE="deny"):
+        wt = _git_repo(os.path.join(d, "wt"))
+        p = _policy("code", wt)
+        assert _allowed(p, patch())
+        headers = ("*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: ")
+        for header in headers:
+            for pad in ("", " ", "\t", "  \t ", "\f", "\x85", "\u00a0", "\u3000"):
+                for target in ("site.env", ".git/config", "../escape.txt"):
+                    v = G.evaluate(patch(pad + header + target + pad + "\r"), p)[2]
+                    assert not v.allowed and "looks like" not in v.reason, (header, pad, target, v)
+                assert _allowed(p, patch(pad + header + "fine.txt")), (header, pad)
+        # close to a header, but not one: refused even for a harmless path
+        for line in ("***  Add File: a", "***Update File: a", "*** delete file: a", "*** Move To: a",
+                     " *** Add  File: a", "*** Add File:a", "*** Update File:", "*** Update File:  a",
+                     "*** Move to : a", "*** Move file to: a", "\x1c*** Add File: a"):
+            v = G.evaluate(patch(line), p)[2]
+            assert not v.allowed and "looks like a file header" in v.reason, (line, v)
+        # added / removed text and Codex's other markers are not headers, whatever breaks a line elsewhere
+        for line in ("+*** Add File: site.env", "-*** Delete File: site.env", "+x\f*** Add File: site.env",
+                     "+x\u2028*** Update File: site.env", "*** End of File", " *** a note ***"):
+            assert _allowed(p, patch(line)), line
+        assert G.patch_paths("*** Add File: a\fb\n*** Add File: c\x1c\r\n") == ["a\fb", "c\x1c"]
+    ok("codex gate: apply_patch headers are read as Codex reads them (trimmed, newline-only lines): an indented add, "
+       "update, delete or move to a protected file is refused, and so is any near-header")
+
+
+def test_gate_patch_judge_sees_every_path():
+    with tempfile.TemporaryDirectory() as d, _Env(EXEC_GATE="none"):
+        g = _policy("general", _git_repo(os.path.join(d, "wt")))
+        asked, real = [], GATE.judge
+
+        def judge(policy, tool, tool_input, cwd):
+            asked.append(tool_input)
+            return real(policy, tool, tool_input, cwd)
+
+        GATE.judge = judge
+        try:
+            paths = ["one.txt", "two.txt", "three.txt"]
+            event = _patch(*paths)
+            _, args, v = G.evaluate(event, g)
+            assert v.allowed and args == {"paths": paths}, (args, v)
+            assert [os.path.basename(ti["file_path"]) for ti in asked] == paths, asked
+            for ti in asked:
+                assert ti["content"] == "Files in this patch:\n- one.txt\n- two.txt\n- three.txt\n\n" + \
+                    event["tool_input"]["input"], ti
+            del asked[:]
+            event = _patch("one.txt")
+            assert _allowed(g, event) and [ti["content"] for ti in asked] == [event["tool_input"]["input"]], asked
+        finally:
+            GATE.judge = real
+    ok("codex gate: every judge question about a multi-file apply_patch lists all of its files")
+
+
 def test_gate_search_literal_paths_beside_secret():
     with tempfile.TemporaryDirectory() as d, _Env(EXEC_GATE="deny"):
         wt = _git_repo(os.path.join(d, "wt"))

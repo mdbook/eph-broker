@@ -292,7 +292,9 @@ The hook maps Codex's tools onto eph-gate:
   name is denied outright, in every capability, when the command would start a bare stdin-reading interpreter (no
   script file, no inline code) - see code_mode_host above.
 - `apply_patch`: every file it adds, updates, deletes or moves to must pass the edit check (edits granted, inside
-  the worker cwd, no `.git`, no secret).
+  the worker cwd, no `.git`, no secret). An indented file header counts as a header, as it does in Codex, and a line
+  that only resembles one (`*** add file: x`) refuses the whole patch. On `general` the exec gate is asked once per
+  file, and each question lists every file in the patch.
 - `update_plan` is allowed; `write_stdin` is denied outright; every other tool - MCP tools, `create_goal` /
   `get_goal` / `update_goal`, `list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`,
   `clockcurr_time`, a namespaced `collaboration*` call such as `spawn_agent` (REAL even with `multi_agent =

@@ -1,0 +1,22 @@
+⏺ Starting on the parser now.
+
+⏺ Update(src/parser.py)
+  ⎿  Added 4 lines, removed 1 line
+
+✽ Rewriting the example parser so that it keeps blank lines… (2m 13s · ↓ 5.2k tokens)
+  ⎿  ✔ Read the example parser
+     ✔ List the example inputs
+     ◼ Rewrite the example parser so that it keeps blank lines
+     ◻ Add a test for blank lines
+     ◻ Add a test for long lines
+     ◻ Add a test for empty input
+     ◻ Update the example page
+     ◻ Update the changelog
+     ◻ Run the example suite
+     ◻ Check the output by hand
+      … +3 pending, 2 completed
+
+────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────
+  ⏵⏵ accept edits on (shift+tab to cycle)

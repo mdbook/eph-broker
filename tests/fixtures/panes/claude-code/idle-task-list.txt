@@ -1,0 +1,16 @@
+⏺ Two tasks are left for tomorrow.
+
+✻ Worked for 3m 20s
+
+  6 tasks (4 done, 2 open)
+  ✔ Read the example parser
+  ✔ List the example inputs
+  ✔ Rewrite the example parser
+  ✔ Add a test for blank lines
+  ◻ Update the example page
+  ◻ Update the changelog
+
+────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────
+  ⏵⏵ accept edits on (shift+tab to cycle)

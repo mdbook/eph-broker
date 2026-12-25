@@ -1993,10 +1993,12 @@ def _diff_changed_lines(diff_text):
     which the old check mistook for the `+++ b/file`/`--- a/file` extended-header line and silently
     dropped - exactly the shape probed in the review (60 added `++`-prefixed lines counted as 0). Hunk
     tracking sidesteps this: the real `+++`/`---` header lines always appear BEFORE the first `@@` of a
-    file, so once inside a hunk every `+`/`-`-prefixed line is counted regardless of what follows."""
+    file, so once inside a hunk every `+`/`-`-prefixed line is counted regardless of what follows. Lines
+    end at a newline only, as in git: str.splitlines also breaks at a form feed and others, and the text
+    after one could pose as a `diff --git ` line and end the hunk."""
     count = 0
     in_hunk = False
-    for ln in (diff_text or "").splitlines():
+    for ln in (diff_text or "").split("\n"):
         if ln.startswith("@@"):
             in_hunk = True
         elif ln.startswith("diff --git "):

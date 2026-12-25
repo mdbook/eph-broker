@@ -9265,6 +9265,21 @@ def test_mr_review_tier_counts_plusplus_minusminus_content_lines():
        "header lines before the first `@@` still never count")
 
 
+def test_mr_review_tier_size_ends_lines_at_newlines_only():
+    """A form feed (or any other str.splitlines break) inside a changed line must not start a new line: the text after
+    it could pose as a `diff --git` header and end the hunk, so the rest of the file went uncounted."""
+    import routing as R
+    for brk in ("\f", "\v", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029", "\r"):
+        lines = [f"+x{brk}diff --git a/foo.py b/foo.py"] + [f"+line {i}" for i in range(899)]
+        diff = ("diff --git a/foo.py b/foo.py\nindex 1111111..2222222 100644\n--- a/foo.py\n+++ b/foo.py\n"
+                "@@ -0,0 +1,900 @@\n" + "\n".join(lines) + "\n")
+        assert R._diff_changed_lines(diff) == 900, (brk, R._diff_changed_lines(diff))
+        tier, reason = R.select_mr_review_tier(diff)
+        assert tier == "full" and "900 changed lines" in reason, (brk, tier, reason)
+    ok("tiered MR review: a form feed or other non-newline break in a changed line hides nothing from the size "
+       "count; a 900-line diff with one still gets a full review")
+
+
 def test_mr_review_tier_engine_glob_keyed_to_the_mrs_own_repo():
     """L2: cd.py's per-repo 'engine' Full category (eph-broker's own adapters/*,
     routing.py, ...) must only escalate an MR actually against THAT repo (cd._for_repo keyed on the MR's

@@ -25,6 +25,8 @@ EXPECTED = {
     "idle-transcript-mentions-busy.txt": (IDLE, ""),
     "busy-ruled.txt": (BUSY, ""),
     "busy-spinner-only.txt": (BUSY, ""),
+    "busy-long-task-list.txt": (BUSY, ""),
+    "idle-task-list.txt": (IDLE, ""),
     "busy-boxed-queued.txt": (BUSY, "also update the changelog"),
     "dialog-permission.txt": (DIALOG, None),
     "dialog-question.txt": (DIALOG, None),
@@ -679,6 +681,81 @@ class ForgedPromptTests(unittest.TestCase):
         self.assertEqual(r.state, UNKNOWN)
         self.assertNotIn("Enter", rt.keys)
         self.assertEqual(rt.submitted, [])
+
+
+class TaskListTests(unittest.TestCase):
+    """A task list between the spinner and the prompt never hides that the agent works."""
+
+    def classify(self, *above, footer=MODE):
+        return ClaudeCodeClassifier().classify(screen(above="\n".join(above), footer=footer))
+
+    def test_any_length_is_busy(self):
+        for n in (1, 3, 4, 10, 60):
+            with self.subTest(tasks=n):
+                rows = ["  ⎿  ◼ Task 0"] + ["     ◻ Task %d" % i for i in range(1, n)]
+                got = self.classify("⏺ Starting.", "", "✽ Pondering… (2m 13s · ↓ 5.2k tokens)", *rows)
+                self.assertEqual(got.state, BUSY, got.detail)
+
+    def test_queued_messages_below_the_list_are_busy(self):
+        rows = ["     ◻ Task %d" % i for i in range(8)]
+        self.assertEqual(self.classify("✽ Pondering… (3s)", *rows, "", "❯ and the docs", "  please").state, BUSY)
+
+    def test_a_transcript_row_ends_the_search(self):
+        rows = ["  ☐ item %d" % i for i in range(8)]
+        self.assertEqual(self.classify("✽ Pondering…", "", "⏺ The list:", *rows).state, IDLE)
+
+    def test_list_running_off_the_screen_is_unknown(self):
+        rows = ["     ◻ Task %d" % i for i in range(8)]
+        self.assertEqual(self.classify(*rows).state, UNKNOWN)
+        self.assertEqual(self.classify(*rows, footer=MODE + " · esc to interrupt").state, BUSY)
+        self.assertEqual(self.classify(*["  long answer, line %d" % i for i in range(8)]).state, IDLE)
+
+    def test_gate_never_types_under_a_long_list(self):
+        rt = FakeRuntime()
+        rt.capture_pane = lambda name, lines=None: fixture("busy-long-task-list.txt")
+        g, pages = gate(rt)
+        self.assertEqual(g.deliver("agent-a", "/clear").state, TIMEOUT)
+        self.assertEqual((rt.typed, rt.keys, len(pages)), ([], [], 1))
+
+
+class TypingRuntime(FakeRuntime):
+    """Someone types one more character before each of the first `strokes` reads."""
+
+    def __init__(self, strokes, **kw):
+        super().__init__(**kw)
+        self.strokes = strokes
+        self.keys_while_typing = False
+
+    def capture_styled(self, name):
+        if self.strokes > 0:
+            self.strokes -= 1
+            self.composer += "x"
+            self.cursor = len(self.composer)
+        return super().capture_styled(name)
+
+    def send_keys(self, name, *keys):
+        self.keys_while_typing = self.keys_while_typing or self.strokes > 0
+        return super().send_keys(name, *keys)
+
+
+class TypingTests(unittest.TestCase):
+    """Unsent text that changes between two reads is someone typing, not an abandoned draft."""
+
+    def test_clear_waits_until_the_typing_stops(self):
+        rt = TypingRuntime(5, composer="half a")
+        g, pages = gate(rt)
+        r = g.deliver("agent-a", "/clear")
+        self.assertTrue(r.ok, r.reason)
+        self.assertFalse(rt.keys_while_typing)
+        self.assertEqual((rt.submitted, pages), (["/clear"], []))
+
+    def test_typing_past_the_deadline_refuses_and_keeps_the_text(self):
+        rt = TypingRuntime(10 ** 6, composer="half a")
+        g, pages = gate(rt)
+        self.assertEqual(g.deliver("agent-a", "/clear").state, TIMEOUT)
+        self.assertEqual((rt.typed, rt.keys, len(pages)), ([], [], 1))
+        self.assertTrue(rt.composer.startswith("half ax"))
+        self.assertNotIn("half", repr(pages))
 
 
 class WaitIdleTimeoutTests(unittest.TestCase):

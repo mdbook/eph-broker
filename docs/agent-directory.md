@@ -40,6 +40,7 @@ the session as a local fleetctl registry name (`BROKER_HOST` is also required) a
 `tmux_socket` / `tmux_cmd`, falling back to the configured runtime only for a row without those fields.
 Unknown names or a bad registry are errors, never probes on another server. Without a fleetctl registry,
 the client keeps its local tmux behavior, including `$TMUX` when run inside a pane.
+The session name must match in full: `dev-2` does not keep `--while-tmux dev` running.
 `status idle` sends a signed beat;
 `deregister` explicitly removes the entry and revokes the kid. A signed
 `POST /v1/deregister {"revoke": false}` removes the entry but keeps the kid, for agents that
@@ -498,7 +499,8 @@ Each open page gets its own attach on its own PTY, at the pane's own size. The b
 opening a phone does not shrink the agent's window. Closing the page hangs up that attach and nothing else. A tab
 left in the background for a minute does the same, and opens the pane again when you come back. An
 attach command that lets the user switch sessions, as tmux does, reaches every session on that socket, whatever
-`match` says.
+`match` says. Switching tmux sessions inside the pane does not change the name on the page: it still shows the agent you
+opened, while you see and type into the other session. Check tmux's own status line if you have switched.
 
 ### In the Agents tab
 

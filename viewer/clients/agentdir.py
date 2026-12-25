@@ -189,7 +189,8 @@ def alive(pid=None, tmux=None):
             from fleetctl import runtime_for, session_runtime_from_env
             from fleetctl.registry import named_row
             return runtime_for(session_runtime_from_env(), named_row(tmux)).has_session(tmux)
-        return subprocess.run(['tmux', 'has-session', '-t', tmux],
+        # "=" matches the whole name. Without it tmux takes dev-2 for dev once dev is gone.
+        return subprocess.run(['tmux', 'has-session', '-t', '=' + tmux],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
     return True
 

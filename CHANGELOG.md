@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- The Codex gate reads `apply_patch` file headers the way Codex does, so an indented header can no longer name a
+  protected file unseen. A line that only resembles a header refuses the patch. For a patch with several files, each
+  question to the exec gate now lists all of them.
+- The size check for merge request reviews ends a line at a newline only. A form feed in a changed line could hide the
+  rest of a file from the count and get a large diff a lighter review.
+- A fleetctl clear no longer hits an agent that works under a long task list, or a prompt someone is typing in. The
+  spinner is found above a task list of any length, and unsent text that is still changing is waited on. If the typing
+  goes on past `FLEETCTL_IDLE_WAIT_S`, the clear is refused and paged. See [docs/fleetctl.md](docs/fleetctl.md#states).
+- `agentdir --while-tmux dev` without a fleetctl registry stops when the session `dev` ends. Before, a session named
+  `dev-2` kept it running.
 - A finished result is no longer lost when the tracker or GitLab is down. The summary stays in the journal until its
   ticket comment posts, with retries and one ops alert. Opening a merge request is retried on a 5xx or a timeout; if it
   still fails, the ticket and ops get the branch name. See

@@ -14,7 +14,8 @@ Two pieces:
 The security model: nothing read from a pane, a message or a registry row is ever typed into a pane. The gate
 types only strings in its `allowed` set (by default just `/clear`) and the classifier's fixed clear keys.
 
-Unsent text never blocks: it is cleared, not waited on. A pane left in tmux copy mode is taken out of it first.
+Unsent text that stays the same never blocks: it is cleared. Text that is still changing is waited on, since someone
+is typing it. A pane left in tmux copy mode is taken out of it first.
 
 Off by default. Only the clear driver (fleetctl/clear.py, FLEETCTL_CLEAR) builds a PaneGate.
 """
@@ -157,6 +158,10 @@ _CHROME_LIKE = re.compile(r"─{3,}|[╭╮╰╯]")
 # The working spinner above the prompt: a glyph, then a verb ending in an ellipsis ("✻ Pondering…") or a line with
 # the interrupt hint. The done line ("✻ Worked for 3s") has neither. The hint without the glyph is transcript text.
 _SPINNER = re.compile(r"^\s*[·✢✳✶✻✽*]\s+\S(?:[^…]{0,40}…|.*\besc to interrupt\b)", re.IGNORECASE)
+# The same line at column 0, where the live spinner is drawn: the verb may be a whole task title of any length.
+_SPINNER_ROW = re.compile(r"^[·✢✳✶✻✽*]\s+\S[^…]*…")
+# A row of the task list Claude Code draws between the spinner and the prompt.
+_TASK_ROW = re.compile(r"^\s+(?:⎿\s+)?[☐☒◻◼✔]\s+\S")
 # The footer below the prompt, matched as one text so a hint wrapped on a narrow pane still counts.
 _FOOTER_BUSY = re.compile(r"\besc\s+to\s+interrupt\b", re.IGNORECASE)
 # Background tasks in the footer: a "·"-separated count ("1 shell", "2 local agents") or the hint to manage them.
@@ -182,8 +187,10 @@ class ClaudeCodeClassifier(PaneClassifier):
     1. No prompt found: DIALOG if a highlighted numbered option or a dialog footer is showing, else UNKNOWN.
        Claude Code hides the prompt while a dialog is up, so numbered prose in the transcript above a visible
        prompt is never read as a dialog.
-    2. A spinner line just above the prompt, or "esc to interrupt" in the footer below it: BUSY, even with text
-       queued in the prompt. The hint as transcript text or typed into the prompt does not count.
+    2. A spinner line above the prompt, or "esc to interrupt" in the footer below it: BUSY, even with text queued in
+       the prompt. A task list of any length and queued messages may sit between the spinner and the prompt. The
+       hint as transcript text or typed into the prompt does not count. A task list that runs off the top of the
+       screen may hide the spinner, so without a busy sign in the footer that screen is UNKNOWN.
     3. A background task in the footer ("1 shell"): BUSY too, since clearing could orphan or lose that work.
     4. Text in the prompt: UNSENT. Leading and inner spaces, non-breaking spaces and blank lines count as text: only
        the UI's own padding (the marker and its separator, the continuation indent, the box border, and plain spaces
@@ -265,17 +272,37 @@ class ClaudeCodeClassifier(PaneClassifier):
                 return Classification(DIALOG, None, "dialog footer, no prompt")
             return Classification(UNKNOWN, None, "no prompt found")
         start, bottom, composer, exact, dim = found
-        # The spinner sits just above the prompt, so only the few lines there count.
-        if any(_SPINNER.match(ln) for ln in lines[max(0, start - 4):start]):
+        working = self._working_above(lines, start)
+        if working:
             return Classification(BUSY, composer, "working indicator above the prompt", exact, dim)
         footer = "\n".join(lines[bottom + 1:])
         if _FOOTER_BUSY.search(footer):
             return Classification(BUSY, composer, "working indicator below the prompt", exact, dim)
         if _FOOTER_TASKS.search(footer):
             return Classification(BUSY, composer, "a background task is running", exact, dim)
+        if working is None:
+            return Classification(UNKNOWN, None, "a task list runs off the top of the screen", False)
         if composer:
             return Classification(UNSENT, composer, "unsent text in the prompt", exact, dim)
         return Classification(IDLE, "", "empty prompt", exact)
+
+    @staticmethod
+    def _working_above(lines, start):
+        """True when a spinner is drawn above the prompt whose top line is lines[start], False when not, None when a
+        task list reaches the top of the screen, so the spinner may be out of sight.
+
+        Everything Claude Code draws under the spinner is indented (task rows, tips) or a queued message, so the
+        first other line above the prompt is the spinner if there is one. Transcript rows start at column 0 too and
+        end the search."""
+        if any(_SPINNER.match(ln) for ln in lines[max(0, start - 4):start]):
+            return True
+        tasks = False
+        for ln in reversed(lines[:start]):
+            if not ln or ln[0].isspace() or _RULED_PROMPT.match(ln):
+                tasks = tasks or _TASK_ROW.match(ln) is not None
+                continue
+            return bool(_SPINNER.match(ln) or _SPINNER_ROW.match(ln))
+        return None if tasks else False
 
     def _find_prompt(self, lines, raw, dims, lo):
         """(index of the prompt's top line, index of its bottom line, prompt text, exact, dim) for the lowest prompt
@@ -402,14 +429,16 @@ class PaneGate:
         return self.classifier.classify(text)
 
     def wait_idle(self, name, timeout_s=None):
-        """Poll until the pane is IDLE or UNSENT on two reads in a row, and return that classification. Returns
-        early on a DIALOG seen twice in a row (a dialog does not go away by itself). When the time runs out before
-        two reads agree, returns a TIMEOUT classification, never the last read: one idle read is not enough."""
+        """Poll until the pane is IDLE or UNSENT on two reads in a row, and return that classification. Unsent text
+        that changed between the two reads means someone is typing, so the wait goes on. Returns early on a DIALOG
+        seen twice in a row (a dialog does not go away by itself). When the time runs out before two reads agree,
+        returns a TIMEOUT classification, never the last read: one idle read is not enough."""
         deadline = self.clock() + (self.idle_wait_s if timeout_s is None else timeout_s)
         prev = None
         while True:
             cur = self.observe(name)
-            if prev is not None and cur.state == prev.state and cur.state in (IDLE, UNSENT, DIALOG):
+            if (prev is not None and cur.state in (IDLE, UNSENT, DIALOG)
+                    and (cur.state, cur.composer) == (prev.state, prev.composer)):
                 return cur
             if self.clock() >= deadline:
                 return Classification(TIMEOUT, None, "no two matching reads before the deadline (last read: %s, %s)"

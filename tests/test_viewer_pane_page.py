@@ -16,7 +16,7 @@ from unittest.mock import patch
 import dash
 from viewer import directory, panes
 from viewer.server import SCRIPTS, VENDOR
-from viewer_support import ViewerTest, shot
+from viewer_support import BrowserTest, shot
 
 VIEWER = Path(__file__).parent.parent / 'viewer'
 SECRET = 's' * 40
@@ -104,22 +104,7 @@ console.log(JSON.stringify({
                 assert directory.pane_hosts(bad) == [], bad
 
 
-class PanePageTest(ViewerTest):
-    @classmethod
-    def setUpClass(cls):
-        try:
-            from playwright.sync_api import sync_playwright
-        except ImportError:
-            raise unittest.SkipTest('Playwright unavailable; pane page not run')
-        cls.playwright = staticmethod(sync_playwright)
-        running = sync_playwright().start()
-        cls.addClassCleanup(running.stop)
-        try:
-            cls.browser = running.chromium.launch(headless=True)   # one for the class: a start costs more than a test
-        except Exception as exc:
-            raise unittest.SkipTest('Chromium unavailable: ' + str(exc))
-        cls.addClassCleanup(cls.browser.close)
-
+class PanePageTest(BrowserTest):
     def setUp(self):
         super().setUp()
         secret, program = self.tmp_path / 'secret', self.tmp_path / 'program.py'

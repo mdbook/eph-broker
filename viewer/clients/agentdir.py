@@ -67,10 +67,15 @@ class Client:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
         try:
             with opener.open(request, timeout=10) as response:
-                return json.load(response)
+                data = response.read()
         except urllib.error.HTTPError as exc:
             raise APIError(exc.code, 'agent API refused request (%s): %s' %
                            (exc.code, exc.read(16384).decode(errors='replace'))) from None
+        try:
+            return json.loads(data)
+        except ValueError:
+            # A proxy in front answers 200 with an empty or HTML page while the directory is away: worth a retry.
+            raise APIError(502, 'agent API sent a reply that is not JSON') from None
 
     def save(self):
         state = json.dumps(self.state).encode()

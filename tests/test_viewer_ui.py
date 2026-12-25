@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 
 from viewer.directory import Directory
 from viewer.server import AgentServer, PAGE, UIAuth, handler
-from viewer_support import KEY, ViewerTest, enrolled, shot, signed
+from viewer_support import KEY, BrowserTest, ViewerTest, enrolled, shot, signed
 
 
 class Socket:
@@ -409,391 +409,6 @@ console.log('ok');
         out = subprocess.run([node, '--input-type=module', '-e', check], capture_output=True, text=True, timeout=60)
         assert out.returncode == 0 and out.stdout.strip() == 'ok', out.stderr + out.stdout
 
-    def test_view_in_browser(self):
-        # Optional developer check, not a dependency: the native hermes view on a stubbed sidecar, measured at
-        # 1440 and 390 in both themes. Text box and Send share --ctl; steps start collapsed; nothing overflows.
-        try:
-            from playwright.sync_api import sync_playwright
-        except ImportError:
-            self.skipTest('Playwright unavailable; browser view check not run')
-        import re
-        import dash
-        css = re.search(r'<style>(.*?)</style>', dash.PAGE, re.S).group(1)
-        script = (Path(__file__).parent.parent / 'viewer' / 'ui.js').read_text()
-        stub = """() => {
-          const json = (v) => new Response(JSON.stringify(v), {headers: {'Content-Type': 'application/json'}});
-          window.fetch = async (url) => {
-            url = String(url);
-            if (url.endsWith('/api/agents')) return json({quick_replies: [], agents: [{name: 'atlas', kind: 'hermes',
-              status: 'busy', age: 12, can_view: true, can_steer: true}]});
-            if (url.includes('/cfg')) return json({session: 'main', main: 'main', sessions: ['main', 'fix-composer']});
-            return json({rows: []});
-          };
-          window.EventSource = class {
-            constructor() { setTimeout(() => this.onmessage && this.onmessage({data: JSON.stringify({
-              live: {run_id: 'r1', status: 'running', tool: 'terminal'},
-              rows: [{id: 1, role: 'user', content: 'Why does the composer lose focus?', ts: 1700000000},
-                {id: 2, role: 'assistant', reasoning: 'The form resets the height.', ts: 1700000001,
-                 tool_calls: [{name: 'read_file', args: {path: 'viewer/ui.js'}}]},
-                {id: 3, role: 'assistant', content: 'Found it. Keeping focus is a two-line change.', ts: 1700000038}]})}), 10); }
-            close() {}
-          };
-        }"""
-        with sync_playwright() as playwright:
-            try:
-                browser = playwright.chromium.launch(headless=True)
-            except Exception as exc:
-                self.skipTest('Chromium unavailable: ' + str(exc))
-            try:
-                page = browser.new_page(viewport={'width': 1440, 'height': 900})
-                page.route('**/*', lambda route: route.fulfill(
-                    body=script if route.request.url.endswith('/ui.js') else '<!doctype html><style>' + css + '</style>',
-                    content_type='text/javascript' if route.request.url.endswith('/ui.js') else 'text/html'))
-                page.goto('http://view.example.test/#atlas')
-                page.evaluate(stub)
-                page.evaluate("""async () => {
-                  const {mount} = await import('/ui.js');
-                  const box = document.createElement('main'); document.body.append(box);
-                  mount(box, {canAct: true});
-                  window.buttonContrast = (button) => {
-                    const style = getComputedStyle(button);
-                    const luminance = (color) => {
-                      const rgb = color.match(/[\\d.]+/g).map(Number);
-                      if (rgb.length !== 3) throw Error('Expected opaque RGB: ' + color);
-                      return rgb.map(v => v / 255).map(v => v <= .04045 ? v / 12.92
-                        : ((v + .055) / 1.055) ** 2.4).reduce((sum, v, i) =>
-                          sum + v * [.2126, .7152, .0722][i], 0);
-                    };
-                    for (let node = button; node; node = node.parentElement) {
-                      if (getComputedStyle(node).opacity !== '1') throw Error('Dimmed button');
-                    }
-                    const a = luminance(style.color), b = luminance(style.backgroundColor);
-                    return (Math.max(a, b) + .05) / (Math.min(a, b) + .05);
-                  };
-                }""")
-                page.wait_for_selector('.ov-ag .ov-reply')
-                for theme, scheme in (('light', 'dark'), ('dark', 'light'), ('auto', 'dark'), ('auto', 'light')):
-                    page.emulate_media(color_scheme=scheme)
-                    page.evaluate('(theme) => document.documentElement.dataset.theme = theme', theme)
-                    for width, ctl in ((1440, 36), (390, 44)):
-                        page.set_viewport_size({'width': width, 'height': 900})
-                        m = page.evaluate("""() => {
-                          const shown = (s) => [...document.querySelectorAll(s)].filter((e) => e.getClientRects().length);
-                          const h = (s) => { const e = shown(s)[0]; return e ? e.getBoundingClientRect().height : null; };
-                          // Working: Queue, plus Stop and Interrupt as buttons (desktop) or behind ··· (phone).
-                          const row = ['.ov-msg', '.ov-send', '.ov-stop', '.ov-force', '.ov-cmore'].filter((s) => shown(s).length);
-                          return {box: h('.ov-msg'), send: h('.ov-send'), row: row.join(),
-                            heights: new Set(row.map((s) => h(s))).size,
-                            // One row: the text box and every button share their top edge, not just a height.
-                            edges: new Set(row.map((s) => shown(s)[0].getBoundingClientRect().top)).size,
-                            bar: h('.ov-bar'), label: document.querySelector('.ov-send').textContent,
-                            open: document.querySelectorAll('.ov-stepsrow:not(.ov-f)').length,
-                            fits: document.documentElement.scrollWidth <= innerWidth,
-                            hint: document.querySelector('.ov-cnotes').textContent,
-                            send_contrast: window.buttonContrast(document.querySelector('.ov-send'))};
-                        }""")
-                        print('view %s %s: %s' % (theme, width, m))
-                        row = '.ov-msg,.ov-send,.ov-stop,.ov-force' if width > 720 else '.ov-msg,.ov-send,.ov-cmore'
-                        assert m['box'] == m['send'] == ctl and m['heights'] == 1 and m['edges'] == 1 and m['row'] == row, m
-                        assert m['bar'] >= ctl and m['open'] == 0 and m['fits'] and m['label'] == 'Queue', m
-                        assert m['hint'] == 'atlas is busy. Queue waits for this turn to end; Stop or Interrupt ends it now.', m
-                        assert m['send_contrast'] >= 4.5, m
-                # Phone: Stop and Interrupt sit behind the composer's secondary control.
-                page.set_viewport_size({'width': 390, 'height': 900})
-                page.click('.ov-cmore')
-                assert page.inner_text('.ov-acts .ad-menu').startswith('Stop')
-                assert 'Interrupt' in page.inner_text('.ov-acts .ad-menu')
-                page.keyboard.press('Escape')
-                # A turn's steps open in place from the tally and show the tool wells.
-                page.set_viewport_size({'width': 1440, 'height': 900})
-                page.click('.ov-tally .ov-tgl')
-                assert page.inner_text('.ov-tally .ov-tgl') == 'Hide steps'
-                assert page.locator('.ov-stepsrow:not(.ov-f) .ov-term').count() == 1
-                assert page.locator('.ov-stepsrow:not(.ov-f) .ov-think').count() == 1
-                # The Fleet quick view, in the dash's detail sheet: the same transcript rows and the same composer.
-                for width, ctl in ((1440, 36), (390, 44)):
-                    page.set_viewport_size({'width': width, 'height': 900})
-                    q = page.evaluate("""async () => {
-                      const old = document.querySelector('dialog'); if (old) old.remove();
-                      const {quickView} = await import('/ui.js');
-                      const d = document.createElement('dialog'), side = document.createElement('div');
-                      d.className = 'detail-sheet quick'; side.className = 'side'; d.append(side);
-                      document.body.append(d); d.showModal();
-                      quickView(side, 'atlas', {canAct: true});
-                      await new Promise((r) => setTimeout(r, 300));
-                      const h = (s) => d.querySelector(s).getBoundingClientRect();
-                      return {box: h('.ov-msg').height, send: h('.ov-send').height,
-                        edges: new Set(['.ov-msg', '.ov-send'].map((s) => h(s).top)).size,
-                        steps: d.querySelectorAll('.ov-tally').length, open: d.querySelectorAll('.ov-stepsrow:not(.ov-f)').length,
-                        rows: d.querySelectorAll('.ov-row.ov-in .ov-gut .ov-who, .ov-row.ov-ag .ov-gut .ov-who').length >= 2,
-                        fits: d.scrollWidth <= d.clientWidth};
-                    }""")
-                    print('quick view %s: %s' % (width, q))
-                    assert q == {'box': ctl, 'send': ctl, 'edges': 1, 'steps': 1, 'open': 0, 'rows': True, 'fits': True}, q
-            finally:
-                browser.close()
-
-    def test_agents_tab_fits_the_viewport(self):
-        # In the real dash page the Agents tab is exactly the viewport. The page never scrolls, only the
-        # transcript does; the card header and composer stay on screen; no page title; 44px tap targets on a phone.
-        try:
-            from playwright.sync_api import sync_playwright
-        except ImportError:
-            self.skipTest('Playwright unavailable; layout check not run')
-        import dash
-
-        class Coalescer:
-            lock = threading.Lock(); live = {}; pending = {}; deduped = 0
-            def pending_held_by(self): return {}
-
-        class Broker:
-            coalescer = Coalescer(); echo_guard = type('E', (), {'dropped': 0})(); rejected = 0
-        with patch.object(dash, 'fleet_snapshot', return_value={'agents': []}):
-            state = json.dumps(dash.snapshot(Broker()), default=str)
-        page_html = dash.module_page([{'name': 'agents', 'label': 'Agents'}])
-        script = (Path(__file__).parent.parent / 'viewer' / 'ui.js').read_text()
-        agents = {'quick_replies': [{'label': 'Ask for status', 'text': 'Status?'}], 'agents': [
-            {'name': 'atlas', 'kind': 'hermes', 'status': 'busy', 'age': 12, 'can_view': True, 'can_steer': True},
-            {'name': 'kestrel', 'kind': 'claude-code', 'status': 'idle', 'age': 300}]}
-        answers = {'/': (page_html, 'text/html'), '/state': (state, 'application/json'),
-                   '/actions': ('{"allowed": true}', 'application/json'), '/actions/settings': ('{}', 'application/json'),
-                   '/viewer-status': ('{"agents": {"state": "up", "version": "1", "restarts": 0, "since": 1}}',
-                                      'application/json'),
-                   '/viewer/agents/ui.js': (script, 'text/javascript'),
-                   '/viewer/agents/fleet-index': ('["atlas", "kestrel"]', 'application/json'),
-                   '/viewer/agents/api/agents': (json.dumps(agents), 'application/json'),
-                   '/viewer/agents/api/a/atlas/cfg': ('{"session": "main", "main": "main"}', 'application/json'),
-                   '/viewer/agents/api/a/atlas/earlier': ('{"rows": []}', 'application/json')}
-
-        def answer(route):
-            from urllib.parse import urlsplit
-            body, kind = answers.get(urlsplit(route.request.url).path, ('{}', 'application/json'))
-            route.fulfill(body=body, content_type=kind)
-        # Enough turns that the transcript must scroll inside its card at every size.
-        rows = []
-        for i in range(30):
-            rows += [{'id': 3 * i + 1, 'role': 'user', 'content': 'Question %d about the composer?' % i, 'ts': 1700000000 + i * 60},
-                     {'id': 3 * i + 2, 'role': 'assistant', 'reasoning': 'Check grow().', 'ts': 1700000001 + i * 60,
-                      'tool_calls': [{'name': 'terminal', 'args': {'command': 'rg -n grow viewer/ui.js'}},
-                                     {'name': 'read_file', 'args': {'path': 'viewer/ui.js'}}]},
-                     {'id': 3 * i + 3, 'role': 'assistant', 'content': 'Answer %d: keep focus after a send. ' % i * 3,
-                      'ts': 1700000038 + i * 60}]
-        frame = json.dumps({'live': {'run_id': 'r1', 'status': 'running', 'tool': 'terminal'}, 'rows': rows})
-        stream = """window.EventSource = class {
-          constructor() { setTimeout(() => this.onmessage && this.onmessage({data: %s}), 10); }
-          close() {}
-        };""" % json.dumps(frame)
-        mockups = Path(__file__).parent.parent / 'docs' / 'mockups'
-        with sync_playwright() as playwright:
-            try:
-                browser = playwright.chromium.launch(headless=True)
-            except Exception as exc:
-                self.skipTest('Chromium unavailable: ' + str(exc))
-            try:
-                for width, height in ((1440, 900), (1366, 650), (390, 844)):
-                    page = browser.new_page(viewport={'width': width, 'height': height})
-                    page.add_init_script(stream)
-                    page.route('**/*', answer)
-                    page.goto('http://broker.example.test/#module/agents/atlas')
-                    page.wait_for_selector('.adir-detail .ov-ag .ov-reply')
-                    m = page.evaluate("""() => {
-                      scrollTo(0, 99999);
-                      const r = (s) => document.querySelector(s).getBoundingClientRect();
-                      const log = document.querySelector('.adir-detail .log');
-                      const view = document.querySelector('main > section:not([hidden])');
-                      const small = [...document.querySelectorAll('.adir-detail :is(button,a.ov-back)')]
-                        .filter((e) => e.getClientRects().length && e.getBoundingClientRect().height < 44)
-                        .map((e) => e.className || e.tagName);
-                      // A transcript, not a chat: every turn, user and agent alike, starts at the same left edge, is
-                      // left-aligned, and has nothing painted behind it.
-                      const turns = [...log.querySelectorAll('.ov-row.ov-in, .ov-row.ov-ag:not(.ov-f)')];
-                      const clear = (e) => { const s = getComputedStyle(e);
-                        return /^rgba\\(0, 0, 0, 0\\)$|^transparent$/.test(s.backgroundColor) && s.backgroundImage === 'none'; };
-                      const body = (t) => t.querySelector(':scope > .ov-bd');
-                      const chat = turns.filter((t) => ['right', 'end'].includes(getComputedStyle(body(t)).textAlign) ||
-                        ['right', 'end'].includes(getComputedStyle(t).textAlign) || !clear(t) || !clear(body(t)) ||
-                        parseFloat(getComputedStyle(body(t)).borderTopLeftRadius) > 0);
-                      return {doc: document.documentElement.scrollHeight, win: innerHeight, scrolled: scrollY,
-                        wide: document.documentElement.scrollWidth > innerWidth,
-                        head: r('.ov-bar').top, bar: r('.ov-bar').height, comp: [r('.ov-compose').top, r('.ov-compose').bottom],
-                        log: [log.scrollHeight > log.clientHeight, r('.adir-detail .log').bottom, r('.adir-detail .log').height],
-                        h1: view.querySelectorAll('h1').length, pad: getComputedStyle(document.querySelector('main')).paddingTop,
-                        open: document.querySelectorAll('.ov-stepsrow:not(.ov-f)').length,
-                        toggle: document.querySelector('.ov-tally').textContent, small,
-                        users: turns.filter((t) => t.classList.contains('ov-in')).length, chat: chat.length,
-                        lefts: new Set(turns.map((t) => Math.round(body(t).getBoundingClientRect().left))).size,
-                        // The sender's rule: down the gutter on desktop, down the turn's left edge on a phone.
-                        rule: innerWidth > 720 ? getComputedStyle(log.querySelector('.ov-in > .ov-gut')).borderRightWidth
-                          : getComputedStyle(log.querySelector('.ov-in')).borderLeftWidth,
-                        days: log.querySelectorAll('.ov-day').length, card: getComputedStyle(document.querySelector('.adir-detail')).borderTopLeftRadius,
-                        reply: getComputedStyle(log.querySelector('.ov-reply')).fontSize,
-                        mock: /Mockup|Agent state/.test(view.textContent)};
-                    }""")
-                    print('agents tab %sx%s: %s' % (width, height, m))
-                    assert m['doc'] == m['win'] and m['scrolled'] == 0 and not m['wide'], m
-                    assert m['head'] >= 0 and 0 < m['comp'][0] < m['comp'][1] <= m['win'], m
-                    assert m['log'][0] and m['log'][1] <= m['comp'][0] + 1, m
-                    assert m['h1'] == 0 and m['open'] == 0 and not m['mock'], m
-                    assert m['toggle'] == '2 tool calls, 38s·Show 3 steps', m
-                    # No bubbles: no turn is right-aligned or filled, and user and agent turns share one left edge.
-                    assert m['users'] and m['chat'] == 0 and m['lefts'] == 1 and m['rule'] == '2px' and m['days'] >= 1, m
-                    if width > 720:
-                        assert m['pad'] == '16px' and m['bar'] < 60, m
-                    else:
-                        assert not m['small'] and m['pad'] == '0px' and m['card'] == '0px', m
-                        assert 15 <= float(m['reply'][:-2]) <= 16, m
-                        # Not cramped: the transcript gets at least 60% of the phone's height.
-                        assert m['log'][2] >= .6 * m['win'], m
-                    shot(page, 'agents-tab-%dx%d.png' % (width, height))
-                    page.close()
-                # The approved mockup at the same sizes, for a side-by-side review.
-                for width, height in ((1440, 900), (390, 844)):
-                    page = browser.new_page(viewport={'width': width, 'height': height})
-                    page.goto((mockups / 'agent-view.html').as_uri())
-                    page.wait_for_selector('#view-slot .ov')
-                    shot(page, 'mockup-%dx%d.png' % (width, height))
-                    page.close()
-            finally:
-                browser.close()
-
-    def test_claude_code_transcript_in_browser(self):
-        # A Claude Code agent's tail records paint through the same rows as hermes. Channel events read as
-        # messages (sender, kind, channel and topic, held batches, attachments), never raw <channel> markup; edits
-        # show as diffs; system events wait behind Everything; the channel mark follows the Display setting.
-        try:
-            from playwright.sync_api import sync_playwright
-        except ImportError:
-            self.skipTest('Playwright unavailable; transcript check not run')
-        import dash
-
-        class Coalescer:
-            lock = threading.Lock(); live = {}; pending = {}; deduped = 0
-            def pending_held_by(self): return {}
-
-        class Broker:
-            coalescer = Coalescer(); echo_guard = type('E', (), {'dropped': 0})(); rejected = 0
-        with patch.object(dash, 'fleet_snapshot', return_value={'agents': []}):
-            state = json.dumps(dash.snapshot(Broker()), default=str)
-        page_html = dash.module_page([{'name': 'agents', 'label': 'Agents'}])
-        script = (Path(__file__).parent.parent / 'viewer' / 'ui.js').read_text()
-        agents = {'quick_replies': [], 'agents': [{'name': 'kestrel', 'kind': 'claude-code', 'status': 'busy', 'age': 4,
-                                                   'can_tail': True, 'can_steer_pull': True}]}
-        answers = {'/': (page_html, 'text/html'), '/state': (state, 'application/json'),
-                   '/actions': ('{"allowed": true}', 'application/json'), '/actions/settings': ('{}', 'application/json'),
-                   '/viewer-status': ('{"agents": {"state": "up", "version": "1", "restarts": 0, "since": 1}}',
-                                      'application/json'),
-                   '/viewer/agents/ui.js': (script, 'text/javascript'),
-                   '/viewer/agents/fleet-index': ('["kestrel"]', 'application/json'),
-                   '/viewer/agents/api/agents': (json.dumps(agents), 'application/json')}
-
-        def answer(route):
-            from urllib.parse import urlsplit
-            body, kind = answers.get(urlsplit(route.request.url).path, ('{}', 'application/json'))
-            route.fulfill(body=body, content_type=kind)
-        t = '2026-12-01T14:%02d:00Z'
-        dm = ('<channel source="zulip-channel" msg_id="11" sender="sam@example.test" sender_name="Sam Rivera" kind="dm" '
-              'channel="dm" topic="" time="2026-12-01 09:58:00 EST" image_path="/tmp/in/export-duration.png">'
-              'Can you look at why the nightly export got so slow?</channel>')
-        batch = ('<channel source="zulip-channel" kind="batch" count="2">\n'
-                 '--- [1/2] msg_id="12" kind="stream" sender="deploy-bot@example.test" sender_name="deploy-bot" '
-                 'channel="ops" topic="deploys"\nRelease 2.4 is queued behind the migration.\n'
-                 '--- [2/2] msg_id="13" kind="mention" sender="ana@example.test" sender_name="Ana Ortiz" '
-                 'channel="ops" topic="deploys"\n@kestrel is the export fix in 2.4?\n</channel>')
-        long = ('<channel source="zulip-channel" msg_id="14" sender="sam@example.test" sender_name="Sam Rivera" '
-                'kind="dm" channel="dm">' + '\n'.join('%d. item' % i for i in range(1, 13)) + '</channel>')
-        records = [
-            {'type': 'system', 'subtype': 'hook', 'content': 'SessionStart hook loaded 3 skills', 'timestamp': t % 57},
-            {'type': 'attachment', 'timestamp': t % 58, 'attachment': {'type': 'queued_command', 'prompt': dm,
-                                                                      'origin': {'kind': 'channel'}}},
-            {'type': 'assistant', 'timestamp': t % 58, 'message': {'content': [
-                {'type': 'tool_use', 'id': 'tu1', 'name': 'Bash', 'input': {'command': 'python3 -m export --profile'}}]}},
-            {'type': 'user', 'timestamp': t % 59, 'message': {'content': [
-                {'type': 'tool_result', 'tool_use_id': 'tu1', 'content': 'fetch_rows 18402 calls'}]}},
-            {'type': 'assistant', 'timestamp': t % 59, 'message': {'content': [
-                {'type': 'tool_use', 'id': 'tu2', 'name': 'Edit', 'input': {'file_path': 'export/batch.py',
-                 'old_string': 'for row_id in ids:\n    fetch_rows(row_id)',
-                 'new_string': 'for page in chunks(ids, 500):\n    rows.extend(\n        fetch_rows(page))'}}]}},
-            {'type': 'user', 'timestamp': t % 59, 'message': {'content': [
-                {'type': 'tool_result', 'tool_use_id': 'tu2', 'content': 'ok'}]}},
-            {'type': 'assistant', 'timestamp': t % 59, 'message': {'content': [{'type': 'text', 'text': 'Found it.'}]}},
-            {'type': 'user', 'timestamp': t % 59, 'origin': {'kind': 'channel'}, 'message': {'content': batch}},
-            {'type': 'user', 'timestamp': t % 59, 'origin': {'kind': 'channel'}, 'message': {'content': long}},
-            {'type': 'broker', 'subtype': 'web_message', 'id': 'm1', 'state': 'delivered', 'via': 'tool',
-             'text': 'Pause after this step.', 'timestamp': t % 59}]
-        stream = """window.EventSource = class {
-          constructor() { this.l = {}; setTimeout(() => %s.forEach((r, i) =>
-            this.onmessage && this.onmessage({data: JSON.stringify(r), lastEventId: 'e:' + i})), 10); }
-          addEventListener(k, f) { this.l[k] = f; }
-          close() {}
-        };""" % json.dumps(records)
-        mockups = Path(__file__).parent.parent / 'docs' / 'mockups'
-        measure = """() => {
-          const log = document.querySelector('.adir-detail .log'), ov = document.querySelector('.adir-detail .ov');
-          const all = (s) => [...log.querySelectorAll(s)];
-          const every = document.querySelector('.ov-every');
-          return {raw: log.textContent.includes('<channel'), ext: all('.ov-ext').length,
-            meta: all('.ov-cm').map((e) => e.textContent), who: all('.ov-ext .ov-who').map((e) => e.textContent),
-            batch: all('.ov-bh').map((e) => e.textContent), files: all('.ov-file').map((e) => e.textContent),
-            sys: all('.ov-sys').length, every: every && !every.hidden ? every.textContent : null,
-            chip: all('.ov-rc').map((e) => e.textContent), more: all('.ov-tx + .ov-tgl').map((e) => e.textContent),
-            mark: [...ov.classList].filter((c) => c.startsWith('mark-')),
-            rail: getComputedStyle(log.querySelector('.ov-ext > .ov-gut')).borderRightStyle,
-            edge: getComputedStyle(log.querySelector('.ov-ext')).borderLeftStyle,
-            icon: getComputedStyle(log.querySelector('.ov-ut')).display,
-            doc: document.documentElement.scrollHeight, win: innerHeight, wide: document.documentElement.scrollWidth > innerWidth};
-        }"""
-        with sync_playwright() as playwright:
-            try:
-                browser = playwright.chromium.launch(headless=True)
-            except Exception as exc:
-                self.skipTest('Chromium unavailable: ' + str(exc))
-            try:
-                for width, height in ((1440, 900), (390, 844)):
-                    page = browser.new_page(viewport={'width': width, 'height': height})
-                    page.add_init_script(stream)
-                    page.route('**/*', answer)
-                    page.goto('http://broker.example.test/#module/agents/kestrel')
-                    page.wait_for_selector('.adir-detail .ov-bh')
-                    m = page.evaluate(measure)
-                    print('claude code %sx%s: %s' % (width, height, m))
-                    assert not m['raw'] and m['ext'] == 4 and m['doc'] == m['win'] and not m['wide'], m
-                    assert m['who'] == ['Sam Rivera', 'deploy-bot', 'Ana Ortiz', 'Sam Rivera'], m
-                    assert m['meta'] == ['Direct message', '#ops›deploys', 'Mentioned youin#ops›deploys', 'Direct message'], m
-                    assert m['batch'][0].startswith('2 messages held while kestrel was idle'), m
-                    assert m['files'] == ['export-duration.png'] and m['chip'] == ['Read mid-turn'], m
-                    assert m['more'] == ['Show 4 more lines'] and m['sys'] == 0 and m['every'] == 'Everything 1', m
-                    assert m['mark'] == ['mark-rail'] and m['icon'] == 'none', m
-                    assert (m['rail'] if width > 720 else m['edge']) == 'dashed', m
-                    shot(page, 'unified-build-%dx%d.png' % (width, height))
-                    if width > 720:
-                        page.click('.ov-every')
-                        assert page.locator('.adir-detail .ov-sys').count() == 1
-                        page.click('.ov-tally .ov-tgl')
-                        terms = page.locator('.ov-stepsrow:not(.ov-f) .ov-term')
-                        assert terms.count() == 2 and 'fetch_rows 18402 calls' in terms.nth(0).inner_text()
-                        assert page.locator('.ov-stepsrow:not(.ov-f) .ov-del').count() == 2
-                        assert page.locator('.ov-stepsrow:not(.ov-f) .ov-add').count() == 3
-                        assert 'export/batch.py +3 −2' in terms.nth(1).inner_text()
-                        page.click('.ov-tx + .ov-tgl')
-                        assert page.inner_text('.ov-tx + .ov-tgl') == 'Show less'
-                        # The Display setting: a small icon instead of the dashed rule.
-                        page.evaluate("localStorage.setItem('agentdir.channelMark', 'icon')")
-                        page.reload()
-                        page.wait_for_selector('.adir-detail .ov-bh')
-                        m = page.evaluate(measure)
-                        assert m['mark'] == ['mark-icon'] and m['icon'] != 'none' and m['rail'] == 'solid', m
-                    page.close()
-                # The approved mockup at the same sizes, for a side-by-side review.
-                for width, height in ((1440, 900), (390, 844)):
-                    page = browser.new_page(viewport={'width': width, 'height': height})
-                    page.goto((mockups / 'unified-transcript.html').as_uri())
-                    page.wait_for_selector('#view-slot .ov')
-                    page.evaluate("document.getElementById('mock').hidden = true")
-                    shot(page, 'unified-mockup-%dx%d.png' % (width, height))
-                    page.close()
-            finally:
-                browser.close()
-
     def test_ui_routes_and_slow_command_status(self):
         node = shutil.which('node')
         if not node:
@@ -1060,6 +675,445 @@ console.log(JSON.stringify([show('moved', 'busy'), show('moved', 'idle'), show('
         basic = {'Authorization': 'Basic ZGVtbzpwYXNzd29yZA==', 'X-Forwarded-User': 'anyone'}
         assert auth.user(basic, '203.0.113.1') == 'demo'  # an untrusted peer cannot pick its label
         assert auth.user(headers, '192.0.2.1') == 'forged'
+
+
+class Pages(BrowserTest):
+    def test_view_in_browser(self):
+        # Optional developer check, not a dependency: the native hermes view on a stubbed sidecar, measured at
+        # 1440 and 390 in both themes. Text box and Send share --ctl; steps start collapsed; nothing overflows.
+        import re
+        import dash
+        css = re.search(r'<style>(.*?)</style>', dash.PAGE, re.S).group(1)
+        script = (Path(__file__).parent.parent / 'viewer' / 'ui.js').read_text()
+        stub = """() => {
+          const json = (v) => new Response(JSON.stringify(v), {headers: {'Content-Type': 'application/json'}});
+          window.fetch = async (url) => {
+            url = String(url);
+            if (url.endsWith('/api/agents')) return json({quick_replies: [], agents: [{name: 'atlas', kind: 'hermes',
+              status: 'busy', age: 12, can_view: true, can_steer: true}]});
+            if (url.includes('/cfg')) return json({session: 'main', main: 'main', sessions: ['main', 'fix-composer']});
+            return json({rows: []});
+          };
+          window.EventSource = class {
+            constructor() { setTimeout(() => this.onmessage && this.onmessage({data: JSON.stringify({
+              live: {run_id: 'r1', status: 'running', tool: 'terminal'},
+              rows: [{id: 1, role: 'user', content: 'Why does the composer lose focus?', ts: 1700000000},
+                {id: 2, role: 'assistant', reasoning: 'The form resets the height.', ts: 1700000001,
+                 tool_calls: [{name: 'read_file', args: {path: 'viewer/ui.js'}}]},
+                {id: 3, role: 'assistant', content: 'Found it. Keeping focus is a two-line change.', ts: 1700000038}]})}), 10); }
+            close() {}
+          };
+        }"""
+        page = self.browser.new_page(viewport={'width': 1440, 'height': 900})
+        page.route('**/*', lambda route: route.fulfill(
+            body=script if route.request.url.endswith('/ui.js') else '<!doctype html><style>' + css + '</style>',
+            content_type='text/javascript' if route.request.url.endswith('/ui.js') else 'text/html'))
+        page.goto('http://view.example.test/#atlas')
+        page.evaluate(stub)
+        page.evaluate("""async () => {
+          const {mount} = await import('/ui.js');
+          const box = document.createElement('main'); document.body.append(box);
+          mount(box, {canAct: true});
+          window.buttonContrast = (button) => {
+            const style = getComputedStyle(button);
+            const luminance = (color) => {
+              const rgb = color.match(/[\\d.]+/g).map(Number);
+              if (rgb.length !== 3) throw Error('Expected opaque RGB: ' + color);
+              return rgb.map(v => v / 255).map(v => v <= .04045 ? v / 12.92
+                : ((v + .055) / 1.055) ** 2.4).reduce((sum, v, i) =>
+                  sum + v * [.2126, .7152, .0722][i], 0);
+            };
+            for (let node = button; node; node = node.parentElement) {
+              if (getComputedStyle(node).opacity !== '1') throw Error('Dimmed button');
+            }
+            const a = luminance(style.color), b = luminance(style.backgroundColor);
+            return (Math.max(a, b) + .05) / (Math.min(a, b) + .05);
+          };
+        }""")
+        page.wait_for_selector('.ov-ag .ov-reply')
+        for theme, scheme in (('light', 'dark'), ('dark', 'light'), ('auto', 'dark'), ('auto', 'light')):
+            page.emulate_media(color_scheme=scheme)
+            page.evaluate('(theme) => document.documentElement.dataset.theme = theme', theme)
+            for width, ctl in ((1440, 36), (390, 44)):
+                page.set_viewport_size({'width': width, 'height': 900})
+                m = page.evaluate("""() => {
+                  const shown = (s) => [...document.querySelectorAll(s)].filter((e) => e.getClientRects().length);
+                  const h = (s) => { const e = shown(s)[0]; return e ? e.getBoundingClientRect().height : null; };
+                  // Working: Queue, plus Stop and Interrupt as buttons (desktop) or behind ··· (phone).
+                  const row = ['.ov-msg', '.ov-send', '.ov-stop', '.ov-force', '.ov-cmore'].filter((s) => shown(s).length);
+                  return {box: h('.ov-msg'), send: h('.ov-send'), row: row.join(),
+                    heights: new Set(row.map((s) => h(s))).size,
+                    // One row: the text box and every button share their top edge, not just a height.
+                    edges: new Set(row.map((s) => shown(s)[0].getBoundingClientRect().top)).size,
+                    bar: h('.ov-bar'), label: document.querySelector('.ov-send').textContent,
+                    open: document.querySelectorAll('.ov-stepsrow:not(.ov-f)').length,
+                    fits: document.documentElement.scrollWidth <= innerWidth,
+                    hint: document.querySelector('.ov-cnotes').textContent,
+                    send_contrast: window.buttonContrast(document.querySelector('.ov-send'))};
+                }""")
+                print('view %s %s: %s' % (theme, width, m))
+                row = '.ov-msg,.ov-send,.ov-stop,.ov-force' if width > 720 else '.ov-msg,.ov-send,.ov-cmore'
+                assert m['box'] == m['send'] == ctl and m['heights'] == 1 and m['edges'] == 1 and m['row'] == row, m
+                assert m['bar'] >= ctl and m['open'] == 0 and m['fits'] and m['label'] == 'Queue', m
+                assert m['hint'] == 'atlas is busy. Queue waits for this turn to end; Stop or Interrupt ends it now.', m
+                assert m['send_contrast'] >= 4.5, m
+        # Phone: Stop and Interrupt sit behind the composer's secondary control.
+        page.set_viewport_size({'width': 390, 'height': 900})
+        page.click('.ov-cmore')
+        assert page.inner_text('.ov-acts .ad-menu').startswith('Stop')
+        assert 'Interrupt' in page.inner_text('.ov-acts .ad-menu')
+        page.keyboard.press('Escape')
+        # A turn's steps open in place from the tally and show the tool wells.
+        page.set_viewport_size({'width': 1440, 'height': 900})
+        page.click('.ov-tally .ov-tgl')
+        assert page.inner_text('.ov-tally .ov-tgl') == 'Hide steps'
+        assert page.locator('.ov-stepsrow:not(.ov-f) .ov-term').count() == 1
+        assert page.locator('.ov-stepsrow:not(.ov-f) .ov-think').count() == 1
+        # The Fleet quick view, in the dash's detail sheet: the same transcript rows and the same composer.
+        for width, ctl in ((1440, 36), (390, 44)):
+            page.set_viewport_size({'width': width, 'height': 900})
+            q = page.evaluate("""async () => {
+              const old = document.querySelector('dialog'); if (old) old.remove();
+              const {quickView} = await import('/ui.js');
+              const d = document.createElement('dialog'), side = document.createElement('div');
+              d.className = 'detail-sheet quick'; side.className = 'side'; d.append(side);
+              document.body.append(d); d.showModal();
+              quickView(side, 'atlas', {canAct: true});
+              await new Promise((r) => setTimeout(r, 300));
+              const h = (s) => d.querySelector(s).getBoundingClientRect();
+              return {box: h('.ov-msg').height, send: h('.ov-send').height,
+                edges: new Set(['.ov-msg', '.ov-send'].map((s) => h(s).top)).size,
+                steps: d.querySelectorAll('.ov-tally').length, open: d.querySelectorAll('.ov-stepsrow:not(.ov-f)').length,
+                rows: d.querySelectorAll('.ov-row.ov-in .ov-gut .ov-who, .ov-row.ov-ag .ov-gut .ov-who').length >= 2,
+                fits: d.scrollWidth <= d.clientWidth};
+            }""")
+            print('quick view %s: %s' % (width, q))
+            assert q == {'box': ctl, 'send': ctl, 'edges': 1, 'steps': 1, 'open': 0, 'rows': True, 'fits': True}, q
+
+    def test_agents_tab_fits_the_viewport(self):
+        # In the real dash page the Agents tab is exactly the viewport. The page never scrolls, only the
+        # transcript does; the card header and composer stay on screen; no page title; 44px tap targets on a phone.
+        import dash
+
+        class Coalescer:
+            lock = threading.Lock(); live = {}; pending = {}; deduped = 0
+            def pending_held_by(self): return {}
+
+        class Broker:
+            coalescer = Coalescer(); echo_guard = type('E', (), {'dropped': 0})(); rejected = 0
+        with patch.object(dash, 'fleet_snapshot', return_value={'agents': []}):
+            state = json.dumps(dash.snapshot(Broker()), default=str)
+        page_html = dash.module_page([{'name': 'agents', 'label': 'Agents'}])
+        script = (Path(__file__).parent.parent / 'viewer' / 'ui.js').read_text()
+        agents = {'quick_replies': [{'label': 'Ask for status', 'text': 'Status?'}], 'agents': [
+            {'name': 'atlas', 'kind': 'hermes', 'status': 'busy', 'age': 12, 'can_view': True, 'can_steer': True},
+            {'name': 'kestrel', 'kind': 'claude-code', 'status': 'idle', 'age': 300}]}
+        answers = {'/': (page_html, 'text/html'), '/state': (state, 'application/json'),
+                   '/actions': ('{"allowed": true}', 'application/json'), '/actions/settings': ('{}', 'application/json'),
+                   '/viewer-status': ('{"agents": {"state": "up", "version": "1", "restarts": 0, "since": 1}}',
+                                      'application/json'),
+                   '/viewer/agents/ui.js': (script, 'text/javascript'),
+                   '/viewer/agents/fleet-index': ('["atlas", "kestrel"]', 'application/json'),
+                   '/viewer/agents/api/agents': (json.dumps(agents), 'application/json'),
+                   '/viewer/agents/api/a/atlas/cfg': ('{"session": "main", "main": "main"}', 'application/json'),
+                   '/viewer/agents/api/a/atlas/earlier': ('{"rows": []}', 'application/json')}
+
+        def answer(route):
+            from urllib.parse import urlsplit
+            body, kind = answers.get(urlsplit(route.request.url).path, ('{}', 'application/json'))
+            route.fulfill(body=body, content_type=kind)
+        # Enough turns that the transcript must scroll inside its card at every size.
+        rows = []
+        for i in range(30):
+            rows += [{'id': 3 * i + 1, 'role': 'user', 'content': 'Question %d about the composer?' % i, 'ts': 1700000000 + i * 60},
+                     {'id': 3 * i + 2, 'role': 'assistant', 'reasoning': 'Check grow().', 'ts': 1700000001 + i * 60,
+                      'tool_calls': [{'name': 'terminal', 'args': {'command': 'rg -n grow viewer/ui.js'}},
+                                     {'name': 'read_file', 'args': {'path': 'viewer/ui.js'}}]},
+                     {'id': 3 * i + 3, 'role': 'assistant', 'content': 'Answer %d: keep focus after a send. ' % i * 3,
+                      'ts': 1700000038 + i * 60}]
+        frame = json.dumps({'live': {'run_id': 'r1', 'status': 'running', 'tool': 'terminal'}, 'rows': rows})
+        stream = """window.EventSource = class {
+          constructor() { setTimeout(() => this.onmessage && this.onmessage({data: %s}), 10); }
+          close() {}
+        };""" % json.dumps(frame)
+        for width, height in ((1440, 900), (1366, 650), (390, 844)):
+            page = self.browser.new_page(viewport={'width': width, 'height': height})
+            page.add_init_script(stream)
+            page.route('**/*', answer)
+            page.goto('http://broker.example.test/#module/agents/atlas')
+            page.wait_for_selector('.adir-detail .ov-ag .ov-reply')
+            m = page.evaluate("""() => {
+              scrollTo(0, 99999);
+              const r = (s) => document.querySelector(s).getBoundingClientRect();
+              const log = document.querySelector('.adir-detail .log');
+              const view = document.querySelector('main > section:not([hidden])');
+              const small = [...document.querySelectorAll('.adir-detail :is(button,a.ov-back)')]
+                .filter((e) => e.getClientRects().length && e.getBoundingClientRect().height < 44)
+                .map((e) => e.className || e.tagName);
+              // A transcript, not a chat: every turn, user and agent alike, starts at the same left edge, is
+              // left-aligned, and has nothing painted behind it.
+              const turns = [...log.querySelectorAll('.ov-row.ov-in, .ov-row.ov-ag:not(.ov-f)')];
+              const clear = (e) => { const s = getComputedStyle(e);
+                return /^rgba\\(0, 0, 0, 0\\)$|^transparent$/.test(s.backgroundColor) && s.backgroundImage === 'none'; };
+              const body = (t) => t.querySelector(':scope > .ov-bd');
+              const chat = turns.filter((t) => ['right', 'end'].includes(getComputedStyle(body(t)).textAlign) ||
+                ['right', 'end'].includes(getComputedStyle(t).textAlign) || !clear(t) || !clear(body(t)) ||
+                parseFloat(getComputedStyle(body(t)).borderTopLeftRadius) > 0);
+              return {doc: document.documentElement.scrollHeight, win: innerHeight, scrolled: scrollY,
+                wide: document.documentElement.scrollWidth > innerWidth,
+                head: r('.ov-bar').top, bar: r('.ov-bar').height, comp: [r('.ov-compose').top, r('.ov-compose').bottom],
+                log: [log.scrollHeight > log.clientHeight, r('.adir-detail .log').bottom, r('.adir-detail .log').height],
+                h1: view.querySelectorAll('h1').length, pad: getComputedStyle(document.querySelector('main')).paddingTop,
+                open: document.querySelectorAll('.ov-stepsrow:not(.ov-f)').length,
+                toggle: document.querySelector('.ov-tally').textContent, small,
+                users: turns.filter((t) => t.classList.contains('ov-in')).length, chat: chat.length,
+                lefts: new Set(turns.map((t) => Math.round(body(t).getBoundingClientRect().left))).size,
+                // The sender's rule: down the gutter on desktop, down the turn's left edge on a phone.
+                rule: innerWidth > 720 ? getComputedStyle(log.querySelector('.ov-in > .ov-gut')).borderRightWidth
+                  : getComputedStyle(log.querySelector('.ov-in')).borderLeftWidth,
+                days: log.querySelectorAll('.ov-day').length, card: getComputedStyle(document.querySelector('.adir-detail')).borderTopLeftRadius,
+                reply: getComputedStyle(log.querySelector('.ov-reply')).fontSize,
+                mock: /Mockup|Agent state/.test(view.textContent)};
+            }""")
+            print('agents tab %sx%s: %s' % (width, height, m))
+            assert m['doc'] == m['win'] and m['scrolled'] == 0 and not m['wide'], m
+            assert m['head'] >= 0 and 0 < m['comp'][0] < m['comp'][1] <= m['win'], m
+            assert m['log'][0] and m['log'][1] <= m['comp'][0] + 1, m
+            assert m['h1'] == 0 and m['open'] == 0 and not m['mock'], m
+            assert m['toggle'] == '2 tool calls, 38s·Show 3 steps', m
+            # No bubbles: no turn is right-aligned or filled, and user and agent turns share one left edge.
+            assert m['users'] and m['chat'] == 0 and m['lefts'] == 1 and m['rule'] == '2px' and m['days'] >= 1, m
+            if width > 720:
+                assert m['pad'] == '16px' and m['bar'] < 60, m
+            else:
+                assert not m['small'] and m['pad'] == '0px' and m['card'] == '0px', m
+                assert 15 <= float(m['reply'][:-2]) <= 16, m
+                # Not cramped: the transcript gets at least 60% of the phone's height.
+                assert m['log'][2] >= .6 * m['win'], m
+            shot(page, 'agents-tab-%dx%d.png' % (width, height))
+            page.close()
+        # The approved mockup at the same sizes, for a side-by-side review.
+        self.shot_mockup('agent-view.html', 'mockup')
+
+    def test_claude_code_transcript_in_browser(self):
+        # A Claude Code agent's tail records paint through the same rows as hermes. Channel events read as
+        # messages (sender, kind, channel and topic, held batches, attachments), never raw <channel> markup; edits
+        # show as diffs; system events wait behind Everything; the channel mark follows the Display setting.
+        import dash
+
+        class Coalescer:
+            lock = threading.Lock(); live = {}; pending = {}; deduped = 0
+            def pending_held_by(self): return {}
+
+        class Broker:
+            coalescer = Coalescer(); echo_guard = type('E', (), {'dropped': 0})(); rejected = 0
+        with patch.object(dash, 'fleet_snapshot', return_value={'agents': []}):
+            state = json.dumps(dash.snapshot(Broker()), default=str)
+        page_html = dash.module_page([{'name': 'agents', 'label': 'Agents'}])
+        script = (Path(__file__).parent.parent / 'viewer' / 'ui.js').read_text()
+        agents = {'quick_replies': [], 'agents': [{'name': 'kestrel', 'kind': 'claude-code', 'status': 'busy', 'age': 4,
+                                                   'can_tail': True, 'can_steer_pull': True}]}
+        answers = {'/': (page_html, 'text/html'), '/state': (state, 'application/json'),
+                   '/actions': ('{"allowed": true}', 'application/json'), '/actions/settings': ('{}', 'application/json'),
+                   '/viewer-status': ('{"agents": {"state": "up", "version": "1", "restarts": 0, "since": 1}}',
+                                      'application/json'),
+                   '/viewer/agents/ui.js': (script, 'text/javascript'),
+                   '/viewer/agents/fleet-index': ('["kestrel"]', 'application/json'),
+                   '/viewer/agents/api/agents': (json.dumps(agents), 'application/json')}
+
+        def answer(route):
+            from urllib.parse import urlsplit
+            body, kind = answers.get(urlsplit(route.request.url).path, ('{}', 'application/json'))
+            route.fulfill(body=body, content_type=kind)
+        t = '2026-12-01T14:%02d:00Z'
+        dm = ('<channel source="zulip-channel" msg_id="11" sender="sam@example.test" sender_name="Sam Rivera" kind="dm" '
+              'channel="dm" topic="" time="2026-12-01 09:58:00 EST" image_path="/tmp/in/export-duration.png">'
+              'Can you look at why the nightly export got so slow?</channel>')
+        batch = ('<channel source="zulip-channel" kind="batch" count="2">\n'
+                 '--- [1/2] msg_id="12" kind="stream" sender="deploy-bot@example.test" sender_name="deploy-bot" '
+                 'channel="ops" topic="deploys"\nRelease 2.4 is queued behind the migration.\n'
+                 '--- [2/2] msg_id="13" kind="mention" sender="ana@example.test" sender_name="Ana Ortiz" '
+                 'channel="ops" topic="deploys"\n@kestrel is the export fix in 2.4?\n</channel>')
+        long = ('<channel source="zulip-channel" msg_id="14" sender="sam@example.test" sender_name="Sam Rivera" '
+                'kind="dm" channel="dm">' + '\n'.join('%d. item' % i for i in range(1, 13)) + '</channel>')
+        records = [
+            {'type': 'system', 'subtype': 'hook', 'content': 'SessionStart hook loaded 3 skills', 'timestamp': t % 57},
+            {'type': 'attachment', 'timestamp': t % 58, 'attachment': {'type': 'queued_command', 'prompt': dm,
+                                                                      'origin': {'kind': 'channel'}}},
+            {'type': 'assistant', 'timestamp': t % 58, 'message': {'content': [
+                {'type': 'tool_use', 'id': 'tu1', 'name': 'Bash', 'input': {'command': 'python3 -m export --profile'}}]}},
+            {'type': 'user', 'timestamp': t % 59, 'message': {'content': [
+                {'type': 'tool_result', 'tool_use_id': 'tu1', 'content': 'fetch_rows 18402 calls'}]}},
+            {'type': 'assistant', 'timestamp': t % 59, 'message': {'content': [
+                {'type': 'tool_use', 'id': 'tu2', 'name': 'Edit', 'input': {'file_path': 'export/batch.py',
+                 'old_string': 'for row_id in ids:\n    fetch_rows(row_id)',
+                 'new_string': 'for page in chunks(ids, 500):\n    rows.extend(\n        fetch_rows(page))'}}]}},
+            {'type': 'user', 'timestamp': t % 59, 'message': {'content': [
+                {'type': 'tool_result', 'tool_use_id': 'tu2', 'content': 'ok'}]}},
+            {'type': 'assistant', 'timestamp': t % 59, 'message': {'content': [{'type': 'text', 'text': 'Found it.'}]}},
+            {'type': 'user', 'timestamp': t % 59, 'origin': {'kind': 'channel'}, 'message': {'content': batch}},
+            {'type': 'user', 'timestamp': t % 59, 'origin': {'kind': 'channel'}, 'message': {'content': long}},
+            {'type': 'broker', 'subtype': 'web_message', 'id': 'm1', 'state': 'delivered', 'via': 'tool',
+             'text': 'Pause after this step.', 'timestamp': t % 59}]
+        stream = """window.EventSource = class {
+          constructor() { this.l = {}; setTimeout(() => %s.forEach((r, i) =>
+            this.onmessage && this.onmessage({data: JSON.stringify(r), lastEventId: 'e:' + i})), 10); }
+          addEventListener(k, f) { this.l[k] = f; }
+          close() {}
+        };""" % json.dumps(records)
+        measure = """() => {
+          const log = document.querySelector('.adir-detail .log'), ov = document.querySelector('.adir-detail .ov');
+          const all = (s) => [...log.querySelectorAll(s)];
+          const every = document.querySelector('.ov-every');
+          return {raw: log.textContent.includes('<channel'), ext: all('.ov-ext').length,
+            meta: all('.ov-cm').map((e) => e.textContent), who: all('.ov-ext .ov-who').map((e) => e.textContent),
+            batch: all('.ov-bh').map((e) => e.textContent), files: all('.ov-file').map((e) => e.textContent),
+            sys: all('.ov-sys').length, every: every && !every.hidden ? every.textContent : null,
+            chip: all('.ov-rc').map((e) => e.textContent), more: all('.ov-tx + .ov-tgl').map((e) => e.textContent),
+            mark: [...ov.classList].filter((c) => c.startsWith('mark-')),
+            rail: getComputedStyle(log.querySelector('.ov-ext > .ov-gut')).borderRightStyle,
+            edge: getComputedStyle(log.querySelector('.ov-ext')).borderLeftStyle,
+            icon: getComputedStyle(log.querySelector('.ov-ut')).display,
+            doc: document.documentElement.scrollHeight, win: innerHeight, wide: document.documentElement.scrollWidth > innerWidth};
+        }"""
+        for width, height in ((1440, 900), (390, 844)):
+            page = self.browser.new_page(viewport={'width': width, 'height': height})
+            page.add_init_script(stream)
+            page.route('**/*', answer)
+            page.goto('http://broker.example.test/#module/agents/kestrel')
+            page.wait_for_selector('.adir-detail .ov-bh')
+            m = page.evaluate(measure)
+            print('claude code %sx%s: %s' % (width, height, m))
+            assert not m['raw'] and m['ext'] == 4 and m['doc'] == m['win'] and not m['wide'], m
+            assert m['who'] == ['Sam Rivera', 'deploy-bot', 'Ana Ortiz', 'Sam Rivera'], m
+            assert m['meta'] == ['Direct message', '#ops›deploys', 'Mentioned youin#ops›deploys', 'Direct message'], m
+            assert m['batch'][0].startswith('2 messages held while kestrel was idle'), m
+            assert m['files'] == ['export-duration.png'] and m['chip'] == ['Read mid-turn'], m
+            assert m['more'] == ['Show 4 more lines'] and m['sys'] == 0 and m['every'] == 'Everything 1', m
+            assert m['mark'] == ['mark-rail'] and m['icon'] == 'none', m
+            assert (m['rail'] if width > 720 else m['edge']) == 'dashed', m
+            shot(page, 'unified-build-%dx%d.png' % (width, height))
+            if width > 720:
+                page.click('.ov-every')
+                assert page.locator('.adir-detail .ov-sys').count() == 1
+                page.click('.ov-tally .ov-tgl')
+                terms = page.locator('.ov-stepsrow:not(.ov-f) .ov-term')
+                assert terms.count() == 2 and 'fetch_rows 18402 calls' in terms.nth(0).inner_text()
+                assert page.locator('.ov-stepsrow:not(.ov-f) .ov-del').count() == 2
+                assert page.locator('.ov-stepsrow:not(.ov-f) .ov-add').count() == 3
+                assert 'export/batch.py +3 −2' in terms.nth(1).inner_text()
+                page.click('.ov-tx + .ov-tgl')
+                assert page.inner_text('.ov-tx + .ov-tgl') == 'Show less'
+                # The Display setting: a small icon instead of the dashed rule.
+                page.evaluate("localStorage.setItem('agentdir.channelMark', 'icon')")
+                page.reload()
+                page.wait_for_selector('.adir-detail .ov-bh')
+                m = page.evaluate(measure)
+                assert m['mark'] == ['mark-icon'] and m['icon'] != 'none' and m['rail'] == 'solid', m
+            page.close()
+        # The approved mockup at the same sizes, for a side-by-side review.
+        self.shot_mockup('unified-transcript.html', 'unified-mockup', "document.getElementById('mock').hidden = true")
+
+    def test_polls_leaving_and_failures_lose_nothing(self):
+        # A hermes view on a stubbed sidecar whose polls, frames and answers the test hands out one by one.
+        script = (Path(__file__).parent.parent / 'viewer' / 'ui.js').read_text()
+        page = self.browser.new_page(viewport={'width': 1440, 'height': 900})
+        page.route('**/*', lambda route: route.fulfill(
+            body=script if route.request.url.endswith('/ui.js') else '<!doctype html><title>t</title><main></main>',
+            content_type='text/javascript' if route.request.url.endswith('/ui.js') else 'text/html'))
+        page.goto('http://view.example.test/#atlas')
+        page.evaluate("""async () => {
+          const json = (v, status = 200) => new Response(JSON.stringify(v), {status, headers: {'Content-Type': 'application/json'}});
+          const later = window.setTimeout.bind(window);
+          window.setTimeout = (f, ms, ...rest) => ms === 5000 ? (window.nextPoll = f, 0) : later(f, ms, ...rest);
+          window.poll = async () => { await window.nextPoll(); await new Promise((r) => later(r, 20)); };
+          window.sent = []; window.escaped = 0; window.sayStatus = 200; window.hold = null;
+          const agent = (name) => ({name, kind: 'hermes', status: 'busy', age: 12, can_view: true, can_steer: true});
+          window.agents = [agent('atlas'), agent('birch')];
+          window.fetch = async (url, init = {}) => {
+            url = String(url);
+            if (url.endsWith('/api/agents')) return json({quick_replies: [], agents: window.agents});
+            if (url.includes('/cfg')) return json({session: 'main', main: 'main', sessions: ['main', 'fix-composer']});
+            if (init.method === 'POST') {
+              window.sent.push([url.split('/').slice(-2).join('/'), JSON.parse(init.body).message || '', JSON.parse(init.body).session]);
+              if (window.hold) await window.hold;
+              if (init.signal && init.signal.aborted) throw new Error('aborted');
+              if (url.endsWith('/say')) return json({error: 'no answer'}, window.sayStatus);
+            }
+            return json({rows: []});
+          };
+          window.streams = [];
+          window.EventSource = class { constructor(url) { this.url = url; window.streams.push(this); } close() { this.closed = true; } };
+          window.frame = (working, rows = []) => window.streams[window.streams.length - 1].onmessage({data: JSON.stringify(
+            {live: working ? {run_id: 'r1', status: 'running', tool: 'terminal'} : null, rows})});
+          document.addEventListener('keydown', (e) => { if (e.key === 'Escape') window.escaped++; });
+          const {mount} = await import('/ui.js');
+          mount(document.querySelector('main'), {canAct: true});
+        }""")
+        sent = lambda: page.evaluate('window.sent')
+        page.wait_for_function('() => window.streams.length === 1')
+        long = '\n'.join('line %d' % i for i in range(20))
+        page.evaluate('(rows) => window.frame(true, rows)', [
+            {'id': 1, 'role': 'user', 'content': long, 'ts': 1700000000},
+            {'id': 2, 'role': 'assistant', 'content': '1. first\n\n2. second', 'ts': 1700000001}])
+        assert page.locator('.ov-md ol').evaluate_all('(all) => all.map((l) => l.start)') == [1, 2]
+        # Text opened by hand stays open when the transcript is painted again.
+        page.click('.ov-tx + .ov-tgl')
+        page.evaluate("window.frame(true, [{id: 3, role: 'assistant', content: 'more', ts: 1700000002}])")
+        assert page.inner_text('.ov-tx + .ov-tgl') == 'Show less' and page.locator('.ov-clamp').count() == 0
+        # Escape does not leave the agent while something is typed or queued.
+        page.fill('.ov-msg', 'one')
+        page.press('.ov-msg', 'Escape')
+        assert page.evaluate('window.escaped') == 0 and page.input_value('.ov-msg') == 'one'
+        for text in ('one', 'two'):
+            page.fill('.ov-msg', text)
+            page.press('.ov-msg', 'Enter')
+        page.press('.ov-msg', 'Escape')
+        assert page.evaluate('window.escaped') == 0 and sent() == []
+        # The turn ends and the send fails: it is tried once, whatever the polls do, and the next one waits.
+        page.evaluate('() => { window.sayStatus = 504; window.frame(false); }')
+        page.wait_for_selector('.ov-qs:has-text("Not sent")')
+        for _ in range(3):
+            page.evaluate('window.poll()')
+        assert sent() == [['atlas/say', 'one', 'main']]
+        page.evaluate('() => { window.sayStatus = 200; window.hold = new Promise((r) => { window.release = r; }); }')
+        page.click('text=Send again')
+        page.wait_for_selector('.ov-qs:has-text("Sending")')
+        assert page.locator('.ov-queue li').nth(0).locator('text=Remove').is_disabled(), 'on its way: too late to remove'
+        page.evaluate('() => { window.release(); window.hold = null; }')
+        page.wait_for_function('() => !document.querySelector(".ov-queue li")')
+        assert [m[1] for m in sent()] == ['one', 'one', 'two']
+        page.press('.ov-msg', 'Escape')
+        assert page.evaluate('window.escaped') == 1, 'nothing to lose: the page may act on it'
+        # Polls keep the keyboard where it is: on an agent's link and in an open menu.
+        page.locator('.adir-it').nth(1).focus()
+        page.evaluate('window.poll()')
+        assert page.evaluate("document.activeElement.textContent.startsWith('birch')")
+        page.click('.ov-sess')
+        page.keyboard.press('ArrowDown')
+        assert 'fix-composer' in page.evaluate('document.activeElement.textContent')
+        page.evaluate('() => { window.agents[0].age = 17; return window.poll(); }')
+        assert 'fix-composer' in page.evaluate('document.activeElement.textContent')
+        page.keyboard.press('Escape')
+        assert page.locator('.ov-sess').get_attribute('aria-expanded') == 'false'
+        # An agent that goes away says so, and the line goes when it is back.
+        page.evaluate("() => { window.all = window.agents; window.agents = [window.all[1]]; return window.poll(); }")
+        assert page.inner_text('.ov-note') == 'atlas is not registered.' and page.locator('.ov-msg').is_disabled()
+        page.evaluate("() => { window.agents = window.all; return window.poll(); }")
+        assert not page.locator('.ov-note').is_visible() and page.locator('.ov-msg').is_enabled()
+        assert page.inner_text('.ov-cnotes').startswith('Enter sends'), 'the old reason goes too'
+        # Leaving in the middle of an interrupt still sends the message, to the session it was written in.
+        page.evaluate('() => { window.sent = []; window.frame(true); window.hold = new Promise((r) => { window.release = r; }); }')
+        page.fill('.ov-msg', 'stop that')
+        page.click('.ov-force')
+        page.wait_for_function('() => window.sent.length === 1')
+        page.evaluate("() => { location.hash = '#birch%2Ffix-composer'; }")
+        page.wait_for_function('() => window.streams.length === 2')
+        page.evaluate('() => { window.release(); window.hold = null; }')
+        page.wait_for_function('() => window.sent.length === 2')
+        assert sent() == [['atlas/stop', '', 'main'], ['atlas/say', 'stop that', 'main']], sent()
+        assert page.evaluate('window.streams.filter((s) => !s.closed).length') == 1
+        page.close()
 
 
 if __name__ == '__main__':

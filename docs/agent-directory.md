@@ -64,8 +64,10 @@ AGENTDIR_STATE_DIR=/var/lib/eph-broker/agentdir
 ```
 
 The key file must be a 0600 file holding at least 32 random bytes, readable by the broker's
-user. The tab appears for SSO users in `viewers`. Agents enroll and beat against
-`127.0.0.1:8790` exactly as in the standalone steps below. `/fleet-index` lists every
+user. The tab appears for SSO users in `viewers`: name your proxy's identity headers in
+`BROKER_STREAM_USER_HEADER` and `BROKER_STREAM_GROUPS_HEADER` too (see
+[modules](modules.md)), or every module request gets a 403. Agents enroll and beat against
+`127.0.0.1:8790` exactly as in the standalone steps above. `/fleet-index` lists every
 registered name, so a Fleet row with the same name gets a Quick view. A row that is stood down
 on this host shows the live status instead while the agent reports from another host. Upgrading the
 `eph-broker-viewer` package changes `viewer/VERSION`, which restarts only the module.
@@ -76,23 +78,23 @@ first, then the agent with a back link). The address bar follows the pick
 (`#module/agents/NAME`, plus the session and a message id), so links to an agent, a session or
 a message work. A `hermes` agent with a view shows its live view, below.
 
-An agent's page opens with one header row, the same for every kind: name, status, harness and
-host, the session picker, the live state ("thinking for 0:31", or "idle, last step 10:46"), model
-and tokens, files and search icons, **Show steps**, and a `⋯` menu (**Copy link**). Hovering the
-live state shows what the agent says it is doing now. On a phone or in the quick view the header
-is one compact row (back, name, status dot, `⋯`) over one line with harness, session and live
-state; the header tools and the session list move into `⋯`.
-Status and the doing-now line come from the Fleet view when it lists the agent (see `agentSummary` in
-[modules](modules.md)); otherwise the header shows directory presence only. Model and context size come
-from the transcript of a tailing Claude Code or Codex agent, on whatever host it runs, and from the Fleet
-view for the others. The size is what the last model request held, its answer included; the menu says how
-old that is. After a clear or a compaction it stays blank until the next answer. A limit shows when the
-Fleet view has a ceiling or window for the agent, or when Codex wrote its window down.
-The page follows the dashboard theme and type scale; the design reference is
+An agent's page opens with one header row: name, status, harness, model and tokens, for a Hermes
+view also the host, the session picker and the live state ("thinking for 0:31", or "idle, last step
+10:46"; other kinds show when the agent was last seen), files and search icons, **Show steps**, and
+a `⋯` menu (**Copy link**). Hovering the live state shows what the agent says it is doing now. On a
+phone or in the quick view the header is one compact row (back, name, status dot, `⋯`) over one line
+with harness, session and live state; the header tools and the session list move into `⋯`. Status
+and the doing-now line come from the Fleet view when it lists the agent (see `agentSummary` in
+[modules](modules.md)); otherwise the header shows directory presence only. Model and context size
+come from the transcript of a tailing Claude Code or Codex agent, on whatever host it runs, and from
+the Fleet view for the others. The size is what the last model request held, its answer included;
+the menu says how old that is. After a clear or a compaction it stays blank until the next answer. A
+limit shows when the Fleet view has a ceiling or window for the agent, or when Codex wrote its
+window down. The page follows the dashboard theme and type scale; the design reference is
 [docs/mockups/agent-view.html](mockups/agent-view.html), and for the shared transcript rows
-[docs/mockups/unified-transcript.html](mockups/unified-transcript.html). In the dashboard the tab fills the
-window exactly: the page never scrolls and has no title (the tab names it), only the transcript
-and a long agent list scroll, and the header and message box always stay on screen.
+[docs/mockups/unified-transcript.html](mockups/unified-transcript.html). In the dashboard the tab
+fills the window exactly: the page never scrolls and has no title (the tab names it), only the
+transcript and a long agent list scroll, and the header and message box always stay on screen.
 
 Every agent kind uses the same transcript rows: a `hermes` session from its view sidecar, a
 Claude Code or Codex session from its tail. Messages that arrived over a chat channel (a
@@ -106,7 +108,8 @@ folds behind **Show N more lines**. A channel message is marked with a dashed ru
 **Everything** in the header also shows harness records and routine system events (hooks,
 compaction) and says how many are hidden; errors always show. File edits show as a diff in their
 tool well. The log follows the newest line until you scroll up; **Latest** jumps back. A message
-box is docked at the bottom for agents that registered `steer`; sent messages appear in the
+box is docked at the bottom for a Hermes view and for agents that take messages at their next tool call
+([below](#mid-turn-steering-posttooluse)); sent messages appear in the
 transcript as queued, then delivered.
 
 On the Fleet page, **Quick view** on a listed agent opens a card (a bottom sheet on a phone). The
@@ -114,12 +117,15 @@ card's own header names the agent; under it sit the view's compact header row (s
 session, live state, and `⋯`), what it is doing and waiting on, its newest turns in the same
 transcript rows as the Agents tab, and the same message box with one-tap quick replies
 (`AGENTDIR_QUICK_REPLIES` in [settings](settings.md); behind the `···` control on a phone). For a
-`hermes` agent with a view the box sends messages: **Send** starts a turn. While the agent works
-it offers **Stop** (ends the turn), **Interrupt** (ends the turn and sends the message now) and
+`hermes` agent with a view the box sends messages: **Send** starts a turn. While the agent works it
+offers **Stop** (ends the turn), **Interrupt** (ends the turn and sends the message now) and
 **Queue**: a queued message waits in a list above the box, with **Remove**, and is sent when the
-turn ends (it lives in the page, so closing the page drops it). **Full view** opens the agent's page.
-The box is disabled with a hint for viewers without the broker actions permission or agents that
-did not register `steer`. Closing the card closes its stream, so a tab holds at most one.
+turn ends (it lives in the page, so closing the page drops it). A queued message that fails stays
+in the list as **Not sent** and holds the ones after it until you press **Send again** or
+**Remove**: it may have arrived, so it is never repeated by itself. **Full view** opens the agent's
+page. The box is disabled with a hint for viewers without the broker actions permission or agents
+that do not take messages (a Hermes view without `steer`, any other agent without `steer-pull`).
+Closing the card closes its stream, so a tab holds at most one.
 
 ## Mid-turn steering (PostToolUse)
 
@@ -138,13 +144,12 @@ python3 -m viewer.clients.agentdir --state agentdir-state/demo.json register \
 python3 -m viewer.clients.agentdir --state agentdir-state/demo.json beat --every 10
 ```
 
-The CLI advertises `steer-pull` only when it has a configured steer directory and consumes
-messages on beats. The existing `steer` cap is for sidecar actions, not pull delivery.
-To turn messages off, run `register` again without `--steer-dir`: messages the hook has not taken are removed from the
-inbox and later show **Not delivered: expired**. A running `beat` or `tail` follows at its next call. Every `register`
-needs the flag for as long as you want messages.
-Hermes plugin registrations with only `view,steer` get no next-tool-call composer and
-cannot queue pull messages. Sidecar controls are unchanged.
+The CLI advertises `steer-pull` only when it has a configured steer directory and consumes messages on beats. The
+existing `steer` cap is for sidecar actions, not pull delivery. To turn messages off, run `register` again without
+`--steer-dir`: messages the hook has not taken are removed from the inbox and show **Not delivered: expired** once
+`AGENTDIR_MESSAGE_MAX_AGE_S` is over. A running `beat` or `tail` follows at its next call. Every `register` needs the
+flag for as long as you want messages. Hermes plugin registrations with only `view,steer` get no next-tool-call
+composer and cannot queue pull messages. Sidecar controls are unchanged.
 
 Install this command as the main agent's **PostToolUse** hook, replacing the paths with
 your installation and the directory passed to `--steer-dir`:
@@ -228,7 +233,8 @@ Protocol and recovery:
 ### Idle-agent delivery
 
 An idle session makes no tool calls. To wake one, the directory administrator can configure
-a channel for its registered name, independently of the agent's registration or harness.
+a channel for its registered name, whatever its harness. The agent still has to take messages
+(`register --steer-dir`): without that nothing can be sent to it.
 The directory stores that channel as the entry's `wake` field. Default is none. Non-Zulip
 installations need no bus settings and retain tool-call delivery for busy agents.
 
@@ -364,11 +370,11 @@ file. Every line has a `role`; `time` (ISO 8601) is optional:
 
 A `tool` line with `output` is the result of the earlier line with the same `id`; `exit_code` or `"error":true` marks
 a failure. `input` keys the page knows are drawn as such: `command`, `description`, `file_path`, `pattern`, `url`,
-`query`, and `old_string`/`new_string` as a diff. Text is capped at 16000 characters, input values at 4000, and
-output at its last 3000. Unlike Codex, everything in `input` and `output` is shown (after redaction), so leave
-out what readers should not see. Lines in Claude Code's own message shape are accepted too.
-To support a harness's native file instead, add its projection to `FORMATS` in `viewer/transcripts.py` and its kind
-to `viewer.adapters.KINDS`.
+`query`, and `old_string`/`new_string` as a diff. User and assistant text is capped at 16000 characters, thinking,
+system text and input values at 4000, and output at its last 3000. Unlike Codex, everything in `input` and `output` is
+shown (after redaction), so leave out what readers should not see. Lines in Claude Code's own message shape are
+accepted too. To support a harness's native file instead, add its projection to `FORMATS` in `viewer/transcripts.py`
+and its kind to `viewer.adapters.KINDS`.
 
 The client follows appends, partial lines, rename/create rotation and truncation. It initially
 reads at most the last 8 MiB, discards incomplete/oversized source records and keeps the last
@@ -419,8 +425,10 @@ Copy that directory into `$HERMES_HOME/plugins/agentdir/`, mint a token for the 
 give it to the gateway once, then enable the plugin:
 
 ```sh
-python3 -m viewer.clients.agentdir mint --name books > /path/to/books.token   # on the directory host
+(umask 077; python3 -m viewer.clients.agentdir mint --name books > /path/to/books.token)   # on the directory host
 ```
+
+The plugin refuses a token file that others can read. A token is good for ten minutes; `--ttl SECONDS` changes that.
 
 ```yaml
 # $HERMES_HOME/config.yaml
@@ -480,8 +488,8 @@ box and under the accounts that own them.
 | Setting | Default | Meaning |
 |---|---|---|
 | `listen` | required | `{"socket": PATH}` for a 0600 unix socket (add `"mode": "0660"` to share it with a local proxy in this server's group), or `host`, `port` and `allow`, the source networks that may connect. `X-Forwarded-For` is ignored. The port speaks plain HTTP, so keep it on a trusted network or put TLS in front. |
-| `auth` | required | Header names the proxy sets, the group that gets in, and a file with a shared secret of 32 or more characters that only this server's account can read. |
-| `targets` | required | Rules tried in order. `match` must match the whole agent name. `{name}` is filled into `attach` and `size`, which run without a shell. |
+| `auth` | required | Header names the proxy sets, the group that gets in, and a file with a shared secret of 32 or more characters that only this server's account can read. `separator` splits the groups header (`,` by default). |
+| `targets` | required | Rules tried in order. `match` must match the whole agent name. `{name}` is filled into `attach` and `size`, which run without a shell and get only `PATH`, `HOME`, `USER`, `LOGNAME` and the locale from this server's environment. |
 | `targets[].size` | unset | Prints `cols rows`, and optionally tmux's `status` value. Without it, `cols` and `rows` are used (120 by 40). |
 | `max_panes` | `16` | Open panes at once, 1 to 256. |
 | `message` | off | See [Messages to an idle agent](#messages-to-an-idle-agent). |
@@ -578,7 +586,7 @@ The command can reach agents on any box, so one server can take messages for age
 ## Listeners and authentication
 
 * Agent API: `AGENTDIR_AGENT_BIND`, default `127.0.0.1:8790`. Only POST `/v1/enroll`,
-  `/v1/register`, `/v1/beat`, `/v1/deregister` exist. Enrollment authenticates the signed
+  `/v1/register`, `/v1/beat`, `/v1/events`, `/v1/deregister` exist. Enrollment authenticates the signed
   one-use token; all other requests require per-agent HMAC. `--server URL` or `AGENTDIR_SERVER`
   changes the client target. Never expose plaintext credentials over a network: use a TLS proxy.
   Connections have a 10-second socket idle timeout, including request lines, headers, bodies and
@@ -593,14 +601,20 @@ The command can reach agents on any box, so one server can take messages for age
   The socket is mode 0600; put it in a private parent directory shared only with the host user.
   Socket peers are the trust boundary, not arbitrary incoming HTTP clients. The server never
   unlinks an existing socket path itself; the broker module host removes a stale one before launch.
+  That host discards what a module prints, so if the tab stays down or a setting is ignored, run
+  `python3 -m viewer --socket PATH --state-dir DIR` by hand with the same environment to see the error. Use a
+  new path and an empty directory, and another port in `AGENTDIR_AGENT_BIND`, so the running one is left alone.
 * Standalone: loopback UI on `--port` (8791 by default), requiring either a 0600
   `AGENTDIR_BASIC_AUTH_FILE` containing `user:password`, or `AGENTDIR_TRUSTED_PROXIES`
-  (comma-separated CIDRs) plus the forward-auth identity header. A trusted proxy must strip
+  (comma-separated CIDRs) plus the identity header your proxy sets (`AGENTDIR_IDENTITY_HEADER`,
+  here `X-Forwarded-User` by default). A trusted proxy must strip
   spoofed headers and authenticate users. Nontrusted peers cannot use forward-auth headers.
   Use TLS for remote browser access. `/healthz` is public and contains only `{"ok":true}`.
 
-UI routes are `/healthz`, `/ui.js`, `/fleet-index`, `/api/agents`, and `/api/agents/NAME/events` (SSE presence
-snapshots every five seconds, ending with null on removal). `ui.js` exports `mount(el, ctx)` and
+UI routes are `/healthz`, the page's own files (`/ui.js`, `/pane.js`, `/transcript.js`, `/transcript.css`,
+`/vendor/...`, `/hermes-ui/...`, and `/` in standalone mode), `/fleet-index`, `/api/agents`,
+`/api/agents/NAME/events` (SSE presence snapshots every five seconds, ending with null on removal),
+`/api/agents/NAME/transcript` (SSE, for `tail` agents) and POST `/api/agents/NAME/steer`. `ui.js` exports `mount(el, ctx)` and
 `quickView(el, name, ctx)`; `ctx.baseUrl` optionally prefixes routes, and `ctx.signal` or the
 returned function unmounts it. All agent text
 is rendered with textContent. Hermes agents with a view add the routes in
@@ -635,8 +649,9 @@ Enrollment token: base64url(JSON `{name,jti,exp}`), dot, hex HMAC-SHA256 of
 Signing headers: `X-Agentdir-Kid`, `X-Agentdir-Ts` (Unix seconds, fractional seconds supported),
 `X-Agentdir-Sig` (hex HMAC-SHA256 of `method|path|ts|sha256(body)` using the agent key).
 Skew must be within 60 seconds; timestamps must strictly increase. The CLI uses microsecond
-precision so consecutive commands work within one second. JSON bodies are limited to 16 KiB.
-Register includes `{name,kind,caps,ttl,view_url?,status?}`; optional status is `busy` or `idle`
+precision so consecutive commands work within one second. Bodies are limited to 16 KiB,
+`/v1/beat` and `/v1/events` to 64 KiB.
+Register includes `{name,kind,caps,ttl,view_url?,status?}` (`register --view-url URL` in the CLI); optional status is `busy` or `idle`
 and restores presence atomically with registration. Without it, a new entry starts as `live`.
 TTL is 3..86400 seconds. Allowed kinds are
 `hermes`, `claude-code`, `codex`, `generic`; caps are `view`, `steer`, `steer-pull`, `tail`. A name owned by
@@ -693,8 +708,7 @@ in the body, so clients should check `error` as well as the HTTP status.
 
 On the sidecar: add the `view_url` host name to `OKO_TAIL_HOSTNAMES` and the viewer's source
 address to `OKO_TAIL_TRUSTED_PROXIES`, and set the auth header and secret as above. The `cfg`
-route (session list and agent name) needs a sidecar that serves `GET /cfg`. Image sends go through the broker's POST limit
-(`BROKER_MAX_BODY`, 1 MiB by default); raise it if people attach several photos.
+route (session list and agent name) needs a sidecar that serves `GET /cfg`.
 
 The tab draws the view itself, in the broker's own DOM and dashboard styles, from the `cfg`,
 `events` and `earlier` routes as a transcript, the way the mockup draws it: every turn is a
@@ -743,6 +757,6 @@ Trust boundaries worth knowing before you enable it:
 * Non-stream replies have a total deadline of 130 seconds, and image replies are always sent as
   `Cache-Control: private, no-cache` whatever the sidecar asks for.
 
-For local tests: `python -m pytest tests/test_viewer_*.py`. No JavaScript harness is required;
+For local tests: `python3 -m unittest discover -s tests -p 'test_viewer_*.py'`. No JavaScript harness is required;
 server-side asset checks and a socket-free CLI/server-dispatch round trip are included, plus
 a real HTTP round trip that runs where the test environment permits loopback sockets.

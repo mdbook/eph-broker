@@ -872,6 +872,17 @@ hook.main(['hook', sys.argv[2]])
                 assert sleep.call_args_list == [call(1), call(10), call(10)]
                 assert kid in directory.revoked
 
+    def test_a_reply_that_is_not_json_is_a_temporary_failure(self):
+        # A proxy without a route answers 200 with an empty or HTML page: that must not end a reporter.
+        client = Client(self.tmp_path / 'agent.json')
+        for page in (b'', b'<html>gone</html>', b'\xff\xfe'):
+            opener = Mock()
+            opener.open.return_value = io.BytesIO(page)
+            with self.subTest(page=page), patch('urllib.request.build_opener', return_value=opener), \
+                    self.assertRaises(APIError) as refused:
+                client.http('/v1/beat', b'{}', {})
+            assert refused.exception.status == 502
+
     def test_retry_backoff_is_bounded_and_resets_without_deregistering_on_error(self):
         for interval, cap in [(10, 10), (60, 30)]:
             with self.subTest(interval=interval):

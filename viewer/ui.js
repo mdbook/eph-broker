@@ -168,7 +168,6 @@ const BASE_CSS = `
 .ov-cmd{color:var(--w-ink)}
 .ov-ps{color:var(--w-amber);user-select:none}
 .ov-tool{color:var(--w-amber);font-weight:600}
-.ov-tool .ov-nt{font-weight:400;color:var(--w-dim);margin-left:.5rem}
 .ov-dpath{color:var(--w-dim);margin:.1rem 0 .3rem}
 .ov-add{color:var(--w-add)}.ov-del{color:var(--w-del)}.ov-hunk{color:var(--w-hunk)}
 .ov-out{margin-top:.45rem;padding-top:.45rem;border-top:1px dashed color-mix(in srgb,var(--w-dim) 35%,transparent)}
@@ -368,9 +367,7 @@ const CSS = BASE_CSS + `
 .adir-it.grey{color:var(--t2,inherit)}.adir-grow{flex:1;min-width:0}.adir-nm{font-weight:600;overflow-wrap:anywhere}
 .adir-meta,.adir-sub{font-size:13px;color:var(--t2,inherit)}
 .adir-meta b{font-weight:600;color:var(--wait)}
-.adir-dot{width:8px;height:8px;border-radius:50%;background:var(--brand,currentColor)}
 .adir-detail.full > .ov{border-radius:inherit;overflow:hidden}
-.ov > .adir-view{flex:1;min-height:0;position:relative;overflow:hidden}
 .adir-note{margin:0;padding:16px 20px;color:var(--t2,inherit)}
 .adir-empty{padding:12px 14px;color:var(--t2,inherit)}
 .adir-unsent{margin:0;font-size:13px}.adir-unsent:empty{display:none}
@@ -604,21 +601,29 @@ function popMenu(button, items) {
     const all = live(), i = all.indexOf(document.activeElement);
     if (all.length) all[(i + (e.key === 'ArrowDown' ? 1 : all.length - 1)) % all.length].focus();
   });
+  let painted = '', picks = [];
   const set = (list) => {
-    menu.replaceChildren(...list.map((it) => {
+    picks = list;
+    // Menus are set again on every poll. An unchanged one stays, and a changed one keeps the keyboard's place.
+    const key = JSON.stringify(list);
+    if (key === painted) return;
+    painted = key;
+    const at = [...menu.children].indexOf(document.activeElement);
+    menu.replaceChildren(...list.map((it, i) => {
       if (it === 'hr' || it.hr) return el('hr', typeof it.hr === 'string' ? it.hr : null);
       if (it.heading) return el('div', 'ad-lbl' + (it.cls ? ' ' + it.cls : ''), it.heading);
       if (it.text != null) return el('p', 'ad-note' + (it.cls ? ' ' + it.cls : ''), it.text);
       const b = el('button', [it.bad ? 'bad' : '', it.cls || ''].join(' ').trim() || null, it.label);
       b.type = 'button'; b.setAttribute('role', 'menuitem');
       if (it.note) b.append(el('span', null, it.note));
-      b.onclick = () => { close(true); it.run(); };
+      b.onclick = () => { close(true); picks[i].run(); };
       if (it.hidden) b.hidden = true;
       if (it.disabled) b.disabled = true;
       return b;
     }));
     wrap.hidden = !list.some((it) => it !== 'hr' && !it.hr && !it.heading && !it.hidden);
     if (wrap.hidden) close(false);
+    else if (at >= 0) (live().find((b) => b === menu.children[at]) || live()[0] || button).focus();
   };
   set(items || []);
   wrap.append(button, menu);
@@ -659,9 +664,9 @@ function composer(opts) {
   hint.setAttribute('role', 'status');
   cin.append(queue, qr, box, hint);
   form.append(cin);
-  let busy = false, canSend = false, replies = [], why = '', working = false, list = [], menuKey = '';
+  let busy = false, canSend = false, replies = [], why = '', working = false, list = [];
   const mine = new Map();   // id -> {text, state, li}
-  const held = [];          // {text, li}: queued here until the turn ends
+  const held = [];          // {text, li, ...}: queued here until the turn ends
   function paint() {
     for (const b of [input, send, stop, force, ...qr.children]) b.disabled = !canSend || busy;
     const mode = sendMode(working && canSend, !!opts.interrupt, opts.name);
@@ -678,8 +683,7 @@ function composer(opts) {
       if (items.length) items.push('hr');
       items.push({heading: 'Quick replies'}, ...list.map((r) => ({label: r.label, disabled: !canSend || busy, run: () => submit(r.text)})));
     }
-    const key = JSON.stringify(items.map((it) => [it.label, it.heading, it.disabled]));
-    if (key !== menuKey) { menuKey = key; more.set(items); }
+    more.set(items);
     hint.textContent = why || mode.hint || opts.hint || 'Enter sends. Shift+Enter for a new line.';
     hint.classList.toggle('ov-err', !!why);
   }
@@ -720,19 +724,26 @@ function composer(opts) {
   }
   function hold(text) {
     const li = el('li'), state = el('span', 'ov-qs', 'Queued'), remove = el('button', 'ov-hb', 'Remove');
-    remove.type = 'button'; remove.setAttribute('aria-label', 'Remove from the queue');
-    li.append(el('span', 'ov-qt', text), state, remove);
-    const item = {text, li, state};
-    remove.onclick = () => { const i = held.indexOf(item); if (i >= 0) held.splice(i, 1); li.remove(); input.focus(); };
+    const again = el('button', 'ov-hb', 'Send again');
+    again.type = remove.type = 'button'; again.hidden = true; remove.setAttribute('aria-label', 'Remove from the queue');
+    li.append(el('span', 'ov-qt', text), state, again, remove);
+    const item = {text, li, state, again, remove, failed: false};
+    remove.onclick = () => { const i = held.indexOf(item); if (i >= 0) held.splice(i, 1); li.remove(); input.focus(); flush(); };
+    again.onclick = () => { item.failed = false; again.hidden = true; state.textContent = 'Queued'; input.focus(); flush(); };
     held.push(item); queue.append(li);
   }
-  // The turn ended: send what was queued, oldest first. A failure stays in the list with its reason.
+  // The turn ended: send what was queued, oldest first. A failure stays in the list and holds the rest until somebody
+  // decides: a message whose answer got lost may have arrived, so it is never sent again by itself.
   async function flush() {
-    while (held.length && !working && canSend) {
+    while (held.length && !working && canSend && !held[0].failed) {
       if (busy) { setTimeout(flush, 500); return; }
       const item = held[0];
-      item.state.textContent = 'Sending';
-      if (!(await submit(item.text))) { item.state.textContent = 'Not sent'; return; }
+      item.state.textContent = 'Sending'; item.remove.disabled = true;
+      if (!(await submit(item.text))) {
+        item.state.textContent = 'Not sent'; item.failed = true;
+        item.again.hidden = item.remove.disabled = false;
+        return;
+      }
       if (held[0] === item) held.shift();
       item.li.remove();
     }
@@ -761,11 +772,14 @@ function composer(opts) {
       e.preventDefault(); form.requestSubmit();
     }
   });
+  // The host leaves the agent on Escape, which would drop what is typed or queued here.
+  form.addEventListener('keydown', (e) => { if (e.key === 'Escape' && (input.value || held.length)) e.stopPropagation(); });
   paint();
-  return {form, input, submit,
+  return {form,
     // ok: may send now; reason: shown when it may not; list: quick replies; states: the agent's steer_messages.
     update(ok, reason, quick, states, deliveryHint) {
-      canSend = !!ok; why = ok ? why : reason || '';
+      why = !ok ? reason || '' : canSend ? why : '';   // allowed again: the old reason goes
+      canSend = !!ok;
       if (deliveryHint !== undefined) opts.hint = deliveryHint;
       list = quick || [];
       const labels = list.map((r) => r.label + '\n' + r.text).join('\n\n');
@@ -800,8 +814,8 @@ function composer(opts) {
 let paneSent = 0;
 let paneLeft = null;   // settles when the pane left last has no keys on their way
 let paneNote = null;   // shows a line in the tab as it is mounted now: the host mounts it again on every route change
-async function paneMessage(agent, text, signal) {
-  const r = await fetch(paneBase(agent) + 'message', {method: 'POST', credentials: 'same-origin', redirect: 'manual', signal,
+async function paneMessage(agent, text) {
+  const r = await fetch(paneBase(agent) + 'message', {method: 'POST', credentials: 'same-origin', redirect: 'manual',
     headers: {'Content-Type': 'application/json', 'X-Broker-Action': '1'}, body: JSON.stringify({text})});
   if (r.type === 'opaqueredirect') throw new Error('your sign-in ran out, reload the page');
   const data = await r.json().catch(() => ({}));
@@ -809,12 +823,13 @@ async function paneMessage(agent, text, signal) {
   return {id: 'pane-' + Date.now() + '-' + ++paneSent, state: 'dm_sent', via: 'dm'};
 }
 
-// current() is the agent as last polled: whether it is idle decides the way the message goes.
-function steerSend(base, name, signal, current) {
+// current() is the agent as last polled: whether it is idle decides the way the message goes. No send or stop is tied to
+// the page: leaving halfway through an interrupt would stop the turn and lose the message.
+function steerSend(base, name, current) {
   return async (text) => {
-    if (viaPane(current())) return paneMessage(current(), text, signal);
+    if (viaPane(current())) return paneMessage(current(), text);
     const response = await viewFetch(base + 'api/agents/' + encodeURIComponent(name) + '/steer', {
-      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({text}), signal,
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({text}),
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || 'HTTP ' + response.status);
@@ -823,16 +838,20 @@ function steerSend(base, name, signal, current) {
 }
 
 // The sidecar's say / stop routes for one session. Interrupt is stop, then say.
-export function viewActions(api, session, signal) {
-  async function post(route, body) {
-    const r = await viewFetch(api + route, {method: 'POST', signal,
-      headers: {'Content-Type': 'application/json'}, body: JSON.stringify({session: session(), ...body})});
+export function viewActions(api, session) {
+  async function post(route, body, to = session()) {
+    const r = await viewFetch(api + route, {method: 'POST',
+      headers: {'Content-Type': 'application/json'}, body: JSON.stringify({session: to, ...body})});
     let j = {}; try { j = await r.json(); } catch (e) { j = {}; }
     if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status);
     return true;
   }
   return {say: (message) => post('say', {message}), stop: () => post('stop', {}),
-    interrupt: async (message) => { await post('stop', {}); return post('say', {message}); }};
+    interrupt: async (message) => {
+      const to = session();   // the page may show another session by the time the turn has stopped
+      await post('stop', {}, to);
+      return post('say', {message}, to);
+    }};
 }
 
 const READ_ONLY = 'Read-only: sending needs the broker actions permission.';
@@ -1035,7 +1054,10 @@ function mdNodes(src) {
       if (!line.trim()) flush();
       else if (item) {
         if (para.length) flush();
-        if (!list) list = el(/\d/.test(item[1]) ? 'ol' : 'ul');
+        if (!list) {
+          list = el(/\d/.test(item[1]) ? 'ol' : 'ul');
+          if (list.tagName === 'OL') list.start = parseInt(item[1], 10);
+        }
         const li = el('li'); li.append(...inlineNodes(item[2])); list.append(li);
       } else {
         if (list) flush();
@@ -1076,19 +1098,21 @@ function rowEl(cls, gut, body) {
   return r;
 }
 
-// Long text folds after 8 lines behind "Show N more lines".
+// Long text folds after 8 lines behind "Show N more lines". open holds the keys opened by hand, across repaints.
 const CLAMP = 8;
-function clamped(node, text, bd) {
+function clamped(node, text, bd, key, open = new Set()) {
   const lines = String(text || '').split('\n').length, long = lines > CLAMP || String(text || '').length > 1200;
   bd.append(node);
   if (!long) return;
   const more = lines > CLAMP ? 'Show ' + (lines - CLAMP) + ' more lines' : 'Show more', b = el('button', 'ov-tgl', more);
-  b.type = 'button'; b.setAttribute('aria-expanded', 'false');
-  node.classList.add('ov-clamp');
-  b.onclick = () => {
-    const open = node.classList.toggle('ov-clamp');
-    b.textContent = open ? more : 'Show less'; b.setAttribute('aria-expanded', String(!open));
+  b.type = 'button';
+  const paint = () => {
+    const on = open.has(key);
+    node.classList.toggle('ov-clamp', !on);
+    b.textContent = on ? 'Show less' : more; b.setAttribute('aria-expanded', String(on));
   };
+  b.onclick = () => { if (!open.delete(key)) open.add(key); paint(); };
+  paint();
   bd.append(b);
 }
 
@@ -1141,7 +1165,7 @@ function messageRows(g, o = {}) {
   const bd = el('div', 'ov-bd'), rows = [];
   if (g.kind === 'channel') {
     bd.append(channelMeta(g));
-    clamped(el('div', 'ov-tx', g.text), g.text, bd);
+    clamped(el('div', 'ov-tx', g.text), g.text, bd, g.key, o.open);
     if (g.images && g.images.length) bd.append(fileChips(g.images));
     const r = rowEl('ov-in ov-ext' + (isBot(g) ? ' ov-bot' : '') + (g.batch ? ' ov-bi' : ''), gutter(g.who, g.via, g.ts), bd);
     if (g.id != null) r.dataset.mid = String(g.id);
@@ -1149,20 +1173,20 @@ function messageRows(g, o = {}) {
   }
   const user = g.kind === 'user';
   if (user) {
-    if (g.text) clamped(el('span', 'ov-tx', g.text), g.text, bd);
+    if (g.text) clamped(el('span', 'ov-tx', g.text), g.text, bd, g.key, o.open);
     if (g.stateLabel) {
       const chip = el('span', 'ov-rc ' + (g.stateCls || ''), g.stateLabel);
       if (bd.lastChild && bd.lastChild.classList.contains('ov-tgl')) bd.insertBefore(chip, bd.lastChild);
       else bd.append(chip);
     }
-  } else clamped(replyNode(g.text), g.text, bd);
+  } else clamped(replyNode(g.text), g.text, bd, g.key, o.open);
   const r = rowEl(user ? 'ov-in' : 'ov-ag', gutter(g.who, g.source, g.ts), bd);
   if (g.id != null) r.dataset.mid = String(g.id);
   if (g.err) r.classList.add('ov-failed');
   if (!user || g.text || g.stateLabel) rows.push(r);
   if (user && g.reply) {
     const rb = el('div', 'ov-bd');
-    clamped(replyNode(g.reply), g.reply, rb);
+    clamped(replyNode(g.reply), g.reply, rb, g.key + '/reply', o.open);
     rows.push(rowEl('ov-ag', gutter(o.name || 'agent', null, g.ts), rb));
   }
   return rows;
@@ -1265,7 +1289,7 @@ function stepsRows(g, prev, openKeys, allOpen, o, last) {
 }
 
 // Grouped items as transcript rows, with a day separator wherever the day changes. Steps start folded unless
-// allOpen or openKeys says otherwise. o: {name, working}.
+// allOpen or openKeys says otherwise. o: {name, working, open}.
 function turnNodes(groups, openKeys, allOpen, o = {}) {
   const out = [], now = Date.now();
   let day = null, prev = null;
@@ -1288,11 +1312,10 @@ function turnNodes(groups, openKeys, allOpen, o = {}) {
 function liveView(log, o) {
   let rows = [], es = null, retry = null, tick = null, work = null, workSince = null, first = true, stopped = false;
   let follow = true, allOpen = false, more = false, max = o.limit || 300;
-  const page = o.limit || 100, tools = new Map(), openKeys = new Set(), controller = new AbortController();
+  const page = o.limit || 100, tools = new Map(), openKeys = new Set(), openText = new Set(), controller = new AbortController();
   const lw = el('div', 'ov-lw'), earlier = el('div', 'ov-earlier'), loadBtn = el('button', 'ov-tgl', 'Load earlier');
   const tailText = el('div', 'ov-bd'), tail = rowEl('ov-tail', null, tailText);
   loadBtn.type = 'button'; earlier.append(loadBtn);
-  tail.setAttribute('role', 'status');
   const latest = latestButton(log, () => { follow = true; });
   log.replaceChildren(lw);
   const lastTs = () => {
@@ -1312,7 +1335,7 @@ function liveView(log, o) {
   }
   function paint() {
     const items = attachResults(rows.flatMap((r) => rowItems(r, o.name)), tools.values());
-    const nodes = turnNodes(groupTurns(items), openKeys, allOpen, {name: o.name, working: !!work});
+    const nodes = turnNodes(groupTurns(items), openKeys, allOpen, {name: o.name, working: !!work, open: openText});
     if (!nodes.length && !work) nodes.push(el('p', 'ov-empty', o.empty || 'No messages in this session yet.'));
     earlier.hidden = !more;
     paintWork();
@@ -1378,7 +1401,6 @@ function liveView(log, o) {
   return {
     destroy() { stopped = true; controller.abort(); clearTimeout(retry); clearInterval(tick); if (es) es.close(); },
     seek,
-    note() {},
     // Show or hide every step at once; returns whether they are now shown.
     toggleSteps() { allOpen = !allOpen; openKeys.clear(); paint(); return allOpen; },
   };
@@ -1412,7 +1434,7 @@ function newest(items, n) {
 // o: {name, url, limit, scroll, empty, onNote(text), onPaint(), onCount(hidden)}.
 const TAIL_CAP = 1000;
 function tailView(log, o) {
-  const items = new Map(), twins = new Map(), openKeys = new Set();
+  const items = new Map(), twins = new Map(), openKeys = new Set(), openText = new Set();
   let es = null, retry = null, stopped = false, follow = true, allOpen = false, every = false, seq = 0, frame = 0;
   const lw = el('div', 'ov-lw'), latest = latestButton(log, () => { follow = true; });
   log.replaceChildren(lw);
@@ -1430,7 +1452,7 @@ function tailView(log, o) {
     const hidden = list.filter((it) => it.kind === 'sys' && !it.err).length;
     if (!every) list = list.filter((it) => it.kind !== 'sys' || it.err);
     if (o.limit) list = newest(list, o.limit);
-    const nodes = turnNodes(groupTurns(list), openKeys, allOpen, {name: o.name});
+    const nodes = turnNodes(groupTurns(list), openKeys, allOpen, {name: o.name, open: openText});
     if (!nodes.length) nodes.push(el('p', 'ov-empty', o.empty || 'Nothing said yet.'));
     lw.replaceChildren(...nodes, latest);
     if (follow && o.scroll !== false) log.scrollTop = log.scrollHeight;
@@ -1536,7 +1558,7 @@ function viewShell(o) {
   const seg = el('div', 'ov-seg'), toLog = el('button', null, 'Transcript'), toPane = el('button', null, 'Pane');
   seg.setAttribute('role', 'group'); seg.setAttribute('aria-label', 'View'); seg.hidden = true;
   toLog.type = toPane.type = 'button';
-  toLog.onclick = () => setPane(false); toPane.onclick = () => setPane(true);
+  toLog.onclick = () => setPane(false); toPane.onclick = () => { if (!paneOn) setPane(true); };
   seg.append(toLog, toPane);
   const moreBtn = el('button', 'ov-hb ov-ic', '···');
   moreBtn.setAttribute('aria-label', 'More actions'); moreBtn.title = 'More actions';
@@ -1627,7 +1649,7 @@ function viewShell(o) {
     actions.set(items);
   }
   paintActions();
-  return {ov, log, note,
+  return {ov, log,
     setStatus(st, label) { status.replaceChildren(chip(st, label)); },
     // m: {detail, host, model, tokens, limit, read, session, sessions}
     setMeta(m) {
@@ -1704,7 +1726,7 @@ export function mount(el0, ctx = {}) {
   el0.replaceChildren(style, wrap);
 
   let stopped = false, route = parseRoute(routeNow()), shown = null, view = null, agents = [];
-  let shell = null, viewStatus = null, replies = [], session = null, working = false, hermesComp = false;
+  let shell = null, viewStatus = null, replies = [], session = null, working = false, hermesComp = false, gone = false;
   let sessions = [], cfgInfo = {}, pane = null;
   const items = new Map();
   let comp = null;
@@ -1712,13 +1734,13 @@ export function mount(el0, ctx = {}) {
 
   function renderList() {
     empty.hidden = agents.length > 0;
-    const seen = new Set();
-    for (const agent of agents) {
-      seen.add(agent.name);
+    const names = new Set(agents.map((a) => a.name));
+    for (const [name, it] of items) if (!names.has(name)) { it.remove(); items.delete(name); }
+    for (const [i, agent] of agents.entries()) {
       let it = items.get(agent.name);
       if (!it) {
         it = el('a', 'adir-it');
-        it.append(el('span', 'adir-grow'), el('span', 'adir-dot'));
+        it.append(el('span', 'adir-grow'));
         it.firstChild.append(el('div', 'adir-nm'), el('div', 'adir-meta'));
         items.set(agent.name, it);
       }
@@ -1730,10 +1752,9 @@ export function mount(el0, ctx = {}) {
       const label = agent.name === shown && viewStatus && !(summaryOf(agent.name) || {}).label && !paneNeeds(agent) ? viewStatus[1] : info.label;
       it.querySelector('.adir-meta').replaceChildren(paneNeeds(agent) ? el('b', null, label) : label,
         ' · ' + [KIND[agent.kind] || agent.kind, ago(agent.age)].join(' · '));
-      it.querySelector('.adir-dot').hidden = true;
-      list.append(it);
+      const at = list.children[i];
+      if (at !== it) list.insertBefore(it, at || null);   // moving a link takes the keyboard focus off it
     }
-    for (const [name, it] of items) if (!seen.has(name)) { it.remove(); items.delete(name); }
   }
 
   function copyLink(name) {
@@ -1781,7 +1802,7 @@ export function mount(el0, ctx = {}) {
 
   async function showAgent(agent) {
     shown = agent.name;
-    comp = null; viewStatus = null; session = null; working = false; hermesComp = false; sessions = []; cfgInfo = {};
+    comp = null; viewStatus = null; session = route.session || null; working = hermesComp = gone = false; sessions = []; cfgInfo = {};
     const live = agent.can_tail || agent.can_view;
     closePane();
     const mine = shell = viewShell({name: agent.name, back: standalone ? '#' : location.hash.split('/').slice(0, 2).join('/'),
@@ -1794,7 +1815,7 @@ export function mount(el0, ctx = {}) {
     detail.replaceChildren(shell.ov);
     if (agent.can_steer_pull) {
       comp = composer({name: agent.name, signal: ctx.signal,
-        send: steerSend(base, agent.name, ctx.signal, () => agents.find((a) => a.name === agent.name)),
+        send: steerSend(base, agent.name, () => agents.find((a) => a.name === agent.name)),
         hint: steerHint(agent), sink: () => view && view.note});
     }
     if (agent.can_tail) {
@@ -1815,7 +1836,7 @@ export function mount(el0, ctx = {}) {
     }
     // hermes with a view: transcript rows from the sidecar, and a say / stop / interrupt composer.
     const api = base + 'api/a/' + encodeURIComponent(agent.name) + '/';
-    const acts = viewActions(api, () => session, ctx.signal);
+    const acts = viewActions(api, () => session);
     hermesComp = true;
     comp = composer({name: agent.name, max: 8000, slash: true, signal: ctx.signal,
       send: acts.say, interrupt: acts.interrupt, stop: acts.stop});
@@ -1826,7 +1847,7 @@ export function mount(el0, ctx = {}) {
       const cfgRes = await viewFetch(api + 'cfg' + (route.session ? '?session=' + encodeURIComponent(route.session) : ''));
       const cfg = await cfgRes.json();
       if (!cfgRes.ok) throw new Error(cfg.error || 'HTTP ' + cfgRes.status);
-      if (shown !== agent.name || stopped) return;
+      if (shell !== mine || stopped) return;
       session = route.session || (cfg.session && cfg.session !== '*' ? cfg.session : cfg.main) || null;
       sessions = sessionList(cfg);
       cfgInfo = {host: text0(cfg.host), model: text0(cfg.model)};
@@ -1845,7 +1866,7 @@ export function mount(el0, ctx = {}) {
         }});
       updateHead(agents.find((a) => a.name === agent.name) || agent);
     } catch (err) {
-      if (shown !== agent.name || stopped) return;
+      if (shell !== mine || stopped) return;
       shell.setNote('Could not open the live view: ' + err.message);
     }
   }
@@ -1864,9 +1885,14 @@ export function mount(el0, ctx = {}) {
       if (shown !== route.name) {
         closePane(); shell = null; detail.classList.remove('full');
         detail.replaceChildren(el('p', 'adir-note', route.name + ' is not registered.'));
+      } else if (shell) {
+        gone = true;
+        shell.setStatus('off', 'Gone'); shell.setNote(route.name + ' is not registered.');
+        if (comp) comp.update(false, route.name + ' is not registered.', replies, []);
       }
       return;
     }
+    if (gone && shell) { gone = false; shell.setNote(''); }
     if (shown !== agent.name) showAgent(agent);
     else updateHead(agent);
   }
@@ -2190,10 +2216,10 @@ export function quickView(el0, agentName, ctx = {}) {
   const base = ctx.baseUrl || '/';
   const api = base + 'api/a/' + encodeURIComponent(agentName) + '/';
   const summaryOf = () => { try { return ctx.agentSummary ? ctx.agentSummary(agentName) : null; } catch (e) { return null; } };
-  let stopped = false, started = false, session = null, running = false, agent = null,
+  let stopped = false, started = false, session = null, running = false, agent = null, gone = false,
     replies = [], comp = null, mode = null, feed = null, cfgInfo = {};
   const controller = new AbortController();
-  const acts = viewActions(api, () => session, controller.signal);
+  const acts = viewActions(api, () => session);
   const shell = viewShell({name: agentName, quick: true,
     onSteps: () => !!(feed && feed.toggleSteps()),
     onEvery: () => !!(feed && feed.toggleEvery && feed.toggleEvery())});
@@ -2258,16 +2284,18 @@ export function quickView(el0, agentName, ctx = {}) {
     agent = agents.find((a) => a.name === agentName) || null;
     replies = quick;
     if (!agent) {
+      gone = true;
       shell.setStatus('off', 'Gone'); shell.setNote(agentName + ' is not registered.');
       return;
     }
+    if (gone) { gone = false; shell.setNote(''); }
     if (!started) {
       started = true;
       if (agent.can_tail) startTail();
       else if (agent.can_view) startView();
       else shell.setNote(agentName + ' does not share its transcript, so only its presence shows here.');
       if (agent.can_steer_pull && mode === 'tail') {
-        comp = composer({name: agentName, send: steerSend(base, agentName, controller.signal, () => agent), signal: controller.signal,
+        comp = composer({name: agentName, send: steerSend(base, agentName, () => agent), signal: controller.signal,
           hint: steerHint(agent), sink: () => feed && feed.note});
       } else if (mode === 'view') {
         comp = composer({name: agentName, max: 8000, slash: true, signal: controller.signal,

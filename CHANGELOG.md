@@ -8,6 +8,13 @@
 - An idle agent that never confirms its wake messages no longer ends up with a full queue. Before, 32 of them
   made the Agents page refuse every further message to that agent. They now free their place after an hour.
 - An old "Could not send" line under the message box goes away once you change the text.
+- An agent's beat or transcript process no longer ends when a proxy in front of the directory answers with an empty or
+  HTML page while the directory is away. It tries again, as it does after a 502.
+- On the Agents page a queued message that fails is no longer sent again every few seconds. It stays as "Not sent",
+  with **Send again** and **Remove**, and the ones after it wait.
+- On the Agents page Escape no longer throws away what you typed or queued, leaving during an interrupt still sends the
+  message, long text you opened stays open, menus and the agent list keep the keyboard's place, numbered lists keep
+  their numbers, and an agent that is no longer registered says so.
 - A Portcullis 0.3 server can judge parts of the code worker's deny floor, off by default. `CODE_FLOOR_JUDGED` names
   the commands the server answers for alone, `CODE_FLOOR_RUN_ONLY` the ones that stay forbidden but may appear in a
   text or a file name. Turns that don't ask a 0.3 server keep the whole floor. See

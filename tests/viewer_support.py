@@ -22,9 +22,38 @@ class ViewerTest(unittest.TestCase):
         # search bits). Isolate our credentials and restore the caller's mask.
         mask = os.umask(0o077)
         self.addCleanup(os.umask, mask)
-        temporary = tempfile.TemporaryDirectory(prefix='viewer-', dir=Path(__file__).resolve().parents[1])
+        temporary = tempfile.TemporaryDirectory(prefix='viewer-')
         self.addCleanup(temporary.cleanup)
-        self.tmp_path = Path(temporary.name)
+        self.tmp_path = Path(temporary.name).resolve()
+
+
+class BrowserTest(ViewerTest):
+    """Page checks in a real browser: optional developer checks, not a dependency."""
+    @classmethod
+    def setUpClass(cls):
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            raise unittest.SkipTest('Playwright unavailable; page checks not run')
+        cls.playwright = staticmethod(sync_playwright)
+        running = sync_playwright().start()
+        cls.addClassCleanup(running.stop)
+        try:
+            cls.browser = running.chromium.launch(headless=True)   # one for the class: a start costs more than a test
+        except Exception as exc:
+            raise unittest.SkipTest('Chromium unavailable: ' + str(exc))
+        cls.addClassCleanup(cls.browser.close)
+
+    def shot_mockup(self, file, name, prepare='0'):
+        if not os.environ.get('VIEWER_SHOTS'):
+            return
+        for width, height in ((1440, 900), (390, 844)):
+            page = self.browser.new_page(viewport={'width': width, 'height': height})
+            page.goto((Path(__file__).parent.parent / 'docs' / 'mockups' / file).as_uri())
+            page.wait_for_selector('#view-slot .ov')
+            page.evaluate(prepare)
+            shot(page, '%s-%dx%d.png' % (name, width, height))
+            page.close()
 
 
 def enrolled(directory, name='demo'):

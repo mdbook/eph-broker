@@ -12,6 +12,12 @@
   goes on past `FLEETCTL_IDLE_WAIT_S`, the clear is refused and paged. See [docs/fleetctl.md](docs/fleetctl.md#states).
 - `agentdir --while-tmux dev` without a fleetctl registry stops when the session `dev` ends. Before, a session named
   `dev-2` kept it running.
+- One failed step no longer stops the broker. A launcher that does not start and a mention whose assignment fails are
+  told to the ticket and ops, and other tickets keep running. An event that gets stuck for another reason alerts ops,
+  and `POST /reconcile` with its `intake_id` retries or abandons it without a restart. `POST /event` answers 400 to a
+  field of the wrong type. A slow tracker no longer holds up `/health` and new events while a ticket is read, and the alert
+  for a review that could not be repeated is retried with a growing delay instead of every second. See
+  [docs/drain.md](docs/drain.md#settling-a-stuck-intake-post-reconcile-with-intake_id).
 - A finished result is no longer lost when the tracker or GitLab is down. The summary stays in the journal until its
   ticket comment posts, with retries and one ops alert. Opening a merge request is retried on a 5xx or a timeout; if it
   still fails, the ticket and ops get the branch name. See
@@ -36,6 +42,16 @@
   HTML page while the directory is away. It tries again, as it does after a 502.
 - On the Agents page a queued message that fails is no longer sent again every few seconds. It stays as "Not sent",
   with **Send again** and **Remove**, and the ones after it wait.
+- On the Agents page what you typed and queued for an agent survives a reload or a look at another agent, in the same
+  browser tab. Queued messages come back as "Not sent" and wait for **Send again**.
+- A message to an idle agent whose transport times out shows "May have been sent" and is not sent a second time as a DM.
+  Each send now has 4 seconds, not 5, so the page gets its answer within 10 even when the fallback DM hangs too.
+- When an agent goes idle before its hook took a message, the directory takes the message back and wakes the agent with
+  it, once. This needs a wake or DM channel for the agent, and the updated client on the agent's side.
+- A message to a running worker is no longer lost when its hook is killed just before it prints. The hook now prints,
+  logs and only then removes the message, so a crash can repeat one but not drop it.
+- A line in a held chat message that looks like a batch header no longer shows as a message from somebody else, unless
+  it is exactly the next announced one.
 - On the Agents page Escape no longer throws away what you typed or queued, leaving during an interrupt still sends the
   message, long text you opened stays open, menus and the agent list keep the keyboard's place, numbered lists keep
   their numbers, and an agent that is no longer registered says so.

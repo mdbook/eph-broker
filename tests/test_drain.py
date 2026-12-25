@@ -65,6 +65,7 @@ class DrainTests:
         b = app.Broker(state_path=self.path)
         b.adapter.spawn = lambda key, brief: self.calls.append((key, brief))
         b.adapter._ticket_fetcher = lambda tid: ticket()
+        b.adapter._alert_ops = lambda msg, subject=None: True   # the real one runs a command, in its own thread
         self.brokers.append(b)
         return b
 

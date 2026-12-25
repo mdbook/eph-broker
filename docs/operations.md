@@ -51,7 +51,7 @@ an older live reviewer to close rather than forwarding into it.
 | `COMMENT-RESPAWN` | a human comment restarted a ticket |
 | `OPS-RERUN` | a `/rerun` request, accepted or refused |
 | `OPS-MESSAGE` / `OPS-MESSAGE REJECT` | a `/message` request that was queued (caller, subject key and text length, never the text), or one with a bad or missing token |
-| `RECONCILE-REQ` | a `/reconcile` request settling an interrupted launch, accepted or refused |
+| `RECONCILE-REQ` | a `/reconcile` request settling an interrupted launch or a stuck event, accepted or refused |
 | `WEB-ACTION` / `WEB-ACTION REJECT` | a dashboard action: who, what, on which run, and the result (or why it was refused) |
 | `WORKER CANCEL` | a run was cancelled from the dashboard |
 | `HMAC-CHECK` | the signature result for a `/event` call, in `log` and `enforce` modes |
@@ -79,11 +79,11 @@ comment is made.
 | File | What it is |
 |---|---|
 | `EVENTS_LOG` | Every event that passed the echo guard and the routing check, one JSON object per line with `ts` and `subject_key`. Useful for seeing exactly what your tap sent. Mode 0600; at `EVENTS_LOG_MAX_BYTES` it becomes `events.jsonl.1`, replacing the previous one. |
-| `completed.json` | Tickets that already finished a run. This is what stops agents from re-firing them. |
-| `pending.json` | Workers armed but not yet started, so a restart doesn't lose them. Entries older than an hour are dropped on load. |
+| `broker-state.sqlite3` (`BROKER_STATE_PATH`) | The journal: queued events, workers armed or running, tickets that already finished a run (what stops agents from re-firing them), the drain switch and results still to be posted. Mode 0600, one broker per file. See [drain.md](drain.md). |
+| `completed.json`, `pending.json` | What older versions kept instead. The first start with a journal imports them, and after that they are neither read nor written. |
 
-The last two live next to `EVENTS_LOG` when you set `EVENTS_LOG` explicitly, which you should (the shipped
-unit uses `/var/lib/eph-broker/`). Worktrees go under `WORKTREES_ROOT` and per-row directories such as
+The journal lives next to `EVENTS_LOG` when you set `EVENTS_LOG` explicitly, which you should (the shipped
+unit uses `/var/lib/eph-broker/`). With neither path set there is no journal, and all of this is lost at a restart. Worktrees go under `WORKTREES_ROOT` and per-row directories such as
 `~/.cache/eph-general-worktrees`, and are removed when the worker exits.
 
 ### Git ownership and legacy safe-directory cleanup
@@ -158,7 +158,7 @@ for follow-ups), `closing`, or `completed` (finished and not started again since
 the subject is pending or live. A subject the broker doesn't know gets a 404 with `status: unknown`, and a key that
 isn't printable ASCII or is over 512 characters gets a 400. `completed` is remembered for the most recent
 subjects only (the same list that stops a closed ticket from starting again), and it survives a restart when
-it's persisted (`COMPLETED_PATH`, or `completed.json` next to `EVENTS_LOG`). Like the dashboard it has no login, so it sits behind the same proxy.
+the broker has a journal ([State on disk](#state-on-disk)). Like the dashboard it has no login, so it sits behind the same proxy.
 
 The dashboard has Now, Runs, Queue and Fleet views plus a full Settings page. Desktop navigation keeps
 Settings in the header gear beside the theme button. On phones, a bottom tab bar holds every view
@@ -288,6 +288,23 @@ non-string is 400 and, being validated before any state moves, leaves recovery u
 never an automatic clear - the durable ambiguous state is deliberate, so nothing here ever duplicates an
 ambiguous prior launch on its own. Full detail in
 [drain.md](drain.md#settling-an-interrupted-launch-post-reconcile).
+
+### A stuck event
+
+An event whose handling fails in an unexpected way, or is cut off by a restart, also stops all dispatch. Ops gets one
+alert with its number, `/health` answers 503 and lists it in `drain.dispatching_ids`. Look in the log for the cause and
+check whether the event took effect, then settle it by that number:
+
+```sh
+curl -s -X POST 127.0.0.1:8787/reconcile \
+  -H "X-Broker-Rerun-Token: $BROKER_RERUN_TOKEN" \
+  -d '{"intake_id": 17, "decision": "abandon", "note": "the ticket was already assigned"}'
+```
+
+`retry` handles the event again, `abandon` deletes it. Dispatch goes on at once, without a restart.
+
+A launcher that does not start and a mention whose assignment fails do not stop anything: the ticket gets a comment,
+ops gets an alert, and other tickets keep running.
 
 ## Continuing an open MR (fix rounds)
 

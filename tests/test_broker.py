@@ -21773,6 +21773,7 @@ def test_cd_high2_partial_failure_keeps_obligation_and_retries_only_the_missing_
         # the comment sink recovers: the next recovery settles the obligation, retrying ONLY the comment
         dms, comments, restore = _cd_sink_spy(True, True)
         try:
+            b._cd_retry_due.clear()                    # the delay before the next try is over
             b._cd_retry_recover()
             assert key not in b._cd_retry_pending, "the missing half succeeded -> settled"
             assert key not in b.state.get("cd_retry_pending", {}), "durable queue drained"
@@ -21807,6 +21808,7 @@ def test_cd_high2_partial_failure_comment_ok_dm_missing():
             restore()
         dms, comments, restore = _cd_sink_spy(True, True)
         try:
+            b._cd_retry_due.clear()                    # the delay before the next try is over
             b._cd_retry_recover()
             assert key not in b._cd_retry_pending, "settled once the DM succeeds"
             assert dms == [f"cd:{key}"], ("only the missing DM is retried", dms)
@@ -21929,6 +21931,7 @@ def test_cd_blocking1_suppressed_dm_never_settles_the_obligation():
                 b._cd_retry_pending[key]
             for _ in range(3):               # now over cap: further calls are SUPPRESSED by the REAL throttle
                 clock[0] += 1
+                b._cd_retry_due.clear()  # the delay before the next try is over
                 b._cd_retry_recover()
             assert N._subject_suppressed[subj] >= 1, ("the real throttle suppressed a call", N._subject_suppressed)
             assert key in b._cd_retry_pending, "a suppressed DM must NOT settle the obligation"

@@ -330,31 +330,50 @@ class Directory:
             self._save_messages(entry['kid'], messages)
             entry['messages'] = messages
             kid = entry['kid']
-        # Never hold the directory lock across external I/O: beats and consumption receipts must progress.
         if channel or fallback:
-            sent = bool(channel) and self.wake_sender(channel, message)
-            dm = False
-            # A consumption receipt can land while the wake transport times out; then nothing is resent.
-            if not sent and fallback and self._waking(kid, message['id']):
-                dm = self.dm_sender(fallback, message)
-            with self.lock:
-                messages = [dict(m) for m in self.steering.get(kid, [])]
-                for current in messages:
-                    if current['id'] == message['id']:
-                        if current['state'] == 'waking':
-                            if sent:
-                                current['state'] = 'sent'
-                            elif dm:
-                                current.update(state='dm_sent', via='dm')
-                            else:
-                                current.update(state='not_delivered', reason='wake channel failed' if channel
-                                               else 'agent idle, no wake channel')
-                        message = current
-                self._save_messages(kid, messages)
-                current_entry = self.entries.get(name)
-                if current_entry and current_entry['kid'] == kid:
-                    current_entry['messages'] = messages
+            messages = self._wake(name, kid, [message], channel, fallback)
+            message = next((m for m in messages if m['id'] == message['id']), message)
         return dict(ok=True, **{k: message[k] for k in ('id', 'state', 'via', 'reason') if k in message})
+
+    def _wake(self, name, kid, batch, channel, fallback):
+        """Send messages saved as waking, in one wake, and save how that went. Returns the kid's messages.
+
+        Never hold the directory lock across external I/O: beats and consumption receipts must progress."""
+        ids = {m['id'] for m in batch}
+        sent = self.wake_sender(channel, *batch) if channel else False
+        dm = False
+        # None is a timeout: it may have been sent, so nothing sends it again.
+        if sent is not None and not sent and fallback:
+            # A consumption receipt can land while the wake transport fails; then nothing is resent.
+            with self.lock:
+                left = [m for m in self.steering.get(kid, []) if m['id'] in ids and m['state'] == 'waking']
+            if left:
+                dm = self.dm_sender(fallback, *left)
+        with self.lock:
+            messages = [dict(m) for m in self.steering.get(kid, [])]
+            for current in messages:
+                if current['id'] not in ids or current['state'] != 'waking':
+                    continue
+                if sent:
+                    current['state'] = 'sent'
+                elif sent is None:
+                    current.update(state='sent', reason=wake.UNSURE)
+                elif dm:
+                    current.update(state='dm_sent', via='dm')
+                elif dm is None:
+                    current.update(state='dm_sent', via='dm', reason=wake.UNSURE)
+                else:
+                    current.update(state='not_delivered', reason='wake channel failed' if channel
+                                   else 'agent idle, no wake channel')
+            self._save_messages(kid, messages)
+            entry = self.entries.get(name)
+            if entry and entry['kid'] == kid:
+                entry['messages'] = messages
+            return messages
+
+    def _wake_all(self, name, kid, messages, channel, fallback):
+        for batch in wake.batches(messages):
+            self._wake(name, kid, batch, channel, fallback)
 
     def _age(self, message):
         """Messages stored before `at` existed carry only their ns."""
@@ -376,10 +395,6 @@ class Directory:
                 if self.max_age and m['state'] in ('pending', 'queued') and self._left(m) <= 0 else dict(m)
                 for m in messages]
 
-    def _waking(self, kid, mid):
-        with self.lock:
-            return any(m['id'] == mid and m['state'] == 'waking' for m in self.steering.get(kid, []))
-
     def _save_messages(self, kid, messages):
         updated = dict(self.steering)
         if messages:
@@ -390,10 +405,17 @@ class Directory:
         self.steering = updated
 
     def _beat_messages(self, entry, data):
+        """Take the client's receipts and answer with what it has to do.
+
+        An idle agent runs no hook, so with a way to wake it its hook messages move to a wake. One the client never
+        got (pending: every beat names those it has) goes out now. One in the hook's inbox (queued) is asked back
+        with steer_withdraw on every idle beat, until the client says it took the file away (steer_withdrawn) or the
+        hook had it first. It then counts as pending again: the wake takes it, or the hook if the agent is busy by
+        then. Clients from before this ignore steer_withdraw and keep their messages for the hook."""
         if 'steer-pull' not in entry['caps']:
             return {'ok': True}
         reports = {}
-        for field in ('steer_queued', 'steer_delivered'):
+        for field in ('steer_queued', 'steer_delivered', 'steer_withdrawn'):
             ids = data.get(field, [])
             if (not isinstance(ids, list) or len(ids) > ACK_LIMIT or
                     not all(isinstance(mid, str) and len(mid) <= 64 for mid in ids)):
@@ -407,14 +429,31 @@ class Directory:
                 message.pop('reason', None)
             elif message['id'] in reports['steer_queued'] and message['state'] == 'pending':
                 message['state'] = 'queued'
+            elif message['id'] in reports['steer_withdrawn'] and message['state'] == 'queued':
+                message['state'] = 'pending'
         messages = self._aged(messages)
+        channel = entry['wake']
+        fallback = self.dm_channels.get(entry['name']) or channel
+        wakes = entry['status'] == 'idle' and bool(channel or fallback)
+        waking = [m for m in messages if wakes and m['state'] == 'pending']
+        for message in waking:
+            message.update(state='waking', via='wake')
         if messages != entry['messages']:
             self._save_messages(entry['kid'], messages)
             entry['messages'] = messages
+        if waking:   # saved first, so no later beat sends them again; the beat itself does not wait for the transport
+            threading.Thread(target=self._wake_all, daemon=True, args=(
+                entry['name'], entry['kid'], [dict(m) for m in waking], channel, fallback)).start()
+        reply = {'ok': True}
         pending = [dict({k: m[k] for k in ('id', 'ns', 'text', 'doer')},
                         **({'expires_in': self._left(m)} if self.max_age else {}))
-                   for m in entry['messages'] if m['state'] == 'pending']
-        return dict(ok=True, steer=pending) if pending else {'ok': True}
+                   for m in messages if m['state'] == 'pending']
+        withdraw = [m['id'] for m in messages if wakes and m['state'] == 'queued']
+        if pending:
+            reply['steer'] = pending
+        if withdraw:
+            reply['steer_withdraw'] = withdraw
+        return reply
 
     def _events(self, kid, name, data):
         entry = self.entries.get(name)

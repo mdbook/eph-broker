@@ -426,6 +426,15 @@ class Coalescer:
                 "rows": {k: (self.row_of(k) or self.pending.get(k, {}).get("row"))
                          for k in keys} if self.row_of else {}})
 
+    def reload_from_journal(self):
+        """Caller holds self.lock. Drop what a rolled-back intake left in memory: the journal's pending, completed
+        and tries are the truth. Live workers and held launches keep their in-memory state."""
+        saved = self.state_store.get("scheduler")
+        self.completed = collections.OrderedDict(saved["completed"])
+        self.pending = dict(saved["pending"])
+        self.tries = {str(k): dict(v) for k, v in saved.get("tries", [])}
+        return saved.get("rows", {})
+
     def set_drain(self, enabled, unstarted):
         """Park positively unstarted launches as ordinary durable pending work.
 

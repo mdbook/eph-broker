@@ -288,10 +288,10 @@ def _logged_delivered(key, mid):
 
 def reclaim(key, mid):
     """Turn boundary: take message `mid` back from the inbox. True = deliver it in the next turn; False = the
-    hook delivered it. The hook renames <id>.msg to .delivered, logs `delivered`, and only then removes the file
-    and prints; so a .delivered file still there is a hook that has not finished (or died): taking it back makes
-    that hook print nothing. No file at all and no `delivered` record in the log also returns True: an operator
-    message fails toward a duplicate, never toward silence."""
+    hook delivered it. The hook renames <id>.msg to .delivered, prints, logs `delivered`, and only then removes
+    the file. So a .delivered file with a `delivered` record was printed, and one without a record is a hook that
+    has not finished (or died), perhaps after printing: it is delivered again. No file at all and no `delivered`
+    record also returns True: an operator message fails toward a duplicate, never toward silence."""
     d = _inbox(key)
     names = []
     if _plain_dir(d):
@@ -310,7 +310,7 @@ def reclaim(key, mid):
                 os.unlink(taken)
             except OSError:
                 pass
-            return True
+            return ext == ".msg" or not _logged_delivered(key, mid)
     return not _logged_delivered(key, mid)
 
 

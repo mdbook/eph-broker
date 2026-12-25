@@ -310,11 +310,19 @@ Immediate intake also commits an intake/dispatch intent before a detached launch
 or assignment. Human mention assignments in durable mode run synchronously under
 the admission lock, rather than completing intake when a daemon thread starts. The
 existing assignment sender has a 30-second timeout; during that call other intake,
-ticks, drain changes and health reads wait for the admission lock. A timeout or
-unknown assignment result retains the intent and fails closed. A known success
-commits its mention dedup receipt with queue completion. There is no new unbounded
-retry or background handoff. Without a durable journal, the legacy asynchronous
+ticks, drain changes and health reads wait for the admission lock. A known success
+commits its mention dedup receipt with queue completion. A failed assignment or a
+timeout ends the intent: the ticket gets a comment, ops gets an alert, and other
+tickets go on. Assigning the same user twice changes nothing, so it is safe to
+repeat by hand. A detached launch that never started is handled the same way. A
+launch or assignment whose receipt could not be saved stays held. There is no
+unbounded retry. Without a durable journal, the legacy asynchronous
 mention behavior is unchanged.
+
+Tickets that intake has to read (a comment on a finished ticket, a rerun, a detached
+launch) are fetched before the admission lock is taken, and the state is checked
+again afterwards. A slow tracker delays that event, and for a queued one the scheduler
+pass that handles it, but not health reads or other intake.
 
 A queued admin rerun can become busy, completed or otherwise ineligible before
 dispatch. Its ordinary pre-effect 400/409 refusal is terminal and does not hold
@@ -375,7 +383,7 @@ and adds:
 | `durable` | A durable journal is configured |
 | `enabled` | Committed switch value |
 | `queued` | Accepted intake awaiting admission, separate from `pending` |
-| `dispatching`, `dispatching_ids` | Interrupted/ambiguous intake intents |
+| `dispatching`, `dispatching_ids` | Interrupted/ambiguous intake intents; settle each with `POST /reconcile` and its `intake_id` |
 | `recovery_required`, `recovery_subjects` | Interrupted/ambiguous worker launches; settle each with `POST /reconcile` |
 | `pending`, `live_workers` | Counts taken with the admission lock |
 | `starting` | Setup attempts not yet admitted to their first turn, excluded from `live_workers` |
@@ -386,8 +394,9 @@ and adds:
 
 A healthy drain/backlog returns 200 and `ok == true`. A journal error, interrupted
 intake or uncertain launch returns 503 and `ok == false`. Counts contain no bodies.
-Storage failure never silently turns drain off. Fix storage and reconcile held
-work before restarting; the error stays latched in the failed process.
+Storage failure never silently turns drain off. Fix storage before restarting; that
+error stays latched in the failed process. The `interrupted intake requires
+reconciliation` error is different: settling the stuck intake clears it.
 
 For a planned restart require the requested drain acknowledgement, then repeated
 positive health assertions: `ok == true`, `drain.durable == true`,
@@ -409,11 +418,13 @@ process/power failure between a committed launch intent and the external spawn o
 its completion cannot be classified as success/failure transactionally. The broker
 keeps that record, reports 503, and pauses replay instead of guessing and duplicating
 work. New accepted intake remains queued behind it. A dispatching intake record
-similarly holds after a failure in ticket/route/handoff/TFA processing.
+similarly holds after an unexpected failure while one event was handled, and ops gets
+an alert with its ID (repeated after 1, 5 and 15 minutes, then hourly, until one is
+delivered).
 
 Set/retain drain. The service owner must inspect the reported item IDs/subjects,
 establish whether their external effects occurred, and settle each held worker
-launch with `POST /reconcile` (below) before resuming. There is deliberately no
+launch and stuck intake with `POST /reconcile` (below) before resuming. There is deliberately no
 automatic retry of uncertain side effects; the settle is an explicit decision, never
 a silent clear. Do not delete the database or reset cursors as recovery. Exactly-once
 external side effects across arbitrary process crashes are not claimed. Forwarded
@@ -457,6 +468,26 @@ curl -s -X POST 127.0.0.1:8787/reconcile \
   -H "X-Broker-Rerun-Token: $BROKER_RERUN_TOKEN" \
   -d '{"subject_key": "vikunja:task:42", "decision": "retry", "note": "no MR opened, safe to retry"}'
 ```
+
+### Settling a stuck intake (`POST /reconcile` with `intake_id`)
+
+An event whose handling raised, or was cut off, stays `dispatching` and stops all
+dispatch, also after a restart. Settle it by the ID in `drain.dispatching_ids`, with
+the same header:
+
+```json
+{"intake_id": 17, "decision": "retry", "note": "<optional one-line reason>"}
+```
+
+- `retry` - put the event back in its old place in the queue and handle it again.
+- `abandon` - delete the event. Its ticket is untouched, so a later event can start it.
+
+Success is HTTP 200 with the `intake_id`, its `subject_key`, the `outcome` (`re-queued`
+or `abandoned`) and the drain status. An ID that is not stuck is 409; a bad ID, decision
+or note is 400; both change nothing. Sending `subject_key` as well is 400. Every request
+logs one `RECONCILE-REQ intake=...` line. If the failure happened in the running process,
+settling also drops what the event had changed in memory and dispatch goes on without a
+restart. After a journal I/O error it answers 503: fix the storage and restart first.
 
 ## Separate deployment follow-up
 

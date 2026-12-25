@@ -258,10 +258,44 @@ def test_reclaim_fails_toward_duplicate():
     assert steer.reclaim(key, "never-there") is True, "no file and no delivered record -> deliver at the turn"
     steer.record(key, "h1", "delivered", via="tool")
     assert steer.reclaim(key, "h1") is False
+    # Printed and logged, but killed before it removed its claim: delivered, so not again.
+    assert steer.enqueue(key, "i1", "x")
+    (n,) = [n for n in os.listdir(d) if n.endswith("-i1.msg")]
+    os.rename(os.path.join(d, n), os.path.join(d, n[:-4] + ".delivered"))
+    steer.record(key, "i1", "delivered", via="tool")
+    assert steer.reclaim(key, "i1") is False and not os.listdir(d)
     ok("steer: a half-finished hook claim or a vanished file is re-delivered at the turn, never dropped")
 
 
-def test_concurrent_claim_exactly_once():
+def test_hook_killed_at_any_step_never_loses_the_message():
+    program = """
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("hook", sys.argv[1])
+hook = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(hook)
+def die(*args, **kwargs):
+    os._exit(91)
+if sys.argv[3] == "output":
+    hook.print = die
+elif sys.argv[3] == "log":
+    hook._append = die
+else:
+    hook.os.unlink = die
+hook.main(["hook", sys.argv[2]])
+"""
+    for step in ("output", "log", "unlink"):
+        key = "vikunja:task:9010:" + step
+        assert steer.enqueue(key, "k1", "survive a killed hook")
+        r = subprocess.run([sys.executable, "-I", "-c", program, steer.__file__, steer.subject_dir(key), step],
+                           input="{}", capture_output=True, text=True, timeout=30)
+        assert r.returncode == 91, (step, r.stderr)
+        assert ("survive a killed hook" in r.stdout) == (step != "output"), (step, r.stdout)
+        assert [x["state"] for x in _log(key)] == (["delivered"] if step == "unlink" else []), step
+        assert steer.reclaim(key, "k1") is (step != "unlink"), step
+    ok("steer hook: output comes before the delivered record, and both before the claim goes")
+
+
+def test_concurrent_claim_never_loses():
     key = "vikunja:task:5"
     mids = [f"m{i}" for i in range(60)]
     for m in mids:
@@ -285,8 +319,10 @@ def test_concurrent_claim_exactly_once():
     ts = [threading.Thread(target=hook), threading.Thread(target=hook), threading.Thread(target=boundary)]
     [t.start() for t in ts]
     [t.join() for t in ts]
-    assert sorted(hooked + reclaimed) == sorted(mids), (len(hooked), len(reclaimed))
-    ok(f"steer: concurrent hooks + boundary deliver each message exactly once ({len(hooked)} hook, "
+    # The boundary can take a claim whose hook has printed but not logged yet: a duplicate, never a loss.
+    assert set(hooked + reclaimed) == set(mids), (len(hooked), len(reclaimed))
+    assert len(hooked) == len(set(hooked)) and len(reclaimed) == len(set(reclaimed))
+    ok(f"steer: concurrent hooks + boundary lose no message, and two hooks never share one ({len(hooked)} hook, "
        f"{len(reclaimed)} turn)")
 
 

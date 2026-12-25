@@ -14,7 +14,7 @@ Extends the Phase-0 Handler/tick-loop lift with:
 
 Value-free mechanism only: NO secrets, NO deploy, NO prompt content.
 """
-import hashlib, hmac, json, os, re, signal, subprocess, sys, threading, time, uuid, logging
+import contextlib, hashlib, hmac, html, json, os, re, signal, subprocess, sys, threading, time, uuid, logging
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -56,7 +56,7 @@ import zulip_wake        # Zulip DM wake and retired-agent auto-reply (ZULIP_WAK
 from fleetctl import supervise as fleet_supervise   # standing-session supervise loop (FLEETCTL_SUPERVISE, off by default)
 from fleetctl import clear as fleet_clear           # clear-request driver over the fleetctl bus (FLEETCTL_CLEAR, off by default)
 from fleetctl import context as fleet_context       # context floor nudge / idle force-clear (FLEETCTL_CONTEXT, off by default)
-from broker_state import BrokerState, StateError
+from broker_state import STUCK_INTAKE, BrokerState, StateError
 
 log = logging.getLogger("eph-broker.app")
 
@@ -81,6 +81,7 @@ RERUN_SEEN_TTL_S = 86400   # comment rerun: a (key, comment_id) is remembered th
 # the close cannot silently consume the one retry (F3); CD_RETRY_PENDING_TTL_S bounds the "subject never
 # closes" case - after this long an undelivered queued retry escalates to ops instead of leaking forever.
 CD_RETRY_PENDING_TTL_S = float(os.getenv("CD_RETRY_PENDING_TTL_S", "1800"))
+CD_RETRY_DELAYS_S = C.TRY_NOTICE_BACKOFF   # between tries of an escalation that was not delivered; the last one repeats
 HMAC_SECRET_ENV = os.getenv("HMAC_SECRET_ENV", "BROKER_HMAC_SECRET")  # NAME only; the bytes are provisioned elsewhere
 # Largest POST body read, in bytes. Content-Length is read before any auth check, so a bigger one gets a 413.
 MAX_BODY_BYTES = int(os.getenv("BROKER_MAX_BODY", str(1024 * 1024)))
@@ -433,6 +434,8 @@ def _drain_on_new_journal():
 
 
 class Broker:
+    _fetched_tickets = {}        # ref -> Ticket or None while one intake is handled; replaced, never written to
+
     def __init__(self, state_path=None):
         C.reviews_first()  # validate dispatch configuration before opening state or starting any worker
         drain_on_create = _drain_on_new_journal()
@@ -448,6 +451,11 @@ class Broker:
         # the sink never reaches an attribute that does not exist yet. Restored from durable state below so a
         # restart between the defer and the close cannot silently consume the one retry (F3).
         self._cd_retry_pending = {}
+        # Escalations still owed, in memory (a restart tries again at once):
+        self._cd_retry_due = {}              # key -> (failed tries, next try at)
+        self._cd_retry_why = {}              # key -> why the re-review was not delivered
+        self._cd_retry_sending = set()       # keys being sent right now
+        self._cd_retry_thread = None
         path = state_path if state_path is not None else (os.getenv("BROKER_STATE_PATH") or
                (os.path.join(os.path.dirname(C.COMPLETED_PATH), "broker-state.sqlite3")
                 if C.COMPLETED_PATH else None))
@@ -478,7 +486,12 @@ class Broker:
             self._cd_retry_pending = {k: dict(v) for k, v in saved.items() if isinstance(v, dict)}
         # A human @dev mention on a non-dev ticket assigns dev (the handoff then spawns). Flag-gated.
         self.mention_handoff = mention_handoff.MentionHandoff(assign=lambda tid, uid: self._assign(tid, uid),
-                                                            state_store=self.state)
+                                                            state_store=self.state,
+                                                            on_failure=self._note_handoff_failure,
+                                                            fetch=lambda tid: self._ticket_text(tid))
+        self.notice_thread = None            # the last failure notice (tests join it)
+        self._stuck_alerts = {}              # stuck intake id -> (failed alert tries, next try at); None = delivered
+        self._stuck_alert_thread = None
         # `live` lets classify() forward a human comment ONLY into a worker live on that subject.
         self.router = Router(stamps=self.route_stamps, live=lambda k: self.coalescer.has_live_worker(k))
         constraints = self.config.data.get("constraints", {})
@@ -661,19 +674,109 @@ class Broker:
                 return None
             evt = {k: evt[k] for k in ("source", "account") + C.MAIL_FIELDS if k in evt}
             evt["event_name"] = "mail.received"
+        payload = {"event": evt, "internal": internal}
         if self.state is None:
-            return self._ingest(evt, internal=internal)
-        with self.coalescer.lock:
+            return self._with_ticket(lambda: self._needs_ticket("event", payload),
+                                     lambda: self._ingest(evt, internal=internal))
+
+        def blocked():
+            return (self.state.get("draining", False) or self.state.head() or self.coalescer.recovery
+                    or (self.coalescer.pending and C.normalize(evt) not in self.coalescer.pending))
+
+        def need():
             self._state_ready()
+            return None if blocked() else self._needs_ticket("event", payload)
+
+        def admit():
             if not internal and _is_zulip_event(evt):
                 return self._ingest(evt, internal=False)  # reject BEFORE durable admission
-            blocked = (self.state.get("draining", False) or self.state.head() or self.coalescer.recovery
-                       or (self.coalescer.pending and C.normalize(evt) not in self.coalescer.pending))
-            payload = {"event": evt, "internal": internal}
+            wait = blocked()
             item_id = self.state.enqueue("event", payload)
-            if blocked:
+            if wait:
                 return C.normalize(evt)
             return self._dispatch_intake(item_id, "event", payload)
+        return self._with_ticket(need, admit)
+
+    # ---- ticket reads happen outside the scheduler lock: a slow tracker must not stop ticks and /health ----
+    def _needs_ticket(self, kind, payload):
+        """The ref of the ticket that handling this intake would read right now, or None. Caller holds
+        coalescer.lock. Never raises: an event that can't be judged is left to its handling, which reports it."""
+        try:
+            key = self._intake_subject(kind, payload)
+            ref = tickets.ref_from_key(key)
+            if ref is None:
+                return None
+            if kind == "rerun":
+                return None if key in self.coalescer.live or key in self.coalescer.pending else ref
+            evt = payload["event"]
+            if evt.get("event_name") not in NON_TRIGGERING_EVENTS:
+                fresh = time.time() - self._tfa_launched.get(key, 0) >= TFA_DEDUP_S
+                return ref if fresh and self.router.classify(key, evt) == "tfa" else None
+            if key in self.coalescer.live and key in self.route_stamps:
+                return None                       # a comment on a running worker is only forwarded
+            if not (routing.comment_respawn_enabled() or routing.repo_infer_comment_rerun_enabled()
+                    or mention_handoff.enabled()):
+                return None
+            return ref if (routing.comment_forward_admissible(key, evt, lambda k: True)
+                           and self.router.classify(key, evt) is None) else None
+        except Exception as e:
+            log.warning("intake: cannot tell if a ticket is needed: %s", e)
+            return None
+
+    def _with_ticket(self, need, handle):
+        """Run handle() under coalescer.lock with the ticket it reads already fetched. The fetch runs with the lock
+        released, so need() is asked again afterwards: the state may have moved on."""
+        fetched = {}
+        while True:
+            with self.coalescer.lock:
+                ref = need()
+                if ref is None or ref in fetched:
+                    with self._tickets_ready(fetched):
+                        return handle()
+            fetched[ref] = self._fetch_ticket(ref)
+
+    @contextlib.contextmanager
+    def _tickets_ready(self, fetched):
+        """Caller holds coalescer.lock. Inside, _ticket answers from `fetched` (ref -> Ticket or None)."""
+        prior, self._fetched_tickets = self._fetched_tickets, fetched
+        try:
+            yield
+        finally:
+            self._fetched_tickets = prior
+
+    def _fetch_ticket(self, ref):
+        """Read a ticket from its tracker; None when that fails (callers fail closed)."""
+        try:
+            t = self.adapter.tracker(ref)
+            return t.fetch(ref) if t is not None else None
+        except Exception as e:
+            log.warning("ticket fetch failed ref=%s: %s", ref, e)
+            return None
+
+    def _fetch_queued_tickets(self):
+        """The tickets this tick's queued intake reads, fetched before tick() takes the lock."""
+        if self.state is None:
+            return {}
+        with self.coalescer.lock:
+            if (self.state.error or self.state.get("draining", False) or self.coalescer.recovery
+                    or self.state.status()["dispatching"]):
+                return {}
+            rows = [(kind, payload) for _, kind, payload, _ in self.state.queued(limit=-1)]
+            if not C.reviews_first():          # FIFO handles the head, and what belongs to a subject it already took
+                chosen = {*self.coalescer.pending, self.semaphore.front}
+                rows = [r for i, r in enumerate(rows)
+                        if self._intake_subject(*r) in chosen or (i == 0 and not self.coalescer.pending)]
+            refs = {self._needs_ticket(*r): None for r in rows}     # ordered, each ticket once
+        return {ref: self._fetch_ticket(ref) for ref in refs if ref is not None}
+
+    def _dispatch_queued(self, item_id, kind, payload):
+        """Handle one queued row inside tick(). False when it needs a ticket this tick did not fetch (it arrived, or
+        its worker closed, during the fetch): tick() then stops there, and the next one fetches it."""
+        ref = self._needs_ticket(kind, payload)
+        if ref is not None and ref not in self._fetched_tickets:
+            return False
+        self._dispatch_intake(item_id, kind, payload)
+        return True
 
     def _state_ready(self):
         if self.state and self.state.error:
@@ -856,9 +959,139 @@ class Broker:
         return 200, {"ok": True, "subject_key": subject_key, "decision": decision, "outcome": outcome,
                      **self.drain_status()}
 
+    def reconcile_intake(self, item_id, decision, note="", caller=None):
+        """Settle ONE stuck intake row (its handling raised, or the broker stopped in the middle of it) by explicit
+        owner decision. Returns (http_code, body); the Handler checked the caller. While such a row exists nothing
+        is dispatched.
+
+          * "retry"   - handle the event again, from its old place in the queue.
+          * "abandon" - delete the event.
+
+        Audited like reconcile_recovery: one RECONCILE-REQ line per request, and a refusal changes nothing. When
+        the exception happened in this process, settling also lifts the hold it left, so no restart is needed. A
+        journal I/O error still needs one."""
+        caller = caller or RERUN_CALLER
+        clean = C.normalize_note(note)
+
+        def audit(result, key="-"):
+            log.info("RECONCILE-REQ intake=%s key=%s caller=%s decision=%s result=%s note=%s ts=%d",
+                     _safe(item_id, 20), _safe(key, 120), _safe(caller, 80), _safe(decision, 16), result, clean or "-",
+                     int(time.time()))
+
+        def refuse(code, result, error):
+            audit(result)
+            return code, {"ok": False, "error": error}
+        if clean is None:
+            return refuse(400, "refused-bad-note", "note must be a string")
+        if type(item_id) is not int or not 0 < item_id < 2 ** 63:
+            return refuse(400, "refused-bad-id", "intake_id must be a positive integer")
+        if decision not in ("retry", "abandon"):
+            return refuse(400, "refused-bad-decision", "decision must be 'retry' or 'abandon'")
+        if self.state is None:
+            return refuse(503, "refused-no-durable-journal", "durable journal not configured; no intake to reconcile")
+        with self.coalescer.lock:
+            if self.state.error != STUCK_INTAKE:
+                self._state_ready()
+            settled = self.state.settle(item_id, decision)
+            if settled is None:
+                return refuse(409, "refused-not-stuck", "no stuck intake row with that id")
+            if self.state.error == STUCK_INTAKE:
+                self._reload_from_journal()
+                self.state.error = None
+            self._stuck_alerts.pop(item_id, None)
+            try:
+                key = self._intake_subject(*settled)
+            except Exception:                 # the payload may be the very thing that could not be handled
+                key = None
+            audit("settled", key)
+            return 200, {"ok": True, "intake_id": item_id, "subject_key": key, "decision": decision,
+                         "outcome": "re-queued" if decision == "retry" else "abandoned", **self.drain_status()}
+
+    def _reload_from_journal(self):
+        """Caller holds coalescer.lock. A failed intake's transaction rolled back, but not what it changed in
+        memory: take every value intake writes from the journal again, as a restart would."""
+        rows = self.coalescer.reload_from_journal()
+        known = self.coalescer.live.keys() | self.coalescer.pending.keys() | self.coalescer.recovery.keys()
+        for key in list(self.route_stamps):
+            if key not in known:
+                self.route_stamps.pop(key, None)
+        for key, row in rows.items():
+            if row:
+                self.route_stamps.setdefault(key, row)
+        self._held_tickets = set(self.state.get("held_tickets", []))
+        self._tfa_launched = self.state.get("tfa_launched", {})
+        with self._rerun_lock:
+            self._rerun_seen = {(key, cid): ts for key, cid, ts in self.state.get("rerun_seen", [])}
+        self.adapter._repo_rerun = self.state.get("repo_rerun", {})
+        self.adapter._comment_respawn_queue = self.state.get("comment_respawn", {})
+        self.adapter._model_choice = self.state.get("model_choice", {})
+        self.mention_handoff.reload()
+
+    def _alert_stuck_intake(self):
+        """Tell ops about each stuck intake row, once. An alert that was not delivered is repeated with a growing
+        delay. Works while dispatch is halted and after a restart. The send runs in its own thread."""
+        if self.state is None:
+            return
+        with self.coalescer.lock:             # intake is only "dispatching" outside this lock when it is stuck
+            try:
+                ids = self.state.status()["dispatching_ids"]
+            except StateError:
+                return                        # an unreadable journal is reported by the caller's own check
+            self._stuck_alerts = {i: v for i, v in self._stuck_alerts.items() if i in ids}
+            now = time.time()
+            due = [i for i in ids if (v := self._stuck_alerts.get(i, (0, 0))) is not None and v[1] <= now]
+            if not due or (self._stuck_alert_thread is not None and self._stuck_alert_thread.is_alive()):
+                return
+            self._stuck_alert_thread = threading.Thread(target=self._send_stuck_alerts, args=(due,),
+                                                        name="stuck-intake-alert", daemon=True)
+            self._stuck_alert_thread.start()
+
+    def _send_stuck_alerts(self, ids):
+        for item_id in ids:
+            try:
+                sent = notify.delivered(self.adapter._alert_ops(
+                    f"intake row {item_id} is stuck: handling its event failed or was cut off. The broker starts "
+                    "NOTHING until it is settled. Check whether the event took effect, then POST /reconcile "
+                    f'{{"intake_id": {item_id}, "decision": "retry" or "abandon"}}.', subject=f"intake:{item_id}"))
+            except Exception as e:
+                log.warning("stuck intake: alert for row %s raised: %s", item_id, e)
+                sent = False
+            with self.coalescer.lock:
+                tries = (self._stuck_alerts.get(item_id) or (0, 0))[0] + 1
+                delay = C.TRY_NOTICE_BACKOFF[min(tries, len(C.TRY_NOTICE_BACKOFF)) - 1]
+                self._stuck_alerts[item_id] = None if sent else (tries, time.time() + delay)
+
+    def _report_failure(self, ref, body, alert):
+        """Comment a known failure on its ticket (journaled, retried) and alert ops. Runs in its own thread: the
+        caller holds the scheduler lock and an open journal transaction."""
+        def send():
+            try:
+                if ref is not None:
+                    self.adapter._post_result(ref, body, uuid.uuid4().hex)
+                self.adapter._alert_ops(alert, subject=ref)
+            except Exception as e:
+                log.warning("failure notice for %s failed: %s", ref, e)
+        self.notice_thread = threading.Thread(target=send, name="failure-notice", daemon=True)
+        self.notice_thread.start()
+
+    def _note_handoff_failure(self, task_id):
+        ref = tickets.vikunja_ref(task_id)
+        self._report_failure(
+            ref, "<p><b>The mention did not hand over this ticket:</b> assigning it failed. Assign it by hand, or "
+                 "mention the bot again.</p>",
+            f"mention handoff on {ref}: the assignment failed, so no worker starts. Assign the ticket by hand.")
+
     def tick(self):
         self.adapter.results.tick()          # finished work: due in a drain or a held scheduler too
-        with self.coalescer.lock:
+        self._alert_stuck_intake()
+        if self._schedule() is False:        # stopped at a row whose ticket wasn't fetched: once more, with it
+            self._schedule()
+        self._cd_retry_send_owed()
+
+    def _schedule(self):
+        """One scheduling pass. False when it stopped at a queued row whose ticket is still to be fetched."""
+        fetched = self._fetch_queued_tickets()
+        with self.coalescer.lock, self._tickets_ready(fetched):
             self._state_ready()
             if self.state and self.state.status()["dispatching"]:
                 # Out-of-order handoffs can leave a claimed row BEHIND a queued head after a crash.
@@ -867,7 +1100,7 @@ class Broker:
                 return
             # Keep owed re-review delivery and scheduling in the same admission critical section:
             # retirement cannot open a gap in which new work overtakes the deferred BLOCK round.
-            self._cd_retry_recover()
+            self._cd_retry_recover(send=False)
             self._state_ready()
             front = self.semaphore.front
             if self.state and front:
@@ -878,7 +1111,8 @@ class Broker:
                 # Normal intake authorization and the atomic intent handoff still run unchanged.
                 for item_id, kind, payload, _ in self.state.queued(limit=-1):
                     if self._intake_subject(kind, payload) == front and front not in self.coalescer.live:
-                        self._dispatch_intake(item_id, kind, payload)
+                        if not self._dispatch_queued(item_id, kind, payload):
+                            return False
                 if front not in self.coalescer.pending and front not in self.coalescer.live:
                     self.semaphore.discard(front)
             if self.state and C.reviews_first():
@@ -888,7 +1122,8 @@ class Broker:
                 # pending ticket in durable intake made coalescer priority ineffective. Each handoff
                 # still commits intent and queue removal atomically through the existing path.
                 for item_id, kind, payload, _arrived in self.state.queued(limit=-1):
-                    self._dispatch_intake(item_id, kind, payload)
+                    if not self._dispatch_queued(item_id, kind, payload):
+                        return False          # before any spawn: a hold may be queued behind this row
                 self.coalescer.tick()
                 return
             if self.state and site_env.CONFIG.get("hold_labels", ["blocked"]):
@@ -901,7 +1136,8 @@ class Broker:
                     for item_id, kind, payload, _arrived in self.state.queued(limit=-1):
                         if kind == "event" and payload["event"].get("source") == "vikunja" \
                                 and self._intake_subject(kind, payload) in pending:
-                            self._dispatch_intake(item_id, kind, payload)
+                            if not self._dispatch_queued(item_id, kind, payload):
+                                return False  # same reason as above
             self.coalescer.tick()
             if not self.state or self.state.get("draining", False) or self.coalescer.pending \
                     or self.coalescer.recovery:
@@ -910,7 +1146,7 @@ class Broker:
             if head is None or head[3] != "queued":
                 return
             item_id, kind, payload, _phase = head
-            self._dispatch_intake(item_id, kind, payload)
+            return self._dispatch_queued(item_id, kind, payload)
 
     def _dispatch_intake(self, item_id, kind, payload):
         # Both immediate and dequeued intake commit intent BEFORE any external effect.
@@ -936,7 +1172,8 @@ class Broker:
                 return result
         except BaseException:
             # Rollback may leave changed in-memory pending/context; no more dispatch in this process.
-            self.state.error = "interrupted intake requires reconciliation"
+            # reconcile_intake lifts this one; a journal I/O error, set by the store itself, stays.
+            self.state.error = self.state.error or STUCK_INTAKE
             raise
 
     def _ingest(self, evt, internal=False):
@@ -1248,12 +1485,13 @@ class Broker:
         acknowledgement DURABLE before the next sink is attempted, so a process exit between the DM and the
         comment cannot replay the DM (a reload then sees `dm` recorded and resumes only the comment). A no-op
         success when there is no pending entry (e.g. escalate driven directly in a unit test). Never raises."""
-        entry = self._cd_retry_pending.get(key)
-        if not isinstance(entry, dict) or "evt" not in entry:
-            return True
-        self._cd_retry_pending[key] = {"evt": entry.get("evt"), "queued_at": entry.get("queued_at"),
-                                       "escalation": dict(esc)}
-        return self._cd_retry_save()
+        with self.coalescer.lock:
+            entry = self._cd_retry_pending.get(key)
+            if not isinstance(entry, dict) or "evt" not in entry:
+                return True
+            self._cd_retry_pending[key] = {"evt": entry.get("evt"), "queued_at": entry.get("queued_at"),
+                                           "escalation": dict(esc)}
+            return self._cd_retry_save()
 
     def _cd_retry_escalate(self, key, evt, why, prior=None):
         """Escalate one undeliverable retry to ops and RETURN THE EXPLICIT SINK OUTCOMES
@@ -1308,7 +1546,7 @@ class Broker:
                 log.warning("cd: retry-delivery escalation comment did NOT succeed for %s - keeping it owed", key)
         return {"dm": dm, "comment": comment}
 
-    def _cd_retry_settle(self, key, why, allow_deliver=True):
+    def _cd_retry_settle(self, key, why, allow_deliver=True, send=True):
         """Discharge ONE owed retry obligation crash-safely and ACKNOWLEDGEMENT-SAFELY (HIGH-2, BLOCKING 2).
 
         PHASE PERSISTED BEFORE ANY NOTIFICATION. The moment an entry must escalate (delivery failed/refused,
@@ -1334,15 +1572,22 @@ class Broker:
 
         In-memory removal happens only on a settled obligation, so an owed key is re-driven by _cd_retry_recover
         (not re-driven mid-turn). A store that will not commit the removal keeps the durable entry for the
-        restart recovery. Never raises."""
-        entry = self._cd_retry_pending.get(key)
-        if entry is None:
-            return
-        evt, _queued_at, prior = self._cd_retry_entry(entry)
-        if allow_deliver and prior is None and self._cd_retry_deliver(key, evt):
-            log.info("cd: queued informed re-review delivered for %s", key)
-            settled = True
-        else:
+        restart recovery. Never raises.
+
+        SENDING: the DM and the comment can take a minute, so they run without the scheduler lock, one sender per
+        key. With send=False (the scheduler pass, which holds the lock) an escalation only enters its durable phase
+        here and _cd_retry_send_owed sends it. A failed send waits CD_RETRY_DELAYS_S before the next one."""
+        with self.coalescer.lock:
+            entry = self._cd_retry_pending.get(key)
+            if entry is None or key in self._cd_retry_sending:
+                return
+            evt, _queued_at, prior = self._cd_retry_entry(entry)
+            if prior is not None and self._cd_retry_due.get(key, (0, 0))[1] > time.time():
+                return
+            if allow_deliver and prior is None and self._cd_retry_deliver(key, evt):
+                log.info("cd: queued informed re-review delivered for %s", key)
+                self._cd_retry_drop(key)
+                return
             # The one retry is already spent per cd.py's durable marker, so a re-review that cannot be
             # delivered must escalate to ops rather than pass silently. An obligation mid-escalation (prior is
             # not None) must NOT try to deliver again: its re-review attempt is already spent.
@@ -1365,18 +1610,35 @@ class Broker:
                 log.warning("cd: could not persist the escalation-pending phase for %s BEFORE notifying - "
                             "STOPPING the escalation; the obligation stays owed", key)
                 return
+            why = self._cd_retry_why.setdefault(key, why)      # the first reason is the one worth reading
+            if not send:
+                return
+            self._cd_retry_sending.add(key)
+        try:
             esc = self._cd_retry_escalate(key, evt, why, prior=prior)
-            settled = bool(esc.get("dm")) and bool(esc.get("comment"))
-            if not settled:
+            with self.coalescer.lock:
+                if esc.get("dm") and esc.get("comment"):
+                    self._cd_retry_drop(key)
+                    return
                 # PARTIAL failure: keep the obligation and record which sinks are already acknowledged, so the
                 # next recovery retries ONLY the missing half rather than re-DMing or dropping the duty.
                 self._cd_retry_pending[key] = {"evt": evt, "queued_at": _queued_at, "escalation": esc}
                 if not self._cd_retry_save():
-                    log.warning("cd: could not persist the partial escalation for %s - the next tick retries "
-                                "it in memory", key)
-                return
-        # Settle ONLY once BOTH sinks acknowledged (or the delivery committed): the obligation is durable
-        # throughout. In-memory removal happens first so a settled key is not re-driven in-process.
+                    log.warning("cd: could not persist the partial escalation for %s - the next try uses the copy "
+                                "in memory", key)
+                tries = self._cd_retry_due.get(key, (0, 0))[0] + 1
+                delay = CD_RETRY_DELAYS_S[min(tries, len(CD_RETRY_DELAYS_S)) - 1]
+                self._cd_retry_due[key] = (tries, time.time() + delay)
+                log.warning("cd: escalation for %s still owed (try %d), next try in %ds", key, tries, delay)
+        finally:
+            with self.coalescer.lock:
+                self._cd_retry_sending.discard(key)
+
+    def _cd_retry_drop(self, key):
+        """Settle ONLY once BOTH sinks acknowledged (or the delivery committed): the obligation is durable
+        throughout. In-memory removal happens first so a settled key is not re-driven in-process."""
+        self._cd_retry_due.pop(key, None)
+        self._cd_retry_why.pop(key, None)
         popped = self._cd_retry_pending.pop(key, None)
         if popped is not None and not self._cd_retry_save():
             log.warning("cd: the retry-queue drain for %s did not commit - the durable entry is kept for the "
@@ -1388,9 +1650,28 @@ class Broker:
         self._prune_stamp(key)
         self._cd_retry_settle(key, "the reviewer closed before it could be dispatched")
 
-    def _cd_retry_recover(self):
-        """Startup recovery + TTL sweep for the durable CD-retry queue (F3). Called once at startup and on
-        every tick: any queued entry whose subject is NOT live is delivered (a restart drops the in-memory
+    def _cd_retry_send_owed(self):
+        """Start a sender for the escalations that are due. tick() calls it without the scheduler lock."""
+        with self.coalescer.lock:
+            now = time.time()
+            due = [k for k, entry in self._cd_retry_pending.items()
+                   if self._cd_retry_entry(entry)[2] is not None and k not in self._cd_retry_sending
+                   and self._cd_retry_due.get(k, (0, 0))[1] <= now]
+            if not due or (self._cd_retry_thread is not None and self._cd_retry_thread.is_alive()):
+                return
+
+            def send():
+                for key in due:
+                    try:
+                        self._cd_retry_settle(key, "a queued informed re-review escalated only partially")
+                    except Exception as e:
+                        log.warning("cd: escalation for %s raised: %s", key, e)
+            self._cd_retry_thread = threading.Thread(target=send, name="cd-retry-escalation", daemon=True)
+            self._cd_retry_thread.start()
+
+    def _cd_retry_recover(self, send=True):
+        """Startup recovery + TTL sweep for the durable CD-retry queue (F3). Runs on every tick, with send=False
+        because the scheduler lock is held (see _cd_retry_settle): any queued entry whose subject is NOT live is delivered (a restart drops the in-memory
         `live` map, so a deferred re-review is re-run), and an entry left queued past CD_RETRY_PENDING_TTL_S
         (its subject never closes) escalates to ops rather than leaking for the process lifetime. Either way
         the one retry is never silently consumed. Never raises."""
@@ -1404,9 +1685,10 @@ class Broker:
             _evt, queued_at, prior = self._cd_retry_entry(entry)
             if prior is not None:
                 # Mid-escalation (a partial sink failure left it owed): the re-review attempt is already
-                # spent, so this can never be delivered - retry the MISSING half on this tick, regardless of
-                # liveness or TTL (a partial failure must not wait out the whole TTL to finish escalating).
-                self._cd_retry_settle(key, "a queued informed re-review escalated only partially")
+                # spent, so this can never be delivered - retry the MISSING half once its delay is over, regardless
+                # of liveness or TTL (a partial failure must not wait out the whole TTL to finish escalating).
+                if send:
+                    self._cd_retry_settle(key, "a queued informed re-review escalated only partially")
                 continue
             with self.coalescer.lock:
                 live = key in self.coalescer.live
@@ -1415,12 +1697,23 @@ class Broker:
             # A live subject past its TTL can never take the deferred delivery (it would forward into the
             # open reviewer), so it escalates; a non-live subject still gets its one delivery attempt.
             self._cd_retry_settle(key, "a queued informed re-review expired undelivered",
-                                  allow_deliver=not live)
+                                  allow_deliver=not live, send=send)
 
     def _ticket(self, ref):
-        """The fetched Ticket for a ref through the adapter's tracker registry, or None (fail closed)."""
+        """The fetched Ticket for a ref through the adapter's tracker registry, or None (fail closed). Intake finds
+        the copy that was read before the scheduler lock was taken."""
+        fetched = self._fetched_tickets
+        if ref in fetched:
+            return fetched[ref]
         t = self.adapter.tracker(ref)
         return t.fetch(ref) if t is not None else None
+
+    def _ticket_text(self, task_id):
+        """The rendered ticket for the mention handoff's project check: the copy intake already has, else a read."""
+        fetched, ref = self._fetched_tickets, tickets.vikunja_ref(task_id)
+        if ref in fetched:
+            return fetched[ref].text if fetched[ref] is not None else None
+        return ticket_fetch.fetch_ticket(task_id)
 
     def _assign(self, task_id, user_id):
         """Assign a Vikunja task (by id) to a user through the adapter's tracker registry. False when none."""
@@ -1577,27 +1870,36 @@ class Broker:
             return 400, {"ok": False, "error": "try_limit must be a non-negative integer"}
         if self.state is None:
             return self._ops_rerun(task_id, note, caller, model, reset_tries, try_limit)
-        with self.coalescer.lock:
+        try:
+            tid = int(task_id)
+        except (TypeError, ValueError):
             self._state_ready()
-            try:
-                tid = int(task_id)
-            except (TypeError, ValueError):
-                return 400, {"ok": False, "error": "task_id must be an integer"}
-            blocked = (self.state.get("draining", False) or self.state.head() or self.coalescer.recovery
-                       or self.coalescer.pending)
-            payload = {"task_id": tid, "note": str(note or "")[:RERUN_NOTE_MAX]}
-            if caller:
-                payload["caller"] = caller
-            if model:
-                payload["model"] = model
-            if reset_tries:
-                payload["reset_tries"] = True
-            if try_limit is not None:
-                payload["try_limit"] = try_limit
+            return 400, {"ok": False, "error": "task_id must be an integer"}
+        payload = {"task_id": tid, "note": str(note or "")[:RERUN_NOTE_MAX]}
+        if caller:
+            payload["caller"] = caller
+        if model:
+            payload["model"] = model
+        if reset_tries:
+            payload["reset_tries"] = True
+        if try_limit is not None:
+            payload["try_limit"] = try_limit
+
+        def blocked():
+            return (self.state.get("draining", False) or self.state.head() or self.coalescer.recovery
+                    or self.coalescer.pending)
+
+        def need():
+            self._state_ready()
+            return None if blocked() else self._needs_ticket("rerun", payload)
+
+        def admit():
+            wait = blocked()
             item_id = self.state.enqueue("rerun", payload)
-            if blocked:
+            if wait:
                 return 202, {"ok": True, "queued": True, "queue_id": item_id, "subject_key": f"vikunja:task:{tid}"}
             return self._dispatch_intake(item_id, "rerun", payload)
+        return self._with_ticket(need, admit)
 
     def _ops_rerun(self, task_id, note="", caller=None, model=None, reset_tries=False, try_limit=None):
         """Operator-only re-arm of a parked / spun-down subject (caller auth is checked by the Handler BEFORE
@@ -1736,7 +2038,7 @@ class Broker:
         tracker = self.adapter.tracker(ref)
         if task_id:
             try:
-                ticket = tracker.fetch(ref) if tracker is not None else None
+                ticket = self._ticket(ref)
                 brief = (ticket.text if ticket is not None else None) or ""
             except Exception as e:
                 log.warning("TFA ticket fetch failed key=%s: %s", key, e)
@@ -1760,19 +2062,19 @@ class Broker:
             proc = subprocess.Popen([SPAWN_SH, *([f"--{backend}"] if backend else []), cwd, kickoff], env=tfa_env,
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                     encoding="utf-8", errors="replace", start_new_session=True)
-            if self.state:
-                self.state.put("tfa_launched", {k: ts for k, ts in self._tfa_launched.items()
-                                               if now - ts < TFA_DEDUP_S})
-            log.info("TFA LAUNCH key=%s backend=%s cwd=%s task=%s", key, backend, cwd, task_id)
-        except Exception as e:
+        except Exception as e:                 # nothing started, so this is a known outcome: say so and go on
             log.exception("TFA launch failed key=%s: %s", key, e)
-            if isinstance(e, site_env.ModelDenied):
-                self._tfa_launched.pop(key, None)
-                self.adapter._note_spawn_failure(key, f"tfa-{task_id}", None, e)
-            if self.state:
-                self._tfa_launched.pop(key, None)
-                raise StateError("TFA launch failed; intake retained for reconciliation") from e
+            self._tfa_launched.pop(key, None)
+            ref = tickets.ref_from_key(key)
+            self._report_failure(
+                ref, f"<p><b>The agent for this ticket did not start:</b> <code>{html.escape(str(e))}</code>. "
+                     "Nothing ran. Assign the ticket again once this is fixed.</p>",
+                f"agent launch for {ref or key} failed, nothing started: {e}")
             return key
+        if self.state:                         # a failed write here leaves the row held: the agent IS running
+            self.state.put("tfa_launched", {k: ts for k, ts in self._tfa_launched.items()
+                                           if now - ts < TFA_DEDUP_S})
+        log.info("TFA LAUNCH key=%s backend=%s cwd=%s task=%s", key, backend, cwd, task_id)
         try:                                   # self-assign off-thread; a failure here never touches the launch
             threading.Thread(target=_tfa_self_assign, daemon=True,
                              args=(proc, task_id, self.config.data.get("pool-vikunja-ids", {}), tracker)).start()
@@ -1797,6 +2099,34 @@ def _is_zulip_event(evt):
     if not isinstance(evt, dict):
         return False
     return str(evt.get("source") or "").strip().lower() == "zulip" or C.normalize(evt).lower().startswith("zulip")
+
+
+# The types an event's fields may have. JSON null always passes, and a field not listed here is not checked. A value
+# of another type, e.g. a list as run_id, raises somewhere behind the queue and would halt all dispatch.
+_EVENT_FIELDS = {
+    **dict.fromkeys(("source", "event_name", "doer", "run_id", "comment", "account", "repo", "source_branch",
+                     "target_ref", "head_sha", "web_url", "repo_path", "title", "body", *C.MAIL_FIELDS), (str,)),
+    **dict.fromkeys(("task_id", "project_id", "comment_id", "mr_iid", "issue_iid", "project"), (int, str)),
+    "issue": (int, str, dict),               # the issue number, or an MR's source issue
+    "done": (bool,),
+    **dict.fromkeys(("assignees", "labels", "label_ids"), (list, str)),
+}
+_TYPE_NAMES = {str: "a string", int: "an integer", dict: "an object", bool: "a boolean", list: "a list"}
+
+
+def event_problem(evt):
+    """Why this event can't be queued ("run_id must be a string"), or None. Names the field, never its value."""
+    for name, types in _EVENT_FIELDS.items():
+        value = evt.get(name)
+        if value is not None and type(value) not in types:
+            return f"{name} must be {' or '.join(_TYPE_NAMES[t] for t in types)}"
+        if type(value) is list and any(v is not None and type(v) not in (str, int, dict) for v in value):
+            return f"{name} may hold only strings, integers or objects"
+    try:
+        json.dumps(evt, allow_nan=False)      # the journal refuses NaN and infinity, at any depth
+    except ValueError:
+        return "numbers must be finite"
+    return None
 
 
 BROKER = None   # set in main()
@@ -1875,8 +2205,19 @@ class Handler(BaseHTTPRequestHandler):
         if _is_zulip_event(body):             # zulip events are internal-only (zulip_wake), never HTTP
             log.warning("POST /event REJECT: source=zulip is not accepted over HTTP")
             return self._reply(403, {"error": "source=zulip is internal-only"})
+        if self._refused_event(body):
+            return
         key = BROKER.ingest(body)
         self._reply(200, {"ok": True, "subject_key": key, "dropped": key is None})
+
+    def _refused_event(self, evt):
+        """True once a 400 was sent for an event with a wrong-typed field. Runs before anything is queued."""
+        problem = event_problem(evt)
+        if problem is None:
+            return False
+        log.warning("%s REJECT: %s", self.path, problem)
+        self._reply(400, {"ok": False, "error": problem})
+        return True
 
     def _move_to_front(self):
         """Operator API, sharing the existing fail-closed /rerun and /drain identity."""
@@ -1942,7 +2283,8 @@ class Handler(BaseHTTPRequestHandler):
         """Operator-only POST /reconcile (same X-Broker-Rerun-Token as /rerun and /drain). Auth first,
         fail-closed. Settles ONE durable `recovery` entry (an ambiguous prior launch) by explicit owner
         decision - the supported in-band exit for the broker-wide block a restart leaves behind. Body:
-        {"subject_key": "vikunja:task:42", "decision": "retry"|"abandon", "note": "<optional>"}."""
+        {"subject_key": "vikunja:task:42", "decision": "retry"|"abandon", "note": "<optional>"}.
+        With "intake_id" (from drain.dispatching_ids) instead of "subject_key" it settles a stuck intake row."""
         if not verify_rerun_token(self.headers.get("X-Broker-Rerun-Token")):
             log.warning("RECONCILE-REQ REJECT: bad or missing X-Broker-Rerun-Token peer=%s ts=%d",
                         _safe(self.client_address[0], 45), int(time.time()))
@@ -1956,6 +2298,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._reply(400, {"error": f"bad json: {e}"})
         if not isinstance(body, dict):
             return self._reply(400, {"error": "body must be a JSON object"})
+        if "intake_id" in body:
+            if "subject_key" in body:
+                return self._reply(400, {"error": "send subject_key or intake_id, not both"})
+            code, out = BROKER.reconcile_intake(body["intake_id"], body.get("decision"), body.get("note", ""))
+            return self._reply(code, out)
         key = body.get("subject_key")
         if not isinstance(key, str) or not key:
             return self._reply(400, {"error": "subject_key must be a non-empty string"})
@@ -2072,6 +2419,8 @@ class Handler(BaseHTTPRequestHandler):
         evt = forge.normalize_gitlab_issue(payload)
         if evt is None:
             return self._reply(200, {"ok": True, "ignored": "not a gitlab issue event"})
+        if self._refused_event(evt):
+            return
         if not forge.author_allowed(evt.get("doer")):
             log.info("webhooks/gitlab IGNORE author=%s project=%s (not in ISSUE_AUTHOR_ALLOWLIST%s)",
                      evt.get("doer"), evt.get("project"),

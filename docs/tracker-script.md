@@ -143,6 +143,9 @@ fields.
 | `comment`, `comment_id` | On comment events: the comment HTML and its integer id. |
 | `run_id` | On comment events: the id from the comment's `broker-run:<id>` marker, if it has one. |
 
+A field may be left out or `null`. One with the wrong type, such as a list as `run_id`, gets a 400 that names the field,
+and nothing is queued. Ids may be integers or strings.
+
 [n8n.md](n8n.md) has an importable tap that builds exactly this event from Vikunja's webhook.
 
 ## A note on security

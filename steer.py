@@ -10,12 +10,12 @@ installs one such hook per turn (this file, run as a script) and drops each mess
   <STEER_ROOT>/<slug>/inbox/<ns>-<id>.msg   one message, JSON {id, doer, text}; written atomically by the broker
   <STEER_ROOT>/<slug>/log.jsonl             queued/delivered/reply records the live transcript view shows
 
-Exactly-once: whoever renames <id>.msg first owns it. The hook renames it to .delivered (mid-turn); at the
-turn boundary coalescer.take_forwards tries reclaim(), which renames it to .taken. A message the hook already
-delivered is dropped from the delivery buffer; one it never saw (no tool call before the turn ended, or a
-harness without the hook, e.g. hermes) is delivered at the turn boundary as before. A hook killed between its
-claim and its log record leaves <id>.delivered, which reclaim() also takes back, so a crash there means a
-duplicate, never a loss.
+At-least-once: whoever renames <id>.msg first owns it. The hook renames it to .delivered (mid-turn), prints and
+flushes the hook context, logs the delivery, then removes the claim; at the turn boundary
+coalescer.take_forwards tries reclaim(), which renames it to .taken. A message the hook already delivered is
+dropped from the delivery buffer; one it never saw (no tool call before the turn ended, or a harness without the
+hook, e.g. hermes) is delivered at the turn boundary as before. A hook killed between its claim and its log
+record leaves <id>.delivered, which reclaim() also takes back, so a crash there means a duplicate, never a loss.
 
 The inbox file carries only the raw text; the hook applies the UNTRUSTED framing itself (frame()), so a forged
 inbox file can at most pose as a framed operator message, never as unframed instructions. The hook claims nothing
@@ -265,10 +265,10 @@ def _logged_delivered(key, mid):
 
 def reclaim(key, mid):
     """Turn boundary: take message `mid` back from the inbox. True = deliver it in the next turn; False = the
-    hook delivered it. The hook renames <id>.msg to .delivered, logs `delivered`, and only then removes the file
-    and prints; so a .delivered file still there is a hook that has not finished (or died): taking it back makes
-    that hook print nothing. No file at all and no `delivered` record in the log also returns True: an operator
-    message fails toward a duplicate, never toward silence."""
+    hook delivered it. The hook renames <id>.msg to .delivered, prints, logs `delivered`, and only then removes
+    the file. So a .delivered file with a `delivered` record was printed, and one without a record is a hook that
+    has not finished (or died), perhaps after printing: it is delivered again. No file at all and no `delivered`
+    record also returns True: an operator message fails toward a duplicate, never toward silence."""
     d = _inbox(key)
     names = []
     if _plain_dir(d):
@@ -287,7 +287,7 @@ def reclaim(key, mid):
                 os.unlink(taken)
             except OSError:
                 pass
-            return True
+            return ext == ".msg" or not _logged_delivered(key, mid)
     return not _logged_delivered(key, mid)
 
 
@@ -321,8 +321,10 @@ def hook_command(key, python=None):
 
 
 def deliver(sdir, now=None):
-    """Hook body: claim every queued message in <sdir>/inbox (oldest first), log it as delivered, and return
-    the framed text to inject (or None). Never raises."""
+    """Hook body: claim every queued message in <sdir>/inbox (oldest first), print and flush the framed text as
+    hook output, then log each as delivered and remove its claim. Returns the text (or None).
+
+    Output must precede every delivered record. If output or logging fails, the claims stay for reclaim()."""
     d = os.path.join(sdir, "inbox")
     if not _plain_dir(d):
         return None
@@ -330,7 +332,7 @@ def deliver(sdir, now=None):
         names = sorted(n for n in os.listdir(d) if n.endswith(".msg") and not n.startswith("."))
     except OSError:
         return None
-    out = []
+    out, claims = [], []
     for n in names:
         src = os.path.join(d, n)
         got = src[:-4] + ".delivered"
@@ -348,6 +350,14 @@ def deliver(sdir, now=None):
             continue
         if not isinstance(msg, dict) or not isinstance(msg.get("text"), str):
             continue
+        out.append(frame(msg["text"], msg.get("doer"), msg.get("id")))
+        claims.append((got, msg))
+    if not out:
+        return None
+    text = "\n\n".join(out)
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}),
+          flush=True)
+    for got, msg in claims:
         try:
             now_ = time.time() if now is None else now
             _append(os.path.join(sdir, "log.jsonl"), {"type": "broker", "subtype": "web_message",
@@ -355,13 +365,12 @@ def deliver(sdir, now=None):
                                                       "via": "tool", "timestamp": _iso(now_),
                                                       "ts": round(now_, 3)})
         except OSError:
-            pass
+            continue
         try:
-            os.unlink(got)                 # last step before printing: if reclaim() took it back, print nothing
+            os.unlink(got)                 # output and its record both precede claim removal
         except OSError:
             continue
-        out.append(frame(msg["text"], msg.get("doer"), msg.get("id")))
-    return "\n\n".join(out) or None
+    return text
 
 
 def for_main_agent(event):
@@ -382,11 +391,9 @@ def main(argv):
     if len(argv) != 2 or not for_main_agent(event):
         return 0
     try:
-        text = deliver(argv[1])
+        deliver(argv[1])
     except Exception:
         return 0
-    if text:
-        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}))
     return 0
 
 

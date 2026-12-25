@@ -509,8 +509,9 @@ export function viewFetch(url, init = {}) {
 
 export function steerState(state, reason) {
   if (state === 'not_delivered') return 'Not delivered: ' + (reason || 'wake channel failed');
-  if (state === 'sent' || state === 'waking') return 'Sent, awaiting consumption';
-  if (state === 'dm_sent') return 'Sent as DM';   // the wake could not be sent; the text went as a DM to its bot
+  // A reason on a sent message: the transport timed out, so nobody knows whether it went out.
+  if (state === 'sent' || state === 'waking') return reason ? 'May have been sent, awaiting consumption' : 'Sent, awaiting consumption';
+  if (state === 'dm_sent') return reason ? 'May have been sent as DM' : 'Sent as DM';   // no wake; it went as a DM to its bot
   return state === 'delivered' ? 'Delivered' : 'Queued';
 }
 
@@ -630,6 +631,35 @@ function popMenu(button, items) {
   return {wrap, set, close};
 }
 
+// What is typed and queued for one agent, kept for this browser tab, so a reload or a look at another agent loses
+// nothing. Queued items are written one by one: a composer the reader left may still be finishing a send.
+export function composeStore(name) {
+  const key = 'agentdir.compose.' + name;
+  const read = () => {
+    let v = null;
+    try { v = JSON.parse(sessionStorage.getItem(key)); } catch (e) { v = null; }
+    const queue = v && Array.isArray(v.queue) ? v.queue : [];
+    return {draft: v && typeof v.draft === 'string' ? v.draft : '',
+      queue: queue.filter((q) => q && typeof q.id === 'string' && typeof q.text === 'string')};
+  };
+  const write = (v) => {
+    try {
+      if (v.draft || v.queue.length) sessionStorage.setItem(key, JSON.stringify(v)); else sessionStorage.removeItem(key);
+    } catch (e) { /* storage full or blocked: the page still holds it */ }
+  };
+  return {key, read,
+    draft(text) { write({...read(), draft: text}); },
+    add(id, text) { const v = read(); write({...v, queue: [...v.queue, {id, text}]}); },
+    drop(id) { const v = read(); write({...v, queue: v.queue.filter((q) => q.id !== id)}); }};
+}
+// Sends on their way, by queue item id or (the typed text) store key: a composer opened meanwhile waits for the answer
+// instead of offering the same text again.
+const onTheWay = new Map();
+function track(key, going) {
+  onTheWay.set(key, going);
+  return going.finally(() => { if (onTheWay.get(key) === going) onTheWay.delete(key); });
+}
+
 // One composer for the detail page and the quick view, laid out as the mockup's: attach, the text box, then Send
 // (idle) or Stop, Interrupt and Queue (while the agent works), and the queued messages above. send(text) resolves to a
 // receipt (tracked until delivered), true (sent, nothing to track) or throws. interrupt(text) stops the current turn
@@ -666,7 +696,8 @@ function composer(opts) {
   form.append(cin);
   let busy = false, canSend = false, replies = [], why = '', working = false, list = [];
   const mine = new Map();   // id -> {text, state, li}
-  const held = [];          // {text, li, ...}: queued here until the turn ends
+  const held = [];          // {id, text, li, ...}: queued here until the turn ends
+  const store = composeStore(opts.name);
   function paint() {
     for (const b of [input, send, stop, force, ...qr.children]) b.disabled = !canSend || busy;
     const mode = sendMode(working && canSend, !!opts.interrupt, opts.name);
@@ -698,7 +729,7 @@ function composer(opts) {
       reason: rec.reason, text: rec.text, timestamp: new Date().toISOString()});
     if (rec.li) {
       rec.li.lastChild.textContent = steerState(rec.state, rec.reason);
-      rec.li.lastChild.className = 'ov-qs' + (rec.state === 'delivered' || rec.state === 'dm_sent' ? ' ok' : '');
+      rec.li.lastChild.className = 'ov-qs' + (rec.state === 'delivered' || (rec.state === 'dm_sent' && !rec.reason) ? ' ok' : '');
     }
   }
   async function submit(text, via) {
@@ -722,30 +753,61 @@ function composer(opts) {
     } catch (err) { why = 'Could not send: ' + err.message; return false; }
     finally { busy = false; paint(); }
   }
-  function hold(text) {
+  function hold(text, id) {
     const li = el('li'), state = el('span', 'ov-qs', 'Queued'), remove = el('button', 'ov-hb', 'Remove');
     const again = el('button', 'ov-hb', 'Send again');
     again.type = remove.type = 'button'; again.hidden = true; remove.setAttribute('aria-label', 'Remove from the queue');
     li.append(el('span', 'ov-qt', text), state, again, remove);
-    const item = {text, li, state, again, remove, failed: false};
-    remove.onclick = () => { const i = held.indexOf(item); if (i >= 0) held.splice(i, 1); li.remove(); input.focus(); flush(); };
+    const item = {id: id || Date.now().toString(36) + Math.random().toString(36).slice(2), text, li, state, again, remove, failed: false};
+    remove.onclick = () => { unhold(item); input.focus(); flush(); };
     again.onclick = () => { item.failed = false; again.hidden = true; state.textContent = 'Queued'; input.focus(); flush(); };
     held.push(item); queue.append(li);
+    if (!id) store.add(item.id, text);
+    return item;
+  }
+  function unhold(item) {
+    const i = held.indexOf(item);
+    if (i >= 0) held.splice(i, 1);
+    item.li.remove(); store.drop(item.id);
+  }
+  function sending(item) { item.state.textContent = 'Sending'; item.remove.disabled = true; }
+  function unsent(item) {
+    item.state.textContent = 'Not sent'; item.failed = true;
+    item.again.hidden = item.remove.disabled = false;
   }
   // The turn ended: send what was queued, oldest first. A failure stays in the list and holds the rest until somebody
-  // decides: a message whose answer got lost may have arrived, so it is never sent again by itself.
+  // decides: a message whose answer got lost may have arrived, so it is never sent again by itself. A composer that
+  // left the page stops: the next one for this agent has its queue.
   async function flush() {
-    while (held.length && !working && canSend && !held[0].failed) {
+    while (held.length && !working && canSend && !held[0].failed && form.isConnected) {
       if (busy) { setTimeout(flush, 500); return; }
       const item = held[0];
-      item.state.textContent = 'Sending'; item.remove.disabled = true;
-      if (!(await submit(item.text))) {
-        item.state.textContent = 'Not sent'; item.failed = true;
-        item.again.hidden = item.remove.disabled = false;
-        return;
-      }
-      if (held[0] === item) held.shift();
-      item.li.remove();
+      sending(item);
+      if (!(await track(item.id, submit(item.text)))) { unsent(item); return; }
+      unhold(item);
+    }
+  }
+  // Sent: empty the box and the store, unless they hold another text by now.
+  function sentDraft(text) {
+    if (input.value === text) { input.value = ''; grow(); }
+    if (store.read().draft === text) store.draft('');
+  }
+  async function submitDraft(via) {
+    const text = input.value;
+    if (await track(store.key, submit(text, via))) { sentDraft(text); input.focus(); }
+  }
+  // What an earlier page left here comes back unsent: the turn it waited for may be long over, so somebody decides.
+  function restore() {
+    const saved = store.read(), going = onTheWay.get(store.key);
+    input.value = saved.draft;
+    if (saved.draft) setTimeout(grow);   // once the form is on the page and has a size
+    if (saved.draft && going) going.then((ok) => { if (ok) sentDraft(saved.draft); });
+    for (const q of saved.queue) {
+      const item = hold(q.text, q.id), sent = onTheWay.get(q.id);
+      unsent(item);
+      if (!sent) continue;
+      item.again.hidden = true; sending(item);
+      sent.then((ok) => { if (ok) { unhold(item); flush(); } else unsent(item); });
     }
   }
   async function doStop() {
@@ -756,24 +818,25 @@ function composer(opts) {
   }
   async function doForce() {
     if (!input.value.trim()) return doStop();
-    if (await submit(input.value, opts.interrupt)) { input.value = ''; grow(); input.focus(); }
+    await submitDraft(opts.interrupt);
   }
   async function sendNow() {
     if (!canSend || busy || !input.value.trim()) return;
-    if (sendMode(working && canSend, !!opts.interrupt).split) { hold(input.value); input.value = ''; grow(); input.focus(); return; }
-    if (await submit(input.value)) { input.value = ''; grow(); input.focus(); }
+    if (sendMode(working && canSend, !!opts.interrupt).split) { hold(input.value); sentDraft(input.value); input.focus(); return; }
+    await submitDraft();
   }
   stop.onclick = doStop;
   force.onclick = doForce;
   form.onsubmit = (e) => { e.preventDefault(); sendNow(); };
-  input.addEventListener('input', () => { grow(); if (canSend && why) { why = ''; paint(); } });
+  input.addEventListener('input', () => { grow(); store.draft(input.value); if (canSend && why) { why = ''; paint(); } });
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !matchMedia('(pointer:coarse)').matches) {
       e.preventDefault(); form.requestSubmit();
     }
   });
-  // The host leaves the agent on Escape, which would drop what is typed or queued here.
+  // The host leaves the agent on Escape, which would put away what is typed or queued here.
   form.addEventListener('keydown', (e) => { if (e.key === 'Escape' && (input.value || held.length)) e.stopPropagation(); });
+  restore();
   paint();
   return {form,
     // ok: may send now; reason: shown when it may not; list: quick replies; states: the agent's steer_messages.
@@ -2018,12 +2081,17 @@ export function channelItems(text, ts, key = 'c') {
   while ((m = CHANNEL_RE.exec(String(text || '')))) {
     const a = tagAttrs(m[1]), k = key + '.' + n++;
     if (a.kind !== 'batch') { out.push(channelItem(a, m[2], ts, k)); continue; }
+    // Only the next header of the announced number counts: a message can hold a line that looks like one.
     const parts = [];
+    let total = Number(a.count) || 0;
     for (const line of m[2].split('\n')) {
       const b = BATCH_LINE.exec(line);
-      if (b) parts.push({a: {source: a.source, ...tagAttrs(b[3])}, body: []});
-      else if (parts.length) parts[parts.length - 1].body.push(line);
+      if (b && !total) total = Number(b[2]);
+      if (b && Number(b[1]) === parts.length + 1 && parts.length < total && Number(b[2]) === total) {
+        parts.push({a: {source: a.source, ...tagAttrs(b[3])}, body: []});
+      } else if (parts.length) parts[parts.length - 1].body.push(line);
     }
+    if (!parts.length && m[2].trim()) parts.push({a, body: [m[2]]});   // no header to trust: show the text, never drop it
     out.push({kind: 'batch', key: k, n: parts.length || Number(a.count) || 0, via: String(a.source || '').replace(/-channel$/, ''), ts});
     parts.forEach((p, i) => out.push({...channelItem(p.a, p.body.join('\n'), ts, k + '.' + i), batch: k}));
   }
@@ -2033,18 +2101,18 @@ export function channelItems(text, ts, key = 'c') {
 // A web message the broker relayed (steer.py's broker/web_message records): one user item whose state chip moves
 // from queued to delivered (or not delivered), and a reply when the worker answers.
 const WEB_STATE = {
-  queued: (via) => via === 'wake' ? 'Sent, awaiting consumption' : via === 'tool' ? 'Queued for the next tool call'
+  queued: (via, why) => via === 'wake' ? steerState('sent', why) : via === 'tool' ? 'Queued for the next tool call'
     : 'Queued for the end of this turn',
   delivered: (via) => via === 'wake' ? 'Delivered' : via === 'tool' ? 'Read mid-turn' : 'Read at the next turn',
   not_delivered: (via, why) => 'Not delivered: ' + (why || 'wake channel failed'),
-  dm_sent: () => 'Sent as DM',
+  dm_sent: (via, why) => steerState('dm_sent', why),
   reply: () => 'Replied',
 };
 function webItem(o, ts) {
   const state = ['sent', 'waking'].includes(o.state) ? 'queued' : String(o.state || 'queued');
   const label = (WEB_STATE[state] || WEB_STATE.queued)(o.via, o.reason);
   const item = {kind: 'user', key: 'w' + o.id, web: true, who: 'you', source: 'web', ts, state,
-    stateLabel: label, stateCls: state === 'not_delivered' ? 'bad' : state === 'queued' ? 'pend' : 'ok'};
+    stateLabel: label, stateCls: state === 'not_delivered' ? 'bad' : state === 'queued' || (state === 'dm_sent' && o.reason) ? 'pend' : 'ok'};
   if (state === 'reply') item.reply = String(o.text || '');
   else if (o.text) item.text = String(o.text);
   return item;

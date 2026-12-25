@@ -121,7 +121,9 @@ transcript rows as the Agents tab, and the same message box with one-tap quick r
 `hermes` agent with a view the box sends messages: **Send** starts a turn. While the agent works it
 offers **Stop** (ends the turn), **Interrupt** (ends the turn and sends the message now) and
 **Queue**: a queued message waits in a list above the box, with **Remove**, and is sent when the
-turn ends (it lives in the page, so closing the page drops it). A queued message that fails stays
+turn ends. What you typed and queued is kept per agent in the browser tab's session storage: after a
+reload or a look at another agent the text is back in the box and the queue is back as **Not sent**,
+and nothing goes out until you press **Send again**. Closing the tab drops it. A queued message that fails stays
 in the list as **Not sent** and holds the ones after it until you press **Send again** or
 **Remove**: it may have arrived, so it is never repeated by itself. **Full view** opens the agent's
 page. The box is disabled with a hint for viewers without the broker actions permission or agents
@@ -169,7 +171,7 @@ Use the same command in a Codex harness that supports PostToolUse. Hook installa
 broker-spawned workers is separate; this feature does not alter their launch settings.
 `viewer/steer.py` ships with the viewer subpackage as a standalone hook, so it runs in
 isolated mode without importing the broker or its configuration. Its output-confirmation
-ordering supports retry-safe pull delivery; the broker's own hook is separate.
+ordering supports retry-safe pull delivery; the broker's own hook is separate and follows the same order.
 Keep that script read-only to the agent. The sandbox must allow the hook to read and write
 only this agent's steer directory. Use one beat process per state file, and never share a
 state file or steer directory between agents or runs.
@@ -225,6 +227,10 @@ Protocol and recovery:
   the hook drops one that outlived its client. A hook that was already reading it wins: its receipt still shows
   **Delivered**. Clients from before this setting do not take the file out. Messages sent to an idle agent's wake
   channel do not expire, but one without a receipt frees its place in the queue after an hour.
+* While the agent is idle and has a wake or DM channel, beat responses include `steer_withdraw: [id]` for messages still
+  in the inbox. The client takes those files out, unless the hook claimed them first, and names them once in
+  `steer_withdrawn: [id]` on its next beat. The directory then sends them as a wake, or offers them to the hook again if
+  the agent is busy by then. Older clients ignore the field and keep the messages for the hook.
 * Pending local state and the server's private `steering.json` survive restarts. Reaping
   presence hides the agent but retains its queue for re-registration with the same kid.
   Explicit deregistration clears that registration's server queue; finish outstanding
@@ -258,12 +264,14 @@ The target must already listen for DMs from that sender while idle.
 Keep presence accurate: run `status busy` when a main turn starts and `status idle` when it
 ends, using the agent's existing busy/idle hooks. Only an explicit directory `idle` status
 selects wake delivery. Busy or unknown (`live`) status keeps the existing PostToolUse path.
-The delivery path is fixed when the operator sends the message; already-pulled hook messages
-are not also DMed, avoiding duplicate delivery during a busy-to-idle transition.
+When the agent goes idle with messages its hook has not taken, the directory withdraws them from the
+inbox first and then wakes the agent once with all of them (more than one DM only when they do not
+fit in one). A message the hook already claimed is not sent again. Without a wake or DM channel the
+messages stay in the inbox for the next tool call, until they expire.
 
 An idle send goes directly to the channel, without waiting for a heartbeat. The DM uses the
 same capped, delimiter-neutralised forwarding frame, with sender, queue time, dashboard ID
-and **UNTRUSTED COMMENT** markers. Task constraints still apply. The transport has a five-second
+and **UNTRUSTED COMMENT** markers. Task constraints still apply. The transport has a four-second
 deadline and runs outside the directory lock. With a listening target this removes the
 next-tool-call wait, so a wake normally arrives within about ten seconds.
 
@@ -282,8 +290,8 @@ Do not acknowledge merely because the transport accepted the DM or the agent bec
 The UI refreshes delivery on its next presence poll. A failed transport shows
 **Not delivered: wake channel failed** unless the [DM fallback](#dm-fallback) sends it, and
 never silently falls back to an idle tool inbox.
-A later consumption receipt overrides a transport failure, since a timeout can mean an
-ambiguous send. A failed DM is never retried, and the [DM fallback](#dm-fallback) sends at
+A transport that times out may have sent the message, so it shows **May have been sent, awaiting
+consumption** and nothing sends it again. A later consumption receipt overrides both. A failed DM is never retried, and the [DM fallback](#dm-fallback) sends at
 most one DM per message. After a directory
 crash during sending, the persisted `waking` state also awaits a consumption receipt rather
 than resending. Inspect the target before retrying such messages to avoid duplicates.
@@ -305,9 +313,9 @@ so a failed DM also stays **Not delivered**.
 AGENTDIR_DM_CHANNELS='{"demo":{"kind":"zulip-dm","handle":"demo-bot@chat.example.com"}}'
 ```
 
-A wake transport timeout can be an ambiguous send, so a message whose wake did arrive can also
-be sent as a DM. A consumption receipt that lands before the fallback stops the DM, and one that
-lands after still marks the message **Delivered**. Sent-as-DM records are history, like
+A wake that times out gets no fallback DM, because it may have arrived. A fallback DM that times out
+shows **May have been sent as DM**. A consumption receipt that lands before the fallback stops the DM,
+and one that lands after still marks the message **Delivered**. Sent-as-DM records are history, like
 not-delivered ones.
 
 ## Transcript tail (Claude Code, Codex and other harnesses)

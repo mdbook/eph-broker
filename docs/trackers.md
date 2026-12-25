@@ -47,7 +47,7 @@ A ref is a string `<tracker>:<native>`. `<tracker>` is the name the tracker is r
 | GitHub pull requests | `github:owner/repo#46` | same form: issues and PRs share one number space on GitHub |
 
 The ref is the subject key. That's deliberate: the coalescer already keys GitHub and GitLab issues this way,
-and keeping `vikunja:task:<n>` means no rewrite of `pending.json` or `completed.json`, no change to the
+and keeping `vikunja:task:<n>` means no rewrite of the subjects saved in the broker's journal, no change to the
 routing namespace `vikunja:task`, and no change to existing branch names or the CD ticket lookup.
 
 A small module, `tickets.py`, owns the grammar:

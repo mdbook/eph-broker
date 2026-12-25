@@ -55,8 +55,8 @@ This is also what stops a loop on a label: the label stays on the ticket after t
 still pass the echo-guard, and completed-dedup drops them. A run that crashed or timed out without completing
 is limited by `WORKER_TRY_LIMIT` instead ([settings.md](settings.md)).
 
-`completed` is persisted (`COMPLETED_PATH`, or `completed.json` next to `EVENTS_LOG`), so restarting the
-broker does not clear it. The one exception is a spawn that was rejected before it ran (for
+`completed` is kept in the broker's SQLite journal (`BROKER_STATE_PATH`, by default `broker-state.sqlite3` next to
+`EVENTS_LOG`), so restarting the broker does not clear it. An old `completed.json` is only imported once. The one exception is a spawn that was rejected before it ran (for
 example, no `repo:` line). That spawn is **not** marked completed, so the subject stays re-fireable.
 
 This is why replaying old webhook events can work while a fresh touch does not. A replay is admitted if

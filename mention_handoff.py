@@ -71,7 +71,7 @@ def _mention_re(user):
     return re.compile(r"<mention-user\b[^>]*\bdata-id\s*=\s*[\"']" + re.escape(user) + r"[\"']", re.IGNORECASE)
 
 
-def _project_id(evt, tid):
+def _project_id(evt, tid, fetch=None):
     """Best-effort numeric project id for evt, or None if it can't be determined (see module docstring's
     "Project gate" section for the fallback order). None means the caller fails closed to no handoff."""
     data = evt.get("data")
@@ -83,7 +83,7 @@ def _project_id(evt, tid):
             except (TypeError, ValueError):
                 pass
     try:
-        text = ticket_fetch.fetch_ticket(tid)
+        text = (fetch or ticket_fetch.fetch_ticket)(tid)
     except Exception as e:                                # ticket_fetch itself never raises; belt and suspenders
         log.warning("mention handoff: ticket_fetch raised task=%s: %s", tid, e)
         text = None
@@ -93,7 +93,7 @@ def _project_id(evt, tid):
     return int(raw) if raw and raw.isdigit() else None
 
 
-def wants_handoff(evt, user=None):
+def wants_handoff(evt, user=None, fetch=None):
     """Should this ingest event become an assign-dev handoff? Returns the int task_id or None. Pure except
     for the project gate's ticket_fetch fallback (_project_id), which only runs for an otherwise-qualifying
     mention (see the project-gate comment below) and never raises."""
@@ -119,7 +119,7 @@ def wants_handoff(evt, user=None):
         return None                                   # already assigned: the normal paths own it
     # project gate last: only a genuine candidate mention pays for the ticket_fetch fallback below.
     # empty MENTION_HANDOFF_PROJECTS short-circuits _project_id entirely (no handoff at all).
-    if not MENTION_HANDOFF_PROJECTS or _project_id(evt, tid) not in MENTION_HANDOFF_PROJECTS:
+    if not MENTION_HANDOFF_PROJECTS or _project_id(evt, tid, fetch) not in MENTION_HANDOFF_PROJECTS:
         return None
     return tid
 
@@ -127,21 +127,30 @@ def wants_handoff(evt, user=None):
 class MentionHandoff:
     """Mention dedup and assignment; durable callers wait under a committed dispatch intent."""
 
-    def __init__(self, assign, state_store=None):
+    def __init__(self, assign, state_store=None, on_failure=None, fetch=None):
+        self._fetch = fetch                           # (task_id) -> ticket text, for the project gate
         self._assign = assign                         # (task_id, user_id) -> bool   (poster.assign_user)
+        self._on_failure = on_failure or (lambda tid: None)   # told about an assignment that did not go through
         self.state_store = state_store
-        self._seen = ({int(t): ts for t, ts in state_store.get("mention_seen", [])
-                       if time.time() - ts < DEDUP_S} if state_store else {})
         self._lock = threading.Lock()
+        self.reload()
+
+    def reload(self):
+        """Take the dedup receipts from the journal (at start, and after a rolled-back intake)."""
+        seen = ({int(t): ts for t, ts in self.state_store.get("mention_seen", [])
+                 if time.time() - ts < DEDUP_S} if self.state_store else {})
+        with self._lock:
+            self._seen = seen
 
     def maybe(self, key, evt, synchronous=False):
-        """Return the thread (legacy) or True after durable assignment, else None.
+        """Return the thread (legacy) or True after a durable assignment attempt, else None.
 
         Synchronous callers retain a committed dispatch intent until this returns.
-        An unknown assignment outcome raises so that intent stays held.
+        A failed assignment is reported (on_failure) and finishes the intent: assigning the same user twice
+        changes nothing, so a person can simply repeat it. A receipt that can't be saved raises, so the intent stays held.
         """
         try:
-            tid = wants_handoff(evt)
+            tid = wants_handoff(evt, fetch=self._fetch)
             if tid is None:
                 return None
             now = time.time()
@@ -154,7 +163,7 @@ class MentionHandoff:
             log.info("mention handoff: %s @%s on task=%s (key=%s) -> assigning user %s",
                      evt.get("doer"), MENTION_USER, tid, key, MENTION_UID)
             if synchronous:
-                self._run(tid, strict=True)
+                self._run(tid)
                 if self.state_store:
                     self.state_store.put("mention_seen", list(self._seen.items()))
                 return True
@@ -163,11 +172,11 @@ class MentionHandoff:
             return t
         except Exception as e:
             if synchronous:
-                raise StateError("mention assignment outcome unknown; retain dispatch intent") from e
+                raise StateError("mention handoff failed; retain dispatch intent") from e
             log.warning("mention handoff failed key=%s: %s", key, e)
             return None
 
-    def _run(self, tid, strict=False):
+    def _run(self, tid):
         try:
             ok = self._assign(tid, MENTION_UID)
         except Exception as e:
@@ -177,5 +186,4 @@ class MentionHandoff:
         if not ok:                                    # let a later mention retry
             with self._lock:
                 self._seen.pop(tid, None)
-            if strict:
-                raise RuntimeError("mention assignment outcome unknown; retain dispatch intent")
+            self._on_failure(tid)

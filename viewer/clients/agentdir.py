@@ -117,7 +117,7 @@ class Client:
             data['caps'] = [cap for cap in data.get('caps', []) if cap != 'steer-pull']
             if self.state.get('steer_dir'):
                 data['caps'].append('steer-pull')
-        delivered = []
+        delivered, withdrawn = [], []
         if action == 'beat' and self.state.get('steer_dir'):
             messages = self.state.setdefault('steer_pending', {})
             inbox.sync(self.state['steer_dir'], messages)
@@ -125,6 +125,9 @@ class Client:
             data['steer_queued'] = [mid for mid, m in messages.items() if m['state'] == 'queued']
             delivered = [mid for mid, m in messages.items() if m['state'] == 'delivered']
             data['steer_delivered'] = list(dict.fromkeys(data.get('steer_delivered', []) + delivered))
+            withdrawn = [mid for mid, m in messages.items() if m['state'] == 'withdrawn']
+            if withdrawn:
+                data['steer_withdrawn'] = withdrawn
         path = '/v1/' + action
         body = json.dumps(data or {}, separators=(',', ':')).encode()
         headers = {'Content-Type': 'application/json'}
@@ -156,8 +159,10 @@ class Client:
             self.save()
         elif action == 'beat' and self.state.get('steer_dir'):
             messages = self.state.setdefault('steer_pending', {})
-            for mid in delivered:
+            for mid in delivered + withdrawn:
                 messages.pop(mid, None)
+            for mid, message in messages.items():
+                message['withdraw'] = mid in result.get('steer_withdraw', [])
             for message in result.get('steer', []):
                 if message['id'] not in messages:
                     messages[message['id']] = message = dict(message, state='pending')

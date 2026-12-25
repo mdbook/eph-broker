@@ -35,11 +35,12 @@ So a bypass worker's `Bash` can still read, as the broker's own uid, all of:
 **File permissions and the Read-tool floor are both defeated by same-uid.** No amount of allowlisting the
 worker env or the tool grants fixes this, because the capability sits at the OS-uid level, below the harness.
 
-Same-uid **writes** matter too. The broker's `pending.json` (beside `completed.json`) is **spawn-bearing**: a
-same-uid write to it becomes a worker spawn on the next broker restart. Entries older than `PENDING_MAX_AGE`
-(default 1h) are dropped on load. That age drop is **not** a same-uid mitigation, because the writer controls
-`armed_at` and can simply stamp a fresh arm time. It only guards against stale rows left by a long outage and
-against corrupt rows: a non-finite or far-future `armed_at`, or a malformed row, is dropped individually.
+Same-uid **writes** matter too. The broker's journal (`BROKER_STATE_PATH`, by default `broker-state.sqlite3` beside
+`EVENTS_LOG`) is **spawn-bearing**: it holds the queued events and the armed workers, so a same-uid write to it can
+become a worker spawn. Its mode 0600 and its lock file keep out other users and a second broker, not a process with the
+broker's own uid, and nothing in it is signed. It also holds private message and comment text, which the same uid can
+read. Without a journal yet, the first start imports `pending.json`, which is spawn-bearing in the same way. The
+`PENDING_MAX_AGE` drop on that import is **not** a same-uid mitigation, because the writer controls `armed_at`.
 
 The mid-turn message inbox (`steer.py`, under `BROKER_STEER_ROOT`) is in the same position. A worker that can
 write files as the broker's uid there could drop a file into another ticket's inbox, and that worker's next tool

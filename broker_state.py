@@ -17,6 +17,11 @@ class StateError(RuntimeError):
     """Durable acceptance could not be proved; callers must fail closed."""
 
 
+# BrokerState.error after an exception while one intake row was handled. The journal itself is sound, so settling
+# that row clears it; every other error needs a restart.
+STUCK_INTAKE = "interrupted intake requires reconciliation"
+
+
 _SCHEMA = (
     "CREATE TABLE state (name TEXT PRIMARY KEY, value TEXT NOT NULL)",
     "CREATE TABLE intake (id INTEGER PRIMARY KEY AUTOINCREMENT, "
@@ -177,6 +182,20 @@ class BrokerState:
     def finish(self, item_id):
         with self.atomic():
             self.db.execute("DELETE FROM intake WHERE id=?", (item_id,))
+
+    def settle(self, item_id, decision):
+        """Settle ONE stuck (`dispatching`) row by owner decision: "retry" puts it back in its old place in the
+        queue, "abandon" deletes it. Returns its (kind, payload), or None when no such row is stuck."""
+        with self.atomic():
+            row = self.db.execute("SELECT kind,payload FROM intake WHERE id=? AND phase='dispatching'",
+                                  (item_id,)).fetchone()
+            if row is None:
+                return None
+            if decision == "retry":
+                self.db.execute("UPDATE intake SET phase='queued' WHERE id=?", (item_id,))
+            else:
+                self.finish(item_id)
+            return row[0], json.loads(row[1])
 
     def queued(self, limit=50):
         """Oldest-first queued intake rows (id, kind, payload, arrived), at most `limit`. Read-only, for the dash."""

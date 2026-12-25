@@ -6,6 +6,9 @@ DM means sent, not consumed. Only the enrolled agent can acknowledge consumption
 When a wake cannot be sent (no wake channel, or the transport failed), the directory may fall back to a
 DM to the agent's bot (send_dm): a one-line sender prefix, then the same untrusted frame a wake sends, through
 the same transport, shown as "Sent as DM". The recipient comes from AGENTDIR_DM_CHANNELS, else the wake channel.
+
+A send answers True (sent), False (not sent) or None: the transport timed out, so the message may have been sent
+and nothing may send it again.
 """
 import json
 import logging
@@ -19,6 +22,10 @@ log = logging.getLogger('eph-broker.viewer.wake')
 
 
 DM_PREFIX = 'From {doer} via broker view:'
+UNSURE = 'timed out, may have been sent'
+# A wake and its fallback DM run one after the other while the browser waits, and the module host gives up at 10.
+TIMEOUT_S = 4
+DM_MAX_CHARS = 9000   # Zulip cuts a message at 10000 characters
 
 
 def channels(variable='AGENTDIR_WAKE_CHANNELS'):
@@ -40,11 +47,27 @@ def channels(variable='AGENTDIR_WAKE_CHANNELS'):
         return {}
 
 
-def frame(message):
-    return steer.frame(message['text'], message['doer'], message['id'], message['ns'], untrusted=True)
+def frame(message, *more):
+    """One frame per message. consumed_ids() reads only what stands before the first body, so the ids of the
+    others are named there too."""
+    return (''.join(steer.reply_hint(m['id']) for m in more) +
+            '\n\n'.join(steer.frame(m['text'], m['doer'], m['id'], m['ns'], untrusted=True)
+                        for m in (message,) + more))
 
 
-def dm_text(message):
+def batches(messages):
+    """Messages grouped so that each group fits one DM."""
+    group = []
+    for message in messages:
+        if group and len(dm_text(*group, message)) > DM_MAX_CHARS:
+            yield group
+            group = []
+        group.append(message)
+    if group:
+        yield group
+
+
+def dm_text(message, *more):
     """The fallback DM body: a one-line sender prefix (AGENTDIR_DM_PREFIX), then the same untrusted frame a wake
     sends (steer.frame: NFKC, delimiter neutralising, the TEXT_MAX_CHARS cap, the untrusted wrapper).
 
@@ -52,17 +75,17 @@ def dm_text(message):
     or delimiters to the prefix."""
     doer = steer.sender(' '.join(str(message.get('doer') or '').split())) or 'the operator'
     prefix = ' '.join(os.environ.get('AGENTDIR_DM_PREFIX', '').split()) or DM_PREFIX
-    return prefix.replace('{doer}', doer) + '\n' + frame(message)
+    return prefix.replace('{doer}', doer) + '\n' + frame(message, *more)
 
 
-def send(channel, message):
+def send(channel, *messages):
     """Bounded argv-only transport. The credentials path is passed through, never opened here."""
-    return _transport(channel, frame(message), 'wake')
+    return _transport(channel, frame(*messages), 'wake')
 
 
-def send_dm(channel, message):
+def send_dm(channel, *messages):
     """The fallback when a wake cannot be sent: a framed DM to the agent's bot, same transport and deadline."""
-    return _transport(channel, dm_text(message), 'dm fallback')
+    return _transport(channel, dm_text(*messages), 'dm fallback')
 
 
 def _transport(channel, body, what):
@@ -76,10 +99,13 @@ def _transport(channel, body, what):
     try:
         result = subprocess.run([executable, 'dm', channel['handle'], '--stdin'], input=body,
                                 text=True, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                timeout=5)
+                                timeout=TIMEOUT_S)
         if result.returncode == 0:
             return True
         log.warning('%s: DM transport exit=%s', what, result.returncode)
+    except subprocess.TimeoutExpired:
+        log.warning('%s: DM transport timed out; the message may have been sent', what)
+        return None
     except (OSError, ValueError, subprocess.SubprocessError) as exc:  # ValueError: text that cannot be encoded
         log.warning('%s: DM transport failed (%s)', what, type(exc).__name__)
     return False

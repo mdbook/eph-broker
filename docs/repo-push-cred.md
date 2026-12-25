@@ -2,7 +2,7 @@
 
 ## Push credential for a repo
 
-Workers never push. The broker pushes each worker's commit to a new branch, as the user it runs as, using
+Ticket workers never push. The broker pushes each worker's commit to a new branch, as the user it runs as, using
 git's credential store. It needs one line per repo:
 
 ```text

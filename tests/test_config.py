@@ -1441,7 +1441,8 @@ grants = [cc.capability_tool_grant(c) for c in ("write", "code", "general", "inb
 grants.append(cc.capability_tool_grant("code", adjudicated=True))
 for text in map(denied, grants):
     assert "Bash(rm:*)" not in text and "Bash(git checkout:*)" not in text, text
-    assert "Bash(git push:*)" in text and "Bash(sudo:*)" in text and "Read(//**/*.env)" in text, text
+    assert "Bash(sudo:*)" in text and "Read(//**/*.env)" in text, text
+    assert "Bash(git push:*)" in text or "Bash(git push **)" in text, text   # `**`: inbox triage, bare push only
 floor, guard = cc._code_floor(("hook", None)), cc._floor_guard()
 assert not guard.violates("rm -rf build", floor) and not guard.violates("git checkout -- a.txt", floor)
 assert guard.violates("git push origin HEAD", floor) and guard.violates("rm a; git reset --hard", floor)

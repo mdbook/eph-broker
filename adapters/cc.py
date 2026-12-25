@@ -1751,8 +1751,8 @@ _READ_WRAPPER_DENIED = [f"Bash({name}:*)" for name in _READ_WRAPPER_NAMES] + _mc
 # THE DENY-FLOOR IS THE SECURITY CORE (disallow WINS over allow): the only dedicated send tool
 # (`send_gmail_message`) is HARD-DENIED (also excluded at the OAuth scope), and `manage_gmail_filter`
 # (filter CREATION; propose-gated per the signed prompt) is denied while read-only `list_gmail_filters`
-# stays allowed. Cred-free: the full _WRITE_DENIED floor (no git push/remote/config/history-rewrite, no
-# rm/sudo/curl/wget/ssh, no web fetch) is reused verbatim.
+# stays allowed. The _WRITE_DENIED floor (no git config/history-rewrite, no rm/sudo/curl/wget/ssh, no web fetch)
+# is reused, except that triage may run a bare `git push` of its own repo (_INBOX_PUSH_GIT / _INBOX_PUSH_DENIED).
 #
 # ⚠️ TRASH is NOT grant-separable from ARCHIVE (verified live): there is NO `trash_gmail_message`
 # tool; trashing is `modify_gmail_message_labels` with add_label_ids=TRASH, the SAME tool archive needs
@@ -1835,7 +1835,7 @@ _HINDSIGHT = _MCP_RO
 _ZBUS = ["Bash(zbus:*)"] + ([f"Bash({_ZBUS_BIN}:*)"] if os.path.isabs(_ZBUS_BIN) else [])   # NOTIFY_ZBUS
 # DENY-only: zbus by any path (config-independent). Never on an allow list (would admit any `*/zbus`).
 _ZBUS_ANY_DENIED = ["Bash(*/zbus *)"]
-# git STAGE + COMMIT only (ledger + rules.md grooming in the inbox repo); cred-free, NEVER pushes.
+# git STAGE + COMMIT only (ledger + rules.md grooming in the inbox repo); triage adds _INBOX_PUSH_GIT below.
 # Same narrowing as _WRITE_ALLOWED (see its comment): `git diff:*`/`git commit:*` prefix
 # allows are replaced with exact no-path-args diff forms + the exact `-m` commit form, closing the
 # no-index-without-the-flag and -aF/--fil abbreviation bypasses the deny-floor alone couldn't catch.
@@ -1845,7 +1845,11 @@ _INBOX_GIT = ["Bash(git add:*)", "Bash(git commit -m:*)",
               "Bash(git diff --cached --stat)", "Bash(git diff HEAD)",
               "Bash(git log:*)"]
 
-_INBOX_ALLOWED = _READ_ALLOWED + _INBOX_GIT + _GMAIL_READ + _GMAIL_WRITE_SAFE + _HINDSIGHT
+# Triage ONLY (not inbox-chat, not the mail-event rows): push its own ledger commits. EXACT forms:
+# a bare `git push` goes to the clone's own upstream, so no force / refspec / delete / other remote.
+_INBOX_PUSH_GIT = ["Bash(git push)", "Bash(git remote -v)", "Bash(git branch -r)"]
+
+_INBOX_ALLOWED = _READ_ALLOWED + _INBOX_GIT + _INBOX_PUSH_GIT + _GMAIL_READ + _GMAIL_WRITE_SAFE + _HINDSIGHT
 
 # DENY-FLOOR: reuse the whole write deny-floor (push/remote/config/ref-rewrite + rm/sudo/curl/wget/ssh +
 # web) and ADD the Gmail denies that map to REAL tools: send (the only send tool) + manage_gmail_filter
@@ -1861,8 +1865,20 @@ _GMAIL_DENIED = ["mcp__google-workspace__send_gmail_message",
                  "mcp__*__send_gmail_message",   # server-agnostic belt-and-suspenders (send is the worst op)
                  "mcp__google-workspace__manage_gmail_filter"]
 # The same sensitive paths are off-limits for repo stewardship as for reads.
-_INBOX_DENIED = (_WRITE_DENIED + _GMAIL_DENIED
-                 + [f"{tool}({g})" for tool in ("Edit", "Write") for g in _SECRET_FILE_GLOBS])
+# _INBOX_FLOOR is the full floor, used as is by inbox-chat and the mail-event rows.
+_INBOX_FLOOR = (_WRITE_DENIED + _GMAIL_DENIED
+                + [f"{tool}({g})" for tool in ("Edit", "Write") for g in _SECRET_FILE_GLOBS])
+# Triage swaps the three prefix denies that would beat _INBOX_PUSH_GIT for denies of the forms that change
+# something. `**`, not `*`: Claude Code reads one trailing ` *` like `:*`, which also matches the bare command (see
+# the note on `ssh *` above _REMOTE_EXEC_FLOORED). A form not named here (`git branch x`) is still refused, because
+# acceptEdits runs no Bash that is not on the allow-list.
+_INBOX_PUSH_LIFTED = ("Bash(git push:*)", "Bash(git remote:*)", "Bash(git branch:*)")
+_INBOX_PUSH_DENIED = (["Bash(git push **)", "Bash(git remote -v **)", "Bash(git remote --*)"]
+                      + [f"Bash(git remote {verb}:*)" for verb in
+                         ("add", "set-url", "rename", "remove", "rm", "set-head", "set-branches", "prune", "update")]
+                      + ["Bash(git branch -r **)", "Bash(git branch --*)"]
+                      + [f"Bash(git branch -*{flag}*)" for flag in "dDmMcCfut"])
+_INBOX_DENIED = [d for d in _INBOX_FLOOR if d not in _INBOX_PUSH_LIFTED] + _INBOX_PUSH_DENIED
 
 # The "inbox-chat" capability: an ephemeral worker answering a Zulip DM from the operator (zulip_wake.py
 # routes to routing._ZULIP_INBOX_ROW). Same Gmail surface as triage (read + label/archive/draft, send/filter-create
@@ -1936,10 +1952,10 @@ _INBOX_CHAT_HOOK_SETTINGS = {
 
 # _SECRET_FILE_GLOBS / _SECRET_READ_DENIED are now defined once, near _READ_DENIED above;
 # reused here unchanged (this row's own explicit +_SECRET_READ_DENIED below is belt-and-suspenders: it also
-# rides in via _INBOX_DENIED -> _WRITE_DENIED now, but this capability keeps its own explicit tail so it
+# rides in via _INBOX_FLOOR -> _WRITE_DENIED now, but this capability keeps its own explicit tail so it
 # reads correctly standalone).
 _INBOX_CHAT_ALLOWED = _READ_ALLOWED + _INBOX_GIT + _inbox_chat_gmail_allowed()
-_INBOX_CHAT_DENIED = (_INBOX_DENIED + _inbox_chat_gmail_denied()
+_INBOX_CHAT_DENIED = (_INBOX_FLOOR + _inbox_chat_gmail_denied()
                       + ["NotebookEdit", "MultiEdit", "Bash(zbus say:*)"] + _ZBUS[1:] + _ZBUS_ANY_DENIED
                       + _READ_WRAPPER_DENIED
                       + _SECRET_READ_DENIED)
@@ -2229,8 +2245,8 @@ def capability_tool_grant(capability, test_runner=None, bypass_classifier=False,
                     mail_allowed += [f"Bash({command} archive *)"]
         memory = [f"Bash({_READ_WRAPPER} hindsight:*)"] if _READ_WRAPPER else []
         grant[i] = " ".join(_READ_ALLOWED + _INBOX_GIT + memory + mail_allowed)
-        # Empty strict MCP config below is the containment; deny direct MCP tools too.
-        grant[grant.index("--disallowedTools") + 1] += " mcp__*"
+        # Empty strict MCP config below is the containment; deny direct MCP tools too. No push here: the full floor.
+        grant[grant.index("--disallowedTools") + 1] = " ".join(_INBOX_FLOOR + ["mcp__*"])
     elif mail_account is not None:
         raise ValueError("mail_account requires mail_event_only")
     # Legacy callers build these historically bus-capable grants without a route.

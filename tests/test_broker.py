@@ -8013,8 +8013,8 @@ def test_phase2c_inbox_capability_grant_allows_triage_denies_send_filter():
     NOT the per-account --mcp-config: that config only names `google-workspace`, so
     `mcp__hindsight__*` tool ids never existed in this worker's strict-mcp-config surface) + zbus + git
     add/commit + Read/Grep/Glob, and HARD-DENIES the only send tool (send_gmail_message) +
-    manage_gmail_filter (propose-gated creation) + git push/remote/config + destructive shell + raw mcp.sh
-    + web. Deny WINS. TRASH is a PROMPT-layer block (it shares modify_gmail_message_labels
+    manage_gmail_filter (propose-gated creation) + git config, remote changes and any push with arguments +
+    destructive shell + raw mcp.sh + web. Deny WINS. TRASH is a PROMPT-layer block (it shares modify_gmail_message_labels
     with archive; there is no trash tool to deny)."""
     g = capability_tool_grant("inbox")
     pm = g[g.index("--permission-mode") + 1]
@@ -8052,7 +8052,7 @@ def test_phase2c_inbox_capability_grant_allows_triage_denies_send_filter():
     for tok in ("mcp__google-workspace__send_gmail_message",
                 "mcp__*__send_gmail_message",
                 "mcp__google-workspace__manage_gmail_filter",
-                "Bash(git push:*)", "Bash(git remote:*)", "Bash(git config:*)",
+                "Bash(git push **)", "Bash(git remote set-url:*)", "Bash(git config:*)",
                 "Bash(rm:*)", "Bash(sudo:*)", "Bash(curl:*)", "Bash(ssh:*)", "Bash(mcp.sh:*)",
                 "WebFetch", "WebSearch"):
         assert tok in disallowed, (tok, disallowed)
@@ -23860,14 +23860,75 @@ def test_normalize_collapse_route_untrusted_brief():
        "neutralised); routes to inbox/chat with triage's bus identity; never marked completed")
 
 
+def _cc_bash_verdict(allowed, denied, command):
+    """A Claude Code Bash verdict: every `&&` part must match an allow rule and no deny rule. As in Claude Code, a
+    trailing `:*`, or a single wildcard written ` *`, also matches the command without arguments."""
+    from adapters.hermes_gate.gate import split_rules
+
+    def matches(rule, part):
+        if not rule.startswith("Bash("):
+            return False
+        spec = rule[len("Bash("):-1]
+        if spec.endswith(":*"):
+            spec = spec[:-2] + " *"
+        if spec.endswith(" *") and spec.count("*") == 1:
+            pattern = re.escape(spec[:-2]) + "( .*)?"
+        else:
+            pattern = ".*".join(re.escape(piece) for piece in spec.split("*"))
+        return re.fullmatch(pattern, part, re.S) is not None
+
+    return all(any(matches(r, part) for r in split_rules(allowed))
+               and not any(matches(r, part) for r in split_rules(denied)) for part in command.split(" && "))
+
+
+def test_inbox_triage_pushes_only_its_own_repo():
+    """Triage gets three exact git commands; every other push, remote or branch change stays refused."""
+    def rules(capability, **kw):
+        grant = cc.capability_tool_grant(capability, **kw)
+        return grant[grant.index("--allowedTools") + 1], grant[grant.index("--disallowedTools") + 1]
+
+    exact = ("git push", "git remote -v", "git branch -r")
+    refused = ("git push --force", "git push -f", "git push origin main", "git push origin +main",
+               "git push https://git.example.com/x.git", "git push --delete origin x",
+               "git remote add x https://git.example.com/x.git",
+               "git remote set-url origin https://git.example.com/x.git", "git remote rename origin x",
+               "git remote remove origin", "git remote rm origin", "git remote set-head origin x",
+               "git remote set-branches origin x", "git remote prune origin", "git remote update",
+               "git remote -v update", "git remote --verbose update", "git branch -D main", "git branch -rd origin/x",
+               "git branch -r -d origin/x", "git branch --delete x", "git branch -m x", "git branch -f main x")
+    allowed, denied = rules("inbox")
+    for command in exact + ("git commit -m x && git push",):
+        assert _cc_bash_verdict(allowed, denied, command), command
+    # Each of these hits a deny rule, not only a missing allow: it stays refused with all Bash allowed.
+    for command in refused + ("git push && git config x y", "git reset --hard", "git rebase x", "rm x", "ssh host",
+                              "curl x"):
+        assert not _cc_bash_verdict("Bash(*)", denied, command), command
+    for command in ("git branch x", "git -C /x push"):
+        assert not _cc_bash_verdict(allowed, denied, command), command
+    # Nothing else left the floor, and the other workers keep every push denied.
+    assert set(cc._INBOX_FLOOR) - set(cc._INBOX_DENIED) == set(cc._INBOX_PUSH_LIFTED)
+    for other in (rules("inbox", mail_event_only=True), rules("inbox-chat"), rules("write")):
+        for command in exact + refused:
+            assert not _cc_bash_verdict("Bash(*)", other[1], command), command
+    ok("inbox triage: bare git push, git remote -v and git branch -r only; inbox-chat, mail-event and write refuse "
+       "every push")
+
+
+@_needs("prompts/inbox/triage.md")
+def test_inbox_triage_prompt_is_signed():
+    loader = PromptLoader(os.path.join(ROOT, "prompts"), os.path.join(ROOT, "approved-prompts.json"))
+    assert "no remote push except a bare `git push`" in loader.load("triage", domain="inbox")
+    ok("inbox/triage: the push rule is in the prompt and the prompt matches its signed hash")
+
+
 def test_inbox_chat_grant_repo_stewardship_ops_dm_only():
-    from adapters.cc import capability_tool_grant, _INBOX_CHAT_HOOK_SETTINGS, _INBOX_GIT, _INBOX_DENIED
+    from adapters.cc import capability_tool_grant, _INBOX_CHAT_HOOK_SETTINGS, _INBOX_GIT, _INBOX_FLOOR
     g = capability_tool_grant("inbox-chat")
     allowed = g[g.index("--allowedTools") + 1]
     denied = g[g.index("--disallowedTools") + 1]
     assert g[g.index("--permission-mode") + 1] == "acceptEdits"
     assert all(t in allowed for t in _INBOX_GIT)            # reuse triage's git stage/commit grant
-    assert all(t in denied for t in _INBOX_DENIED)         # never drop triage's deny-floor
+    assert all(t in denied for t in _INBOX_FLOOR)          # never drop the full inbox deny-floor
     for d in ("Bash(zbus say:*)", "Bash(*/zbus *)", "Bash(/opt/site/bin/zbus:*)", "Bash(git push:*)",
               "mcp__google-workspace__send_gmail_message", "mcp__*__send_gmail_message", "Bash(mcp.sh:*)"):
         assert d in denied, d
@@ -33628,7 +33689,7 @@ def test_mail_read_command_path_keeps_inbox_deny_floor():
     import inbox_accounts as IA
     from adapters.hermes_gate.gate import split_rules
     a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=None)
-    floor = cc._INBOX_DENIED + ["mcp__*"]
+    floor = cc._INBOX_FLOOR + ["mcp__*"]
     for must in ("mcp__*__send_gmail_message", "Bash(rm:*)", "Bash(sudo:*)", "Bash(curl:*)", "Bash(wget:*)",
                  "Bash(ssh:*)", "Bash(git push:*)", "WebFetch", "WebSearch"):
         assert must in floor, must

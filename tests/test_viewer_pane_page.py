@@ -99,6 +99,7 @@ console.log(JSON.stringify({
         assert directory.pane_hosts('') == []
         for bad in ('{}', '[1]', '[{"match": "a"}]', '[{"match": "a", "url": "/pane", "messages": "yes"}]', '[{"match": "a", "url": "/pane", "pane": 0}]',
                     '[{"match": "(", "url": "/pane"}]', 'nope',
+                    '[{"match": "a", "url": "/pane/../api"}]', '[{"match": "a", "url": "/pane/.."}]', '[{"match": "a", "url": "/./pane"}]',
                     '[{"match": "a", "url": "https://other.example.test/"}]', '[{"match": "a", "url": "//other.example.test"}]'):
             with self.assertLogs('eph-broker.viewer', 'ERROR'):
                 assert directory.pane_hosts(bad) == [], bad
@@ -347,7 +348,7 @@ class PanePageTest(ViewerTest):
             # The page's own limit on a hung request, shortened for the test.
             source = (VIEWER / 'pane.js').read_text()
             assert 'KEY_MS = 15000' in source
-            page.route('**/pane.js', lambda route: route.fulfill(
+            page.route('**/pane.js?*', lambda route: route.fulfill(
                 body=source.replace('KEY_MS = 15000', 'KEY_MS = 1500'), content_type='text/javascript'))
             self.open(page)
             self.shows(page, 'demo harness')
@@ -373,6 +374,41 @@ class PanePageTest(ViewerTest):
             assert self.got == [] and not self.typing(page), self.got
         with patch.object(panes, 'SIZE_S', .2):
             self.browse(run)
+
+    def test_a_background_tab_gives_its_pane_back(self):
+        def run(page):
+            source, asked = (VIEWER / 'pane.js').read_text(), []
+            assert 'HIDDEN_MS = 60000' in source
+
+            def serve(route):
+                asked.append(route.request.url)
+                route.fulfill(body=source.replace('HIDDEN_MS = 60000', 'HIDDEN_MS = 600'), content_type='text/javascript')
+            page.route('**/pane.js?*', serve)
+
+            def look(hidden):
+                page.evaluate('''(hidden) => { Object.defineProperty(document, 'hidden', {configurable: true, get: () => hidden});
+                    document.dispatchEvent(new Event('visibilitychange')); }''', hidden)
+            self.open(page)
+            self.shows(page, 'demo harness')
+            assert len(asked) == 1 and 'v=1' in asked[0], 'pane.js follows the version of ui.js: %s' % asked
+            first = list(self.panes.open)
+            look(True)
+            page.wait_for_timeout(200)
+            look(False)
+            page.wait_for_timeout(700)
+            assert list(self.panes.open) == first, 'a short look elsewhere keeps the pane'
+            page.click('.ov-scr')
+            assert self.typing(page)
+            look(True)
+            self.wait(lambda: not self.panes.open)
+            page.wait_for_timeout(1200)
+            assert not self.panes.open, 'nothing is opened again while nobody looks'
+            look(False)
+            self.wait(lambda: self.panes.open)
+            self.shows(page, 'demo harness')
+            self.hint(page, 'Watching.')
+            assert not self.typing(page), 'typing starts with a new click'
+        self.browse(run)
 
     def test_leaving_the_pane_sends_the_last_keys_or_says_so(self):
         self.fault = lambda data: time.sleep(.4)

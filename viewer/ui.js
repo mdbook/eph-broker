@@ -1750,7 +1750,8 @@ export function mount(el0, ctx = {}) {
     if (!on) return;
     unsent.textContent = '';
     try {
-      const {paneView} = await import(new URL(base + 'pane.js', location.href).href);
+      // The version the host put on this file's address: without it a page left open keeps the old pane.js after an upgrade.
+      const {paneView} = await import(new URL(base + 'pane.js' + new URL(import.meta.url).search, location.href).href);
       await paneLeft;   // or keys typed now could overtake the last ones
       if (stopped || shell !== mine || pane || !mine.ov.classList.contains('v-pane')) return;
       pane = paneView({name: agent.name, url: paneBase(agent),

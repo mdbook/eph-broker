@@ -487,7 +487,8 @@ box and under the accounts that own them.
 | `message` | off | See [Messages to an idle agent](#messages-to-an-idle-agent). |
 
 Each open page gets its own attach on its own PTY, at the pane's own size. The browser never picks the size, so
-opening a phone does not shrink the agent's window. Closing the page hangs up that attach and nothing else. An
+opening a phone does not shrink the agent's window. Closing the page hangs up that attach and nothing else. A tab
+left in the background for a minute does the same, and opens the pane again when you come back. An
 attach command that lets the user switch sessions, as tmux does, reaches every session on that socket, whatever
 `match` says.
 

@@ -82,6 +82,8 @@
   After lost keys the key buttons also wait for a click in the pane, a quick return to the pane keeps the key order,
   and the warning about the last keys shows in the agent list too.
   `"pane": false` in an `AGENTDIR_PANE_HOSTS` entry offers messages without the switch.
+  A browser tab left in the background for a minute closes its pane, so forgotten tabs do not use up `max_panes`. A page
+  left open during a viewer upgrade loads the new pane code. An `AGENTDIR_PANE_HOSTS` url with `.` or `..` in it is refused.
 - Messages from the Agents tab no longer wait for ever: one the agent has not taken within an hour shows
   "Not delivered: expired" and is withdrawn. `AGENTDIR_MESSAGE_MAX_AGE_S` sets the time, `0` turns it off. Update the
   viewer before the clients. A message with a broken character no longer hangs on "Sent, awaiting consumption".

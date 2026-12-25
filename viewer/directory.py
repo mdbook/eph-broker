@@ -83,7 +83,7 @@ def pane_hosts(raw=None):
                     not all(isinstance(item.get(k, False), bool) for k in ('messages', 'pane')) or
                     not all(isinstance(item.get(k, 'x'), str) and item.get(k, 'x').strip() for k in ('sender', 'prefix')) or
                     ('prefix' in item and 'sender' not in item) or
-                    not isinstance(item['url'], str) or not re.fullmatch(r'(?:/[A-Za-z0-9._-]+)+', item['url'])):
+                    not isinstance(item['url'], str) or not re.fullmatch(r'(?:/(?!\.\.?(?:/|$))[A-Za-z0-9._-]+)+', item['url'])):
                 raise ValueError('each item needs match, a pattern for agent names, and url, a path such as /pane/box-a; '
                                  'messages and pane are true or false; sender and prefix are text, prefix only with sender')
             sent_as = {'sender': item['sender'], 'prefix': item.get('prefix', '')} if 'sender' in item else None

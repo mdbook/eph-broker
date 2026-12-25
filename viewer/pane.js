@@ -18,6 +18,7 @@ const CHUNK = 10000;        // characters per POST: fits the server's 64 KB body
 const KEY_MS = 15000;       // for one key POST; the server itself gives up sooner
 const DRAIN_MS = 2000;      // after leaving the pane, for keys still on their way
 const SILENT_MS = 25000;    // the server pings every 10 s
+const HIDDEN_MS = 60000;    // in a background tab: then the pane is closed, so it does not use up max_panes
 const FONT = '"JetBrains Mono","SF Mono",Menlo,"Cascadia Mono","DejaVu Sans Mono",Consolas,monospace';
 // Mouse reporting and focus reporting. Never turned on: a drag or a scroll here would put a shared tmux pane into copy
 // mode, where it stops taking everybody's keys. Selecting text stays in the browser instead.
@@ -368,10 +369,10 @@ export function paneView(o) {
   }
 
   // ---- the stream
-  const wait = (ms) => new Promise((done) => {
+  const wait = (ms) => new Promise((done) => {   // null: until somebody looks at this page
     const end = () => { clearTimeout(t); document.removeEventListener('visibilitychange', seen); signal.removeEventListener('abort', end); done(); };
     const seen = () => { if (!document.hidden) end(); };   // back on this page: do not sit out the rest of the delay
-    const t = setTimeout(end, ms);
+    const t = ms == null ? 0 : setTimeout(end, ms);
     document.addEventListener('visibilitychange', seen); signal.addEventListener('abort', end);
   });
   // One connection, start to finish. Resolves to [state, reason] for what to show until the next one.
@@ -380,6 +381,13 @@ export function paneView(o) {
     let last = Date.now(), ended = null;
     stream = new AbortController();
     const mine = stream, watch = setInterval(() => { if (Date.now() - last > SILENT_MS) mine.abort(); }, 5000);
+    let hiding = 0;
+    const hide = () => {
+      clearTimeout(hiding);
+      if (document.hidden) hiding = setTimeout(() => { ended = 'away'; mine.abort(); }, HIDDEN_MS);
+    };
+    document.addEventListener('visibilitychange', hide, {signal: mine.signal});
+    hide();
     try {
       const r = await fetch(o.url + 'stream', {credentials: 'same-origin', redirect: 'manual', cache: 'no-store', signal: mine.signal});
       if (r.type === 'opaqueredirect' || r.status === 401) return ['signin'];
@@ -405,9 +413,9 @@ export function paneView(o) {
       }
       return ended === 'ended' ? ['none'] : ended === 'renew' ? ['renew'] : lost;
     } catch (err) {
-      return lost;
+      return ended === 'away' ? ['away', 'The pane was closed while this page was in the background.'] : lost;
     } finally {
-      clearInterval(watch); mine.abort();
+      clearInterval(watch); clearTimeout(hiding); mine.abort();
     }
   }
   async function run() {
@@ -447,6 +455,7 @@ export function paneView(o) {
       if (next === 'renew') continue;                                    // the server checks the sign-in once an hour
       setState(next, reason);
       if (next === 'denied' || next === 'signin') return;
+      if (next === 'away') { tries = 0; if (document.hidden) await wait(null); continue; }
       tries = Date.now() - began > 30000 ? 0 : tries + 1;
       await wait(next === 'none' ? 5000 : Math.min(15000, 1000 * 2 ** tries));
     }

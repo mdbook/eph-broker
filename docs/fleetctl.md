@@ -182,10 +182,12 @@ The supervisor asks `has-session` on the row's own server:
 
 As with any tmux row, alive means the session exists, whatever its pane shows. Clear, context reads, the
 supervisor's [`pane_state` reading](#status-file) and `fleetctl attach <agent>` go through `tmux_cmd` and `tmux_socket`. The context watcher's force-clear also needs
-a clean tree, which it checks by running `git status` in `cwd` as the control-plane account. If that account
-cannot read the tree, or git refuses another owner's repository, there is no force-clear; the ceiling nudge and
-the agent's own `clear-request` still work. Do not mark the tree as a git `safe.directory` to get around this:
-the agent controls that repository's config, which could then run commands as the control plane.
+a clean tree, which it checks by running `git status` in `cwd` as the control-plane account. That account needs
+read access to the whole tree, `.git` included; without it there is no force-clear and the log says why, while the
+ceiling nudge and the agent's own `clear-request` still work. The tree may belong to another account: the check trusts
+that one folder for its own calls only and [runs nothing the repo's config names](#whose-tree-it-is). Do not add the
+tree to the control-plane account's git `safe.directory` list: the agent controls that repository's config, and any
+other git command run there could then run the agent's programs as the control plane.
 
 ### Hermes
 
@@ -1079,15 +1081,44 @@ so `FLEETCTL_CONTEXT_UNTRACKED_S` can let old ones pass: with it set above `0`, 
 force-clear only if it changed within that many seconds. The newer of its modification and inode change times
 counts, so a file just copied or unpacked with an old date still blocks. These always block, whatever the setting:
 
-- a change to a tracked file, staged or not
+- a change to a tracked file, staged or not, unless the file is in `FLEETCTL_CONTEXT_IGNORE_FILES` (below)
 - an untracked file that cannot be read
 - an untracked git repo inside the tree. Git lists it as one directory and does not look inside. Add it to
   `.gitignore` or `.git/info/exclude` if it should not count.
+- any unsaved work inside a submodule, untracked files included, whatever its `ignore` setting in `.gitmodules`
+
+Some agents rewrite a small status file all the time without committing it. Name such files in
+`FLEETCTL_CONTEXT_IGNORE_FILES`, separated by commas and relative to the repo's top folder (not to `cwd`):
+`NOW.md,notes/status.md`. New content in one of them, committed before or not, then does not count as unsaved work.
+Deleting or renaming one still does. Names are matched exactly: no wildcards, and `NOW.md` does not cover
+`notes/NOW.md`.
+
+When an agent has been idle long enough but its tree holds back the force-clear, the log says why. It is one line per
+agent when the reason first appears and one each time it changes, not one per sweep. The memory of it starts over when
+the agent's context goes below its floor.
+
+```
+fleetctl context: helper is idle above its floor but not force-cleared: unsaved changes, first in STATE.md
+fleetctl context: helper is idle above its floor but not force-cleared: git failed: fatal: not a git repository (or any of the parent directories): .git
+fleetctl context: helper is idle above its floor but not force-cleared: the git check timed out after 10s
+```
 
 An agent that cannot be read for 30 minutes while its session is alive is logged once as a warning, and once more
 when it reads again. The lines give its name and how long, never pane text, and nobody is paged. A session that is
 not running restarts the 30 minutes. When the broker cannot tell whether it is running, the time keeps counting but
 nothing is logged until it can. A Codex agent whose token count stays null after a reset counts as unreadable too.
+
+#### Whose tree it is
+
+The watcher may run as another account than the owner of the agent's folder. Git refuses such a folder by default, so
+each check passes `safe.directory` for the repo's top folder on the command line. No git config file is changed. The
+agent controls the repo's config, so the check also keeps that config from running a program: hooks, `core.fsmonitor`
+and fetching of missing objects are off, and so are filter drivers the repo's config sets. A driver from the watcher
+account's own global or system config, such as git-lfs, still works. A file that needs a repo-set driver can look
+changed, which blocks the force-clear.
+
+The filter drivers are read just before `git status` runs. A process of the agent that adds one between the two calls
+could still have it run, so where agents are not trusted with the watcher's account, leave the force-clear off.
 
 ### The floors file
 
@@ -1141,6 +1172,7 @@ Hermes rows use `HermesContextSource`, which reads the gateway's state file: see
 | `FLEETCTL_CONTEXT_PERIOD_S` | `60` | Seconds between sweeps (at least 1). |
 | `FLEETCTL_CONTEXT_IDLE_S` | `600` | Seconds an agent above its floor must sit idle, with an unchanged token count, before the force-clear. `0` means the first idle read is enough. |
 | `FLEETCTL_CONTEXT_UNTRACKED_S` | `0` | An untracked file blocks the force-clear only if it changed within this many seconds. `0`: any untracked file blocks. |
+| `FLEETCTL_CONTEXT_IGNORE_FILES` | empty | Comma-separated file names, relative to the repo's top folder, whose changed content does not count as unsaved work. A deleted or renamed one still counts. An absolute name or one outside the repo is logged and left out. |
 | `FLEETCTL_CONTEXT_NUDGE` | `Your context is at {tokens} tokens, past your ceiling of {ceiling}. Reach a clean stopping point, save your state, then send clear-request.` | The ceiling DM. `{name}`, `{tokens}`, `{floor}` and `{ceiling}` are filled in. |
 | `FLEETCTL_CONTEXT_PANE_REGEX` | the claude-hud status line | The pane source's regex. One that does not compile or has no `used` group keeps the watcher off and logs an error. |
 

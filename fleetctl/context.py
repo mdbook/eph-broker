@@ -18,7 +18,8 @@ V1 rules, per agent and sweep:
    clean: one force-clear through the clear driver's path (fleetctl/clear.py, the same gates, cooldown and pages
    as a `clear-request`). A busy pane, a dialog, a tree with uncommitted work or one that cannot be checked is
    left alone. Untracked files count as uncommitted work: all of them, or only the recently changed ones when
-   FLEETCTL_CONTEXT_UNTRACKED_S is set (git_tree_clean).
+   FLEETCTL_CONTEXT_UNTRACKED_S is set (git_tree_clean). Files named in FLEETCTL_CONTEXT_IGNORE_FILES do not count.
+   An idle agent held back by its tree is logged with the reason, once until the reason changes.
 3. At or above the ceiling: one nudge DM to the agent over the fleetctl bus, asking it to save its state and send
    `clear-request`.
 
@@ -33,6 +34,7 @@ Off by default: from_env() returns None unless FLEETCTL_CONTEXT is on. Settings 
 """
 import abc
 import collections
+import errno
 import logging
 import math
 import os
@@ -46,6 +48,7 @@ from fleetctl.panes import IDLE
 from fleetctl.registry import RegistryLoader
 from fleetctl.runtime import RowRoutedRuntime, runtime_for
 from fleetctl import codex, hermes
+import worktree
 
 log = logging.getLogger("eph-broker.fleetctl.context")
 
@@ -57,6 +60,8 @@ DEFAULT_PERIOD_S = 60.0
 DEFAULT_IDLE_S = 600.0
 DEFAULT_GIT_TIMEOUT_S = 10.0
 DEFAULT_UNTRACKED_S = 0.0       # 0: every untracked file blocks a force-clear, however old
+# The status codes that mean only new content in a file: not a delete, rename, type change or merge conflict.
+_CONTENT_CHANGES = (" M", "M ", "MM", "A ", " A", "AM", "??")
 UNREADABLE_LOG_S = 1800.0       # an alive agent unreadable for this long is logged
 DEFAULT_FLOORS_NAME = "context-floors.conf"
 DEFAULT_NUDGE = ("Your context is at {tokens} tokens, past your ceiling of {ceiling}. Reach a clean stopping point, "
@@ -250,46 +255,162 @@ class FloorsLoader:
 
 
 # ---- clean tree ----
-def git_tree_clean(cwd, timeout_s=DEFAULT_GIT_TIMEOUT_S, untracked_s=DEFAULT_UNTRACKED_S, clock=time.time):
-    """True only when `cwd` is a git work tree with no unsaved work. A change to a tracked file, staged or not,
-    always counts. An untracked file counts too (whatever the repo's status.showUntrackedFiles says), unless
-    `untracked_s` is above 0 and the file last changed longer ago than that: a clear does not touch files on disk,
-    so only a file still being worked on is at risk.
+class TreeCheck(collections.namedtuple("TreeCheck", "clean reason")):
+    """git_tree_clean's answer. True as a condition only when the tree is clean; else `reason` says why not."""
+    __slots__ = ()
 
-    Anything that cannot be told is False: a directory that is not a repo, a failed git, an untracked file that
-    cannot be read, an untracked nested repo, or a check that takes longer than `timeout_s` in all."""
+    def __bool__(self):
+        return self.clean
+
+
+class _GitFailed(Exception):
+    """Git refused or failed, or could not see the whole tree."""
+
+
+def git_tree_clean(cwd, timeout_s=DEFAULT_GIT_TIMEOUT_S, untracked_s=DEFAULT_UNTRACKED_S, clock=time.time,
+                   ignore=()):
+    """A TreeCheck, clean only when `cwd` is in a git work tree with no unsaved work. A change to a tracked file,
+    staged or not, always counts. An untracked file counts too (whatever the repo's status.showUntrackedFiles
+    says), unless `untracked_s` is above 0 and the file last changed longer ago than that: a clear does not touch
+    files on disk, so only a file still being worked on is at risk. New or changed content in a file named in
+    `ignore` (paths relative to the repo's top folder) does not count; deleting or renaming one does.
+
+    Anything that cannot be told is not clean: a directory that is not a repo, a failed git, a folder git cannot
+    look into, an untracked file that cannot be read, an untracked nested repo, or a check that takes longer than
+    `timeout_s` in all.
+
+    The repo may belong to another account, whose config this process must not obey: see _TreeGit."""
     if not cwd:
-        return False
-    deadline = time.monotonic() + timeout_s
-
-    def git(*args):
-        r = subprocess.run(["git", "-C", cwd] + list(args), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                           timeout=max(0.0, deadline - time.monotonic()), check=False)
-        return r.stdout if r.returncode == 0 else None
-
+        return TreeCheck(False, "no cwd to check")
     try:
+        path = _unsaved_path(_repo_top(cwd), time.monotonic() + timeout_s, untracked_s, clock(), ignore)
+    except (subprocess.TimeoutExpired, TimeoutError):
+        return TreeCheck(False, "the git check timed out after %gs" % timeout_s)
+    except (OSError, subprocess.SubprocessError, _GitFailed) as e:
+        return TreeCheck(False, "git failed: %s" % _printable(str(e)))
+    if path is not None:
+        return TreeCheck(False, "unsaved changes, first in %s" % _printable(path))
+    return TreeCheck(True, "")
+
+
+def _printable(text):
+    """One bounded log line's worth of text from an agent's repo: no newlines or terminal escapes."""
+    return "".join(c if c.isprintable() else "?" for c in text)[:300]
+
+
+def _repo_top(cwd):
+    """The folder git will find as the top of the repo holding `cwd`, found by looking for `.git` and not by asking
+    git, which answers only for a folder already listed as safe. Without one it is `cwd`, for git to refuse.
+
+    Raises OSError when `cwd` is not a folder that can be read, or when it cannot be told whether a folder on the way
+    up holds a repo: going on to a parent repo then would answer for the wrong tree."""
+    if not stat.S_ISDIR(os.stat(cwd).st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), cwd)
+    start = path = os.path.realpath(cwd)
+    while True:
+        dot = os.path.join(path, ".git")
+        try:
+            if not stat.S_ISREG(os.stat(dot).st_mode):
+                os.lstat(os.path.join(dot, "HEAD"))
+            return path
+        except (FileNotFoundError, NotADirectoryError):
+            pass            # no .git, or one without a HEAD, which is not a repo: git looks further up too
+        parent = os.path.dirname(path)
+        if parent == path:
+            return start
+        path = parent
+
+
+class _TreeGit:
+    """Read-only git calls in one repo that may belong to another account, all within one deadline.
+
+    worktree._wt_argv trusts exactly this folder and turns off hooks and fsmonitor. Two more ways lead from a
+    repo's own config to a program during a status, and are closed here: a lazy fetch of a missing object (a remote
+    helper or ssh command), and filter drivers (`status` pipes a file through its clean filter). Drivers set in this
+    account's global or system config, such as git-lfs, keep working unless the repo's config sets them too."""
+
+    def __init__(self, top, deadline):
+        self.top, self.deadline = top, deadline
+        # No optional locks: a refreshed index would belong to this account. The ceiling keeps git from settling on
+        # a parent repo. LC_ALL: status() reads the messages.
+        self.env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_CEILING_DIRECTORIES=os.path.dirname(top),
+                        GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="none", LC_ALL="C", EPH_GIT_EMPTY="")
+        self.no_filters = self._no_repo_filters()
+
+    def run(self, *args, ok=(0,)):
+        r = subprocess.run(worktree._wt_argv(self.top, *args), env=self.env, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           timeout=max(0.0, self.deadline - time.monotonic()), check=False)
+        if r.returncode not in ok:
+            lines = _lines(r.stderr)
+            raise _GitFailed(next((x for x in lines if x.startswith(("fatal:", "error:"))),
+                                  lines[0] if lines else "exit status %d" % r.returncode))
+        return r
+
+    def _no_repo_filters(self):
+        """Options that empty every filter driver the repo's own config (or a file it includes) sets."""
+        out = self.run("config", "--show-scope", "--name-only", "-z", "--get-regexp", r"^filter\.", ok=(0, 1)).stdout
+        fields = os.fsdecode(out).split("\0")
+        drivers = {key.rpartition(".")[0] for scope, key in zip(fields[::2], fields[1::2])
+                   if scope not in ("global", "system")}
+        # --config-env, because `-c` would split a driver name that has an "=" in it. Empty `required` is false.
+        return ["--config-env=%s.%s=EPH_GIT_EMPTY" % (driver, var)
+                for driver in sorted(drivers) for var in ("clean", "process", "required")]
+
+    def status(self):
+        """[(XY, path)] as `git status --porcelain` lists them. A rename or copy gives its new path."""
         # --untracked-files=all overrides status.showUntrackedFiles=no, which would otherwise hide untracked work.
-        out = git("status", "--porcelain", "-z", "--untracked-files=all")
-        if not out:
-            return out is not None
-        entries = out.rstrip(b"\0").split(b"\0")
-        if untracked_s <= 0 or not all(e.startswith(b"?? ") for e in entries):
-            return False
-        top = git("rev-parse", "--show-toplevel")       # the paths are relative to it, not to cwd
-    except (OSError, subprocess.SubprocessError) as e:
-        log.warning("fleetctl context: git check in %s failed: %s", cwd, e)
-        return False
-    if not top:
-        return False
-    top = top[:-1] if top.endswith(b"\n") else top
-    now = clock()
-    for entry in entries:
+        # Git would check a submodule under that submodule's config: _unsaved_path does it instead.
+        r = self.run(*self.no_filters, "status", "--porcelain", "-z", "--untracked-files=all",
+                     "--ignore-submodules=dirty")
+        # Git skips what it has no permission to look into, says so and still exits 0. A config, ignore or attributes
+        # file it cannot read ("unable to access") hides no work.
+        unseen = [x for x in _lines(r.stderr) if not x.startswith("warning: unable to access")]
+        if unseen:
+            raise _GitFailed(unseen[0])
+        fields = iter(r.stdout.split(b"\0")[:-1])
+        entries = []
+        for field in fields:
+            entries.append((field[:2].decode("ascii"), os.fsdecode(field[3:])))
+            if b"R" in field[:2] or b"C" in field[:2]:
+                next(fields, None)                      # the old path
+        return entries
+
+    def root(self):
+        """The folder status paths are relative to: `top`, unless the repo sets core.worktree."""
+        return os.fsdecode(self.run("rev-parse", "--show-toplevel").stdout)[:-1]
+
+    def submodules(self):
+        """The paths of the submodules in the index."""
+        out = os.fsdecode(self.run("ls-files", "--stage", "-z").stdout)
+        return [entry.partition("\t")[2] for entry in out.split("\0") if entry.startswith("160000 ")]
+
+
+def _lines(stderr):
+    return [x.strip() for x in os.fsdecode(stderr).splitlines() if x.strip()]
+
+
+def _unsaved_path(top, deadline, untracked_s, now, ignore=()):
+    """The first path with unsaved work in the repo at `top` or its submodules, or None when there is none."""
+    git = _TreeGit(top, deadline)
+    entries = [(xy, path) for xy, path in git.status() if not (path in ignore and xy in _CONTENT_CHANGES)]
+    root = git.root()
+    for xy, path in entries:
         if time.monotonic() >= deadline:
-            log.warning("fleetctl context: checking untracked files in %s took over %ss", cwd, timeout_s)
-            return False
-        if not _old_file(os.path.join(top, entry[3:]), now, untracked_s):
-            return False
-    return True
+            raise TimeoutError()
+        if xy != "??" or untracked_s <= 0 or not _old_file(os.path.join(root, path), now, untracked_s):
+            return path
+    for path in git.submodules():
+        sub = os.path.join(root, path)
+        try:
+            os.lstat(os.path.join(sub, ".git"))
+        except (FileNotFoundError, NotADirectoryError):
+            continue                                    # not checked out: it holds no work
+        # The untracked window and the ignored names are for the agent's own repo, not for the ones inside it.
+        found = _unsaved_path(os.path.realpath(sub), deadline, 0, now)
+        if found is not None:
+            return os.path.join(path, found)
+    return None
 
 
 def _old_file(path, now, age_s):
@@ -322,13 +443,14 @@ class ContextWatcher:
 
     `bus` (a fleetctl Bus, send only) carries the ceiling nudge; None means no nudges. `clear(name)` starts one
     force-clear (the clear driver's path) and `observe(name)` returns the pane's Classification; with either None
-    there are no force-clears. `tree_clean(row)` says whether the agent's work is all saved; the default is
-    git_tree_clean on the row's cwd with `untracked_s`. `alive(row, now)` is True, False or None (cannot tell) for
-    the agent's session; without it an unreadable agent is never logged."""
+    there are no force-clears. `tree_clean(row)` says whether the agent's work is all saved, as a TreeCheck or a
+    plain bool; the default is git_tree_clean on the row's cwd with `untracked_s` and `ignore_files`.
+    `alive(row, now)` is True, False or None (cannot tell) for the agent's session; without it an unreadable agent
+    is never logged."""
 
     def __init__(self, loader, source, floors, bus=None, clear=None, observe=None, tree_clean=None,
                  nudge=DEFAULT_NUDGE, idle_s=DEFAULT_IDLE_S, period=DEFAULT_PERIOD_S, host="", clock=time.time,
-                 untracked_s=DEFAULT_UNTRACKED_S, alive=None):
+                 untracked_s=DEFAULT_UNTRACKED_S, alive=None, ignore_files=()):
         self.loader = loader
         self.source = source
         self.floors = floors
@@ -336,14 +458,16 @@ class ContextWatcher:
         self.clear = clear
         self.observe = observe
         self.untracked_s = float(untracked_s)
-        self.tree_clean = tree_clean or (lambda row: git_tree_clean(row.get("cwd"), untracked_s=self.untracked_s))
+        self.ignore_files = tuple(ignore_files)
+        self.tree_clean = tree_clean or (lambda row: git_tree_clean(row.get("cwd"), untracked_s=self.untracked_s,
+                                                                    ignore=self.ignore_files))
         self.alive = alive
         self.nudge = nudge
         self.idle_s = float(idle_s)
         self.period = float(period)
         self.host = host
         self.clock = clock
-        self._state = {}            # name -> {"nudged", "cleared", "idle_since", "tokens"}
+        self._state = {}            # name -> {"nudged", "cleared", "idle_since", "tokens", "held"}
         self._unread = {}           # name -> {"since", "logged"} while the agent cannot be read
         self._status = {}
         self._stop = threading.Event()
@@ -410,11 +534,12 @@ class ContextWatcher:
             return {"state": "unknown", "floor": limits.floor, "ceiling": limits.ceiling}
         self._note_readable(name, now)
         out = {"tokens": reading.tokens, "floor": limits.floor, "ceiling": limits.ceiling}
-        st = self._state.setdefault(name, {"nudged": False, "cleared": False, "idle_since": None, "tokens": None})
+        st = self._state.setdefault(name, {"nudged": False, "cleared": False, "idle_since": None, "tokens": None,
+                                           "held": None})
         changed = st["tokens"] != reading.tokens
         st["tokens"] = reading.tokens
         if reading.tokens < limits.floor:
-            st.update(nudged=False, cleared=False, idle_since=None)
+            st.update(nudged=False, cleared=False, idle_since=None, held=None)
             return dict(out, state="below_floor")
         if self._force_clear(name, row, st, changed, now):
             return dict(out, state="force_cleared")
@@ -467,7 +592,12 @@ class ContextWatcher:
             st["idle_since"] = now                      # idle now, or it did something since the last sweep
         if now - st["idle_since"] < self.idle_s:
             return False
-        if not self.tree_clean(row):
+        tree = self.tree_clean(row)
+        if not tree:
+            reason = getattr(tree, "reason", "") or "its tree is not clean"
+            if reason != st["held"]:                    # not on every sweep
+                st["held"] = reason
+                log.warning("fleetctl context: %s is idle above its floor but not force-cleared: %s", name, reason)
             return False
         st["cleared"] = True                            # one attempt: a refusal is paged by the driver, not retried
         log.info("fleetctl context: %s is idle above its floor with a clean tree, force-clearing", name)
@@ -506,6 +636,21 @@ def _num(key, default, minimum):
         log.error("fleetctl config: %s=%r is not a number >= %s, using %s", key, raw, minimum, default)
         return default
     return value
+
+
+def _ignore_files():
+    """FLEETCTL_CONTEXT_IGNORE_FILES: comma-separated file names relative to the repo's top folder."""
+    names = []
+    for raw in os.environ.get("FLEETCTL_CONTEXT_IGNORE_FILES", "").split(","):
+        if not raw.strip():
+            continue
+        name = os.path.normpath(raw.strip())
+        if os.path.isabs(name) or name.split(os.sep)[0] in (".", ".."):
+            log.error("fleetctl config: FLEETCTL_CONTEXT_IGNORE_FILES: %r is not a file name relative to the repo's "
+                      "top folder, leaving it out", raw.strip())
+            continue
+        names.append(name)
+    return tuple(names)
 
 
 def floors_path():
@@ -557,7 +702,7 @@ def from_env(clear_driver=None, runtime=None, bus_factory=None):
                           period=_num("FLEETCTL_CONTEXT_PERIOD_S", DEFAULT_PERIOD_S, 1),
                           host=os.environ.get("BROKER_HOST", "").strip(),
                           untracked_s=_num("FLEETCTL_CONTEXT_UNTRACKED_S", DEFAULT_UNTRACKED_S, 0),
-                          alive=lambda row, now: session_alive(runtime, row, now))
+                          alive=lambda row, now: session_alive(runtime, row, now), ignore_files=_ignore_files())
 
 
 def start_from_env(clear_driver=None):

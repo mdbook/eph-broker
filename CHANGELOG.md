@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The fleetctl context watcher force-clears an idle agent whose folder belongs to another account; git used to refuse
+  that folder and the agent was never cleared. It runs no program the agent's repo config names. When the tree holds
+  back a force-clear, the log says why, once until the reason changes. New setting `FLEETCTL_CONTEXT_IGNORE_FILES`
+  (default empty): files, such as a status file, whose changed content is not unsaved work. See
+  [docs/fleetctl.md](docs/fleetctl.md#the-context-watcher).
 - The message box on a run page keeps one draft per run. Before, text typed for one run was still in the box when you
   opened another, and could go to the wrong one. Enter does nothing while a message is being sent, so it no longer goes
   out twice, and text you change during the send stays in the box.

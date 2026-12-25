@@ -707,20 +707,242 @@ class UntrackedAgeTests(unittest.TestCase):
 
     def test_one_time_limit_covers_the_whole_check(self):
         self.write("old.txt")
-        with self.assertLogs("eph-broker.fleetctl.context", "WARNING"):
-            self.assertFalse(self.clean(timeout_s=0))
+        self.assertEqual(self.clean(timeout_s=0), (False, "the git check timed out after 0s"))
         # git answers in time, then the clock runs out before the files are checked.
         real, ticks = X.subprocess.run, [0.0]
 
         def slow(argv, **kw):
-            self.assertLessEqual(kw["timeout"], 10.0 - ticks[0])
+            self.assertLessEqual(kw["timeout"], 12.0 - ticks[0])
             r = real(argv, **dict(kw, timeout=30))
-            ticks[0] += 5.0
+            ticks[0] += 4.0
             return r
 
         with patch.object(X.subprocess, "run", slow), patch.object(X.time, "monotonic", lambda: ticks[0]):
-            with self.assertLogs("eph-broker.fleetctl.context", "WARNING"):
-                self.assertFalse(self.clean(timeout_s=10.0))
+            self.assertEqual(self.clean(timeout_s=12.0), (False, "the git check timed out after 12s"))
+        self.assertEqual(ticks[0], 12.0)                # filter list, status, top folder
+
+
+@unittest.skipUnless(shutil.which("git"), "git not installed")
+class ForeignTreeTests(unittest.TestCase):
+    """git_tree_clean on a repo whose owner and config the watcher does not trust, and its reasons."""
+    LOGGER = "eph-broker.fleetctl.context"
+    git, write = UntrackedAgeTests.git, UntrackedAgeTests.write
+
+    def setUp(self):
+        self.base = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.base)
+        self.dir = os.path.join(self.base, "repo")
+        self.ran = os.path.join(self.base, "ran")       # exists once a program from the repo's config has run
+        self.script = os.path.join(self.base, "script")
+        with open(self.script, "w") as f:
+            f.write("#!/bin/sh\ntouch '%s'\ncat\n" % self.ran)
+        os.chmod(self.script, 0o755)
+        self.gitconfig = os.path.join(self.base, "gitconfig")
+        Path(self.gitconfig).write_text("")
+        p = patch.dict(os.environ, GIT_CONFIG_GLOBAL=self.gitconfig, GIT_CONFIG_NOSYSTEM="1")
+        p.start()
+        self.addCleanup(p.stop)
+        os.mkdir(self.dir)
+        self.git("init", "-q")
+        self.write("NOW.md", "one\n")
+        self.write("sub/work.txt", "one\n")
+        self.commit()
+
+    def commit(self, cwd=None):
+        self.git("add", "-A", cwd=cwd)
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "c", cwd=cwd)
+
+    def check(self, cwd=None, **kw):
+        return X.git_tree_clean(cwd or self.dir, **kw)
+
+    def test_another_owners_repo_is_checked_also_from_a_subfolder(self):
+        sub = os.path.join(self.dir, "sub")
+        link = os.path.join(self.base, "link")
+        os.symlink(sub, link)
+        # Git's own test knob: every repo looks foreign-owned, without chown or root.
+        with patch.dict(os.environ, GIT_TEST_ASSUME_DIFFERENT_OWNER="1"):
+            plain = subprocess.run(["git", "-C", sub, "status"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertIn(b"dubious ownership", plain.stderr)
+            for cwd in (self.dir, sub, link):
+                self.assertEqual(self.check(cwd), (True, ""))
+            self.write("sub/work.txt", "two\n")
+            for cwd in (self.dir, sub, link):
+                self.assertEqual(self.check(cwd), (False, "unsaved changes, first in sub/work.txt"))
+        self.assertEqual(Path(self.gitconfig).read_text(), "")
+
+    def test_an_empty_dot_git_folder_is_not_the_top(self):
+        os.mkdir(os.path.join(self.dir, "sub", ".git"))
+        self.assertTrue(self.check(os.path.join(self.dir, "sub")))
+
+    def test_a_missing_cwd_under_a_clean_repo_blocks(self):
+        self.assertTrue(self.check())
+        gone = os.path.join(self.dir, "gone")
+        self.assertEqual(self.check(gone), (False, "git failed: [Errno 2] No such file or directory: %r" % gone))
+        self.assertRegex(self.check(os.path.join(self.dir, "NOW.md")).reason, "^git failed: .*Not a directory")
+
+    def test_an_unreadable_dot_git_under_a_clean_repo_blocks(self):
+        inner = os.path.join(self.dir, "inner")
+        os.mkdir(inner)
+        self.git("init", "-q", cwd=inner)
+        self.write("inner/work.txt")
+        self.write(".gitignore", "inner/\n")
+        self.git("add", ".gitignore")
+        self.commit()
+        self.assertTrue(self.check())
+        head, real = os.path.join(inner, ".git", "HEAD"), os.lstat
+
+        def lstat(path, **kw):                          # patched, not chmod: root (a CI container) can enter any folder
+            if path == head:
+                raise PermissionError(13, "Permission denied", path)
+            return real(path, **kw)
+
+        with patch.object(X.os, "lstat", lstat):
+            self.assertEqual(self.check(inner), (False, "git failed: [Errno 13] Permission denied: %r" % head))
+
+    def test_refusal_and_no_repo_give_gits_error_line(self):
+        refused = subprocess.CompletedProcess([], 128, b"", b"warning: x\nfatal: detected dubious\x1b[2J ownership\n")
+        with patch.object(X.subprocess, "run", return_value=refused):
+            self.assertEqual(self.check(), (False, "git failed: fatal: detected dubious?[2J ownership"))
+        plain = os.path.join(self.base, "plain")
+        os.mkdir(plain)
+        self.assertRegex(self.check(plain).reason, "^git failed: fatal: not a git repository")
+        with patch.object(X.subprocess, "run", side_effect=FileNotFoundError("no git")):
+            self.assertEqual(self.check(), (False, "git failed: no git"))
+
+    def test_a_folder_git_could_not_look_into_blocks(self):
+        real = subprocess.run
+        for line, clean in ((b"warning: could not open directory 'private/': Permission denied\n", False),
+                            (b"sub/work.txt: Permission denied\n", False),
+                            (b"warning: unable to access '.gitignore': Permission denied\n", True)):
+            def run(argv, **kw):
+                r = real(argv, **kw)
+                if "status" in argv:
+                    r.stderr = line
+                return r
+            with patch.object(X.subprocess, "run", run):
+                self.assertEqual(self.check().clean, clean, line)
+
+    def dirty_stat(self, rel, cwd=None):
+        """Same content, new times: git has to read the file, through its clean filter, to compare it."""
+        os.utime(os.path.join(cwd or self.dir, rel), (1, 1))
+
+    def test_fsmonitor_and_hooks_of_the_repo_do_not_run(self):
+        self.git("config", "core.fsmonitor", self.script)
+        shutil.copy(self.script, os.path.join(self.dir, ".git", "hooks", "post-index-change"))
+        self.git("status", "--porcelain")
+        self.assertTrue(os.path.exists(self.ran))       # the trap works
+        os.unlink(self.ran)
+        self.dirty_stat("NOW.md")
+        self.assertTrue(self.check())
+        self.assertFalse(os.path.exists(self.ran))
+
+    def test_filter_drivers_of_the_repo_do_not_run(self):
+        included = os.path.join(self.base, "included")
+        Path(included).write_text('[filter "a=b.C"]\n\tclean = %s\n\trequired = true\n' % self.script)
+        self.write(".gitattributes", "NOW.md filter=x\nsub/work.txt filter=a=b.C\n")
+        self.commit()
+        self.git("config", "filter.x.process", self.script)
+        self.git("config", "filter.x.clean", self.script)
+        self.git("config", "include.path", included)
+        for rel in ("NOW.md", "sub/work.txt"):
+            self.dirty_stat(rel)
+        self.assertEqual(self.check(), (True, ""))
+        self.assertFalse(os.path.exists(self.ran))
+        self.git("config", "--unset", "filter.x.process")
+        self.git("status", "--porcelain")
+        self.assertTrue(os.path.exists(self.ran))       # the trap works
+
+    def test_filter_driver_of_the_watchers_own_config_still_works(self):
+        Path(self.gitconfig).write_text('[filter "up"]\n\tclean = tr a-z A-Z\n')
+        self.write(".gitattributes", "NOW.md filter=up\n")
+        self.git("add", ".gitattributes")
+        self.git("-c", "filter.up.clean=tr a-z A-Z", "add", "--renormalize", "NOW.md")      # git() has no global config
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "filtered")
+        self.dirty_stat("NOW.md")
+        self.assertEqual(self.check(), (True, ""))
+        self.git("config", "filter.up.clean", self.script)      # now the repo names it: off, so NOW.md looks changed
+        self.assertEqual(self.check(), (False, "unsaved changes, first in NOW.md"))
+        self.assertFalse(os.path.exists(self.ran))
+
+    def test_submodule_work_blocks_and_its_config_runs_nothing(self):
+        sub = os.path.join(self.dir, "module")
+        os.mkdir(sub)
+        self.git("init", "-q", cwd=sub)
+        Path(sub, "m.txt").write_text("one\n")
+        Path(sub, ".gitattributes").write_text("m.txt filter=x\n")
+        self.commit(cwd=sub)
+        self.git("update-index", "--add", "--cacheinfo",
+                 "160000,%s,module" % subprocess.check_output(["git", "-C", sub, "rev-parse", "HEAD"]).decode().strip())
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "module")
+        self.git("config", "filter.x.clean", self.script, cwd=sub)
+        self.git("config", "core.fsmonitor", self.script, cwd=sub)
+        self.dirty_stat("m.txt", cwd=sub)
+        with patch.dict(os.environ, GIT_TEST_ASSUME_DIFFERENT_OWNER="1"):
+            self.assertEqual(self.check(), (True, ""))
+            Path(sub, "new.txt").write_text("work\n")
+            self.assertEqual(self.check(ignore=("new.txt",)), (False, "unsaved changes, first in module/new.txt"))
+        self.assertFalse(os.path.exists(self.ran))
+
+    def test_ignored_file_changed(self):
+        self.write("NOW.md", "two\n")
+        self.assertEqual(self.check(), (False, "unsaved changes, first in NOW.md"))
+        for cwd in (self.dir, os.path.join(self.dir, "sub")):   # relative to the top folder, not to cwd
+            self.assertTrue(self.check(cwd, ignore=("NOW.md",)))
+        self.git("add", "NOW.md")
+        self.assertTrue(self.check(ignore=("NOW.md",)))
+        self.write("NOW.md", "three\n")
+        self.assertTrue(self.check(ignore=("NOW.md",)))
+        self.write("sub/NOW.md")                                # another file with the same name
+        self.assertEqual(self.check(ignore=("NOW.md",)).reason, "unsaved changes, first in sub/NOW.md")
+        self.assertTrue(self.check(ignore=("NOW.md", "sub/NOW.md")))
+
+    def test_ignored_file_and_a_real_change(self):
+        self.write("NOW.md", "two\n")
+        self.write("sub/work.txt", "two\n")
+        self.assertEqual(self.check(ignore=("NOW.md",)), (False, "unsaved changes, first in sub/work.txt"))
+
+    def test_deleted_or_renamed_ignored_file_blocks(self):
+        os.unlink(os.path.join(self.dir, "NOW.md"))
+        self.assertFalse(self.check(ignore=("NOW.md",)))
+        self.git("checkout", "-q", "NOW.md")
+        self.assertTrue(self.check(ignore=("NOW.md",)))
+        self.git("mv", "NOW.md", "LATER.md")
+        self.assertEqual(self.check(ignore=("NOW.md",)).reason, "unsaved changes, first in LATER.md")
+        self.assertFalse(self.check(ignore=("NOW.md", "LATER.md")))
+        self.git("rm", "-q", "--cached", "LATER.md")
+        os.unlink(os.path.join(self.dir, "LATER.md"))
+        self.write("NOW.md", "back\n")                          # deleted in the index, untracked on disk
+        self.assertFalse(self.check(ignore=("NOW.md",)))
+
+    def test_reason_is_logged_once_until_it_changes(self):
+        clear, tokens = Recorder(), {"agent-a": 120000}
+        w = X.ContextWatcher(TC.FakeLoader([row("agent-a", cwd=self.dir)]), FakeSource(tokens),
+                             FakeFloors({"agent-a": X.Floors(100000, 160000)}), bus=FakeBus(), clear=clear,
+                             observe=lambda n: Classification(IDLE, "", "test"), idle_s=0, ignore_files=["NOW.md"])
+
+        def sweeps(*times):
+            with self.assertLogs(self.LOGGER, "INFO") as cm:
+                X.log.info("sentinel")
+                for t in times:
+                    w.sweep(now=t)
+            return [r.getMessage() for r in cm.records[1:]]
+
+        line = "fleetctl context: agent-a is idle above its floor but not force-cleared: unsaved changes, first in %s"
+        self.write("NOW.md", "two\n")
+        self.write("sub/work.txt", "two\n")
+        self.assertEqual(sweeps(0, 60, 120), [line % "sub/work.txt"])
+        self.write("a.txt")
+        self.git("add", "a.txt")
+        self.assertEqual(sweeps(180, 240), [line % "a.txt"])
+        tokens["agent-a"] = 50000                               # below the floor: the next climb logs again
+        self.assertEqual(sweeps(300), [])
+        tokens["agent-a"] = 120000
+        self.assertEqual(sweeps(360, 420), [line % "a.txt"])
+        self.assertEqual(clear.calls, [])
+        self.commit()
+        self.write("NOW.md", "three\n")
+        self.assertEqual(len(sweeps(480)), 1)                   # the force-clear's own line
+        self.assertEqual(clear.calls, ["agent-a"])
 
 
 class UnreadableLogTests(unittest.TestCase):
@@ -837,7 +1059,18 @@ class ConfigTests(unittest.TestCase):
             self.assertIsNotNone(w.alive)
             with patch.object(X, "git_tree_clean") as check:
                 w.tree_clean(row("agent-a", cwd="/srv/a"))
-            check.assert_called_once_with("/srv/a", untracked_s=want)
+            check.assert_called_once_with("/srv/a", untracked_s=want, ignore=())
+
+    def test_ignore_files_reach_the_tree_check_and_bad_names_are_left_out(self):
+        with self.env(FLEETCTL_CONTEXT="1",
+                      FLEETCTL_CONTEXT_IGNORE_FILES="NOW.md, ./notes/my status.md,,/etc/x,../y,a/../../z,."):
+            with self.assertLogs("eph-broker.fleetctl.context", "ERROR") as cm:
+                w = X.from_env(runtime=StatusRuntime({}), bus_factory=lambda names: FakeBus())
+        self.assertEqual(w.ignore_files, ("NOW.md", "notes/my status.md"))
+        self.assertEqual(sum("IGNORE_FILES" in line for line in cm.output), 4)
+        with patch.object(X, "git_tree_clean") as check:
+            w.tree_clean(row("agent-a", cwd="/srv/a"))
+        check.assert_called_once_with("/srv/a", untracked_s=0.0, ignore=("NOW.md", "notes/my status.md"))
 
 
 if __name__ == "__main__":

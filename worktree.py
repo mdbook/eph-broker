@@ -7,11 +7,13 @@ silently re-inherit one from the working directory. This is belt and suspenders 
 Root charters remain readable as git-excluded, read-only .txt copies under .eph/repo-rules/.
 Their tracked paths are skip-worktree so broad worker staging cannot commit the hiding.
 Code publication also refuses committed root-charter deletions before opening an MR.
+WORKER_KEEP_REPO_INSTRUCTIONS=1 leaves the charters in place (no copies, and saves include edits to them).
 
 Value-free: git plumbing only, no secrets.
 """
 import os, re, shutil, subprocess, logging, time, hashlib, fnmatch, tempfile
 
+import runtime_settings
 import sandbox
 
 log = logging.getLogger("eph-broker.worktree")
@@ -44,10 +46,25 @@ def _fetch_branch_sha(repo, remote, ref, *pre, env=None):
 _CHARTER_NAMES = ("CLAUDE.md", "AGENTS.md")
 _CHARTER_SUFFIX = "-AGENT.md"          # e.g. CODER-AGENT.md
 _REPO_RULES_DIR = ".eph/repo-rules"
+# The opt-out: root charters stay in the checkout as ordinary files a worker can read, edit and commit. Read once,
+# so every worktree of this process is cut and saved under one rule. publish_mr refuses to delete them either way.
+KEEP_REPO_INSTRUCTIONS = runtime_settings.startup_flag("WORKER_KEEP_REPO_INSTRUCTIONS")
 _SALVAGE_EXCLUDE_DEFAULT = ("scratch/**,*/scratch/**,.scratch/**,*/.scratch/**,tmp/**,*/tmp/**,"
                             ".env,*/.env,.env.*,*/.env.*,.*-env,*/.*-env")
 WIP_UNTRACKED_MAX_BYTES_DEFAULT = 1024 * 1024
 WIP_SKIPPED_LIST_MAX = 50                # skipped paths named in a WIP message/escalation before "and N more"
+
+
+def _hidden_charter(path):
+    """True for a root charter the broker took out of the worktree, which a save must therefore leave out."""
+    return not KEEP_REPO_INSTRUCTIONS and "/" not in path and (
+        path in _CHARTER_NAMES or path.endswith(_CHARTER_SUFFIX))
+
+
+def _saved_pathspecs():
+    """The pathspecs of a save: everything but the hidden charters."""
+    return (".",) if KEEP_REPO_INSTRUCTIONS else (
+        ".", ":(top,exclude)CLAUDE.md", ":(top,exclude)AGENTS.md", f":(top,exclude,glob)*{_CHARTER_SUFFIX}")
 
 
 def _salvage_exclude_globs():
@@ -81,7 +98,7 @@ def _wip_untracked_split(path, env):
     globs, cap = _salvage_exclude_globs(), _wip_untracked_max_bytes()
     add, skipped = [], []
     for p in sorted(filter(None, out.split("\0"))):
-        if ("/" not in p and (p in _CHARTER_NAMES or p.endswith(_CHARTER_SUFFIX))) or p.startswith(".eph/"):
+        if _hidden_charter(p) or p.startswith(".eph/"):
             continue
         if p.endswith("/"):                               # an embedded git repository, not a file
             skipped.append((p, "nested repository"))
@@ -660,8 +677,9 @@ class WorktreeManager:
             # scopes --worktree writes to THIS ephemeral worktree, leaving the bridges' hooks intact.
             _git(repo, "config", "extensions.worktreeConfig", "true")
             _git(path, "config", "--worktree", "core.hooksPath", "/dev/null")
-        _copy_repo_rules(path)             # readable inside the harness's worktree read_root
-        strip_charter(path)                # charter-free cwd
+        if not KEEP_REPO_INSTRUCTIONS:
+            _copy_repo_rules(path)         # readable inside the harness's worktree read_root
+            strip_charter(path)            # charter-free cwd
         cut_sha = _git(path, "rev-parse", "HEAD")
         self._gitdirs[key] = _gitdir_pointer(path)   # recorded BEFORE the worker ever runs in `path`
         self._made[key] = (repo, path, cut_sha)
@@ -849,8 +867,7 @@ class WorktreeManager:
             head = _git(path, "rev-parse", "HEAD", env=env)
             if not cut_sha or not int(_git(path, "rev-list", "--count", f"{cut_sha}..{head}", env=env)):
                 return False
-            paths = (".", ":(top,exclude)CLAUDE.md", ":(top,exclude)AGENTS.md",
-                     f":(top,exclude,glob)*{_CHARTER_SUFFIX}")
+            paths = _saved_pathspecs()
             st = subprocess.run(_wt_argv(path, "status", "--porcelain", "--untracked-files=no",
                                          "--ignore-submodules=none", "--", *paths),
                                 capture_output=True, text=True, env=env)
@@ -951,8 +968,7 @@ class WorktreeManager:
             tracked = names("ls-tree", "-r", "--name-only", "-z", "HEAD")
             candidates = tracked | names("ls-files", "-z", "--cached", "--others", "--exclude-standard")
             globs = _salvage_exclude_globs()
-            paths = sorted(p for p in candidates if not (
-                "/" not in p and (p in ("CLAUDE.md", "AGENTS.md") or p.endswith(_CHARTER_SUFFIX)))
+            paths = sorted(p for p in candidates if not _hidden_charter(p)
                 and not p.startswith(".eph/")
                 and (p in tracked or (os.path.lexists(os.path.join(path, p))
                                      and not any(fnmatch.fnmatchcase(p, g) for g in globs))))
@@ -1008,8 +1024,7 @@ class WorktreeManager:
         env = _wt_env(path)                              # no global/system config in the worker worktree
         env.update(self._git_identities.get(key, {}))
         self._wip_skipped.pop(key, None)
-        _git(path, "add", "-u", "--", ".", ":(top,exclude)CLAUDE.md", ":(top,exclude)AGENTS.md",
-             f":(top,exclude,glob)*{_CHARTER_SUFFIX}", env=env)
+        _git(path, "add", "-u", "--", *_saved_pathspecs(), env=env)
         skipped = []
         if _wip_include_untracked():
             add, skipped = _wip_untracked_split(path, env)
@@ -1052,8 +1067,7 @@ class WorktreeManager:
         no push, no commit. Raises on a git/IO failure (the caller logs it)."""
         repo, path, cut_sha = self._checked(key)        # fail closed on a repointed .git
         env = _wt_env(path)                              # no global/system config in the worker worktree
-        _git(path, "add", "-A", "--", ".", ":(top,exclude)CLAUDE.md", ":(top,exclude)AGENTS.md",
-             f":(top,exclude,glob)*{_CHARTER_SUFFIX}", env=env)
+        _git(path, "add", "-A", "--", *_saved_pathspecs(), env=env)
         diff = subprocess.run(_wt_argv(path, "diff", "--cached", "--binary", *_NO_EXT_DIFF),
                               check=True, capture_output=True, env=env).stdout   # bytes (non-UTF-8 files)
         if not diff.strip():

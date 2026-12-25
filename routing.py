@@ -15,6 +15,7 @@ import provenance
 import site_env  # noqa: F401  load the site overlay before the env reads below
 import config_paths
 import inbox_accounts
+import runtime_settings
 import tickets
 import cd   # reused by the tiered MR review below for cd._patterns(tier_cfg, repo) - its Full-path glob
             # CATEGORIES, keyed fresh per call to the MR's own repo/site-config (never its
@@ -1850,10 +1851,12 @@ _MR_REVIEW_FULL_PATHS_BUILTIN = ",".join([
     "prompts/*", "*/prompts/*", "SKILL.md", "commands/*.md", "*/commands/*.md",
 ])
 # MR_REVIEW_FULL_PATHS, when set, only ADDS globs onto the built-in list above (same add-only contract
-# as cd.py's own config/cd-tier.json): a site can WIDEN what counts as sensitive, never narrow it, so a
-# worker-authored ticket can't shrink its own review depth by setting this env var.
+# as cd.py's own config/cd-tier.json). A site that wants its own list instead says so with a second setting,
+# MR_REVIEW_FULL_PATHS_REPLACE, so nobody drops the built-in list by adding a glob. Both are read from the
+# broker's environment only: a ticket or a worker can't shrink its own review depth. cd.py's categories still apply.
+MR_REVIEW_FULL_PATHS_REPLACE = runtime_settings.startup_flag("MR_REVIEW_FULL_PATHS_REPLACE")
 MR_REVIEW_FULL_PATHS = ",".join(dict.fromkeys(
-    [g.strip() for g in _MR_REVIEW_FULL_PATHS_BUILTIN.split(",") if g.strip()] +
+    [g.strip() for g in _MR_REVIEW_FULL_PATHS_BUILTIN.split(",") if g.strip() and not MR_REVIEW_FULL_PATHS_REPLACE] +
     [g.strip() for g in (os.getenv("MR_REVIEW_FULL_PATHS") or "").split(",") if g.strip()]))
 MR_REVIEW_FULL_DIFF_LINES = int(os.getenv("MR_REVIEW_FULL_DIFF_LINES", "") or 400)
 MR_REVIEW_QUICK_MAX_DIFF_LINES = int(os.getenv("MR_REVIEW_QUICK_MAX_DIFF_LINES", "") or 20)

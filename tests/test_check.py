@@ -98,6 +98,57 @@ def test_check_sh_runs_every_suite():
     assert "'test_viewer_*.py'" in script
 
 
+PARTS = ["1/2", "2/2"]
+STUB = """#!/bin/sh
+# stands in for python3 and node: logs the call, runs nothing
+echo "$(basename "$0") $*" >> "$STUB_LOG"
+case "$*" in $STUB_FAIL) exit 7;; esac
+"""
+
+
+def _check_sh(*args, fail="no such command"):
+    """Run the real tools/check.sh with python3 and node stubbed. Returns its exit status and the commands it ran."""
+    with tempfile.TemporaryDirectory(prefix="check-sh-") as tmp:
+        for name in ("python3", "node"):
+            with open(os.path.join(tmp, name), "w", encoding="utf-8") as f:
+                f.write(STUB)
+            os.chmod(os.path.join(tmp, name), 0o755)
+        log = os.path.join(tmp, "log")
+        open(log, "w").close()
+        env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], TMPDIR=tmp, STUB_LOG=log, STUB_FAIL=fail)
+        r = subprocess.run(["sh", os.path.join(ROOT, "tools", "check.sh"), *args], env=env, capture_output=True, text=True)
+        with open(log, encoding="utf-8") as f:
+            return r.returncode, f.read().splitlines()
+
+
+def test_every_command_of_the_full_run_is_in_exactly_one_part():
+    status, full = _check_sh()
+    assert status == 0 and len(full) == len(set(full)), full
+    split = []
+    for part in PARTS:
+        status, commands = _check_sh(part)
+        assert status == 0 and commands, (part, status, commands)
+        split += commands
+    assert sorted(split) == sorted(full), (len(split), len(full), set(full) ^ set(split))
+    # the stubs saw the real list, the conditional suites too
+    for part in ("tests/test_broker.py", "tests/test_modhost.py", "test_viewer_*.py", "node --test"):
+        assert any(part in ln for ln in full), part
+
+
+def test_a_failing_suite_stops_its_shard():
+    assert _check_sh(fail="tests/test_check.py")[0] == 7
+    for fail in ("tests/test_check.py", "tests/test_broker.py", "*tests/test_modhost.py", "--test *"):
+        assert 7 in (_check_sh("1/2", fail=fail)[0], _check_sh("2/2", fail=fail)[0]), fail
+
+
+def test_an_unknown_argument_runs_nothing():
+    unknown = [["3/2"], ["0/2"], ["1/3"], ["/"], [""], ["1"], ["all"], ["typo"], ["1/2", "2/2"]]
+    if "export" not in PARTS:
+        unknown += [["repo"], ["export"]]   # the public copy has no such parts
+    for args in unknown:
+        assert _check_sh(*args) == (2, []), args
+
+
 def test_unittest_suites_print_their_skip_reasons():
     """Without -v, unittest prints only a count, and check-skips.py cannot tell which tool was missing."""
     script = _read("tools", "check.sh")

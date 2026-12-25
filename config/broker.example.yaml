@@ -43,7 +43,13 @@ settings:
   WORKER_SANDBOX_SECRET_ROOTS: ""  # example: /srv/bots:/srv/containers
   # Extra secret files workers may not read, on top of the built-in list. JSON list; // is the filesystem root.
   # EXTRA_SECRET_FILE_GLOBS: '["//**/example-signing.key","//srv/example-keys/**"]'
-  # Reviewed non-secret filename exceptions for eph-gate (Hermes/Codex), empty by default.
+  # Commands to take off every worker's deny list (docs/configuration.md "Unblocking a command").
+  # WORKER_COMMANDS_UNBLOCKED: "rm,git checkout"
+  # Leave CLAUDE.md, AGENTS.md and *-AGENT.md in worker checkouts.
+  # WORKER_KEEP_REPO_INSTRUCTIONS: false
+  # Make MR_REVIEW_FULL_PATHS the whole list instead of an addition to the built-in one.
+  # MR_REVIEW_FULL_PATHS_REPLACE: false
+  # Reviewed non-secret filename exceptions for every harness, empty by default.
   # Exact catalog repo keys, repo-relative globs. Dotfiles and escaping symlinks stay denied.
   # EPH_GATE_NONSECRET_PATHS: '{"example/module-box":["modules/*/module.env"]}'
   # Optional live-write Codex reroute. Unset/empty keeps refusal; grants still default off.

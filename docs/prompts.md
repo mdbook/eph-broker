@@ -147,6 +147,12 @@ The notice survives fresh-session forwards with the seed brief. Neither the orig
 their copies are inserted into the system prompt. The notice itself changes neither signed
 prompts nor approvals. Changes to approved behavior still require operator re-signing.
 
+`WORKER_KEEP_REPO_INSTRUCTIONS=1` turns the strip off: the files stay in the checkout, workers can edit and commit
+them, there are no `.txt` copies, and the `repo_rules` notice says so. The harnesses still don't load them as
+instructions, unless you add `project` to a row's `<ROW>_SETTING_SOURCES`. Review workers check out other people's
+branches, so they get whatever instruction files a branch carries. The broker still refuses to publish a commit that
+deletes one. The signed prompts still mention the copies; the notice in the brief corrects that.
+
 ### Explicit shared fleet rules
 
 Every manifest includes `scopes/fleet-rules` exactly once, including specialist workers,

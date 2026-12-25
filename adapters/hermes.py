@@ -396,10 +396,21 @@ def _test_commands(root):
     return []
 
 
+def _read_root(cwd):
+    """The top of the worktree that resolved `cwd` lies in, else `cwd`."""
+    try:
+        top = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True, text=True,
+                             timeout=30).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        top = ""
+    return os.path.realpath(top) if top and (cwd + "/").startswith(os.path.realpath(top).rstrip("/") + "/") else cwd
+
+
 def _nonsecret_paths(root):
     """Site-only declarations, bound to a catalog repo by its shared Git directory, not its basename
-    or a worker-controlled origin URL. No catalog access with the default empty mapping; without
-    a catalog binding, grant no exceptions and retain the existing secret-name floor."""
+    or a worker-controlled origin URL. Claude Code turns use them too (cc._secret_exceptions). No catalog access
+    with the default empty mapping; without a catalog binding, grant no exceptions and retain the existing
+    secret-name floor."""
     mapping = json.loads(os.getenv("EPH_GATE_NONSECRET_PATHS", "{}"))
     if not isinstance(mapping, dict):
         raise ValueError("EPH_GATE_NONSECRET_PATHS must be a repo-to-globs object")
@@ -445,13 +456,7 @@ def gate_policy(capability, cwd, test_runner=None, test_repo=None, nonce=None, b
         return grant[grant.index(flag) + 1] if flag in grant else ""
     general = capability == "general"
     cwd = os.path.realpath(cwd)
-    try:
-        top = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True, text=True,
-                             timeout=30).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        top = ""
-    read_root = os.path.realpath(top) if top and (cwd + "/").startswith(os.path.realpath(top).rstrip("/") + "/") \
-        else cwd
+    read_root = _read_root(cwd)
     from adapters.hermes_gate.dm import dm_denied
     pol = {"version": 1, "nonce": nonce or secrets.token_hex(16), "capability": capability,
            "cwd": cwd, "write_root": cwd, "read_root": read_root,

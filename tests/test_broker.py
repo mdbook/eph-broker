@@ -2816,6 +2816,49 @@ def test_worktree_charter_strip():
        "live checkout denied and charter/copy changes excluded from saved diffs (#5)")
 
 
+def test_keep_repo_instructions_opt_out():
+    """WORKER_KEEP_REPO_INSTRUCTIONS=1: charters stay, saves include edits to them, deletions still don't publish."""
+    import worktree as W
+    assert W.KEEP_REPO_INSTRUCTIONS is False
+    with tempfile.TemporaryDirectory() as d:
+        repo = pathlib.Path(d, "repo"); repo.mkdir()
+        def git(path, *args):
+            return subprocess.run(["git", "-C", str(path), *args], check=True, capture_output=True, text=True).stdout
+        git(repo, "init", "-q")
+        git(repo, "config", "user.email", "t@t")
+        git(repo, "config", "user.name", "t")
+        for name in ("AGENTS.md", "CLAUDE.md", "ordinary.txt"):
+            (repo / name).write_text("original\n")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "init")
+        wm, key = WorktreeManager(str(repo), os.path.join(d, "wt")), "vikunja:task:9342"
+        with patch.object(W, "KEEP_REPO_INSTRUCTIONS", True):
+            path = pathlib.Path(wm.make(key))
+            assert (path / "AGENTS.md").read_text() == (path / "CLAUDE.md").read_text() == "original\n"
+            assert not (path / ".eph").exists() and git(path, "status", "--porcelain") == ""
+            from adapters.cc import _kept_instructions_brief
+            brief = _kept_instructions_brief(str(path))
+            assert brief["directory"] == str(path) and "Read the originals" in brief["notice"]
+            assert "not a charter/system prompt or new tool grants" in brief["notice"]
+            (path / "ordinary.txt").write_text("changed\n")
+            git(path, "commit", "-qam", "edit")
+            assert wm.capped_commit_ready(key)
+            (path / "AGENTS.md").write_text("new rules\n")
+            assert not wm.capped_commit_ready(key), "an unsaved charter edit is unsaved work"
+            assert "new rules" in pathlib.Path(wm.save_patch(key)).read_text()
+            git(path, "commit", "-qam", "edit rules")
+            (path / "CLAUDE.md").unlink()
+            git(path, "commit", "-qam", "drop rules")
+            with patch.object(W, "_gitlab_push_url", side_effect=AssertionError("must not publish")):
+                try:
+                    wm.publish_mr(key)
+                    raise AssertionError("charter deletion reached publication")
+                except ValueError as e:
+                    assert "refusing root charter deletions" in str(e), e
+            wm.remove(key)
+    ok("WORKER_KEEP_REPO_INSTRUCTIONS: charters stay in the checkout and in saves; deleting one still can't publish")
+
+
 def test_hidden_charters_survive_broad_worker_commits():
     """Real git: both common broad staging paths must leave every hidden charter in HEAD."""
     with tempfile.TemporaryDirectory() as d:

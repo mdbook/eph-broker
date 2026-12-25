@@ -419,6 +419,32 @@ CODE_FLOOR_RUN_ONLY=git push,git remote,git config,git commit,mcp.sh,sudo
   allow-list for everything else.
 - A name that isn't on the floor refuses the spawn, and the error lists the valid ones.
 
+### Unblocking a command
+
+`WORKER_COMMANDS_UNBLOCKED` takes commands off the broker's deny list without a Portcullis 0.3 server. It is empty by
+default.
+
+```ini
+WORKER_COMMANDS_UNBLOCKED=rm,git checkout
+```
+
+You can name `curl`, `dd`, `rm`, `shred`, `ssh`, `sudo`, `truncate`, `wget`, and `git` with `branch`, `checkout`,
+`config`, `push`, `rebase`, `remote`, `reset` or `worktree`. Anything else refuses startup.
+
+- **Off the list is not a yes.** The turn's normal check then decides: the auto-mode classifier, Portcullis or your exec
+  gate. A worker on a plain allow-list (code workers without Portcullis or `CODE_JUDGED_BASH_ENABLED`, and code workers
+  on hermes and Codex) still can't run it.
+- **It applies to every worker that has a shell**, not to one row. A row that blocks `ssh` by itself, such as one with
+  network probes, keeps doing so.
+- **What can't be unblocked**: single forms that read or write files behind a harmless command (`git commit -F`,
+  `git diff --no-index`), `git -C`, edits under `.git`, and the MCP gateway scripts.
+- **Think before `git push`, `git config` or `git remote`.** The broker publishes a worker's commits itself; with these
+  open, a worker that finds a login on the host can publish past the review.
+
+Startup logs one `safety default loosened` line for this setting, and one each for `EPH_GATE_NONSECRET_PATHS`,
+`WORKER_KEEP_REPO_INSTRUCTIONS` and `MR_REVIEW_FULL_PATHS_REPLACE` when they are in use. All four come from site config
+only: a ticket, a prompt or a worker can't set them.
+
 ## The code worker's browser
 
 Label a Vikunja UI-change ticket `eph:code-ui` (override with `CODE_UI_ROW_LABEL`) and set
@@ -837,7 +863,8 @@ Escalate, never downgrade: a `full` rule wins outright regardless of size or the
 needs every rule to clear. Override a tier's model with `MR_REVIEW_QUICK_MODEL`, `MR_REVIEW_STANDARD_MODEL`
 or `MR_REVIEW_FULL_MODEL`; widen the path lists with `MR_REVIEW_QUICK_PATHS` / `MR_REVIEW_QUICK_EXCLUDE_PATHS` /
 `MR_REVIEW_FULL_PATHS` (comma-separated globs, matched against the full path and the basename,
-case-insensitively; each env var only ADDS onto its built-in list, never replaces it); adjust the size
+case-insensitively; each env var ADDS onto its built-in list, and `MR_REVIEW_FULL_PATHS_REPLACE=1` makes
+`MR_REVIEW_FULL_PATHS` the whole list instead); adjust the size
 cutoffs with `MR_REVIEW_QUICK_MAX_DIFF_LINES` / `MR_REVIEW_FULL_DIFF_LINES`. `MR_REVIEWER_MODEL` or
 `MR_REVIEWER_PIN=true`, if set, overrides every tier's model unconditionally. A backend default keeps
 its backend instead of using a tier's native model. The tier is still computed and named on the MR note. An

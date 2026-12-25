@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- A site can loosen four safety defaults. Without the settings nothing changes, only site config can set them, and
+  startup logs a line for each one in use. `EPH_GATE_NONSECRET_PATHS` now also works on Claude Code: **if you already
+  set it for hermes or Codex, Claude Code workers in those repos can read the declared files after the upgrade**
+  ([docs/hermes.md](docs/hermes.md#on-claude-code)). `WORKER_COMMANDS_UNBLOCKED` takes commands such as `rm` off the
+  deny list ([docs/configuration.md](docs/configuration.md#unblocking-a-command)). `WORKER_KEEP_REPO_INSTRUCTIONS=1`
+  leaves `CLAUDE.md` and `AGENTS.md` in worker checkouts. `MR_REVIEW_FULL_PATHS_REPLACE=1` makes
+  `MR_REVIEW_FULL_PATHS` the whole list of paths that force a full review.
+- `sh tools/check.sh 1/2` and `sh tools/check.sh 2/2` each run one half of the test gate, so the halves can run side by
+  side. Without an argument the script still runs everything.
 - A push to a branch with an open merge request starts only the merge request pipeline. Tests that wait for a worker
   thread allow 30 seconds, so a busy CI runner no longer fails them.
 - The fleetctl context watcher can check an idle agent's git tree as the agent's own account. The new registry row key

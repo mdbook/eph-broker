@@ -24,6 +24,8 @@ This is the test gate and needs no real agents or network. Run it before you ope
 Tests that need bubblewrap, tmux, Node, pytest or Playwright with Chromium skip where those are missing.
 To fail on those skips, run `python3 tools/check-skips.py sh tools/check.sh`. CI does the same but allows the bubblewrap skips, because its
 runner refuses user namespaces, so run this on a host that allows them if you touch the sandbox.
+To run the gate in two halves side by side, use `sh tools/check.sh 1/2` and `sh tools/check.sh 2/2`, each in its own
+checkout.
 
 ## Refreshing screenshots
 

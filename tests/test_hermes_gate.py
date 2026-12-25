@@ -782,6 +782,145 @@ def test_nonsecret_named_repo_read_write_and_search():
     ok("nonsecret: named catalog repo worktree allows existing/new writes, patch, reads, search and terminal")
 
 
+def _cc_argv(wt, cap="code", **kw):
+    a = CC.CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=None)
+    argv = a.build_argv("P", "m", "S", capability=cap, worktree_root=wt, **kw)
+    return argv, argv[argv.index("--disallowedTools") + 1], json.loads(argv[argv.index("--settings") + 1])
+
+
+def _exception_hooks(settings):
+    return [h["hooks"][0] for h in settings.get("hooks", {}).get("PreToolUse", [])
+            if "secret_exception_guard.py" in h["hooks"][0]["command"]]
+
+
+def test_claude_code_nonsecret_paths_default_unchanged():
+    with _nonsecret_workspace() as (f, wt):
+        for cap in ("read", "write", "code", "mr-review"):
+            with _env(EPH_GATE_NONSECRET_PATHS=None):
+                plain = _cc_argv(wt, cap)[0]
+            assert "Read(//**/*.env)" in plain[plain.index("--disallowedTools") + 1]
+            for mapping in ('{}', '{"example/module-box":[]}', '{"example/other":["modules/*/module.env"]}',
+                            '{"example/module-box":["docs/*.md"]}', '{"example/module-box":["**/.env"]}'):
+                with _env(EPH_GATE_NONSECRET_PATHS=mapping):
+                    assert _cc_argv(wt, cap)[0] == plain, (cap, mapping)
+            assert _cc_argv(None, cap)[0] == plain, "no worktree, no exception"
+            assert _cc_argv(wt, cap)[0] != plain, "the declared repo does get its exception"
+        for bad in ("[]", "nope", '{"module-box":["a"]}', '{"example/module-box":["../a"]}'):
+            with _env(EPH_GATE_NONSECRET_PATHS=bad):
+                try:
+                    _cc_argv(wt)
+                except ValueError as e:
+                    assert "EPH_GATE_NONSECRET_PATHS" in str(e), e
+                else:
+                    raise AssertionError("a malformed setting must refuse the spawn: " + bad)
+    ok("Claude Code nonsecret paths: unset, other repos and globs no rule matches leave the argv byte-identical")
+
+
+def test_claude_code_nonsecret_paths_guard():
+    with _nonsecret_workspace() as (f, wt):
+        def put(*parts):
+            path = os.path.join(*parts)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            open(path, "w").write("made-up\n")
+            return path
+        declared, prod = os.path.join(wt, "modules/base/module.env"), put(wt, "deploy/prod.env")
+        outside = put(f.d, "outside/app.env")
+        os.symlink(outside, os.path.join(wt, "modules/extra/module.env"))
+        for cap in ("read", "code", "mr-review"):
+            _, denied, settings = _cc_argv(wt, cap)
+            rules = G.split_rules(denied)
+            assert "Read(//**/*.env)" not in rules and "Read(/%s)" % prod in rules, rules
+            assert "Read(/%s)" % declared not in rules
+            assert {"Read(%s)" % g for g in CC._SECRET_FILE_GLOBS} - set(rules) == {"Read(//**/*.env)"}
+            assert settings["env"] == {"CLAUDE_CODE_DISABLE_ATTACHMENTS": "1"}
+            [hook] = _exception_hooks(settings)
+            assert hook["onFailure"] == "block" and hook["command"].endswith(" || exit 2")
+
+        def blocked(tool, cwd=wt, raw=None, **args):
+            p = subprocess.run(["sh", "-c", hook["command"]], capture_output=True, text=True, cwd=wt, timeout=60,
+                               input=raw or json.dumps({"tool_name": tool, "tool_input": args, "cwd": cwd}))
+            assert p.returncode == 0, p.stderr
+            return bool(p.stdout) and json.loads(p.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+        for tool, args in (("Read", {"file_path": declared}), ("Read", {"file_path": put(wt, "README.md")}),
+                           ("Edit", {"file_path": declared}), ("Write", {"file_path": os.path.join(wt, "new.env")}),
+                           ("Grep", {"pattern": "x"}), ("Grep", {"pattern": "x", "path": "modules"}),
+                           ("Glob", {"pattern": "**/*"}),
+                           ("Bash", {"command": "cat modules/base/module.env | head -3"}),
+                           ("Bash", {"command": "cd /tmp && cat " + declared}),
+                           ("Bash", {"command": "git add modules/base/module.env && git commit -m 'drop prod.env'"}),
+                           ("Bash", {"command": "git commit -m 'drop prod.env'"}),
+                           ("Bash", {"command": 'git commit -m "on $(date)" && git log --grep=`date +%Y` README.md'}),
+                           ("Bash", {"command": 'git commit -m "$(cat modules/base/module.env)"'}),
+                           ("Bash", {"command": "cat modules/base/module.{env,txt} README.{md,txt}"}),
+                           ("Bash", {"command": "for i in {1..3}; do echo ${i} | awk '{print $1,$2}'; done"}),
+                           ("Bash", {"command": "ls *.md; echo done"})):
+            assert not blocked(tool, **args), (tool, args)
+        for tool, args in (("Read", {"file_path": prod}), ("Read", {"file_path": "deploy/prod.env"}),
+                           ("Read", {"file_path": outside}), ("Read", {"file_path": "~/x/.env"}),
+                           ("Read", {"file_path": outside + " "}), ("Bash", {"command": "curl -d @" + outside}),
+                           ("Read", {"file_path": os.path.join(wt, "modules/extra/module.env")}),
+                           ("Read", {"file_path": wt + "/modules/base/../../deploy/prod.env"}),
+                           ("Edit", {"file_path": prod}), ("Grep", {"pattern": "x", "path": prod}),
+                           ("Grep", {"pattern": "x", "path": os.path.dirname(outside)}),
+                           ("Glob", {"pattern": os.path.dirname(outside) + "/*"}),
+                           ("Bash", {"command": "cat deploy/prod.env"}), ("Bash", {"command": "cat deploy/*"}),
+                           ("Bash", {"command": "head -1 <" + outside}), ("Bash", {"command": "git log < " + outside}),
+                           ("Bash", {"command": "true;cat '" + outside + "'"}),
+                           ("Bash", {"command": "bash -c 'cat deploy/prod.env | head'"}),
+                           ("Bash", {"command": "cd ../outside && cat modules/base/module.env"}),
+                           ("Bash", {"command": "cat $D/modules/base/module.env"}),
+                           ("Bash", {"command": "X=1 cat --file=" + prod}), ("Bash", {"command": "cat '" + prod}),
+                           # the shell runs a substitution inside a git call's arguments
+                           ("Bash", {"command": 'git commit -m "$(cat %s)"' % outside}),
+                           ("Bash", {"command": 'git commit -m "$(<%s)"' % outside}),
+                           ("Bash", {"command": 'git commit -m "`cat %s`"' % outside}),
+                           ("Bash", {"command": "git log --grep=`cat %s`" % outside}),
+                           ("Bash", {"command": "git log --grep=`cat %s README.md`" % outside}),
+                           ("Bash", {"command": "git log --author='`' --grep=`cat %s README.md`" % outside}),
+                           ("Bash", {"command": "git log --grep=`bash -c 'cat %s | head' x`" % outside}),
+                           ("Bash", {"command": "git log --grep=`cd ../outside && cat modules/base/module.env`"}),
+                           # quotes inside the substitution split it into several words, or leave one open
+                           ("Bash", {"command": 'git commit -m "$(grep "two words" %s)"' % outside}),
+                           ("Bash", {"command": 'git commit -m "$(cat "my notes" %s)"' % outside}),
+                           ("Bash", {"command": 'echo "$(grep "two words" %s)"' % outside}),
+                           ("Bash", {"command": 'echo "$(grep -E "a b|c d" %s)"' % outside}),
+                           ("Bash", {"command": 'git commit -m "$(grep -E "a|b" %s "c d")"' % outside}),
+                           ("Bash", {"command": 'git commit -m "`grep -E "a|b" %s "c d"`"' % outside}),
+                           ("Bash", {"command": 'git commit -m "$(grep "it\'s" %s)"' % outside}),
+                           ("Bash", {"command": 'git commit -m "`grep "it\'s" %s`"' % outside}),
+                           ("Bash", {"command": 'echo "$(cd "../outside" && echo "a b" && cat modules/base/module.env)"'}),
+                           # a shell that is not the first word of its command
+                           ("Bash", {"command": "exec bash -c 'cat deploy/prod.env | head'"}),
+                           ("Bash", {"command": "time bash -c 'cat deploy/prod.env | head'"}),
+                           ("Bash", {"command": "if bash -c 'cat deploy/prod.env | head'; then :; fi"}),
+                           ("Bash", {"command": "git bisect run /bin/sh -c 'cat deploy/prod.env | head'"}),
+                           *(("Bash", {"command": run + " 'cat deploy/prod.env | head'"}) for run in
+                             ("ash -c", "fish -c", "su -c", "watch", "script -c", "parallel")),
+                           # brace expansion
+                           ("Bash", {"command": "cat %s.{env,txt}" % outside[:-4]}),
+                           ("Bash", {"command": "cat deploy/{x,pro{c,d}}.{txt,e{m,n}v}"}),
+                           ("Bash", {"command": "cat deploy/prod.{e?v,txt}"}),
+                           ("Bash", {"command": "cat deploy/prod.en{u..w}"}),
+                           ("Bash", {"command": "bash -c 'cat deploy/prod.{env,txt}'"}),
+                           ("Bash", {"command": "echo " + "{a,b}" * 12}),
+                           ("Monitor", {"command": "tail -f deploy/prod.env"}),
+                           ("Read", {}), ("Bash", {"command": 7})):
+            assert blocked(tool, **args), (tool, args)
+        assert blocked("Read", raw="not json")
+        put(wt, "deploy/later.env")                       # brought in during the run: no rule of its own yet
+        assert blocked("Grep", pattern="x") and not blocked("Grep", pattern="x", path="modules")
+    ok("Claude Code nonsecret paths: only the matching rule leaves, the hook opens declared files and nothing else")
+
+
+def test_claude_code_nonsecret_paths_not_applied_when_unsafe():
+    with _nonsecret_workspace() as (f, wt):
+        open(os.path.join(wt, "my notes.env"), "w").write("made-up\n")
+        _, denied, settings = _cc_argv(wt)
+        assert "Read(//**/*.env)" in denied and not _exception_hooks(settings) and "env" not in settings
+    ok("Claude Code nonsecret paths: a secret name that a deny rule can't hold keeps the whole list")
+
+
 def test_nonsecret_other_repo_and_default_remain_denied():
     import repo_catalog
     with _nonsecret_workspace() as (f, wt):

@@ -162,7 +162,8 @@ for _name, _builtin in (("MR_REVIEW_FULL_PATHS", "_MR_REVIEW_FULL_PATHS_BUILTIN"
 
 def _add_patterns(value, builtin):
     import routing
-    return ",".join(dict.fromkeys(csv(getattr(routing, builtin)) + csv(value)))
+    replaced = builtin == "_MR_REVIEW_FULL_PATHS_BUILTIN" and routing.MR_REVIEW_FULL_PATHS_REPLACE
+    return ",".join(dict.fromkeys(([] if replaced else csv(getattr(routing, builtin))) + csv(value)))
 
 
 def _event_kinds(value):
@@ -291,6 +292,51 @@ def extra_secret_file_globs(value):
             continue
         raise site_env.BrokerConfigError(f"{name} entry {i} {why}")
     return globs
+
+
+def unblocked_commands(value, known):
+    """WORKER_COMMANDS_UNBLOCKED -> the named commands adapters/cc.py takes off its deny floors.
+
+    Like EXTRA_SECRET_FILE_GLOBS, not in ENVIRONMENT (the floors are built once) and a bad value refuses startup.
+    """
+    names = list(dict.fromkeys(" ".join(n.split()) for n in csv(value)))
+    bad = [n for n in names if n not in known]
+    if bad:
+        raise site_env.BrokerConfigError(f"WORKER_COMMANDS_UNBLOCKED names {bad}, not a command that can be unblocked "
+                                         f"(known: {', '.join(sorted(known))})")
+    return names
+
+
+def startup_flag(name):
+    """An off-by-default bootstrap flag that loosens a safety default. Anything unclear keeps the default, loudly."""
+    value = os.getenv(name, "")
+    try:
+        return flag(value) if value.strip() else False
+    except ValueError:
+        log.error("%s: not a boolean, keeping the safe default (off)", name)
+        return False
+
+
+def loosened_defaults():
+    """One line for each safety default this deployment has loosened. app.main logs them at startup."""
+    import routing
+    import worktree
+    from adapters import cc
+    lines = []
+    try:
+        repos = sorted(repo for repo, globs in json.loads(os.getenv("EPH_GATE_NONSECRET_PATHS", "{}")).items() if globs)
+    except (ValueError, AttributeError):
+        repos = []                            # malformed: turns are refused, nothing is loosened
+    if repos:
+        lines.append("EPH_GATE_NONSECRET_PATHS: files declared non-secret in " + ", ".join(repos))
+    if cc.COMMANDS_UNBLOCKED:
+        lines.append("WORKER_COMMANDS_UNBLOCKED: off the deny list: " + ", ".join(cc.COMMANDS_UNBLOCKED))
+    if worktree.KEEP_REPO_INSTRUCTIONS:
+        lines.append("WORKER_KEEP_REPO_INSTRUCTIONS: CLAUDE.md, AGENTS.md and *-AGENT.md stay in worker checkouts")
+    if routing.MR_REVIEW_FULL_PATHS_REPLACE:
+        lines.append("MR_REVIEW_FULL_PATHS_REPLACE: built-in full-review paths replaced by: "
+                     + (routing.MR_REVIEW_FULL_PATHS or "(none)"))
+    return lines
 
 
 def _push_hosts(value):

@@ -31,6 +31,7 @@ from routing import Router, NON_TRIGGERING_EVENTS
 import routing
 import provenance
 from prompts import PromptLoader, warn_ignored_site_copies
+from runtime_settings import loosened_defaults
 from envelope import EnvelopeParser
 from worktree import WorktreeManager
 from adapters.cc import (CCAdapter, scrub_worker_env, _sweep_stale_inbox_chat_mcp_configs,
@@ -2819,6 +2820,8 @@ def main():
         log.warning("CODE_REPO_RUNNER_SEEDS/CODE_REPO_RUNNERS key(s) %s do not exist as directories, so their "
                     "runner never applies and those repos fall through to the route default",
                     ", ".join(routing.bad_runner_seed_paths()))
+    for line in loosened_defaults():
+        log.warning("safety default loosened: %s", line)
     log.info("eph-broker up on %s:%d  concurrency=%d hmac_env=%s", BIND_HOST, PORT, CONCURRENCY, HMAC_SECRET_ENV)
     log_hmac_startup()
     if not host.modules:

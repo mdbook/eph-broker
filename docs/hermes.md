@@ -135,7 +135,7 @@ A malformed value refuses every code turn on hermes and Codex, with an error tha
 the bad entry, so no extra command is ever granted by mistake. On a reload the last good settings stay. Every entry
 lets workers run a script they can edit, so review a change to this list like a change to the gate.
 
-## Non-secret filename exceptions (hermes and Codex)
+## Non-secret filename exceptions
 
 The secret-name floor is intentionally conservative. An operator may declare reviewed, non-secret files
 with otherwise protected names in the broker's site settings, for example:
@@ -158,8 +158,34 @@ new write targets. Capability grants, read-only review, write-root confinement, 
 and the exec judge still apply. Non-excepted names keep their existing denial messages.
 
 This is a security boundary change: require independent Full-tier review before merging changes to this
-mechanism or expanding a deployment's exceptions. It does not change Claude Code's native grants or a
-harness's own independent file restrictions.
+mechanism or expanding a deployment's exceptions. It does not change a harness's own independent file
+restrictions. Only site config sets it: a ticket, a prompt or a worker can't. Startup logs the repos that have one.
+
+### On Claude Code
+
+The same setting works there, by another route. Claude Code's deny rules can't hold an exception, so for a turn in a
+listed repo the broker takes out the rules that match a declared file (for `module.env` that is `Read(//**/*.env)`)
+and `hooks/secret_exception_guard.py` blocks every other file those rules covered. All other deny rules stay, and
+turns in repos you don't list are unchanged. In a listed repo:
+
+- **Searches** are blocked when the searched directory holds a secret-named file the worker brought in during the run,
+  or, outside the worktree, any secret-named file or more files than the hook can check.
+- **Shell commands** that name a non-declared secret file are blocked, whatever they do with it. Name a declared file
+  by its path, not after a `cd` or through a variable. As with Claude Code's own rules this reads the command's text:
+  a script that opens files by itself isn't covered. The [sandbox](security.md#os-boundary-on-by-default) is what
+  limits that. Braces are expanded first, also quoted ones, so `app.{env,txt}` is blocked, and so is a word that
+  expands to more than 2000. Known limit: a wildcard or a brace range after a `cd` is looked up in the directory the
+  command started in, so `cd DIR && cat app.en?` isn't blocked.
+- **Commit messages** may mention a secret file's name (`git commit -m 'drop prod.env'`), but not in or
+  after an argument with a `$(...)` or a backtick, anywhere in the same command string, because the shell could then
+  read the file into the message.
+- **`git diff` and `git log -p`** keep their own env-file check on turns judged by Portcullis, so a declared file still
+  needs `--stat` or `--name-only` there.
+- **`@path` mentions** in the ticket are sent as plain text (`CLAUDE_CODE_DISABLE_ATTACHMENTS=1`), because Claude Code
+  would read them without asking the hook.
+- The mail workers still can't edit a declared file, only read it.
+- If the worktree holds more than 200 other secret-named files, or one whose name a deny rule can't hold (a space, for
+  example), the exception isn't applied and the broker logs why.
 
 ## Plugging in your own exec gate (general worker only)
 

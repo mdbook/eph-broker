@@ -1408,6 +1408,121 @@ def test_extra_secret_file_globs_reload_needs_restart():
     ok("EXTRA_SECRET_FILE_GLOBS: a SIGHUP edit logs that a restart is required and changes nothing")
 
 
+_LOOSENED = ("import json, logging\nimport adapters.cc as cc, routing, runtime_settings, worktree\n")
+
+
+def _loosened_probe(code, **env):
+    base = {k: os.environ[k] for k in ("BROKER_SITE_ENV", "BROKER_CONFIG", "BROKER_PROVENANCE_PATH", "ROUTES_PATH")}
+    return _probe({**base, **env}, _LOOSENED + code)
+
+
+def test_loosened_defaults_unset_changes_nothing():
+    code = """
+print(json.dumps([runtime_settings.loosened_defaults(), cc.COMMANDS_UNBLOCKED, worktree.KEEP_REPO_INSTRUCTIONS,
+                  routing.MR_REVIEW_FULL_PATHS == routing._MR_REVIEW_FULL_PATHS_BUILTIN, sorted(cc._UNBLOCKABLE),
+                  sorted(set(cc._UNBLOCKABLE.values()) - set(cc._WRITE_DENIED) - set(cc._GENERAL_DENIED))]))
+"""
+    commands = ["curl", "dd", "git branch", "git checkout", "git config", "git push", "git rebase", "git remote",
+                "git reset", "git worktree", "rm", "shred", "ssh", "sudo", "truncate", "wget"]
+    for env in ({}, {"WORKER_COMMANDS_UNBLOCKED": "", "WORKER_KEEP_REPO_INSTRUCTIONS": "0",
+                     "MR_REVIEW_FULL_PATHS_REPLACE": "", "EPH_GATE_NONSECRET_PATHS": "{}"}):
+        p = _loosened_probe(code, **env)
+        assert p.returncode == 0, p.stderr
+        assert json.loads(p.stdout) == [[], [], False, True, commands, []], p.stdout
+    ok("the four loosening settings: unset or off keeps every default and logs nothing")
+
+
+def test_commands_unblocked_leave_every_floor():
+    code = """
+def denied(argv):
+    return argv[argv.index("--disallowedTools") + 1]
+grants = [cc.capability_tool_grant(c) for c in ("write", "code", "general", "inbox", "inbox-chat")]
+grants.append(cc.capability_tool_grant("code", adjudicated=True))
+for text in map(denied, grants):
+    assert "Bash(rm:*)" not in text and "Bash(git checkout:*)" not in text, text
+    assert "Bash(git push:*)" in text and "Bash(sudo:*)" in text and "Read(//**/*.env)" in text, text
+floor, guard = cc._code_floor(("hook", None)), cc._floor_guard()
+assert not guard.violates("rm -rf build", floor) and not guard.violates("git checkout -- a.txt", floor)
+assert guard.violates("git push origin HEAD", floor) and guard.violates("rm a; git reset --hard", floor)
+assert cc._CODE_DENIED is cc._WRITE_DENIED and "rm" in cc._WRITE_PROTECTED_COMMANDS
+assert cc._read_wrapper("rm", cc._WRITE_PROTECTED_COMMANDS) == ""
+os.environ["CODE_FLOOR_JUDGED"] = "rm"          # both settings at once must not refuse the spawn
+assert cc.floor_moves(("hook", None))["judged"] == ["rm"]
+print(json.dumps(runtime_settings.loosened_defaults()))
+"""
+    p = _loosened_probe(code, WORKER_COMMANDS_UNBLOCKED=" rm, git  checkout ,rm")
+    assert p.returncode == 0, p.stderr
+    assert json.loads(p.stdout) == ["WORKER_COMMANDS_UNBLOCKED: off the deny list: rm, git checkout"], p.stdout
+    ok("WORKER_COMMANDS_UNBLOCKED: named commands leave every floor and the hook, the rest stays, one startup line")
+
+
+def test_commands_unblocked_bad_names_refuse_startup():
+    for bad in ("rn", "git", "git commit", "git -C", "mcp.sh", "mcp-rw.sh", "Read", "Bash(rm:*)", "*", "bash"):
+        p = _loosened_probe("print('started')", WORKER_COMMANDS_UNBLOCKED="rm," + bad)
+        assert p.returncode != 0 and "started" not in p.stdout, bad
+        assert "BrokerConfigError: WORKER_COMMANDS_UNBLOCKED names" in p.stderr, (bad, p.stderr)
+    ok("WORKER_COMMANDS_UNBLOCKED: a name that is no whole blocked command refuses startup")
+
+
+def test_mr_review_full_paths_replace():
+    code = """
+def tier(path):
+    return routing.select_mr_review_tier("diff --git a/%s b/%s\\n--- a/x\\n+++ b/x\\n-a\\n+b\\n" % (path, path))[0]
+reload = runtime_settings._add_patterns("other/*", "_MR_REVIEW_FULL_PATHS_BUILTIN")
+print(json.dumps([tier("GEMINI.md"), tier("core/a.py"), tier("x/secret_key.pem"), reload.startswith("CLAUDE"),
+                  "tests/*" in runtime_settings._add_patterns("a", "_MR_REVIEW_QUICK_EXCLUDE_BUILTIN"),
+                  runtime_settings.loosened_defaults()]))
+"""
+    line = "MR_REVIEW_FULL_PATHS_REPLACE: built-in full-review paths replaced by: "
+    for flag, paths, want in (("", "core/*", ["full", "full", "full", True, True, []]),
+                              ("1", "core/*", ["standard", "full", "full", False, True, [line + "core/*"]]),
+                              ("1", "", ["standard", "standard", "full", False, True, [line + "(none)"]])):
+        p = _loosened_probe(code, MR_REVIEW_FULL_PATHS_REPLACE=flag, MR_REVIEW_FULL_PATHS=paths)
+        assert p.returncode == 0, p.stderr
+        assert json.loads(p.stdout) == want, (flag, paths, p.stdout)
+    ok("MR_REVIEW_FULL_PATHS_REPLACE: replaces only the built-in list, also on reload; cd.py's categories stay")
+
+
+def test_loosening_flags_unclear_value_keeps_default():
+    p = _loosened_probe("print(json.dumps(runtime_settings.loosened_defaults()))",
+                        WORKER_KEEP_REPO_INSTRUCTIONS="maybe", MR_REVIEW_FULL_PATHS_REPLACE="2")
+    assert p.returncode == 0 and json.loads(p.stdout) == [], (p.stdout, p.stderr)
+    for name in ("WORKER_KEEP_REPO_INSTRUCTIONS", "MR_REVIEW_FULL_PATHS_REPLACE"):
+        assert name + ": not a boolean" in p.stderr, p.stderr
+    ok("loosening flags: a value that is no boolean keeps the default and is logged as an error")
+
+
+def test_startup_logs_each_loosened_default():
+    code = """
+import app
+class Stop(Exception): pass
+def stop(*a, **k): raise Stop
+lines = []
+app.log.warning = lambda m, *a: lines.append(m % a)
+app.log.info = stop                                   # the "eph-broker up" line comes right after
+app.sandbox.check = app.write_grant.log_startup = app._sweep_stale_inbox_chat_mcp_configs = lambda *a: None
+app._sweep_stale_thread_dirs = app.signal.signal = lambda *a: None
+from unittest.mock import MagicMock
+app.Broker = app.threading.Thread = MagicMock()
+app.modhost.Host = app.fleet_supervise.start_from_env = app.fleet_clear.start_from_env = MagicMock()
+app.fleet_context.start_from_env = MagicMock()
+try:
+    app.main()
+except Stop:
+    pass
+print(json.dumps([x for x in lines if x.startswith("safety default loosened: ")]))
+"""
+    p = _loosened_probe(code, WORKER_COMMANDS_UNBLOCKED="rm", WORKER_KEEP_REPO_INSTRUCTIONS="1",
+                        MR_REVIEW_FULL_PATHS_REPLACE="1", MR_REVIEW_FULL_PATHS="core/*",
+                        EPH_GATE_NONSECRET_PATHS='{"example/module-box": ["modules/*/module.env"], "example/none": []}')
+    assert p.returncode == 0, p.stderr
+    names = [x.split(": ")[1] for x in json.loads(p.stdout.strip().splitlines()[-1])]
+    assert names == ["EPH_GATE_NONSECRET_PATHS", "WORKER_COMMANDS_UNBLOCKED", "WORKER_KEEP_REPO_INSTRUCTIONS",
+                     "MR_REVIEW_FULL_PATHS_REPLACE"], p.stdout
+    assert "example/module-box" in p.stdout and "example/none" not in p.stdout
+    ok("startup logs exactly one line for each loosened default")
+
+
 def test_settings_row_defaults():
     """Each formerly ambiguous row has its own code-matching default."""
     reference = Path(ROOT, "docs/settings.md").read_text(encoding="utf-8")

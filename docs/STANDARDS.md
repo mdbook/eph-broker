@@ -80,8 +80,9 @@ gotchas and the "what not to touch" list live in [AGENTS.md](../AGENTS.md); this
 - One suite while you iterate: `python3 tests/test_routes.py`.
 - Tests are plain scripts: stdlib `assert` in `test_*` functions plus a `__main__` runner. No pytest, no
   network, no real agent or tracker. Use the fixtures in `tests/fixtures/`.
-- Add tests to the existing suite for the module you change. A new suite file needs a line in
-  `tools/check.sh` or it never runs.
+- Add tests to the existing suite for the module you change. A new suite file needs a `run 1` or `run 2` line in
+  `tools/check.sh` or it never runs. The number is the shard, `sh tools/check.sh 1/2` or `sh tools/check.sh 2/2`;
+  pick the shorter one.
 - A test may skip when the host lacks a tool, but it must print why. CI installs tmux, Node, pytest and
   Playwright with Chromium, and runs the gate through `tools/check-skips.py`, which fails when a skip names one of
   those, the logger or sockets. Its

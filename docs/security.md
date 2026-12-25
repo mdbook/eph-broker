@@ -283,7 +283,8 @@ Every worker gets these, whichever harness runs it ([adapters.md](adapters.md)).
   and `git add -A` do not record their removal. Code MR publication also refuses committed root-charter
   deletions before pushing or opening the MR, including earlier fix-round changes when the target ref is
   available locally. This conservative guard does not infer permission from ticket prose: intentional charter
-  deletions need a human-controlled publication path.
+  deletions need a human-controlled publication path. `WORKER_KEEP_REPO_INSTRUCTIONS=1` leaves the files in place
+  ([prompts.md](prompts.md#charter-free-worktrees)).
 - The signed prompt, checked against `approved-prompts.json` before every start. See [prompts.md](prompts.md).
 - An environment with the broker's secrets removed (`scrub_worker_env` in `adapters/cc.py`).
 - A tool grant built from its row's `capability`. The allow and deny lists live in `adapters/cc.py`, and both
@@ -430,7 +431,9 @@ On Claude Code that covers the file tools, not every shell command. The sandbox 
 it searches; hide one that lies elsewhere with `WORKER_SANDBOX_HIDE`.
 
 The deny lists (`_READ_DENIED`, `_WRITE_DENIED`, `_CODE_DENIED`, `_GENERAL_DENIED`) cover reading secret files,
-writing under `.git`, `git push` and other ref or remote changes, and destructive shell commands. The code
+writing under `.git`, `git push` and other ref or remote changes, and destructive shell commands. A site can take
+whole commands off with `WORKER_COMMANDS_UNBLOCKED` ([configuration.md](configuration.md#unblocking-a-command)) and
+declare harmless files with `EPH_GATE_NONSECRET_PATHS` ([hermes.md](hermes.md#non-secret-filename-exceptions)). The code
 worker's only shell access is its test runner, chosen from a fixed table by key, never a command from the
 ticket. The `npm` runner can download packages with `npm ci --ignore-scripts`, or regenerate lockfiles with
 `npm install --package-lock-only --ignore-scripts` / `npm audit fix --package-lock-only --ignore-scripts`.

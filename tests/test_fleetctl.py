@@ -234,6 +234,19 @@ def test_inbox_cmd_schema_fails_closed():
     ok("inbox_cmd is an argv string and needs no bot_env; anything else fails the read")
 
 
+def test_tree_cmd_schema_fails_closed():
+    row = _row("agent-a", tree_cmd="sudo -n -u agent-a '/usr/local/libexec/tree check'")
+    assert R.validate([row]) == [row]
+    for bad in ("", "  ", "'broken", "-n sudo", "sudo a\0b", ["sudo"], None, 3):
+        try:
+            R.validate([_row("agent-a", tree_cmd=bad)])
+        except R.RegistryError as e:
+            assert "tree_cmd" in str(e), e
+        else:
+            raise AssertionError("accepted %r" % (bad,))
+    ok("tree_cmd is an argv string; anything else fails the read")
+
+
 def test_last_good_never_crosses_host_or_path():
     a = _write([_row("alpha", host="box-a"), _row("beta", host="box-b")], name="key-a.json")
     b = _write([_row("gamma", host="box-a")], name="key-b.json")

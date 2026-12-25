@@ -115,7 +115,8 @@ gotchas and the "what not to touch" list live in [AGENTS.md](../AGENTS.md); this
 ## Release and deploy
 
 - The version lives in `VERSION`.
-- CI (`.gitlab-ci.yml`): `test` runs `sh tools/check.sh` and fails on skipped tmux, Node, pytest and browser
+- CI (`.gitlab-ci.yml`) runs for merge requests, for `main` and for a push to a branch without an open merge
+  request. `test` runs `sh tools/check.sh` and fails on skipped tmux, Node, pytest and browser
   tests, but only lists the bubblewrap tests, which its runner cannot run; `package` builds the RPM from
   `packaging/eph-broker.spec` and install-smokes it on EL9; `publish` uploads the RPM and a sha256 checksum
   file to the project's package registry, default branch only.

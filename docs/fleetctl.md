@@ -66,6 +66,7 @@ A bare list of rows also works. Each row:
 | `tmux_cmd` | no | Argv string run in place of `tmux` for this row, usually a sudo wrapper into the agent's account. Requires an absolute `tmux_socket`. |
 | `bot_env` | no | Absolute path of the env file of the agent's own chat bot. The [stalled-session check](#stalled-sessions) needs it, or `inbox_cmd`, to see waiting messages. |
 | `inbox_cmd` | no | Argv string run as the stalled-session check's inbox listener for this row, usually a sudo wrapper into the agent's account. Used instead of `bot_env`, which the row then does not need. See [Watching an inbox as the agent's own account](#watching-an-inbox-as-the-agents-own-account). |
+| `tree_cmd` | no | Argv string run in place of the context watcher's own git check for this row, usually a sudo wrapper into the agent's account. See [Checking a tree as the agent's own account](#checking-a-tree-as-the-agents-own-account). |
 | `codex_state_dir` | no | Codex driver's state directory, containing `status.json` and, by default, `codex-driver.sock`. |
 | `codex_socket` | no | Override the Codex command socket path. A non-empty `<socket>.path` pointer takes precedence. |
 | `hermes_peer_uid` | no | Optional non-negative integer peer uid allowed in addition to the broker's uid for the command socket (Codex and Hermes). |
@@ -184,7 +185,8 @@ As with any tmux row, alive means the session exists, whatever its pane shows. C
 supervisor's [`pane_state` reading](#status-file) and `fleetctl attach <agent>` go through `tmux_cmd` and `tmux_socket`. The context watcher's force-clear also needs
 a clean tree, which it checks by running `git status` in `cwd` as the control-plane account. That account needs
 read access to the whole tree, `.git` included; without it there is no force-clear and the log says why, while the
-ceiling nudge and the agent's own `clear-request` still work. The tree may belong to another account: the check trusts
+ceiling nudge and the agent's own `clear-request` still work. To keep the tree private, let the agent's account run
+the check with [`tree_cmd`](#checking-a-tree-as-the-agents-own-account). The tree may belong to another account: the check trusts
 that one folder for its own calls only and [runs nothing the repo's config names](#whose-tree-it-is). Do not add the
 tree to the control-plane account's git `safe.directory` list: the agent controls that repository's config, and any
 other git command run there could then run the agent's programs as the control plane.
@@ -1074,7 +1076,8 @@ driver and not retried until the agent's context has gone below its floor again.
 
 A clean tree means `git status` in the row's `cwd` lists nothing, untracked files included. A `cwd` that is not a
 git work tree, or a check that fails or takes longer than 10 seconds in all, counts as not clean, so that agent is
-nudged but never force-cleared.
+nudged but never force-cleared. A row can have its tree checked
+[as the agent's own account](#checking-a-tree-as-the-agents-own-account), or in another folder than `cwd`.
 
 An agent that keeps old untracked files around would never have a clean tree. A clear does not touch files on disk,
 so `FLEETCTL_CONTEXT_UNTRACKED_S` can let old ones pass: with it set above `0`, an untracked file blocks the
@@ -1118,7 +1121,48 @@ account's own global or system config, such as git-lfs, still works. A file that
 changed, which blocks the force-clear.
 
 The filter drivers are read just before `git status` runs. A process of the agent that adds one between the two calls
-could still have it run, so where agents are not trusted with the watcher's account, leave the force-clear off.
+could still have it run, so where agents are not trusted with the watcher's account, leave the force-clear off or
+use `tree_cmd` (next).
+
+#### Checking a tree as the agent's own account
+
+When the broker's account may not read an agent's files, give the row a `tree_cmd`. The check then runs under the
+agent's account, and the files stay private:
+
+```json
+{"name": "helper", "host": "box-a", "cwd": "/srv/agents/helper", "launch_cmd": "run-agent helper",
+ "tree_cmd": "sudo -n -u agent-helper /usr/local/libexec/tree-check"}
+```
+
+An example wrapper:
+
+```sh
+#!/bin/sh
+cd /opt/eph-broker && exec /usr/bin/python3 -m fleetctl.tree_check /srv/agents/helper-work "$@"
+```
+
+```sudoers
+fleet-control ALL=(agent-helper) NOPASSWD: /usr/local/libexec/tree-check
+```
+
+- Install the wrapper owned by root and not writable by either account. The agent's account must be able to read the
+  broker's code, but not its config: `fleetctl.tree_check` reads none.
+- The wrapper names the folder, so it can be another one than the row's `cwd`: use the folder the agent saves its work
+  in. A second folder in the arguments is refused.
+- The broker splits `tree_cmd` into argv and runs it without a shell, from `/`, with no input. Sudo drops the
+  environment, so it appends the settings as arguments: `--timeout-s=10.0`, `--untracked-s=` with
+  `FLEETCTL_CONTEXT_UNTRACKED_S`, and one `--ignore=` for each name in `FLEETCTL_CONTEXT_IGNORE_FILES`. The wrapper must
+  pass them on (`"$@"`), and the sudoers line must allow arguments, so it does not end in `""`.
+- The command prints one line of JSON and exits with 0, also when the tree is not clean:
+  `{"clean": false, "reason": "unsaved changes, first in STATE.md"}`. Only `clean` set to exactly `true` counts as
+  clean. Any other exit status, no output, more than one line, more than 8192 bytes or anything that is not such an
+  answer holds back the force-clear, and the log line says which it was.
+- The command has 15 seconds in all. A sweep waits 2 seconds for it. If the answer comes later, the next sweep asks
+  again and waits until the slow command is done. The broker often may not end a process of another account, so one
+  that hangs keeps running until you end it. The other agents are still checked, and no second one is started for that
+  agent until it is gone.
+- Run the command by hand once, as the broker's account, before turning it on. The broker discards its error output, so
+  a refused sudo only shows as an exit status in the log.
 
 ### The floors file
 
@@ -1226,7 +1270,8 @@ not confirmed, a nudge never submitted), each paging exactly once, plus the sett
 `tests/test_fleetctl_context.py` covers the context watcher: the floors file (default row, bad lines, last good
 copy), the claude-hud pane source, below the floor, one nudge at the ceiling, one force-clear when idle with a
 clean tree, a busy pane, a dirty tree, the idle clock restarting, a force-clear run through the real clear driver
-against a fake pane, the settings and the off-by-default case.
+against a fake pane, a row's `tree_cmd` (a clean answer, each bad one, a child that cannot be killed), the settings
+and the off-by-default case.
 `tests/test_fleetctl_watchdog.py` covers the watchdog: a sweep that stalls stops the pings and they resume when
 it returns, readiness goes out once, `SdNotify` against a real datagram socket, the settings, and the refusal to
 run inside the supervised tmux server.

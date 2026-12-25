@@ -4,10 +4,14 @@
 alone), plus one run through the real clear driver against a fake Claude Code pane.
 
 No thread, tmux or real clock: sweeps take `now`, and the clear driver runs synchronously on a fake clock."""
+import contextlib
+import io
 import os
 import json
 from pathlib import Path
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -20,6 +24,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
 from fleetctl import context as X
+from fleetctl import tree_check
 from fleetctl.panes import BUSY, DIALOG, IDLE, UNSENT, Classification
 
 import test_fleetctl_clear as TC     # the clear driver's fake pane, bus, loader and pager
@@ -943,6 +948,210 @@ class ForeignTreeTests(unittest.TestCase):
         self.write("NOW.md", "three\n")
         self.assertEqual(len(sweeps(480)), 1)                   # the force-clear's own line
         self.assertEqual(clear.calls, ["agent-a"])
+
+
+class TreeCmdTests(unittest.TestCase):
+    """A row's tree_cmd, run for real as a child of this process."""
+    LOGGER = "eph-broker.fleetctl.context"
+    CLEAN = "print('{\"clean\": true, \"reason\": \"\"}')"
+
+    def setUp(self):
+        self.dir = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir)
+        p = patch.object(X, "TREE_CMD_WAIT_S", 20.0)        # a loaded CI host is not a slow command
+        p.start()
+        self.addCleanup(p.stop)
+
+    def command(self, code):
+        return shlex.join([sys.executable, "-c", code])
+
+    def watch(self, *commands, **kw):
+        """A watcher over idle agents agent-0, agent-1, ... with these tree_cmds. Its own git check must not run."""
+        rows = [row("agent-%d" % i, tree_cmd=c, cwd="/nonexistent/private") for i, c in enumerate(commands)]
+        w, _, clear = watcher({r["name"]: 120000 for r in rows}, rows=rows, idle_s=0,
+                              floors={"*": X.Floors(100000, 160000)}, **kw)
+        w.tree_clean = lambda r: self.fail("the watcher's own git check ran")
+        return w, clear
+
+    def sweeps(self, w, *times):
+        with self.assertLogs(self.LOGGER, "INFO") as cm:
+            X.log.info("sentinel")
+            for t in times:
+                w.sweep(now=t)
+        return [r.getMessage() for r in cm.records[1:]]
+
+    def reason(self, code):
+        """Why agent-0 was not cleared, from the log. Two sweeps: a reason is logged once."""
+        w, clear = self.watch(self.command(code))
+        lines = self.sweeps(w, 0, 60)
+        self.assertEqual((len(lines), clear.calls), (1, []), lines)
+        head, _, why = lines[0].partition("not force-cleared: ")
+        self.assertEqual(head, "fleetctl context: agent-0 is idle above its floor but ")
+        return why
+
+    def wait(self, true):
+        deadline = time.monotonic() + 20
+        while not true():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+
+    def test_clean_answer_clears_and_the_command_gets_root_no_stdin_and_the_settings(self):
+        seen = os.path.join(self.dir, "seen")
+        code = ("import json, os, sys\nwith open(%r, 'w') as f:\n"
+                "    json.dump([os.getcwd(), sys.stdin.read(), sys.argv[1:]], f)\n" % seen) + self.CLEAN
+        w, clear = self.watch(self.command(code), untracked_s=3600, ignore_files=["NOW.md", "my notes.md"])
+        w.sweep(now=0)
+        self.assertEqual(clear.calls, ["agent-0"])
+        self.assertEqual(json.loads(Path(seen).read_text()),
+                         ["/", "", ["--timeout-s=10.0", "--untracked-s=3600.0", "--ignore=NOW.md",
+                                    "--ignore=my notes.md"]])
+
+    def test_a_row_without_it_uses_the_watchers_own_check(self):
+        w, _, clear = watcher({"agent-a": 120000}, idle_s=0)
+        with patch.object(X, "_CommandCheck", side_effect=AssertionError("ran a command")):
+            w.sweep(now=0)
+        self.assertEqual(clear.calls, ["agent-a"])
+
+    def test_each_bad_answer_holds_the_clear_and_is_named(self):
+        for code, want in (
+                (self.CLEAN + "; raise SystemExit(3)", "the tree check failed with exit status 3"),
+                ("pass", "the tree check printed nothing"),
+                ("print()", "the tree check printed nothing"),
+                ("print('hello'); " + self.CLEAN, "the tree check printed more than one line"),
+                (self.CLEAN + "; print()", "the tree check printed more than one line"),
+                ("print('{\"clean\": true')", "the tree check's output is not JSON"),
+                ("print('[' * 8000)", "the tree check's output is not JSON"),
+                (self.CLEAN + "; print(' ' * 9000)", "the tree check printed more than 8192 bytes")):
+            with self.subTest(code=code):
+                self.assertEqual(self.reason(code), want)
+        for answer in ('[true, ""]', '{}', '{"clean": 1, "reason": ""}', '{"clean": "true", "reason": ""}',
+                       '{"clean": true}', '{"clean": true, "reason": null}'):
+            with self.subTest(answer=answer):
+                self.assertRegex(self.reason("print(%r)" % answer), "^the tree check's answer has no true or false")
+
+    def test_a_command_that_cannot_start_is_named(self):
+        w, clear = self.watch("/nonexistent/wrapper")
+        self.assertRegex(self.sweeps(w, 0, 60)[0], "the tree check could not be run: .*No such file")
+        self.assertEqual(clear.calls, [])
+
+    def test_the_commands_reason_is_logged_printable_and_bounded(self):
+        answer = json.dumps({"clean": False, "reason": "unsaved\x1b[2J\nfake line " + "x" * 900})
+        why = self.reason("print(%r)" % answer)
+        self.assertTrue(why.startswith("unsaved?[2J?fake line xxx"), why)
+        self.assertEqual(len(why), 300)
+        self.assertEqual(self.reason("print(%r)" % '{"clean": false, "reason": ""}'), "the tree check gave no reason")
+
+    def test_a_child_that_cannot_be_killed_holds_up_nobody_and_gets_no_twin(self):
+        started, real = [], subprocess.Popen
+
+        def popen(argv, **kw):
+            proc = real(argv, **kw)
+            started.append(proc)
+            p = patch.object(proc, "kill", side_effect=PermissionError(1, "Operation not permitted"))
+            p.start()
+            self.addCleanup(p.stop)
+            return proc
+
+        w, clear = self.watch(self.command("import time; time.sleep(120)"), self.command(self.CLEAN))
+        rows = w.loader.rows
+        w.loader.rows = rows[:1]
+        try:
+            with patch.object(X.subprocess, "Popen", popen):
+                with patch.object(X, "TREE_CMD_WAIT_S", 0.05), patch.object(X, "TREE_CMD_TIMEOUT_S", 0.5):
+                    at = time.monotonic()
+                    self.assertEqual(w.sweep(now=0)["agents"]["agent-0"]["state"], "above_floor")
+                    self.assertLess(time.monotonic() - at, 20)
+                    hung = w._tree_checks["agent-0"]
+                    self.wait(hung.answered.is_set)
+                w.loader.rows = []
+                w.sweep(now=30)                             # gone from the registry, then back: still no twin
+                w.loader.rows = rows
+                lines = self.sweeps(w, 60, 120, 180)
+            self.assertTrue(hung.stuck)
+            self.assertEqual(sum(line.endswith("agent-0 is idle above its floor but not force-cleared: "
+                                               "the tree check timed out after 0.5s") for line in lines), 1, lines)
+            self.assertEqual(clear.calls, ["agent-1"])
+            self.assertEqual(len(started), 2)
+        finally:
+            for proc in started:
+                if proc.returncode is None:
+                    os.kill(proc.pid, signal.SIGKILL)
+        self.wait(lambda: not hung.stuck)
+        rows[0]["tree_cmd"] = self.command(self.CLEAN)
+        w.sweep(now=240)                                    # the child is gone: asked again
+        self.assertEqual(clear.calls, ["agent-1", "agent-0"])
+
+    def test_a_time_out_is_logged_once_and_the_command_runs_again(self):
+        w, clear = self.watch(self.command("import time; time.sleep(120)"))
+        with patch.object(X, "TREE_CMD_WAIT_S", 0.05), patch.object(X, "TREE_CMD_TIMEOUT_S", 0.5):
+            lines = self.sweeps(w, 0)
+            check = w._tree_checks["agent-0"]
+            self.wait(lambda: check.answered.is_set() and not check.stuck)      # this one could be killed
+            lines += self.sweeps(w, 60, 120)
+            self.assertIsNot(w._tree_checks["agent-0"], check)
+            self.wait(w._tree_checks["agent-0"].answered.is_set)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertRegex(lines[0], "not force-cleared: the tree check timed out after 0.5s$")
+        self.assertEqual(clear.calls, [])
+
+    def test_a_late_clean_answer_is_asked_again_before_the_clear(self):
+        go = os.path.join(self.dir, "go")
+        ran = os.path.join(self.dir, "ran")
+        code = ("import os, time\nopen(%r, 'a').write('x')\nwhile not os.path.exists(%r): time.sleep(0.01)\n"
+                % (ran, go)) + self.CLEAN
+        w, clear = self.watch(self.command(code))
+        with patch.object(X, "TREE_CMD_WAIT_S", 0.05):
+            self.assertEqual(self.sweeps(w, 0, 60), [])     # still running: nothing to say, and no second one
+            time.sleep(0.1)
+            Path(go).write_text("")
+            self.wait(w._tree_checks["agent-0"].answered.is_set)
+            self.assertEqual((w._tree_checks["agent-0"].answer.clean, clear.calls), (True, []))
+            w.sweep(now=120)                                # known to be slow: waits for the fresh answer
+        self.assertEqual((clear.calls, Path(ran).read_text()), (["agent-0"], "xx"))
+
+    @unittest.skipUnless(shutil.which("git"), "git not installed")
+    def test_tree_check_command_end_to_end(self):
+        repo = os.path.join(self.dir, "repo")
+        os.mkdir(repo)
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        subprocess.run(["git", "init", "-q", repo], check=True, env=env)
+        # A wrapper as in docs/fleetctl.md, with the folder fixed in it. The broker's config must not matter:
+        # the agent's account often may not read it.
+        wrapper = os.path.join(self.dir, "wrapper")
+        Path(wrapper).write_text("#!/bin/sh\ncd %s && exec %s -m fleetctl.tree_check %s \"$@\"\n"
+                                 % tuple(map(shlex.quote, (str(ROOT), sys.executable, repo))))
+        os.chmod(wrapper, 0o755)
+        bad = os.path.join(self.dir, "broker.json")
+        Path(bad).write_text("{unusable")
+
+        def run(**kw):
+            with patch.dict(os.environ, dict(env, BROKER_CONFIG=bad, BROKER_SITE_ENV="/nonexistent/site.conf")):
+                w, clear = self.watch(shlex.quote(wrapper), **kw)
+                return [x.partition("not force-cleared: ")[2] for x in self.sweeps(w, 0)], clear.calls
+
+        self.assertEqual(run(), ([""], ["agent-0"]))        # the force-clear's own line
+        Path(repo, "-now.md").write_text("status\n")
+        self.assertEqual(run(), (["unsaved changes, first in -now.md"], []))
+        self.assertEqual(run(ignore_files=["-now.md"])[1], ["agent-0"])
+        self.assertEqual(run(untracked_s=3600)[1], [])
+        time.sleep(0.05)
+        self.assertEqual(run(untracked_s=0.01)[1], ["agent-0"])
+
+    def test_tree_check_passes_every_setting_on_and_refuses_bad_arguments(self):
+        def call(*argv):
+            out = io.StringIO()
+            with patch.dict(os.environ), contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), \
+                    patch.object(X, "git_tree_clean", return_value=X.TreeCheck(False, "é\n")) as check:
+                tree_check.main(list(argv))
+            return out.getvalue(), check
+
+        out, check = call("/srv/a", "--timeout-s=4", "--untracked-s=60", "--ignore=a.md", "--ignore=b c.md")
+        check.assert_called_once_with("/srv/a", timeout_s=4.0, untracked_s=60.0, ignore=["a.md", "b c.md"])
+        self.assertEqual((out.count("\n"), json.loads(out)), (1, {"clean": False, "reason": "é\n"}))
+        for argv in ([], ["/srv/a", "/srv/b"], ["/srv/a", "--timeout-s=nan"], ["/srv/a", "--untracked-s=-1"]):
+            with self.assertRaises(SystemExit) as cm:
+                call(*argv)
+            self.assertEqual(cm.exception.code, 2)
 
 
 class UnreadableLogTests(unittest.TestCase):

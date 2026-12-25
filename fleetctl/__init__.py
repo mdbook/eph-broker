@@ -14,6 +14,7 @@ Modules:
   clear     the clear driver: a `clear-request` DM from an agent gets /clear and a boot nudge behind the gates.
   context   the ContextSource interface (PaneRegexContextSource ships) and the context watcher: one nudge DM at the
             ceiling, one force-clear (through the clear driver) when idle with a clean tree above the floor.
+  tree_check  the watcher's clean-tree check as a command, for a row's `tree_cmd` to run as the agent's account.
 
 The pieces are pluggable behind small interfaces. This file picks the session runtime from settings:
 

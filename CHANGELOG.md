@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- A push to a branch with an open merge request starts only the merge request pipeline. Tests that wait for a worker
+  thread allow 30 seconds, so a busy CI runner no longer fails them.
+- The fleetctl context watcher can check an idle agent's git tree as the agent's own account. The new registry row key
+  `tree_cmd` names the command, usually a sudo wrapper around the new `python3 -m fleetctl.tree_check <folder>`, so the
+  broker's account needs no read access to the agent's files. The wrapper picks the folder, which may differ from the
+  row's `cwd`. Rows without the key work as before. An example wrapper is in
+  [docs/fleetctl.md](docs/fleetctl.md#checking-a-tree-as-the-agents-own-account).
 - A fleetctl clear for a Hermes or Codex agent is no longer refused because one status reply was slow. The broker asks
   again until `FLEETCTL_IDLE_WAIT_S` is over, and still sends `/new` only after an idle answer. If the time runs out
   on a slow reply, the refusal says that the agent's gateway did not answer in time.

@@ -30624,7 +30624,7 @@ def _repo_lock_fixture(capability="code", scope=None):
 
 
 def _wait_for_lock_queue(adapter, key, reason="repo_lock"):
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + 30   # returns as soon as the key queues; the limit only matters on a busy host
     while time.monotonic() < deadline:
         with adapter._lock:
             if adapter._waiting.get(key) == reason:
@@ -30827,7 +30827,7 @@ def test_drain_parks_repo_waiters_and_restart_resumes_fifo_without_recovery():
         def turn(worker, *args):
             turns.append(worker.key)
             editing.set()
-            assert finish.wait(3)
+            assert finish.wait(30)   # ends when the event is set; 3 s was too short on a busy CI runner
             worker.done = True
             return {"status": "done", "summary": "ok", "wake": []}
 
@@ -30835,7 +30835,7 @@ def test_drain_parks_repo_waiters_and_restart_resumes_fifo_without_recovery():
         first = b.ingest(event(9500))
         b.tick()
         try:
-            assert editing.wait(3)
+            assert editing.wait(30)
             waiters = []
             for tid in (9501, 9502):
                 key = b.ingest(event(tid))
@@ -30891,7 +30891,7 @@ def test_drain_cap_waiter_keeps_context_and_blocks_reuse_until_cleanup():
         def hook(op, subject):
             if op == "remove" and not prompts:
                 cleaning.set()
-                assert finish_cleanup.wait(3)
+                assert finish_cleanup.wait(30)
 
         def turn(worker, route, system, prompt, *args):
             prompts.append(json.loads(prompt))
@@ -30905,7 +30905,7 @@ def test_drain_cap_waiter_keeps_context_and_blocks_reuse_until_cleanup():
             _wait_for_lock_queue(a, key, "concurrency")
             status = b.set_drain(True)
             assert status["idle"] and status["live_workers"] == 0 and status["parked"] == 1
-            assert cleaning.wait(3)
+            assert cleaning.wait(30)
             assert "retained respawn note" in str(b.state.get("comment_respawn"))
             assert b.state.get("repo_rerun")[key] == "retained ladder note"
             b.set_drain(False)
@@ -30934,7 +30934,7 @@ def test_drain_wins_first_turn_admission_race_and_releases_locks():
 
         def boundary(key):
             ready.set()
-            assert admit.wait(3)
+            assert admit.wait(30)
             begin(key)
 
         a._begin_worker_turn = boundary
@@ -30942,7 +30942,7 @@ def test_drain_wins_first_turn_admission_race_and_releases_locks():
         key = b.ingest(event(9520))
         b.tick()
         try:
-            assert ready.wait(3)
+            assert ready.wait(30)
             assert b.set_drain(True)["idle"]
             fixture.pump(b)
         finally:
@@ -30994,7 +30994,7 @@ def test_drain_row_capped_subject_restarts_as_normal_pending():
 
         def turn(worker, *args):
             editing.set()
-            assert finish.wait(3)
+            assert finish.wait(30)
             worker.done = True
             return {"status": "done", "summary": "ok", "wake": []}
 
@@ -31003,7 +31003,7 @@ def test_drain_row_capped_subject_restarts_as_normal_pending():
             first = b.ingest(event(9540))
             b.tick()
             try:
-                assert editing.wait(3)
+                assert editing.wait(30)
                 second = b.ingest(event(9541))
                 b.tick()
                 assert second in b.coalescer.pending and second not in a._threads
@@ -31052,7 +31052,7 @@ def test_drain_before_model_choice_pop_keeps_queued_pick():
 
         def held_pop(key):
             ready.set()
-            assert consume.wait(3)
+            assert consume.wait(30)
             return pop(key)
 
         a._pop_model_choice = held_pop
@@ -31061,7 +31061,7 @@ def test_drain_before_model_choice_pop_keeps_queued_pick():
         b.ingest(event(9551))
         b.tick()
         try:
-            assert ready.wait(3)
+            assert ready.wait(30)
             assert b.set_drain(True)["idle"]
         finally:
             consume.set()
@@ -31126,7 +31126,7 @@ def test_drain_parked_model_rerun_restarts_with_choice_exactly_once():
                     # Pause after cancellation has unregistered the old waiter,
                     # but before the worker's restore/cleanup handler can help.
                     parked.set()
-                    assert finish_old_setup.wait(10)
+                    assert finish_old_setup.wait(30)
                     raise
 
             a._acquire_wait = hold_before_restore
@@ -31145,7 +31145,7 @@ def test_drain_parked_model_rerun_restarts_with_choice_exactly_once():
                 _wait_for_lock_queue(a, key, reason)
                 assert key not in b.state.get("model_choice")  # setup already popped it
                 assert b.set_drain(True)["idle"]
-                assert parked.wait(3)
+                assert parked.wait(30)
                 assert a._threads[key].is_alive() and not turns
                 # Restart at drain-idle, NOT after the old setup's restore
                 # handler. Its consumed choice must already be durable.

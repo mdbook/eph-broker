@@ -596,7 +596,7 @@ class CanaryTests(unittest.TestCase):
         def run(request_id, repo, route, report):
             threads.append(threading.current_thread())
             entered.set()
-            assert finish.wait(5)
+            assert finish.wait(30)
             report({'completed': True, 'session_id': 'synthetic-session', 'turn_count': 1,
                     'started_at': time.time(), 'finished_at': time.time(), 'error': None})
 
@@ -609,7 +609,7 @@ class CanaryTests(unittest.TestCase):
             try:
                 hdr = {'X-Broker-Rerun-Token': 'synthetic-admin'}
                 assert self.handler(b, '/canary', request, hdr).do_POST()[0] == 202
-                assert entered.wait(5)
+                assert entered.wait(30)
                 assert b.drain_status()['live_workers'] == 1 and not b.drain_status()['idle']
                 assert b.start_canary(request)[0] == 200  # retries cannot spawn a second turn
                 assert b.start_canary(self.request())[0] == 409
@@ -700,7 +700,7 @@ class CanaryTests(unittest.TestCase):
             assert self.calls == []
             request = self.request()
             assert self.handler(b, '/canary', request, {'X-Broker-Rerun-Token': 'synthetic-admin'}).do_POST()[0] == 202
-            assert finished.wait(5)
+            assert finished.wait(30)
             assert b.canary_result(request['request_id'])[1]['canary']['completed'] is True
             assert launch.call_count == 1 and self.calls == []
 

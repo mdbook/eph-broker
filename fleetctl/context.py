@@ -19,7 +19,8 @@ V1 rules, per agent and sweep:
    as a `clear-request`). A busy pane, a dialog, a tree with uncommitted work or one that cannot be checked is
    left alone. Untracked files count as uncommitted work: all of them, or only the recently changed ones when
    FLEETCTL_CONTEXT_UNTRACKED_S is set (git_tree_clean). Files named in FLEETCTL_CONTEXT_IGNORE_FILES do not count.
-   An idle agent held back by its tree is logged with the reason, once until the reason changes.
+   A row with `tree_cmd` has its tree checked by that command instead, usually as the agent's own account
+   (_CommandCheck). An idle agent held back by its tree is logged with the reason, once until the reason changes.
 3. At or above the ceiling: one nudge DM to the agent over the fleetctl bus, asking it to save its state and send
    `clear-request`.
 
@@ -35,10 +36,13 @@ Off by default: from_env() returns None unless FLEETCTL_CONTEXT is on. Settings 
 import abc
 import collections
 import errno
+import json
 import logging
 import math
 import os
 import re
+import selectors
+import shlex
 import stat
 import subprocess
 import threading
@@ -60,6 +64,9 @@ DEFAULT_PERIOD_S = 60.0
 DEFAULT_IDLE_S = 600.0
 DEFAULT_GIT_TIMEOUT_S = 10.0
 DEFAULT_UNTRACKED_S = 0.0       # 0: every untracked file blocks a force-clear, however old
+TREE_CMD_TIMEOUT_S = DEFAULT_GIT_TIMEOUT_S + 5.0        # a tree_cmd's whole run: its git check, sudo and startup
+TREE_CMD_WAIT_S = 2.0           # how long a sweep waits for a tree_cmd not known to be slow
+TREE_CMD_LIMIT = 8192           # bytes of output; an answer from fleetctl/tree_check.py stays well below
 # The status codes that mean only new content in a file: not a delete, rename, type change or merge conflict.
 _CONTENT_CHANGES = (" M", "M ", "MM", "A ", " A", "AM", "??")
 UNREADABLE_LOG_S = 1800.0       # an alive agent unreadable for this long is logged
@@ -426,6 +433,93 @@ def _old_file(path, now, age_s):
     return now - max(st.st_mtime, st.st_ctime) > age_s
 
 
+# ---- clean tree, asked of a row's own command ----
+def _tree_cmd_argv(command, untracked_s, ignore):
+    """A row's `tree_cmd` with the watcher's settings appended, as fleetctl/tree_check.py reads them."""
+    return (shlex.split(command) + ["--timeout-s=%r" % DEFAULT_GIT_TIMEOUT_S, "--untracked-s=%r" % untracked_s]
+            + ["--ignore=" + name for name in ignore])
+
+
+def _parse_answer(raw):
+    """The TreeCheck in a tree_cmd's output. Clean only for one line of JSON whose `clean` is exactly true."""
+    text = raw.decode("utf-8", "replace")
+    if not text.strip():
+        return TreeCheck(False, "the tree check printed nothing")
+    if "\n" in (text[:-1] if text.endswith("\n") else text):
+        return TreeCheck(False, "the tree check printed more than one line")
+    try:
+        doc = json.loads(text)
+    except (ValueError, RecursionError):
+        return TreeCheck(False, "the tree check's output is not JSON")
+    if not isinstance(doc, dict) or type(doc.get("clean")) is not bool or not isinstance(doc.get("reason"), str):
+        return TreeCheck(False, "the tree check's answer has no true or false `clean` with a `reason` text")
+    if doc["clean"]:
+        return TreeCheck(True, "")
+    return TreeCheck(False, _printable(doc["reason"]) or "the tree check gave no reason")
+
+
+class _CommandCheck:
+    """One run of a row's `tree_cmd`, on its own thread. The sweep cannot run it itself: the broker often may not kill
+    a sudo child that is past its time, and waiting for that child to exit has no end. The answer is there at the
+    time limit at the latest; the thread then stays until the child is gone, and `stuck` is true until then."""
+
+    def __init__(self, argv):
+        self.answer, self.answered = None, threading.Event()
+        self.stuck = self.timed_out = self.slow = self.reported = False
+        threading.Thread(target=self._run, args=(argv,), name="fleetctl-tree-check", daemon=True).start()
+
+    def _run(self, argv):
+        started = time.monotonic()
+        proc = None
+        try:
+            # From "/", like the account launcher: Popen would chdir as this account, before sudo.
+            proc = subprocess.Popen(argv, cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL)
+            answer = self._read(proc, started + TREE_CMD_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            self.timed_out = True
+            answer = TreeCheck(False, "the tree check timed out after %gs" % TREE_CMD_TIMEOUT_S)
+        except Exception as e:                          # whatever it is, the sweep must get an answer
+            answer = TreeCheck(False, "the tree check could not be run: %s" % _printable(str(e)))
+        self.slow = not self.timed_out and time.monotonic() - started > TREE_CMD_WAIT_S
+        self.stuck = proc is not None and proc.poll() is None
+        self.answer = answer
+        self.answered.set()
+        if proc is not None:
+            proc.stdout.close()
+            try:
+                proc.kill()
+            except OSError:
+                pass                                    # another account's process: it has to end by itself
+            proc.wait()
+            self.stuck = False
+
+    @staticmethod
+    def _read(proc, deadline):
+        """The TreeCheck from a running child. Raises TimeoutExpired at `deadline`."""
+        raw = b""
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(proc.args, TREE_CMD_TIMEOUT_S)
+                exited = proc.poll() is not None
+                if selector.select(0 if exited else min(remaining, 0.1)):
+                    chunk = os.read(proc.stdout.fileno(), 4096)
+                    if not chunk:
+                        break
+                    raw += chunk
+                    if len(raw) > TREE_CMD_LIMIT:
+                        return TreeCheck(False, "the tree check printed more than %d bytes" % TREE_CMD_LIMIT)
+                elif exited:
+                    break                               # a detached child can keep the pipe open
+        code = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        if code != 0:
+            return TreeCheck(False, "the tree check failed with exit status %d" % code)
+        return _parse_answer(raw)
+
+
 # ---- liveness ----
 def session_alive(runtime, row, now):
     """The supervisor's own liveness check for one row: True alive, False clearly absent, None could not tell."""
@@ -444,7 +538,8 @@ class ContextWatcher:
     `bus` (a fleetctl Bus, send only) carries the ceiling nudge; None means no nudges. `clear(name)` starts one
     force-clear (the clear driver's path) and `observe(name)` returns the pane's Classification; with either None
     there are no force-clears. `tree_clean(row)` says whether the agent's work is all saved, as a TreeCheck or a
-    plain bool; the default is git_tree_clean on the row's cwd with `untracked_s` and `ignore_files`.
+    plain bool; the default is git_tree_clean on the row's cwd with `untracked_s` and `ignore_files`. A row with
+    `tree_cmd` is asked through that command instead.
     `alive(row, now)` is True, False or None (cannot tell) for the agent's session; without it an unreadable agent
     is never logged."""
 
@@ -469,6 +564,7 @@ class ContextWatcher:
         self.clock = clock
         self._state = {}            # name -> {"nudged", "cleared", "idle_since", "tokens", "held"}
         self._unread = {}           # name -> {"since", "logged"} while the agent cannot be read
+        self._tree_checks = {}      # name -> its last _CommandCheck
         self._status = {}
         self._stop = threading.Event()
         self._thread = None
@@ -513,6 +609,9 @@ class ContextWatcher:
             self._state.pop(gone, None)
         for gone in set(self._unread) - names:
             self._unread.pop(gone, None)
+        for gone in set(self._tree_checks) - names:
+            if self._tree_checks[gone].answered.is_set() and not self._tree_checks[gone].stuck:
+                del self._tree_checks[gone]     # else kept, so a row that comes back gets no second child
         self._status = {"updated_at": now, "host": self.host, "agents": agents}
         return self._status
 
@@ -592,7 +691,9 @@ class ContextWatcher:
             st["idle_since"] = now                      # idle now, or it did something since the last sweep
         if now - st["idle_since"] < self.idle_s:
             return False
-        tree = self.tree_clean(row)
+        tree = self._command_tree(row) if "tree_cmd" in row else self.tree_clean(row)
+        if tree is None:
+            return False                                # the command has not answered yet: the next sweep asks again
         if not tree:
             reason = getattr(tree, "reason", "") or "its tree is not clean"
             if reason != st["held"]:                    # not on every sweep
@@ -603,6 +704,29 @@ class ContextWatcher:
         log.info("fleetctl context: %s is idle above its floor with a clean tree, force-clearing", name)
         self.clear(name)
         return True
+
+    def _command_tree(self, row):
+        """The TreeCheck of the row's `tree_cmd`, or None when there is no answer yet.
+
+        The sweep waits only TREE_CMD_WAIT_S, so a command that hangs does not hold up the other agents, and it starts
+        no second one while the first still runs. An answer that comes later is not used, because the agent may have
+        worked since: the next sweep runs the command again and, now that it is known to be slow but to answer, waits
+        for it. Only a time-out is reported late."""
+        name = row["name"]
+        last = self._tree_checks.get(name)
+        if last is not None:
+            if not last.answered.is_set():
+                return None
+            if last.stuck or (last.timed_out and not last.reported):
+                last.reported = True
+                return last.answer                      # never a clean one: that takes a child that has exited
+        check = self._tree_checks[name] = _CommandCheck(
+            _tree_cmd_argv(row["tree_cmd"], self.untracked_s, self.ignore_files))
+        slow = last is not None and last.slow
+        if not check.answered.wait(TREE_CMD_TIMEOUT_S + 1 if slow else TREE_CMD_WAIT_S):
+            return None
+        check.reported = True
+        return check.answer
 
     def _send_nudge(self, name, tokens, limits):
         text = (self.nudge.replace("{name}", name).replace("{tokens}", str(tokens))

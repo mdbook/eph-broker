@@ -81,8 +81,9 @@ diagnostics to your own logging destination, never to the HTTP error text.
 `GET /viewer-status` is broker-owned and returns only modules the caller may
 view: `{name: {state, since, restarts, last_error, version}}`. States are `up`,
 `down`, `disabled`, `starting`; `since` is epoch seconds for the current state.
-The dashboard asks every 5 seconds. With no answer or a 5xx it keeps the last known
-state, so an open view stays as it is.
+The dashboard asks every 5 seconds. Only a 403 or a 404 closes an open view. With no
+answer, any other error (a 401, 429 or 5xx from a proxy, for example) or an unusable
+body it keeps the last known state, so an open view stays as it is.
 The broker's down card shows local time, restart count and last error. Operators
 with `/actions.allowed` see Reload for child modules. `POST
 /actions/module_reload` with `{"name":"agents"}` uses the existing actions

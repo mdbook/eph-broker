@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The message box on a run page keeps one draft per run. Before, text typed for one run was still in the box when you
+  opened another, and could go to the wrong one. Enter does nothing while a message is being sent, so it no longer goes
+  out twice, and text you change during the send stays in the box.
+- The Agents page also stays open when a status check gets a 401, a 429 or an empty answer from a proxy. Only a 403 or
+  a 404 closes it.
 - The Codex gate reads `apply_patch` file headers the way Codex does, so an indented header can no longer name a
   protected file unseen. A line that only resembles a header refuses the patch. For a patch with several files, each
   question to the exec gate now lists all of them.

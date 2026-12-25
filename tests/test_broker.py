@@ -503,6 +503,65 @@ for(const [event, send] of [
     ok("dash: Enter sends; Shift+Enter, composition and other keys do not submit or prevent native editing")
 
 
+def test_dash_message_draft_and_send_belong_to_one_run():
+    """Run the shipped select() and composer: a draft stays with its run, and a second Enter does not send twice."""
+    node = shutil.which("node")
+    if not node:
+        SKIPPED.append("dash_message_draft: node unavailable")
+        return
+    page = dash.PAGE
+    js = r'''
+const assert = require('node:assert/strict');
+class Node {
+  constructor(){ this.events = {}; this.value = ''; this.disabled = false; }
+  addEventListener(name, fn){ this.events[name] = fn; }
+  appendChild(){}
+  requestSubmit(){ return this.events.submit({preventDefault(){}, submitter: null}); }
+}
+const dom = {}, $ = id => dom[id] ||= new Node();
+const location = {hash: ''}, lastState = null, detailRoute = null;
+let selected = null, selectedPast = null, es = null;
+const el = () => new Node(), showTab = () => {}, paintDetail = () => {}, focusDetailRoute = () => {},
+  closeStream = () => {}, resetLog = () => {}, svStatus = () => {}, openStream = () => {};
+const posts = [];
+const act = (verb, body) => new Promise(done => posts.push({verb, ...body, done}));
+'''
+    js += "function select(key, past){" + page.split("function select(key, past){", 1)[1].split("// ---- live transcript", 1)[0]
+    js += page[page.index("toast('Failed: ' + e.message, true); return false; }\n}\n"):page.index("// ---- end actions")].split(
+        "}\n}\n", 1)[1]
+    js += r'''
+const box = $('d-msg-t'), one = 'vikunja:task:9001', two = 'vikunja:task:9002';
+const type = text => { box.value = text; box.events.input && box.events.input({target: box}); };
+const enter = () => box.events.keydown({key: 'Enter', preventDefault(){}});
+const settle = async (post, ok) => { post.done(ok); await new Promise(r => setImmediate(r)); };
+(async () => {
+  select(one); type('for one');
+  select(two); assert.equal(box.value, '', 'a draft must not follow to another run');
+  type('for two');
+  select(one); assert.equal(box.value, 'for one');
+  enter(); enter(); enter();
+  assert.deepEqual(posts.map(p => [p.subject_key, p.text]), [[one, 'for one']], 'one send, however often Enter is hit');
+  assert($('d-msg-b').disabled);
+  // A send under way blocks its own run only, and its end leaves the other run's text alone.
+  select(two); assert.equal(box.value, 'for two'); assert(!$('d-msg-b').disabled);
+  await settle(posts[0], true);
+  assert.equal(box.value, 'for two');
+  select(one); assert.equal(box.value, ''); assert(!$('d-msg-b').disabled);
+  // A failed send keeps the text and may be tried again.
+  type('again'); enter(); await settle(posts[1], false);
+  assert.equal(box.value, 'again'); assert(!$('d-msg-b').disabled);
+  // Text changed during the send was not sent, so it stays.
+  enter(); assert.equal(posts.length, 3);
+  type('again, longer'); enter(); assert.equal(posts.length, 3);
+  await settle(posts[2], true); assert.equal(box.value, 'again, longer');
+  enter(); await settle(posts[3], true); assert.equal(box.value, '');
+})().catch(e => { console.error(e); process.exit(1); });
+'''
+    out = subprocess.run([node, "-e", js], capture_output=True, text=True, timeout=10)
+    assert out.returncode == 0, out.stderr
+    ok("dash: each run keeps its own message draft, and Enter during a send does not send again")
+
+
 def test_dash_worker_replies_render_as_text_and_preserve_old_messages():
     node = shutil.which("node")
     if not node:
@@ -15943,6 +16002,48 @@ const word = name => agentStatus(liveRow({...row, name}))[1];
     r = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr
     ok("Fleet: a stood-down row with a live module entry shows its status, one without stays stood down")
+
+
+def test_one_failed_viewer_status_check_keeps_the_agents_tab():
+    """Only a refusal (403, 404) empties the module status; any other failed check keeps the last one."""
+    node = shutil.which("node")
+    if not node:
+        SKIPPED.append("viewer status check: node unavailable")
+        return
+    mod = dash.MODULE_JS
+    script = r"""
+const assert = require('node:assert/strict');
+const paintModuleSettings = () => { viewerStatus.agents; }, paintFleet = () => {}, lastState = null;
+const viewerModules = [{name: 'agents'}], viewerRuntime = new Map([['agents', {index: new Set(), live: new Map()}]]);
+let viewerStatus = {}, viewerBusy = false, quickName = null, quickStatus = null, shown = null, answer;
+const renderViewer = m => { shown = (viewerStatus[m.name] || {}).state || 'down'; };
+const up = {status: 200, body: {agents: {state: 'up'}}};
+global.fetch = async url => {
+  const a = url === '/viewer-status' ? answer : {status: 200, body: []};
+  if(!a) throw new Error('network');
+  return {ok: a.status === 200, status: a.status, json: async () => {
+    if(a.body === undefined) throw new SyntaxError('not JSON');
+    return a.body;
+  }};
+};
+""" + mod[mod.index("async function pollViewers(){"):mod.index("function paintModuleSettings(){")] + r"""
+(async () => {
+  for(const failed of [null, ...[400, 401, 408, 429, 500, 502, 503].map(status => ({status})), {status: 200}, {status: 200, body: null}]){
+    answer = up; await pollViewers(); assert.equal(shown, 'up');
+    answer = failed; await pollViewers();
+    assert.equal(shown, 'up', JSON.stringify(failed));
+    assert.equal(viewerBusy, false, 'the next check still runs');
+  }
+  for(const refused of [{status: 403}, {status: 404}, {status: 200, body: {}}]){
+    answer = up; await pollViewers(); assert.equal(shown, 'up');
+    answer = refused; await pollViewers();
+    assert.equal(shown, 'down', JSON.stringify(refused));
+  }
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+    r = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    ok("Agents tab: a failed status check keeps the view, a refusal closes it")
 
 
 def test_codex_context_rendering():

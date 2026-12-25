@@ -1471,7 +1471,7 @@ PAGE = r"""<!DOCTYPE html>
       <div class="tl" id="sv-log"></div>
       <form class="msg" id="d-msg" hidden><label><span class="control-label">Message this run</span>
         <textarea id="d-msg-t" rows="1" maxlength="4000" aria-label="Message this run"
-        placeholder="Message this run. Enter to send, Shift+Enter for newline."></textarea></label><button class="btn pri">Send</button></form>
+        placeholder="Message this run. Enter to send, Shift+Enter for newline."></textarea></label><button class="btn pri" id="d-msg-b">Send</button></form>
     </div>
     <aside>
       <div class="card side" id="d-stats"></div>
@@ -2160,6 +2160,7 @@ function select(key, past){
   showTab('run');
   if(key === selected && past === selectedPast && es) return;
   selected = key; selectedPast = past;
+  paintMessage();
   paintDetail();
   $('sv-x').href = detailRoute && detailRoute.place ? detailRoute.place.hash : '#runs';
   focusDetailRoute($('d-title'));
@@ -2368,13 +2369,23 @@ async function act(verb, body, done){
     return true;
   }catch(e){ toast('Failed: ' + e.message, true); return false; }
 }
+// The message box is shared by every run page, so its text and its send belong to a subject key, not to the box.
+const msgDrafts = new Map(), msgSending = new Set();
+function paintMessage(){
+  $('d-msg-t').value = msgDrafts.get(selected) || '';
+  $('d-msg-b').disabled = msgSending.has(selected);
+}
+$('d-msg-t').addEventListener('input', e => { if(selected) msgDrafts.set(selected, e.target.value); });
 $('d-msg').addEventListener('submit', async e => {
   e.preventDefault();
-  const t = $('d-msg-t'), text = t.value.trim();
-  if(!text || !selected) return;
-  e.submitter && (e.submitter.disabled = true);
-  if(await act('message', {subject_key: selected, text}, 'Sent. It shows in the conversation until the run reads it.')) t.value = '';
-  e.submitter && (e.submitter.disabled = false);
+  const key = selected, text = $('d-msg-t').value.trim();
+  if(!text || !key || msgSending.has(key)) return;
+  msgSending.add(key); paintMessage();
+  const sent = await act('message', {subject_key: key, text}, 'Sent. It shows in the conversation until the run reads it.');
+  msgSending.delete(key);
+  // Another run may be open by now, and text changed during the send has not been sent.
+  if(sent && (msgDrafts.get(key) || '').trim() === text) msgDrafts.delete(key);
+  paintMessage();
 });
 $('d-msg-t').addEventListener('keydown', e => {
   if(e.key === 'Enter' && !e.shiftKey && !e.isComposing){ e.preventDefault(); $('d-msg').requestSubmit(); }
@@ -2758,9 +2769,11 @@ async function pollViewers(){
   viewerBusy = true;
   try{
     const r = await fetch('/viewer-status', {cache: 'no-store', signal: AbortSignal.timeout(5000)});
-    if(r.ok) viewerStatus = await r.json();
-    else if(r.status < 500) viewerStatus = {};
-  }catch(e){}   // no answer says nothing about the module: keep the view, and the message being typed in it
+    if(r.ok){
+      const status = await r.json();
+      if(status && typeof status === 'object') viewerStatus = status;
+    }else if(r.status === 403 || r.status === 404) viewerStatus = {};   // refused, or no modules here any more
+  }catch(e){}   // any other failure says nothing about the module: keep the view, and the message being typed in it
   paintModuleSettings();
   if(quickName && quickStatus !== JSON.stringify(viewerStatus[quickName])) closeQuickViewer();
   await Promise.all(viewerModules.map(async m => {

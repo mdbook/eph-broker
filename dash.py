@@ -963,7 +963,25 @@ PAGE = r"""<!DOCTYPE html>
                 color:var(--t1);padding:8px 12px;font:inherit;font-size:14px}
   .pick-sel{height:var(--ctl);border:1px solid var(--line);border-radius:8px;background:var(--s1);color:var(--t1);font:inherit;
             font-size:14px;padding:0 8px;max-width:100%}
-  .pick-sel.num{width:84px}
+  .pick-sel.num{width:84px;appearance:textfield}
+  .pick-sel.num::-webkit-inner-spin-button,.pick-sel.num::-webkit-outer-spin-button{appearance:none;margin:0}
+  select.pick-sel{appearance:none;cursor:pointer;padding-right:28px;text-overflow:ellipsis;background-size:5px 5px;background-repeat:no-repeat;
+                  background-image:linear-gradient(45deg,transparent 50%,var(--t2) 50%),linear-gradient(-45deg,transparent 50%,var(--t2) 50%);
+                  background-position:right 14px center,right 9px center}
+  .pick-sel:disabled{opacity:.5;cursor:default}
+  /* The open list follows the theme where the browser lets a page style it. Others open their own. */
+  @supports (appearance:base-select){
+    select.pick-sel,select.pick-sel::picker(select){appearance:base-select}
+    select.pick-sel{display:inline-block;align-content:center;position:relative;background-image:none;white-space:nowrap;overflow:hidden}
+    .pick-sel::picker-icon{content:"";position:absolute;right:12px;top:calc(50% - 6px);width:7px;height:7px;border:solid var(--t2);border-width:0 1.5px 1.5px 0;rotate:45deg}
+    .pick-sel::picker(select){margin-block:4px;padding:4px;max-height:min(320px,60vh);overflow-y:auto;border:1px solid var(--line);
+                  border-radius:10px;background:var(--s1);color:var(--t1);box-shadow:0 8px 24px rgba(0,0,0,.22)}
+    .pick-sel option{align-items:center;min-height:36px;padding:4px 10px;border-radius:6px;cursor:pointer}
+    .pick-sel option:hover,.pick-sel option:focus-visible{background:var(--s3)}
+    .pick-sel option:focus-visible{outline-offset:-2px}
+    .pick-sel option:checked{color:var(--brand);font-weight:600}
+    .pick-sel option::checkmark{order:1;margin-left:auto}
+  }
   .pick-sel.set{border-color:var(--brand)}
   .control-label{display:block;font-size:12px;color:var(--t2);margin-bottom:4px}
   .rerun{flex-basis:100%;min-width:0}
@@ -974,7 +992,7 @@ PAGE = r"""<!DOCTYPE html>
   .rerun .sub{margin-top:6px}
   .run-search{margin-left:auto}
   .msg label{flex:1;min-width:0}
-  .msg textarea{width:100%}
+  .msg textarea{display:block;width:100%}
   .toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);z-index:50;max-width:min(520px,90vw);padding:10px 16px;border-radius:10px;
          background:var(--t1);color:var(--s1);font-size:14px;font-weight:600;box-shadow:var(--shadow)}
   .toast.bad{background:var(--red);color:#fff}
@@ -1077,7 +1095,10 @@ PAGE = r"""<!DOCTYPE html>
   .sw:hover,.sw:active{box-shadow:0 0 0 2px var(--brand)}
   .bar{display:flex;align-items:center;gap:16px;margin-bottom:16px;flex-wrap:wrap}
   .search{margin-left:auto;width:280px;max-width:100%;height:36px;border:1px solid var(--line);border-radius:8px;background:var(--s1);
-          color:var(--t1);padding:0 12px;font:inherit}
+          color:var(--t1);padding:0 12px;font:inherit;appearance:none}
+  .search::placeholder{color:var(--t3);opacity:1}
+  .search::-webkit-search-cancel-button{appearance:none;width:18px;height:18px;margin-left:8px;cursor:pointer;background:var(--t2);
+          mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' stroke='%23000' stroke-width='1.9' stroke-linecap='round'%3E%3Cpath d='M6 6l12 12M18 6L6 18'/%3E%3C/svg%3E") center/contain no-repeat}
   .kv{display:grid;grid-template-columns:auto minmax(0,1fr);font-size:14px}
   .kv > *{padding:10px 0;border-top:1px solid var(--line)}
   .kv dt{color:var(--t2)} .kv dd{margin:0;text-align:right;font-weight:600;overflow-wrap:anywhere}
@@ -1105,7 +1126,7 @@ PAGE = r"""<!DOCTYPE html>
 
   /* ---- details drawer */
   .drawer{margin-top:32px;border-top:1px solid var(--line);padding-top:16px}
-  .drawer > summary{cursor:pointer;font-size:14px;list-style-position:outside}
+  .drawer > summary{padding:10px 0;cursor:pointer;font-size:14px;list-style-position:outside}
   .drawer > summary span{color:var(--t2);margin-left:8px}
   .tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:12px;margin:16px 0}
   .tile{background:var(--s1);border:1px solid var(--line);border-radius:10px;padding:12px 16px;display:flex;flex-direction:column}
@@ -1200,9 +1221,9 @@ PAGE = r"""<!DOCTYPE html>
     .tbl td.m-sub{grid-column:1;font-size:13px;color:var(--t2)}
     .tbl td.m-end{grid-column:2;grid-row:1;text-align:right;font-size:13px;color:var(--t2)}
     .tbl td .btn{display:none}
-    .tbl tr.sel td{background:none;box-shadow:none}
+    .tbl tr.sel td,.tbl tr.sel td:first-child{background:none;box-shadow:none}
     .set-tbl tr{grid-template-columns:1fr 1fr;gap:6px 12px}
-    .set-tbl td:first-child{grid-column:1 / -1}
+    .set-tbl td:first-child,.set-tbl td[data-l=Policy]{grid-column:1 / -1}
     .set-tbl .pick-sel:not(.num){width:100%}
     .ag .meter{width:100%}
     .ag .role{max-width:none}
@@ -1264,7 +1285,7 @@ PAGE = r"""<!DOCTYPE html>
     /* Sub-tabs become a sticky segmented control that always fits the width. */
     .subtabs{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:2px;padding:2px;margin:12px 0 0;border:0;border-radius:10px;
              background:var(--s3);position:sticky;top:calc(48px + env(safe-area-inset-top));z-index:4;box-shadow:0 0 0 8px var(--bg);overflow:visible}
-    .subtabs a{display:flex;align-items:center;justify-content:center;gap:4px;min-height:36px;padding:0 4px;border:0;border-radius:8px;
+    .subtabs a{display:flex;align-items:center;justify-content:center;gap:4px;min-height:40px;padding:0 4px;border:0;border-radius:8px;
                font-size:13px;font-weight:600;color:var(--t2);overflow:hidden;text-overflow:ellipsis}
     .subtabs a:hover{background:none}
     .subtabs a[aria-selected=true]{background:var(--s1);color:var(--t1);box-shadow:0 1px 3px rgba(0,0,0,.12)}
@@ -1291,7 +1312,7 @@ PAGE = r"""<!DOCTYPE html>
     #queue-next .sec > h2,#q-sub,.run-search .control-label{display:none}
     #q-drain .qhead{padding:12px 16px}
     .bar{margin-bottom:8px;gap:8px} .bar .seg{width:100%;display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr)}
-    .bar .seg button{min-height:32px}
+    .seg button{min-height:40px}
     #v-runs .cols > .card{margin-top:4px}
     /* Fleet: name and status, a thin context bar, one line of what it is doing. */
     .ag .role{display:none}
@@ -1304,8 +1325,13 @@ PAGE = r"""<!DOCTYPE html>
     #v-run .ph{margin-bottom:10px}
     .conv-h{padding:8px 12px;gap:8px}
     #v-run .tl{max-height:calc(100dvh - 240px)}
-    .msg textarea{min-height:44px}
+    .msg textarea{min-height:44px} .msg textarea::placeholder{white-space:nowrap}
+    #v-run .cols{row-gap:12px}
+    .pick-sel,.search{height:44px} .pick-sel,.search,.msg textarea{font-size:16px}   /* any smaller and iPhones zoom in on it */
+    .sw::before{content:"";position:absolute;inset:-9px 0}
     #s-look .qrow{padding:10px 16px}
+    .sec h2 + .sub{margin-left:4px;margin-right:4px}
+    .drawer > summary{list-style-position:inside}
     .btn,.lnk{min-height:44px}
     .tbl td .btn,.rows .acts .btn{min-height:40px}
   }
@@ -1314,7 +1340,7 @@ PAGE = r"""<!DOCTYPE html>
 </head>
 <body>
 <header class="top"><div class="top-in">
-  <div class="brand"><span class="logo" aria-hidden="true"></span><span class="d-only">eph-broker</span><span class="m-only vt" id="vt"></span><span class="inst" id="inst"></span><span class="dot" id="dot" title="state feed"></span></div>
+  <div class="brand"><span class="logo" aria-hidden="true"></span><span class="d-only">eph-broker</span><span class="m-only vt" id="vt" role="heading" aria-level="1"></span><span class="inst" id="inst"></span><span class="dot" id="dot" title="state feed"></span></div>
   <nav class="nav" aria-label="Views">
     <a href="#now" data-view="now">Now</a><a href="#runs" data-view="runs">Runs</a>
     <a href="#queue" data-view="queue">Queue</a><a href="#fleet" data-view="fleet" id="tab-fleet">Fleet</a>
@@ -1691,8 +1717,8 @@ function agentRow(a){
   const name = String(a.name ?? '?'), open = fleetOpen.has(name), [k, word] = agentStatus(a), la = a.ledger_age;
   const eff = EFFORTS.has(a.effort) ? '<span class="mst-l">' + esc(a.effort + ' effort') + '</span>' : '';
   const now = a.ledger_source === 'now';
-  return '<tr class="ag pick' + (open ? ' open' : '') + '" data-agent="' + esc(name) + '" tabindex="0" aria-expanded="' + open + '">'
-    + '<td><div class="an"><b>' + esc(a.name ?? '?') + '</b>'
+  return '<tr class="ag pick' + (open ? ' open' : '') + '" data-agent="' + esc(name) + '">'
+    + '<td><div class="an"><b role="button" tabindex="0" aria-expanded="' + open + '">' + esc(a.name ?? '?') + '</b>'
     + (a.agent_type === 'tfa' ? ' <span class="tag">' + esc(a.runtime_kind === 'container' ? 'container' : 'tmux') + '</span>' : '')
     + '<span class="role" title="' + esc(a.role || '') + '">' + esc(
       [a.agent_type === 'tfa' ? 'Temporary' : '', a.runtime && a.runtime !== 'claude' ? HARNESS[a.runtime] || a.runtime : '',
@@ -1714,8 +1740,8 @@ function fleetGroups(shown){
     ['Stood down', shown.filter(a => a.stood_down)]];
   return groups.filter(g => g[1].length).map(([t, xs]) => head(t, xs.length) + (t !== 'Idle' || fleetIdle || xs.length < 4 ? xs.map(agentRow).join('')
     + (t === 'Idle' && xs.length >= 4 ? '<tr class="more"><td colspan="6"><button class="lnk" id="f-idle">Hide idle agents</button></td></tr>' : '')
-    : '<tr class="pick" id="f-idle" tabindex="0" role="button" aria-expanded="false"><td>' + stIcon('idle') + ' ' + esc(xs.slice(0, 3).map(a => a.name).join(', ')
-      + ' and ' + (xs.length - 3) + ' more') + '</td><td class="m-end">Show</td></tr>')).join('');
+    : '<tr class="pick" id="f-idle"><td>' + stIcon('idle') + ' ' + esc(xs.slice(0, 3).map(a => a.name).join(', ')
+      + ' and ' + (xs.length - 3) + ' more') + '</td><td class="m-end"><span role="button" tabindex="0" aria-expanded="false" aria-label="Show idle agents">Show</span></td></tr>')).join('');
 }
 function fleetSort(a){ return a.stood_down ? 4 : rank(a) === 0 ? 0 : needWhy(a) ? 1 : a.busy === true ? 2 : 3; }
 // Hook for modules: may replace a row with what they know about the agent.
@@ -1776,7 +1802,7 @@ function toggleAgent(e){
   const n = r.dataset.agent, open = !fleetOpen.has(n);
   open ? fleetOpen.add(n) : fleetOpen.delete(n);
   r.classList.toggle('open', open);
-  r.setAttribute('aria-expanded', open);
+  r.querySelector('[aria-expanded]').setAttribute('aria-expanded', open);
 }
 ['f-rows'].forEach(id => { $(id).addEventListener('click', toggleAgent); $(id).addEventListener('keydown', toggleAgent); });
 
@@ -1961,7 +1987,7 @@ function paint(d){
 
   const free = D.cap == null ? null : Math.max(0, D.cap - D.used);
   $('n-run-n').textContent = D.cap != null ? D.running.length + ' of ' + D.cap : D.running.length;
-  $('n-run').innerHTML = (D.running.length ? '<table class="tbl"><thead><tr><th>Run</th><th>Model</th><th>Time</th><th>Tokens</th><th></th></tr></thead><tbody>'
+  $('n-run').innerHTML = (D.running.length ? '<table class="tbl"><thead><tr><th>Run</th><th>Model</th><th>Time</th><th>Tokens</th><th aria-label="Actions"></th></tr></thead><tbody>'
     + D.running.map(w => runRow(w, D, d)).join('') + '</tbody></table>' : '<p class="empty">No workers running.</p>')
     + (free == null ? '' : '<div class="tfoot">' + esc(free + (free === 1 ? ' slot' : ' slots') + ' free.'
       + (paused && D.queue.length ? ' New runs are paused, so the queue will not start them.' : '')) + '</div>');

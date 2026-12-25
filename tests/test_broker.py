@@ -14808,6 +14808,7 @@ const esc = v => String(v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>'
 const fleetOpen = new Set(), HARNESS = {codex:'Codex', hermes:'Hermes'};
 const tfa = {name:'tfa-<review>', agent_type:'tfa', runtime:'codex', context_state:'unknown'};
 assert(agentRow(tfa).includes('class="tag">tmux</span>'));
+assert(/<tr class="ag pick" data-agent="[^"]*"><td><div class="an"><b role="button" tabindex="0" aria-expanded="false">/.test(agentRow(tfa)));
 const container = {...tfa, runtime:'hermes', runtime_kind:'container', pool_bot:'pool-<b>', age:3600,
   ledger_source:'now', ledger:'Checking <ticket>', ledger_age:120, model:'example-model', model_state:'configured'};
 const rendered = agentRow(container);

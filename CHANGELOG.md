@@ -11,6 +11,12 @@
 - The dashboard keeps the Agents page, an open pane and the message being typed when a check of the module's status
   gets no answer. Before, one lost request rebuilt the page and the typed text was gone. The same happened up to
   5 seconds after a page load when the permission check finished late.
+- In a pane on a phone, text that may not have arrived goes back into the text box, with a line above the pane that
+  says so. Before, the text was gone. Ctrl plus a letter no longer deletes the word you were typing, and never sends a
+  key when you delete a letter.
+- A very long paste into a pane can no longer leave the agent waiting for the end of the paste.
+- A Hermes view that sends its answer a byte at a time is cut off at the time limit. Before, it could hold a thread of
+  the viewer for as long as it liked.
 - An idle agent that never confirms its wake messages no longer ends up with a full queue. Before, 32 of them
   made the Agents page refuse every further message to that agent. They now free their place after an hour.
 - An old "Could not send" line under the message box goes away once you change the text.
@@ -21,6 +27,10 @@
 - On the Agents page Escape no longer throws away what you typed or queued, leaving during an interrupt still sends the
   message, long text you opened stays open, menus and the agent list keep the keyboard's place, numbered lists keep
   their numbers, and an agent that is no longer registered says so.
+- Dropdowns, number fields and the run search on the dashboard follow the theme, open lists included where the browser
+  allows it. On phones they are 44px tall and no longer make iPhones zoom in, and the section tabs are easier to hit.
+- On phones a picked run no longer shows a stray bar over its number, the message box lines up with Send, and the
+  Details arrow is back on the screen. Screen readers get a page heading, and Fleet rows open from a real button.
 - A Portcullis 0.3 server can judge parts of the code worker's deny floor, off by default. `CODE_FLOOR_JUDGED` names
   the commands the server answers for alone, `CODE_FLOOR_RUN_ONLY` the ones that stay forbidden but may appear in a
   text or a file name. Turns that don't ask a 0.3 server keep the whole floor. See

@@ -67,6 +67,7 @@ const long = 'x'.repeat(9999) + '\\ud83d\\ude00' + 'y';
 console.log(JSON.stringify({
   keys: ['Esc', 'STab', 'Up', 'C-c', 'C-w', 'C-1', 'nope'].map(keyData),
   batches: drain(['h', 'i', '\\r', 'a', '\\x7f', '\\x7f', 'b', '\\x1b[A', '\\x1b[A']),
+  mark: [1, 5, 6, 7].map((n) => pieces('x'.repeat(10000 - n) + '\x1b[201~' + 'y')).map((p) => p.some((x) => x.includes('\x1b[201~'))),
   posts, failures, tried, events, cut: pieces(long).map((p) => p.length), whole: pieces(long).join('') === long}));
 ''')
         assert result['keys'] == ['\x1b', '\x1b[Z', '\x1b[A', '\x03', '\x17', '', ''], result
@@ -76,6 +77,7 @@ console.log(JSON.stringify({
         assert result['failures'] == 1 and result['tried'] == 1, 'keys that may have arrived are never sent again'
         assert result['events'] == [['open', '{"id":1}'], ['out', 'aGk=']], result
         assert result['cut'] == [9999, 3] and result['whole'], result
+        assert result['mark'] == [True] * 4, 'half of the mark that ends a paste would leave the agent waiting for the rest'
 
     def test_vendored_files_are_the_listed_ones(self):
         readme = (VIEWER / 'vendor' / 'README.md').read_text()
@@ -532,6 +534,50 @@ class PanePageTest(BrowserTest):
             assert not self.typing(page)
             page.keyboard.press('ArrowUp')
             assert page.locator('.ov-pbox').count() == 0, 'a real key brings the keyboard controls'
+        self.browse(run, 390, 844, touch=True)
+
+    def test_touch_text_survives(self):
+        def fault(data):
+            if data == 'long words' and not failed:
+                failed.append(data)
+                raise panes.Refused(502, 'lost')
+        failed, self.fault = [], fault
+
+        def run(page):
+            box, value = page.locator('.ov-pbox'), lambda: page.input_value('.ov-pbox')
+            self.open(page)
+            self.shows(page, 'demo harness')
+            box.tap()
+            # A phone keyboard composes: each event carries the whole word, also when a letter was deleted.
+            compose = page.context.new_cdp_session(page)
+
+            def word(text):
+                compose.send('Input.imeSetComposition', {'text': text, 'selectionStart': len(text), 'selectionEnd': len(text)})
+            word('ad')
+            page.tap('.ov-key[aria-pressed]')
+            word('a')
+            page.wait_for_timeout(200)
+            assert self.got == [] and value() == 'a', (self.got, value())
+            word('ar')
+            self.wait(lambda: self.got == ['\x12'])
+            assert value() == 'a', value()
+            page.fill('.ov-pbox', 'one two')
+            box.evaluate('(b) => b.setSelectionRange(3, 3)')
+            page.tap('.ov-key[aria-pressed]')
+            page.keyboard.type('u')
+            self.wait(lambda: self.got == ['\x12', '\x15'])
+            assert value() == 'one two', value()
+            page.fill('.ov-pbox', 'long words')
+            page.tap('.ov-pline button:has-text("Send")')
+            page.wait_for_selector('.ov-notice:has-text("may not have arrived")')
+            assert value() == 'long words' and self.got == ['\x12', '\x15'], (value(), self.got)
+            assert page.is_disabled('.ov-pline button:has-text("Send")')
+            self.shot(page, 'phone-unsure')
+            page.tap('.ov-scr')
+            page.wait_for_selector('.ov-notice', state='hidden')
+            page.tap('.ov-pline button:has-text("Send")')
+            self.wait(lambda: self.got[2:] == ['long words', '\r'])
+            assert value() == '', value()
         self.browse(run, 390, 844, touch=True)
 
     def test_states_and_who_gets_the_switch(self):

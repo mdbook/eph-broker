@@ -57,12 +57,15 @@ export function nextBatch(queue) {
   return data;
 }
 
-// Long pastes in pieces, never through the middle of a surrogate pair.
+// Long pastes in pieces, never through the middle of a surrogate pair or of the mark that ends the paste: half a mark is
+// not one, and everything after it would count as pasted.
 export function pieces(data) {
   const out = [];
   for (let i = 0; i < data.length;) {
     let end = Math.min(data.length, i + CHUNK);
     if (end < data.length && /[\uD800-\uDBFF]/.test(data[end - 1])) end--;
+    const mark = data.lastIndexOf('\x1b', end - 1);
+    if (end < data.length && mark > i && end - mark < 6) end = mark;
     out.push(data.slice(i, end));
     i = end;
   }
@@ -189,6 +192,7 @@ export function paneView(o) {
   let term = null, state = 'connecting', why = '', id = null, typing = false, ctrl = false, whole = false, roomy = true;
   let realKeys = false, box = null, hint = null, line = null, pop = null, missed = false, stream = null, fresh = false;
   let posting = null, entered = false;
+  let sent = '';   // from the text box, on its way
 
   // ---- keyboard or touch
   const mouse = matchMedia('(hover:hover) and (pointer:fine)');
@@ -215,8 +219,9 @@ export function paneView(o) {
       const r = await fetch(o.url + 'input', {method: 'POST', credentials: 'same-origin', redirect: 'manual', signal: mine.signal,
         headers: {'Content-Type': 'application/json', 'X-Broker-Action': '1'}, body: JSON.stringify({id, data})});
       if (!r.ok) throw new Error('HTTP ' + r.status);
+      if (sent.startsWith(data)) sent = sent.slice(data.length);
     } finally { clearTimeout(late); }
-  }, () => { missed = true; if (!signal.aborted) { halt(); paint(); } });
+  }, () => { missed = true; if (!signal.aborted) { halt(); giveBack(); paint(); } });
   function dropKeys() { keys.clear(); if (posting) posting.abort(); }
   // Keys were lost, so whatever is typed next would make a line with a hole in it. Nothing more goes out until the
   // person clicks the pane again. The focus stays in this view, so keys still being typed do not reach the dashboard.
@@ -224,6 +229,11 @@ export function paneView(o) {
     const here = typing || foot.contains(document.activeElement);   // a button about to be disabled drops the focus
     typing = false;
     if (here) root.focus({preventScroll: true});
+  }
+  // Text that may not have arrived goes back into the box: the person looks at the pane and decides.
+  function giveBack() {
+    if (box && sent) box.value = sent + (box.value && ' ') + box.value;
+    sent = '';
   }
   function send(data) { if (state === 'live' && typing && data) keys.push(data); }
   // stay: pressed from the keyboard, so the focus stays on the button.
@@ -273,13 +283,24 @@ export function paneView(o) {
       Object.assign(box, {type: 'text', autocomplete: 'off', spellcheck: false, enterKeyHint: 'send', placeholder: 'Type to ' + o.name});
       box.setAttribute('autocapitalize', 'off'); box.setAttribute('autocorrect', 'off'); box.setAttribute('aria-label', 'Type to ' + o.name);
       box.onfocus = () => setTyping(true);
-      box.oninput = (e) => {   // Ctrl is held: the next character is a key, not text
-        if (!ctrl || !e.data) return;
-        press('C-' + e.data.slice(-1).toLowerCase());
-        box.value = box.value.slice(0, -e.data.length);
+      // Ctrl is held: the next character is a key, not text. A phone keyboard reports the whole word it is composing, also
+      // when a letter is deleted, so the box goes back to what it was, and only a text that grew has a new character.
+      let was = '', from = 0, to = 0;
+      box.addEventListener('beforeinput', (e) => {   // the selection is the word while composing, else what gets replaced
+        was = box.value; to = box.selectionEnd; from = e.inputType === 'insertCompositionText' ? to : box.selectionStart;
+      });
+      box.oninput = (e) => {
+        if (!ctrl || !e.data || box.value.length <= was.length - (to - from)) return;
+        const at = box.selectionStart;
+        press('C-' + box.value.slice(at - 1, at).toLowerCase());
+        box.value = was; box.setSelectionRange(from, to);
         ctrl = false; line.querySelector('[aria-pressed]').setAttribute('aria-pressed', 'false');
       };
-      const put = () => { if (state === 'live') { setTyping(true); send(cleanPaste(box.value)); box.value = ''; } };
+      const put = () => {
+        if (state !== 'live') return;
+        const text = cleanPaste(box.value);
+        setTyping(true); sent += text; box.value = ''; send(text);
+      };
       const type = button('ov-cb ov-sec', 'Type', put), go = el('button', 'ov-cb ov-pri', 'Send');
       type.title = 'Puts the text in the pane without pressing Enter'; go.title = 'Types the text and presses Enter';
       go.type = 'submit';
@@ -300,8 +321,9 @@ export function paneView(o) {
   function paint() {
     const live = state === 'live', shown = !BLANK[state];
     scr.hidden = foot.hidden = !shown; blank.hidden = shown;
-    notice.hidden = live || !shown;
-    notice.textContent = state === 'connecting' ? 'Opening the pane…' : why + ' Trying again. Keys are off until it is back.';
+    const unsure = live && missed && box;   // with a keyboard the hint says it
+    notice.hidden = !shown || (live && !unsure);
+    notice.textContent = unsure ? 'The last keys may not have arrived. Check the pane, then tap it to type again.' : state === 'connecting' ? 'Opening the pane…' : why + ' Trying again. Keys are off until it is back.';
     scr.classList.toggle('lost', !live); scr.classList.toggle('on', typing && live);
     if (term) term.options.disableStdin = !(typing && live && keyboard());
     if (line) line.classList.toggle('on', typing);
@@ -313,7 +335,7 @@ export function paneView(o) {
         : missed ? ['The last keys may not have arrived.', ' Check the pane, then click it to type again.']
           : typing ? ['Typing to ' + o.name + '.', ' Click outside the pane or press Shift+Esc to stop.'] : ['Watching.', ' Click the pane to type.'];
       hint.replaceChildren(el('b', null, b), rest);
-    } else if (box) box.placeholder = missed ? 'Last keys may not have arrived' : 'Type to ' + o.name;
+    }
     if (!shown) {
       const [title, text, label] = BLANK[state](o.name), card = el('div');
       card.append(el('h3', null, title), el('p', null, text),
@@ -327,7 +349,7 @@ export function paneView(o) {
     state = next; why = reason || '';
     if (next !== 'live') {
       missed = next !== 'none' && (missed || keys.pending());
-      id = null; dropKeys(); halt();
+      id = null; dropKeys(); halt(); giveBack();
     }
     if (!same) paint();
   }

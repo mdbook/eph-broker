@@ -129,7 +129,7 @@ status color for chips and pills, 8% `--block` for the error banner, 16% for sta
   their detail, and return to the originating list position on Back or Escape.
 - **Navigation**: header tabs (`.nav`) and in-page sub-tabs (`.subtabs`) both mark the current item with a
   3px `--brand` bottom border and 600 weight. Sub-tabs carry a count badge.
-- **Segmented control** (`.seg`): `--s3` track, selected segment raised on `--s1` with `--shadow`. Used for
+- **Segmented control** (`.seg`): `--s3` track, selected segment raised on `--s1` with `--shadow`, 40px tall on phones. Used for
   filters, with counts inside the label ("Running 3").
 - **Chip** (`.chip`): pill, 13px/600. `.wait` for the paused state, `.mode` for neutral mode labels.
 - **Count badge** (`.cnt`) and **tag** (`.tag`): 12px/600 `--t2` on `--s3`, pill.
@@ -152,6 +152,8 @@ status color for chips and pills, 8% `--block` for the error banner, 16% for sta
   the ceiling, with a 12px value line underneath.
 - **Switch** (`.sw`): 44 by 26px, `--s3` off, `--wait` on (it is used for pause and drain, which hold work).
 - **Form fields** (`.search`, `.pick-sel`, `.msg textarea`): 36px tall, 8px radius, `--line` border, `--s1`.
+  On phones 44px tall with 16px text, so iPhones don't zoom in on focus. Dropdowns draw their own arrow, and their
+  own open list in browsers with `appearance: base-select`; the rest open the system list. No system steppers.
   A field that differs from the default gets a `--brand` border (`.set`). Labels sit above in 12px `--t2`.
 - **Empty state** (`.empty`): one short sentence, 13px `--t2`, 18px 24px padding, inside the card it replaces.
 - **Error banner** (`.err-banner`): `role=alert`, `--block` text on an 8% `--block` tint, 10px radius, under

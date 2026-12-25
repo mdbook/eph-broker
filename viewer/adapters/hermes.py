@@ -100,7 +100,7 @@ def view(entry, allowlist, request, env=None):
 
 
 def opened(allowlist, url, headers, request, timeout):
-    return allowlist.open(url, request['method'], headers, request['body'] or None, timeout)
+    return allowlist.open(url, request['method'], headers, request['body'] or None, timeout, total=timeout)
 
 
 def refused(status):
@@ -120,10 +120,11 @@ def answer(route, allowlist, url, headers, request):
     deadline = time.monotonic() + ANSWER_MAX_S
 
     def run():
+        by = time.monotonic() + timeout
         try:
             response, close = opened(allowlist, url, headers, request, timeout)
             try:
-                done.put(read(route, response, time.monotonic() + timeout))
+                done.put(read(route, response, by))
             finally:
                 close()
         except (OSError, ValueError, http.client.HTTPException) as exc:
@@ -202,12 +203,12 @@ def cache(response):
 
 
 def limited(response, cap, deadline):
-    # Chunked, with a total deadline: the socket timeout is per recv, so a dripping sidecar could otherwise hold a thread.
+    # The connection hangs up at the deadline (total in allowlist.open), so what came by then may be cut short.
     parts, size = [], 0
     while True:
-        if time.monotonic() > deadline:
-            raise ValueError('view response took too long')
         chunk = response.read(min(65536, cap + 1 - size))
+        if time.monotonic() >= deadline:
+            raise ValueError('view response took too long')
         if not chunk:
             return b''.join(parts)
         parts.append(chunk)

@@ -78,16 +78,32 @@ class Allowlist:
         except (OSError, ValueError) as exc:
             raise ValueError('view_url refused: ' + str(exc)) from None
 
-    def open(self, url, method='GET', headers=None, body=None, timeout=5):
+    def open(self, url, method='GET', headers=None, body=None, timeout=5, total=None):
         """Adapters must use this seam, not urlopen. No redirects, no second DNS lookup.
 
         Returns (response, close). The caller reads the response and must call close().
+        timeout is for each read. total hangs up that many seconds after connecting, however often a byte arrives; the
+        response then ends early, so the caller checks its own clock.
         """
         parsed, port, addresses = self.resolve(url)
         sock = [socket.create_connection((addresses[0], port), timeout=timeout)]
         connection = http.client.HTTPConnection(parsed.hostname, port, timeout=timeout)
 
+        def hang_up():
+            try:   # wakes a thread that is still reading, which closing alone does not
+                sock[0].shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        late = threading.Timer(total, hang_up) if total else None
+        if late:
+            late.daemon = True
+            late.start()
+
         def close():
+            if late:
+                late.cancel()
+            hang_up()
             sock[0].close()
             connection.close()
 

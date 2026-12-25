@@ -62,6 +62,20 @@ class Sidecar(BaseHTTPRequestHandler):
             return self.reply(200, PNG, 'image/png', [('ETag', '"v1"'), ('Cache-Control', 'private, no-cache')])
         if path == '/ctx':
             return self.reply(200, b'[' * 200000 + b']' * 200000)  # Deep enough to blow the JSON parser's stack.
+        if path == '/queue':   # a byte now and then, each well inside the timeout for one read
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', '1000')
+            self.end_headers()
+            try:
+                for _ in range(100):
+                    self.wfile.write(b' ')
+                    self.wfile.flush()
+                    time.sleep(.05)
+            except OSError:
+                Sidecar.seen.append('hung up')
+            self.close_connection = True
+            return None
         if path == '/tools':
             return self.reply(200, {'tools': []}, extra=[('ETag', '"a"\r\n Set-Cookie: x=1')])
         if path == '/brand':
@@ -230,6 +244,15 @@ class HermesView(ViewerTest):
         with patch.object(hermes, 'ANSWER_MAX_S', 0.2):
             status, _, data = self.call('/api/a/books/cmd', 'POST', {'session': 's1', 'name': 'slow'})
         assert status == 200 and json.loads(data) == {'error': 'the agent view did not answer', 'status': 504}, data
+
+    def test_a_dripping_sidecar_is_hung_up_on(self):
+        real, began = hermes.opened, time.monotonic()
+        with patch.object(hermes, 'opened', lambda *args: real(*args[:-1], .5)):
+            status, _, data = self.call('/api/a/books/queue')
+        assert json.loads(data).get('error') and time.monotonic() - began < 2, data
+        while 'hung up' not in Sidecar.seen and time.monotonic() - began < 4:
+            time.sleep(.02)
+        assert 'hung up' in Sidecar.seen, 'the connection would hold its thread for as long as bytes come'
 
     def test_folded_etags_are_dropped(self):
         status, fields, _ = self.call('/api/a/books/tools')

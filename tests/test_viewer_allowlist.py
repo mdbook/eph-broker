@@ -155,6 +155,9 @@ class Egress(ViewerTest):
             def sendall(self, data):
                 assert b'Host: agent.test:8080' in data
 
+            def shutdown(self, how):
+                pass
+
             def close(self):
                 pass
 

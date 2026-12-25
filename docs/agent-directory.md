@@ -515,7 +515,8 @@ from pasted text. Questions a program asks the terminal (cursor position, colour
 page.
 
 A computer with a mouse or trackpad types straight into the pane, and **Send a key** has the shortcuts the browser
-keeps for itself. A touch device gets a text box and a row of keys. The switch shows only for people with the
+keeps for itself. A touch device gets a text box and a row of keys. Text that may not have arrived goes back into that
+box, so look at the pane before you send it again. The switch shows only for people with the
 broker's actions permission, and the pane server makes its own check on top.
 
 ### In front of it

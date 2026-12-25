@@ -10176,9 +10176,10 @@ def test_mr_review_queued_in_a_drain_reviews_the_moved_head():
         with patch.object(cc, "MR_REVIEW_WORKTREE_BASE", os.path.join(d, "review-wt")):
             a.spawn(*calls[0])
             deadline = time.time() + 20
-            while time.time() < deadline and not (sink["verdicts"] or sink["alerts"]):
+            while time.time() < deadline and not sink["verdicts"]:   # an alert alone is not the review's outcome
                 time.sleep(0.02)
             a.teardown(key); a._join(key, timeout=5)
+        assert sink["verdicts"], f"no review verdict in 20s: {sink}"
     assert len(briefs) == 1 and len(sink["verdicts"]) == 1 and len(sink["notes"]) == 1, (briefs, sink)
     assert sink["verdicts"][0]["reviewed_sha"] == moved != queued, sink["verdicts"]
     assert briefs[0]["mr"]["head_sha"] == moved and "pushed during the drain" in briefs[0]["diff"], briefs
@@ -27096,11 +27097,18 @@ def _run_ticket_worker(ticket, emitted=None, row="_GENERAL_ROW", pin=("GENERAL_R
         class _PL:
             def load(self, *a): return "SYS"
         done = threading.Event()
+
+        def alert(msg, subject=None):
+            alerts.append(msg)
+            # The missing-wrapper preflight alert (a host without mcp-ro.sh, like CI) fires as the turn STARTS.
+            # Ending the wait on it tears the worker down mid-turn, so only the other alerts count as an outcome.
+            if "granted but unresolvable on worker PATH" not in msg:
+                done.set()
         a = CCAdapter(router=_Router(), worktree_mgr=_WM(), prompt_loader=_PL(),
                       envelope_parser=EnvelopeParser(), claude_bin=fake, cmd_poll_s=0.05,
                       ticket_fetcher=lambda tid: ticket,
                       comment_poster=lambda tid, html_, rid: done.set(),
-                      alert_ops=lambda msg, subject=None: (alerts.append(msg), done.set()),
+                      alert_ops=alert,
                       on_mr_opened=lambda opened, branch, tid, run_id: hooked.append((opened, branch, tid)),
                       emit_event=(emitted.append if emitted is not None else None))
         if comment:
@@ -27119,12 +27127,38 @@ def _run_ticket_worker(ticket, emitted=None, row="_GENERAL_ROW", pin=("GENERAL_R
             "project": project}
         try:
             a.spawn(key, {"task_id": 9368})
-            done.wait(10)
+            finished = done.wait(10)
             a.teardown(key); a._join(key, timeout=5)
         finally:
             setattr(RT, pin[0], saved[0]); CCM.resolve_default_branch, CCM.open_mr = saved[1:]
+        assert finished, f"ticket worker gave no comment or outcome alert in 10s: calls={calls} alerts={alerts}"
         made_kw["_d"] = d
     return calls, made_kw, alerts, hooked
+
+
+def test_ticket_worker_helper_outlasts_missing_wrapper_alert():
+    """With no mcp-ro.sh on PATH the preflight alert fires before the worker runs. The helper must keep waiting
+    for a slow turn, not tear it down on that alert."""
+    import routing as RT
+    from dataclasses import replace
+    emitted = []
+    slow = replace(RT._GENERAL_ROW, env={**(RT._GENERAL_ROW.env or {}), "FAKE_SLEEP": "0.5"})
+    path = os.pathsep.join((os.path.dirname(sys.executable), os.defpath))
+    real_teardown = CCAdapter.teardown
+
+    def teardown_once_started(self, key):
+        # A teardown before the launch has no process to kill and the turn still finishes, which hides the bug by
+        # luck. Hold it until the process runs, so a wait that ended on the alert always kills the turn.
+        worker, deadline = self._workers.get(key), time.monotonic() + 10
+        while worker and not worker.process_started and time.monotonic() < deadline:
+            time.sleep(0.01)
+        real_teardown(self, key)
+    with patch.dict(os.environ, {"PATH": path}), patch.object(cc, "_MCP_DIR", ""), \
+            patch.object(RT, "_GENERAL_ROW", slow), patch.object(CCAdapter, "teardown", teardown_once_started):
+        calls, _, alerts, hooked = _run_ticket_worker("**title:** t\n**description:** <p>x</p>\n", emitted=emitted)
+    assert any("mcp-ro.sh granted but unresolvable on worker PATH" in m for m in alerts), alerts
+    assert [e["event_name"] for e in emitted] == ["mr.opened"] and len(hooked) == 1, (emitted, hooked, calls, alerts)
+    ok("ticket worker helper records the missing mcp-ro.sh alert but waits for a slow worker's mr.opened")
 
 
 def test_general_ticket_worker_cuts_allowlisted_repo_and_fires_mr_opened_hook():

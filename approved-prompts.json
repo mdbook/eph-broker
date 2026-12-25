@@ -1,6 +1,6 @@
 {
   "_comment": "sha256 of each rendered prompt the operator signed off (prompts.py hash gate). Re-render with tools/render-prompts.py and sign your own after changing any module.",
-  "code/change-proposer": "183a687bb316c0569b74cab4bf47a583a7b33d911a393fc29aca1e4950751f05",
+  "code/change-proposer": "6607c831054cc6d7d51236440142211f62fb79042d4b07226fdb6db1cd987ad9",
   "mr-review/agent": "d6b7b66054d1c017437e0b00af82994b59eb92657db30e3061ecb8ac6cdd331a",
   "mr-review/quick": "c9f8e8702bb13f87837514e1382f06e10fa5e8bf0f094dabeca174c38165e72a",
   "general/agent": "6918e4c463c6306976e7231ac8b1035192f194a006fb146dc376380d3879d58f"

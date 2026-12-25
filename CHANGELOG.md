@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The code worker's prompt says how to find a Python package without searching the whole disk.
 - Every worker run on every route now has its own temp folder as `TMPDIR`, below `WORKTREES_ROOT` instead of `/tmp`.
   The broker removes it when the run ends, and removes leftovers of a killed broker at startup. The shared worker rules
   gained one line about it, so **every worker prompt needs a new signature** before its class starts again.

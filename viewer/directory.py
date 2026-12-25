@@ -24,6 +24,7 @@ DOUBTFUL = ('wake channel failed', EXPIRED)
 # dm_sent: the wake could not be sent and the fallback DM to the agent's bot went out. It carries no receipt
 # frame, so it is history, not an outstanding message.
 TERMINAL = ('delivered', 'not_delivered', 'dm_sent')
+WAKE_HOLD_S = 3600   # a wake without a receipt holds its place in the queue this long
 # The supervisor status file (SUPERVISOR_STATUS_PATH) is rewritten every sweep; older than this, its pane readings
 # are history and the agent shows its own busy/idle again (same bound as the dash's Fleet flags).
 PANE_STALE_S = 180
@@ -307,7 +308,7 @@ class Directory:
             # A lone surrogate is valid JSON but cannot be encoded for the wake transport or the agent's own API.
             text = re.sub('[\ud800-\udfff]', '\ufffd', text)
             messages = self._aged(entry['messages'])
-            if sum(m['state'] not in TERMINAL for m in messages) >= MESSAGE_LIMIT:
+            if sum(map(self._holds, messages)) >= MESSAGE_LIMIT:
                 raise Refused('agent message queue is full', 409)
             message = dict(id=steer.new_id(), ns=str(time.time_ns()), text=text,
                            doer=str(doer)[:64], state='pending', at=self.clock())
@@ -325,7 +326,7 @@ class Directory:
             messages.append(message)
             # Keep a bounded recent history without evicting undelivered messages.
             while len(messages) > MESSAGE_LIMIT:
-                messages.remove(next(m for m in messages if m['state'] in TERMINAL))
+                messages.remove(next(m for m in messages if not self._holds(m)))
             self._save_messages(entry['kid'], messages)
             entry['messages'] = messages
             kid = entry['kid']
@@ -355,9 +356,19 @@ class Directory:
                     current_entry['messages'] = messages
         return dict(ok=True, **{k: message[k] for k in ('id', 'state', 'via', 'reason') if k in message})
 
+    def _age(self, message):
+        """Messages stored before `at` existed carry only their ns."""
+        return self.clock() - message.get('at', int(message['ns']) / 1e9)
+
     def _left(self, message):
-        """Seconds a message for the hook has left. Messages stored before `at` existed carry only their ns."""
-        return message.get('at', int(message['ns']) / 1e9) + self.max_age - self.clock()
+        """Seconds a message for the hook has left."""
+        return self.max_age - self._age(message)
+
+    def _holds(self, message):
+        """Whether it takes a place in the queue. An old wake gives its place up but keeps its state: it did go out,
+        and a receipt can still come."""
+        return (message['state'] not in TERMINAL and
+                not (message['state'] in ('waking', 'sent') and self._age(message) >= WAKE_HOLD_S))
 
     def _aged(self, messages):
         """Copies, with messages the hook did not take in time marked as expired. Wakes keep their own states."""

@@ -10,6 +10,12 @@ from viewer import auth
 KEY = b'x' * 32
 
 
+def shot(page, name):
+    """Keep a picture only when asked, so a plain test run leaves the checkout clean."""
+    if os.environ.get('VIEWER_SHOTS'):
+        page.screenshot(path=os.path.join(os.environ['VIEWER_SHOTS'], name))
+
+
 class ViewerTest(unittest.TestCase):
     def setUp(self):
         # Broker socket self-tests change the process-wide mask (including directory

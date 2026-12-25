@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 
 from viewer.directory import Directory
 from viewer.server import AgentServer, PAGE, UIAuth, handler
-from viewer_support import KEY, ViewerTest, enrolled, signed
+from viewer_support import KEY, ViewerTest, enrolled, shot, signed
 
 
 class Socket:
@@ -644,14 +644,14 @@ console.log('ok');
                         assert 15 <= float(m['reply'][:-2]) <= 16, m
                         # Not cramped: the transcript gets at least 60% of the phone's height.
                         assert m['log'][2] >= .6 * m['win'], m
-                    page.screenshot(path=str(mockups / ('agents-tab-%dx%d.png' % (width, height))))
+                    shot(page, 'agents-tab-%dx%d.png' % (width, height))
                     page.close()
                 # The approved mockup at the same sizes, for a side-by-side review.
                 for width, height in ((1440, 900), (390, 844)):
                     page = browser.new_page(viewport={'width': width, 'height': height})
                     page.goto((mockups / 'agent-view.html').as_uri())
                     page.wait_for_selector('#view-slot .ov')
-                    page.screenshot(path=str(mockups / ('mockup-%dx%d.png' % (width, height))))
+                    shot(page, 'mockup-%dx%d.png' % (width, height))
                     page.close()
             finally:
                 browser.close()
@@ -764,7 +764,7 @@ console.log('ok');
                     assert m['more'] == ['Show 4 more lines'] and m['sys'] == 0 and m['every'] == 'Everything 1', m
                     assert m['mark'] == ['mark-rail'] and m['icon'] == 'none', m
                     assert (m['rail'] if width > 720 else m['edge']) == 'dashed', m
-                    page.screenshot(path=str(mockups / ('unified-build-%dx%d.png' % (width, height))))
+                    shot(page, 'unified-build-%dx%d.png' % (width, height))
                     if width > 720:
                         page.click('.ov-every')
                         assert page.locator('.adir-detail .ov-sys').count() == 1
@@ -789,7 +789,7 @@ console.log('ok');
                     page.goto((mockups / 'unified-transcript.html').as_uri())
                     page.wait_for_selector('#view-slot .ov')
                     page.evaluate("document.getElementById('mock').hidden = true")
-                    page.screenshot(path=str(mockups / ('unified-mockup-%dx%d.png' % (width, height))))
+                    shot(page, 'unified-mockup-%dx%d.png' % (width, height))
                     page.close()
             finally:
                 browser.close()

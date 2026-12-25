@@ -2682,15 +2682,16 @@ async function renderViewer(m){
   if(r.section.hidden) return;
   let agentName;
   try{ agentName = decodeURIComponent(location.hash.split('/').slice(2).join('/')) || null; }catch(e){ agentName = null; }
-  const token = JSON.stringify([s.version, s.restarts, s.since, agentName, can]);
-  if(r.token === token) return;
-  clearViewer(r); r.token = token; r.abort = new AbortController();
+  const token = () => JSON.stringify([s.version, s.restarts, s.since, agentName, can]);
+  if(r.token === token()) return;
+  clearViewer(r); r.token = token(); r.abort = new AbortController();
   const abort = r.abort;
   const content = el('div'); r.section.appendChild(content);
   if(agentName){ content.setAttribute('role', 'region'); content.setAttribute('aria-label', m.label + ': ' + agentName); }
   try{
     const js = await viewerCode(m, s);
     if(abort.signal.aborted) return;
+    r.token = token();   // can may have arrived during the load; the view gets it now, so the next poll must not rebuild it
     const cleanup = await js.mount(content, viewerContext(m, abort.signal, agentName));
     if(abort.signal.aborted){ if(typeof cleanup === 'function') cleanup(); }
     else { r.cleanup = cleanup; if(agentName) focusDetailRoute(content); }
@@ -2731,9 +2732,9 @@ async function pollViewers(){
   viewerBusy = true;
   try{
     const r = await fetch('/viewer-status', {cache: 'no-store', signal: AbortSignal.timeout(5000)});
-    if(!r.ok) throw new Error('HTTP ' + r.status);
-    viewerStatus = await r.json();
-  }catch(e){ viewerStatus = {}; }
+    if(r.ok) viewerStatus = await r.json();
+    else if(r.status < 500) viewerStatus = {};
+  }catch(e){}   // no answer says nothing about the module: keep the view, and the message being typed in it
   paintModuleSettings();
   if(quickName && quickStatus !== JSON.stringify(viewerStatus[quickName])) closeQuickViewer();
   await Promise.all(viewerModules.map(async m => {

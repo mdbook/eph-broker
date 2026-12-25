@@ -755,7 +755,7 @@ function composer(opts) {
   stop.onclick = doStop;
   force.onclick = doForce;
   form.onsubmit = (e) => { e.preventDefault(); sendNow(); };
-  input.addEventListener('input', grow);
+  input.addEventListener('input', () => { grow(); if (canSend && why) { why = ''; paint(); } });
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !matchMedia('(pointer:coarse)').matches) {
       e.preventDefault(); form.requestSubmit();

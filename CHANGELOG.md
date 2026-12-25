@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The dashboard keeps the Agents page, an open pane and the message being typed when a check of the module's status
+  gets no answer. Before, one lost request rebuilt the page and the typed text was gone. The same happened up to
+  5 seconds after a page load when the permission check finished late.
+- An idle agent that never confirms its wake messages no longer ends up with a full queue. Before, 32 of them
+  made the Agents page refuse every further message to that agent. They now free their place after an hour.
+- An old "Could not send" line under the message box goes away once you change the text.
 - A Portcullis 0.3 server can judge parts of the code worker's deny floor, off by default. `CODE_FLOOR_JUDGED` names
   the commands the server answers for alone, `CODE_FLOOR_RUN_ONLY` the ones that stay forbidden but may appear in a
   text or a file name. Turns that don't ask a 0.3 server keep the whole floor. See

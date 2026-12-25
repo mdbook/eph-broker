@@ -334,6 +334,27 @@ class CLI(ViewerTest):
         now[0] += 61
         assert directory.queue_message('demo', 'room again', 'alice')['state'] == 'pending'
 
+    def test_unconfirmed_wakes_free_their_place_after_an_hour(self):
+        for lost in (False, True):     # sent without a receipt, and left at waking by a crash
+            with self.subTest(lost=lost), patch.dict(os.environ, AGENTDIR_MESSAGE_MAX_AGE_S='0'):
+                directory, client = self.steer_agent()
+                now = [100]
+                directory.clock = client.clock = lambda: now[0]
+                directory.wake_sender = Mock(return_value=True)
+                directory.entries['demo'].update(status='idle', ttl=86400, wake={'kind': 'zulip-dm', 'handle': 'x'})
+                ids = [directory.queue_message('demo', 'wake up', 'alice')['id'] for _ in range(MESSAGE_LIMIT)]
+                if lost:
+                    for message in directory.entries['demo']['messages']:
+                        message['state'] = 'waking'
+                now[0] += 3599
+                with self.assertRaisesRegex(Refused, 'full'):
+                    directory.queue_message('demo', 'one too many', 'alice')
+                now[0] += 1
+                last = directory.queue_message('demo', 'room again', 'alice')
+                shown = directory.snapshot()[0]['steer_messages']
+                assert last['state'] == 'sent' and [m['id'] for m in shown] == ids[1:] + [last['id']]
+                assert shown[0]['state'] == ('waking' if lost else 'sent'), 'only its place is gone'
+
     def test_client_that_keeps_expired_messages_is_not_refused(self):
         with patch.dict(os.environ, AGENTDIR_MESSAGE_MAX_AGE_S='60'):
             directory, client = self.steer_agent()

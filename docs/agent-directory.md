@@ -218,7 +218,7 @@ Protocol and recovery:
   The beat response carries the remaining time as `expires_in`; the client then takes the file out of the inbox, and
   the hook drops one that outlived its client. A hook that was already reading it wins: its receipt still shows
   **Delivered**. Clients from before this setting do not take the file out. Messages sent to an idle agent's wake
-  channel do not expire.
+  channel do not expire, but one without a receipt frees its place in the queue after an hour.
 * Pending local state and the server's private `steering.json` survive restarts. Reaping
   presence hides the agent but retains its queue for re-registration with the same kid.
   Explicit deregistration clears that registration's server queue; finish outstanding
@@ -723,12 +723,13 @@ phones), that steps start collapsed, that nothing is italic or overflows sideway
 Send clears 4.5:1 contrast. A second check loads the real dashboard page with the module at
 1440x900, 1366x650 and 390x844 and checks that the page height equals the window height, that
 only the transcript scrolls, that the card header and composer stay on screen, that there is no
-page title and that every phone tap target is at least 44px. Screenshots from that run are in
-`docs/mockups/agents-tab-*.png`. A third check streams Claude Code tail records (channel messages,
+page title and that every phone tap target is at least 44px. A third check streams Claude Code tail records (channel messages,
 a held batch, an edit, a web message, a hook record) into the tab at 1440x900 and 390x844 and
 checks that no raw channel markup shows, the sender, kind and topic lines, the batch divider,
-Everything, long-text folding and the channel mark setting. Its screenshots sit beside the
-mockup's at the same sizes: `docs/mockups/unified-build-*.png` and `unified-mockup-*.png`.
+Everything, long-text folding and the channel mark setting. A plain run writes no pictures. After a
+change to the look, run it with `VIEWER_SHOTS=docs/mockups` and commit the pictures that changed:
+`agents-tab-*.png` and `unified-build-*.png` show the tab, `mockup-*.png` and `unified-mockup-*.png`
+the approved mockups at the same sizes.
 
 Trust boundaries worth knowing before you enable it:
 

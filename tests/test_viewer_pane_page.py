@@ -1,7 +1,6 @@
 """The Pane side of the Agents tab in a real browser, against the real pane server and a stand-in terminal program."""
 import hashlib
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -17,7 +16,7 @@ from unittest.mock import patch
 import dash
 from viewer import directory, panes
 from viewer.server import SCRIPTS, VENDOR
-from viewer_support import ViewerTest
+from viewer_support import ViewerTest, shot
 
 VIEWER = Path(__file__).parent.parent / 'viewer'
 SECRET = 's' * 40
@@ -106,13 +105,23 @@ console.log(JSON.stringify({
 
 
 class PanePageTest(ViewerTest):
-    def setUp(self):
-        super().setUp()
+    @classmethod
+    def setUpClass(cls):
         try:
             from playwright.sync_api import sync_playwright
         except ImportError:
-            self.skipTest('Playwright unavailable; pane page not run')
-        self.playwright = sync_playwright
+            raise unittest.SkipTest('Playwright unavailable; pane page not run')
+        cls.playwright = staticmethod(sync_playwright)
+        running = sync_playwright().start()
+        cls.addClassCleanup(running.stop)
+        try:
+            cls.browser = running.chromium.launch(headless=True)   # one for the class: a start costs more than a test
+        except Exception as exc:
+            raise unittest.SkipTest('Chromium unavailable: ' + str(exc))
+        cls.addClassCleanup(cls.browser.close)
+
+    def setUp(self):
+        super().setUp()
         secret, program = self.tmp_path / 'secret', self.tmp_path / 'program.py'
         secret.write_text(SECRET)
         secret.chmod(0o600)
@@ -131,6 +140,7 @@ class PanePageTest(ViewerTest):
         self.pane_needs, self.signed_in, self.can = None, True, True
         self.status, self.steered, self.pane_open = 'idle', [], True
         self.got, self.fault, into_pane = [], lambda data: None, self.panes.type
+        self.before = lambda path: None
 
         def type_keys(name, user, data):
             self.fault(data['data'])
@@ -181,6 +191,7 @@ class PanePageTest(ViewerTest):
                 if self.path.startswith('/pane/box/'):
                     return self.proxied(pane_handler.do_GET)
                 path = self.path.split('?')[0]
+                test.before(path)
                 if path == '/':
                     return self.serve(page.encode(), 'text/html')
                 if path == BASE + 'api/agents':
@@ -206,26 +217,20 @@ class PanePageTest(ViewerTest):
         self.addCleanup(self.server.shutdown)
         self.url = 'http://127.0.0.1:%d/#module/agents/' % self.server.server_port
 
-    def browse(self, run, width=1280, height=800, touch=False, scheme='light'):
-        with self.playwright() as playwright:
-            try:
-                browser = playwright.chromium.launch(headless=True)
-            except Exception as exc:
-                self.skipTest('Chromium unavailable: ' + str(exc))
-            try:
-                context = browser.new_context(viewport={'width': width, 'height': height}, has_touch=touch, is_mobile=touch,
-                                              color_scheme=scheme)
-                page, errors = context.new_page(), []
-                page.set_default_timeout(8000)
-                page.on('pageerror', lambda e: errors.append(str(e)))
-                run(page)
-                assert not errors, errors
-            finally:
-                browser.close()
+    def browse(self, run, width=1280, height=800, touch=False, scheme='light', browser=None):
+        context = (browser or self.browser).new_context(viewport={'width': width, 'height': height}, has_touch=touch,
+                                                        is_mobile=touch, color_scheme=scheme)
+        try:
+            page, errors = context.new_page(), []
+            page.set_default_timeout(8000)
+            page.on('pageerror', lambda e: errors.append(str(e)))
+            run(page)
+            assert not errors, errors
+        finally:
+            context.close()
 
     def shot(self, page, name):
-        if os.environ.get('PANE_SHOTS'):
-            page.screenshot(path=os.path.join(os.environ['PANE_SHOTS'], name + '.png'))
+        shot(page, name + '.png')
 
     TEXT = "() => [...document.querySelectorAll('.ov-grid .xterm-rows > div')].map((r) => r.textContent).join('\\n')"
 
@@ -280,6 +285,9 @@ class PanePageTest(ViewerTest):
             assert page.locator('.ov-pane').count() == 0
             self.wait(lambda: not self.panes.open)
         self.browse(run)
+
+    def hint_line(self, page, text, **wait):
+        page.wait_for_selector('.ov-cin [role=status]:has-text("%s")' % text, **wait)
 
     def hint(self, page, text):
         page.wait_for_selector('.ov-ptxt:has-text("%s")' % text)
@@ -590,8 +598,10 @@ class PanePageTest(ViewerTest):
             page.wait_for_selector('text=your sign-in ran out')
             assert page.input_value('.ov-cin textarea') == 'again', 'what was typed stays'
             self.signed_in, self.status = True, 'busy'
-            page.wait_for_selector('text=Arrives at the next tool call', timeout=15000)
-            send(page, 'later')
+            self.hint_line(page, 'your sign-in ran out')
+            page.fill('.ov-cin textarea', 'later')         # a new text takes the old error away
+            self.hint_line(page, 'Arrives at the next tool call', timeout=15000)
+            page.click('.ov-cin button[type=submit]')
             self.wait(lambda: self.steered == ['later'])
             assert (self.tmp_path / 'sent').read_text() == 'go on|'
             page.goto('about:blank')
@@ -607,6 +617,46 @@ class PanePageTest(ViewerTest):
             page.wait_for_selector('.ov-cin textarea:enabled')
             send(page, 'hello')
             page.wait_for_selector('text=messages are not set up for this agent')
+        self.browse(run)
+
+    def test_a_missed_status_poll_keeps_the_page(self):
+        def run(page):
+            answers = []
+            page.route('**/viewer-status', lambda route: route.continue_() if not answers else
+                       route.abort() if answers[0] is None else route.fulfill(status=answers[0], body='{}'))
+            page.goto(self.url + 'kestrel')
+            page.wait_for_selector('.ov-cin textarea:enabled')
+            page.fill('.ov-cin textarea', 'half a thought')
+            for answer in (None, 502):
+                answers[:] = [answer]
+                page.evaluate('async () => { while (viewerBusy) await new Promise((r) => setTimeout(r, 20)); await pollViewers(); }')
+                assert page.locator('.ov-cin textarea').count() == 1, answer
+                assert page.input_value('.ov-cin textarea') == 'half a thought', answer
+            answers[:] = [404]     # refused is an answer: the view goes
+            page.wait_for_selector('h2:has-text("Agent viewer is down")')
+            assert page.locator('.ov-cin').count() == 0
+        self.browse(run)
+
+    def test_a_permission_that_arrives_during_the_load_builds_the_page_once(self):
+        asked, answered = threading.Event(), threading.Event()
+
+        def before(path):
+            if path == BASE + 'ui.js':
+                asked.set()
+                assert answered.wait(10)
+                time.sleep(.5)      # the page has read the permission before the code arrives
+            elif path == '/actions':
+                asked.wait(10)
+            elif path == '/actions/settings':
+                answered.set()      # asked for only once the permission is known
+        self.before = before
+
+        def run(page):
+            page.goto(self.url + 'kestrel')
+            page.wait_for_selector('.ov-cin textarea:enabled')
+            page.fill('.ov-cin textarea', 'half a thought')
+            page.evaluate('async () => { while (viewerBusy) await new Promise((r) => setTimeout(r, 20)); await pollViewers(); }')
+            assert page.input_value('.ov-cin textarea') == 'half a thought'
         self.browse(run)
 
     # The page never scrolls, nothing in the view's rows leaves its row or overlaps, touch targets are 44px.
@@ -640,9 +690,7 @@ class PanePageTest(ViewerTest):
                  ('w10', 1000, 700, 0), ('laptop', 1280, 720, 0), ('desktop', 1440, 900, 0), ('wide', 2560, 1440, 0), ('short', 1280, 480, 0)]
         found = {}
 
-        def check(size):
-            name, width, height, touch = size
-
+        def check(browser, name, width, height, touch):
             def run(page):
                 page.goto(self.url + 'kestrel')
                 page.wait_for_selector('.ov-ask', state='visible')
@@ -653,10 +701,16 @@ class PanePageTest(ViewerTest):
                 page.click('.ov-scr')
                 self.shot(page, name + '-typing')
                 found[name] = bad + page.evaluate(self.LAYOUT)
-            self.browse(run, width, height, touch=bool(touch))
-        with ThreadPoolExecutor(3) as pool:   # one browser per thread
-            list(pool.map(check, sizes))
-        assert not any(found.values()), {k: v for k, v in found.items() if v}
+            self.browse(run, width, height, touch=bool(touch), browser=browser)
+
+        def share(some):   # Playwright objects stay in the thread that made them
+            with self.playwright() as playwright:
+                browser = playwright.chromium.launch(headless=True)
+                for size in some:
+                    check(browser, *size)
+        with ThreadPoolExecutor(3) as pool:
+            list(pool.map(share, [sizes[i::3] for i in range(3)]))
+        assert len(found) == len(sizes) and not any(found.values()), {k: v for k, v in found.items() if v}
 
     def test_themes_keep_text_readable(self):
         for scheme, light in (('light', True), ('dark', False)):

@@ -24,6 +24,8 @@
 - In a pane on a phone, text that may not have arrived goes back into the text box, with a line above the pane that
   says so. Before, the text was gone. Ctrl plus a letter no longer deletes the word you were typing, and never sends a
   key when you delete a letter.
+- Typing into a pane goes on across the hourly reconnect. Before, a key typed in that moment could be lost and the pane
+  stopped typing. A held arrow key no longer lags behind on a slow connection.
 - A very long paste into a pane can no longer leave the agent waiting for the end of the paste.
 - A Hermes view that sends its answer a byte at a time is cut off at the time limit. Before, it could hold a thread of
   the viewer for as long as it liked.

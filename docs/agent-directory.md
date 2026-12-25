@@ -541,7 +541,7 @@ systemd, put the socket in a `RuntimeDirectory`, which is emptied between runs.
 
 | Request | What it does |
 |---|---|
-| `GET /NAME/stream` | Server-sent events: `open` `{id, cols, rows}`, `out` (base64 terminal output), `size` `{cols, rows}`, `ping` every 10 seconds, `end` `{reason}`. `ended` means the attach command left. `renew` comes after an hour: connect again, which checks the sign-in again. |
+| `GET /NAME/stream` | Server-sent events: `open` `{id, cols, rows}`, `out` (base64 terminal output), `size` `{cols, rows}`, `ping` every 10 seconds, `end` `{reason}`. `ended` means the attach command left. `renew` comes after an hour: connect again, which checks the sign-in again. The old id keeps working until you hang up, for at most 5 seconds, so keys already on their way still arrive. |
 | `POST /NAME/input` | `{"id", "data"}`. The id comes from `open` and only works for the user who opened it. Send one request at a time to keep keys in order. |
 | `POST /NAME/message` | `{"text"}`, up to 4000 characters. |
 | `GET /healthz` | Answers without a sign-in. |

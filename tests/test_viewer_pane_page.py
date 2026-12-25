@@ -61,18 +61,22 @@ await new Promise((r) => setTimeout(r, 20));
 let failures = 0, tried = 0;
 const f = sender(async () => { tried++; throw new Error('gone'); }, () => { failures++; });
 f.push('a'); f.push('b'); await new Promise((r) => setTimeout(r, 20));
+const kept = [], h = sender(async (d) => { kept.push(d); await new Promise((r) => setTimeout(r, 10)); }, () => {});
+h.push('a'); const quiet = h.hold(); h.push('b'); await quiet; h.push('c');
+const before = [...kept], waiting = h.pending(); h.release(); await new Promise((r) => setTimeout(r, 30));
 const parse = eventParser((n, d) => events.push([n, d]));
 parse('event: open\\nda'); parse('ta: {"id":1}\\n\\nevent: out\\ndata: aGk=\\n'); parse('\\n');
 const long = 'x'.repeat(9999) + '\\ud83d\\ude00' + 'y';
 console.log(JSON.stringify({
   keys: ['Esc', 'STab', 'Up', 'C-c', 'C-w', 'C-1', 'nope'].map(keyData),
-  batches: drain(['h', 'i', '\\r', 'a', '\\x7f', '\\x7f', 'b', '\\x1b[A', '\\x1b[A']),
+  batches: drain(['h', 'i', '\\r', 'a', '\\x7f', '\\x7f', 'b', '\\x1b[A', '\\x1b[A', '\\x1b[B', '\\x1bOB', '\\x1bOB', '\\r', '\\r']),
   mark: [1, 5, 6, 7].map((n) => pieces('x'.repeat(10000 - n) + '\x1b[201~' + 'y')).map((p) => p.some((x) => x.includes('\x1b[201~'))),
-  posts, failures, tried, events, cut: pieces(long).map((p) => p.length), whole: pieces(long).join('') === long}));
+  before, waiting, kept, posts, failures, tried, events, cut: pieces(long).map((p) => p.length), whole: pieces(long).join('') === long}));
 ''')
         assert result['keys'] == ['\x1b', '\x1b[Z', '\x1b[A', '\x03', '\x17', '', ''], result
         # Enter never rides along with text: a harness would take the pair for a paste and not submit it.
-        assert result['batches'] == ['hi', '\r', 'a', '\x7f\x7f', 'b', '\x1b[A', '\x1b[A'], result
+        assert result['batches'] == ['hi', '\r', 'a', '\x7f\x7f', 'b', '\x1b[A\x1b[A', '\x1b[B', '\x1bOB\x1bOB', '\r', '\r'], result
+        assert result['before'] == ['a'] and result['waiting'] and result['kept'] == ['a', 'bc'], result
         assert result['posts'] == ['o', 'ne', '\r'], result
         assert result['failures'] == 1 and result['tried'] == 1, 'keys that may have arrived are never sent again'
         assert result['events'] == [['open', '{"id":1}'], ['out', 'aGk=']], result
@@ -433,6 +437,28 @@ class PanePageTest(BrowserTest):
             page.wait_for_selector('.adir-unsent:has-text("The last keys typed to kestrel may not have arrived")')
             self.open(page)
             page.wait_for_selector('.adir-unsent', state='hidden')
+        self.browse(run)
+
+    def test_typing_goes_on_across_the_hourly_renewal(self):
+        self.addCleanup(setattr, panes, 'STREAM_S', panes.STREAM_S)
+        self.fault = lambda data: time.sleep(.3)   # so that a key is on its way when the renewal comes
+        opened, attach, text = [], self.panes.attach, 'the quick brown fox jumps over'
+
+        def attached(name, user):
+            panes.STREAM_S = 3600 if opened else 1.5
+            time.sleep(.3 if opened else 0)
+            opened.append(name)
+            return attach(name, user)
+        self.panes.attach = attached
+
+        def run(page):
+            self.open(page)
+            self.shows(page, 'demo harness')
+            page.click('.ov-scr')
+            page.keyboard.type(text, delay=100)
+            self.wait(lambda: ''.join(self.got) == text)
+            assert len(opened) == 2, opened
+            assert self.typing(page) and not page.locator('text=may not have arrived').is_visible()
         self.browse(run)
 
     def test_keys_stay_in_order_across_a_quick_return(self):

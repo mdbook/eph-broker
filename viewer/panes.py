@@ -51,6 +51,8 @@ SEND_S = 20       # a browser that takes no output for this long is gone
 BODY_S = 10       # for a whole accepted body
 DRAIN_S = 2       # for the rest of a refused one
 STREAM_S = 3600   # then the page reconnects, so the sign-in is checked again
+SLOT_S = 1        # a page that reconnects may be a moment ahead of its old pane closing
+RENEW_S = 5       # for keys already on their way; the page hangs up as soon as they have arrived
 SPARE_REQUESTS = 32
 
 
@@ -310,7 +312,7 @@ class Panes:
         target = next((t for t in self.config['targets'] if t['match'].fullmatch(name)), None)
         if target is None:
             raise Refused(404, 'this agent has no pane here')
-        if not self.slots.acquire(blocking=False):
+        if not self.slots.acquire(timeout=SLOT_S):
             raise Refused(503, 'too many open panes')
         try:
             pane = Pane(target, name, user)
@@ -490,6 +492,7 @@ def handler(panes):
                 now = time.monotonic()
                 if now - start >= STREAM_S:
                     self.event('end', json.dumps({'reason': 'renew'}))
+                    select.select([self.connection], [], [], RENEW_S)
                     return 'renew'
                 if now - ping >= PING_S:
                     ping = now

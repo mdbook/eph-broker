@@ -48,11 +48,13 @@ function button(cls, text, run) {
 }
 
 const typed = (s) => !/[\x00-\x1f\x7f]/.test(s);
-// The next POST from the queue. Typed text is joined, and so are repeated Backspaces, but any other key goes alone:
+// One key held down, however many times it is in there: Backspace or an arrow, in either of the arrows' two spellings.
+const HELD = /^(\x7f|\x1b[[O][ABCD])\1*$/;
+// The next POST from the queue. Typed text is joined, and so is a Backspace or arrow held down, but any other key goes alone:
 // a harness that reads "text + Enter" in one piece takes it for a paste and does not submit it.
 export function nextBatch(queue) {
   let data = queue.shift();
-  const same = typed(data) ? typed : /^\x7f+$/.test(data) ? (s) => /^\x7f+$/.test(s) : () => false;
+  const key = HELD.exec(data), same = typed(data) ? typed : (s) => key && HELD.exec(s)?.[1] === key[1];
   while (queue.length && same(queue[0]) && data.length + queue[0].length <= CHUNK) data += queue.shift();
   return data;
 }
@@ -77,21 +79,25 @@ export function pieces(data) {
 export const cleanPaste = (text) => text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, '');
 
 // One request at a time keeps the keys in order. A failed one is never sent again: it may have arrived.
+// hold() keeps what is typed from now on in the queue and resolves once nothing is on its way; release() sends it.
 export function sender(post, failed) {
-  let queue = [], busy = false;
+  let queue = [], busy = false, held = false, quiet = null;
   async function run() {
-    if (busy) return;
+    if (busy || held) return;
     busy = true;
     const mine = queue;
     try {
-      while (mine === queue && queue.length) await post(nextBatch(queue));
+      while (mine === queue && queue.length && !held) await post(nextBatch(queue));
     } catch (err) {
       if (mine === queue) { queue = []; failed(err); }
     }
     busy = false;
+    if (quiet) { quiet(); quiet = null; }
     if (queue.length) run();
   }
-  return {push(data) { queue.push(...pieces(data)); run(); }, clear() { queue = []; },
+  return {push(data) { queue.push(...pieces(data)); run(); }, clear() { queue = []; held = false; },
+    hold() { held = true; return new Promise((done) => { if (busy) quiet = done; else done(); }); },
+    release() { held = false; run(); },
     pending: () => busy || queue.length > 0};
 }
 
@@ -423,7 +429,7 @@ export function paneView(o) {
         if (name === 'out') term.write(bytes(data), () => { follow(); });
         else if (name === 'open' || name === 'size') {
           const at = JSON.parse(data);
-          if (name === 'open') { term.reset(); id = at.id; fresh = true; setTimeout(() => { fresh = false; }, 1000); setState('live'); }
+          if (name === 'open') { term.reset(); id = at.id; fresh = true; setTimeout(() => { fresh = false; }, 1000); setState('live'); keys.release(); }
           term.resize(at.cols, at.rows); fit();
         } else if (name === 'end') ended = JSON.parse(data).reason;
       });
@@ -432,6 +438,8 @@ export function paneView(o) {
         if (done) break;
         last = Date.now();
         parse(text.decode(value, {stream: true}));
+        // The server keeps this pane until we hang up, so a key on its way still arrives. The rest waits for the next one.
+        if (ended === 'renew') { await keys.hold(); break; }
       }
       return ended === 'ended' ? ['none'] : ended === 'renew' ? ['renew'] : lost;
     } catch (err) {

@@ -141,9 +141,6 @@ class HermesView(ViewerTest):
         env = patch.dict(os.environ, {'AGENTDIR_HERMES_PROXY_SECRET_FILE': str(secret)})
         env.start()
         self.addCleanup(env.stop)
-        keepalive = patch.object(hermes, 'KEEPALIVE_S', 0.2)
-        keepalive.start()
-        self.addCleanup(keepalive.stop)
         policy = Allowlist('127.0.0.0/8', lambda *a, **kw: [(None, None, None, None, (self.address, 0))])
         self.directory = Directory(KEY, self.tmp_path / 'state', policy)
         self.register()
@@ -220,6 +217,7 @@ class HermesView(ViewerTest):
         handler(self.directory, auth=UIAuth(socket_peer=False, basic=b'demo:password'))(sock, '', ('203.0.113.1', 1))
         assert b' 403 ' in sock.output.getvalue().split(b'\r\n', 1)[0]
 
+    @patch.object(hermes, 'KEEPALIVE_S', 0.2)
     def test_slow_command_trickles_then_carries_its_status(self):
         status, _, data = self.call('/api/a/books/cmd', 'POST', {'session': 's1', 'name': 'slow'})
         assert status == 200 and data.startswith(b' '), data
@@ -240,6 +238,7 @@ class HermesView(ViewerTest):
         status, _, data = self.call('/api/a/books/ctx')
         assert status == 502 and b'could not read' in data, data[:200]
 
+    @patch.object(hermes, 'KEEPALIVE_S', 0.2)
     def test_a_reply_past_the_deadline_times_out(self):
         with patch.object(hermes, 'ANSWER_MAX_S', 0.2):
             status, _, data = self.call('/api/a/books/cmd', 'POST', {'session': 's1', 'name': 'slow'})
@@ -262,6 +261,7 @@ class HermesView(ViewerTest):
         status, fields, data = self.call('/api/a/books/skill?name=x')
         assert status == 502 and fields['Content-Type'] == 'application/json' and b'<script' not in data
 
+    @patch.object(hermes, 'KEEPALIVE_S', 0.2)
     def test_events_pass_through_with_keepalives_between_frames(self):
         status, fields, data = self.call('/api/a/books/events?after=4', extra='Last-Event-ID: 5\r\n')
         assert status == 200 and fields['Content-Type'] == 'text/event-stream'

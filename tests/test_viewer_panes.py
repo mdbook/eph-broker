@@ -162,7 +162,10 @@ class PaneServer(ViewerTest):
         self.post('/demo/input', {'id': opened['id'], 'data': 'quit\r'})
         assert stream.until('end') == {'reason': 'ended'}
         panes.STREAM_S = 0
-        assert self.get('/demo/stream').until('end') == {'reason': 'renew'}
+        stream = self.get('/demo/stream')
+        opened = stream.until('open')
+        assert stream.until('end') == {'reason': 'renew'}
+        assert self.post('/demo/input', {'id': opened['id'], 'data': 'x'})[0] == 200, 'a key on its way at the renewal'
 
     def test_keys_need_the_stream_id_its_owner_and_its_agent(self):
         self.serve()

@@ -22,6 +22,7 @@ import site_env         # load config/site.conf BEFORE any module reads env at i
 import config_paths
 import inbox_accounts
 import sandbox
+import test_environment
 import write_grant
 import coalescer as C
 from coalescer import Coalescer
@@ -2797,6 +2798,7 @@ def main():
     # per-worker thread_dir shutil.rmtree), leaving an eph-thread-* dir under _ZULIP_THREAD_ROOT forever.
     # Sweep once, here, at real process startup; best-effort, never fatal to startup.
     _sweep_stale_thread_dirs()
+    test_environment.sweep_tmpdirs()        # the runs' temp folders, same posture
     signal.signal(signal.SIGHUP, lambda *a: _reload_on_hup())   # hot-reload
     threading.Thread(target=_tick_loop, daemon=True).start()
     BROKER.liveness.start()                                           # broker-owned liveness sweep

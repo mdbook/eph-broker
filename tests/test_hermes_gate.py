@@ -10,6 +10,7 @@ import atexit, contextlib, json, os, shlex, shutil, stat, subprocess, sys, tempf
 from unittest.mock import patch
 
 os.environ.setdefault("WORKER_SANDBOX", "off")   # fake CLI; kernel boundary is tested in test_sandbox.py
+os.environ.setdefault("WORKTREES_ROOT", "/tmp/eph-broker-test")   # run temp folders, never the live broker's root
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)

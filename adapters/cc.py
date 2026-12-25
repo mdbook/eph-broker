@@ -20,7 +20,7 @@ The 7 constraints:
                                           max-forwards/resumes 10 (counter).
   7. session rotation                  -> after 20 turns OR ~120k tokens: drop --resume, start fresh session.
 """
-import html, importlib.util, inspect, json, os, queue, re, shlex, shutil, stat, subprocess, sys, tempfile, threading, time, uuid, logging, weakref
+import html, importlib.util, inspect, json, os, queue, re, shlex, shutil, subprocess, sys, tempfile, threading, time, uuid, logging, weakref
 from contextlib import contextmanager
 from datetime import datetime
 from urllib.parse import urlsplit
@@ -786,16 +786,7 @@ def _broker_scratch_dir():
     """$TMPDIR/eph-broker: a scratch parent the broker user alone owns, for workers whose cwd is not a broker
     worktree (routes.json `workdir` rows). Raises ValueError (the spawn is refused) if it cannot be created or
     is not a plain directory owned by us and closed to group/other writes, e.g. a planted symlink in /tmp."""
-    parent = os.path.join(tempfile.gettempdir(), "eph-broker")
-    try:
-        os.makedirs(parent, mode=0o700, exist_ok=True)
-        st = os.lstat(parent)
-    except OSError as e:
-        raise ValueError(f"refusing to spawn: broker scratch dir {parent!r} unavailable ({e.strerror})") from None
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
-        raise ValueError(f"refusing to spawn: broker scratch dir {parent!r} is not a private directory owned by "
-                         "the broker user (fail-closed)")
-    return parent
+    return test_environment.private_dir(os.path.join(tempfile.gettempdir(), "eph-broker"), "broker scratch dir")
 
 
 def _worker_ssh(env, base, worker, mcp_granted=False):
@@ -2690,7 +2681,7 @@ class Worker:
         self.inbox_cap_progress = 0  # Broker-verified new IDs on a terminal turn/time cap, never worker claims
         self.repo = None             # code worker's resolved BASE repo (venv runner's interpreter lives there)
         self.test_runner = None      # code worker's per-repo runner KEY (routing.resolve_test_runner)
-        self.test_tmpdir = None      # private test scratch directory, reused across turns and removed at exit
+        self.test_tmpdir = None      # this run's private TMPDIR (every route), reused across turns, removed at exit
         self.ansible_tmpdir = None   # optional child of test_tmpdir, sharing its mount and cleanup
         self.ssh_tmpdir = None       # shared SSH launcher, independent of the harness's private home
         self.ssh_control_dir = None  # only MCP-granted workers get a writable multiplexing directory
@@ -4655,7 +4646,8 @@ class CCAdapter(Adapter):
             except Exception:
                 log.exception("canary: worktree cleanup failed for %s", request_id)
                 result.update(completed=False, error="canary worktree cleanup failed")
-            for attr in ("test_tmpdir", "ssh_tmpdir", "ssh_control_dir", "codex_home"):
+            test_environment.remove_tmpdir(getattr(worker, "test_tmpdir", None))
+            for attr in ("ssh_tmpdir", "ssh_control_dir", "codex_home"):
                 path = getattr(worker, attr, None)
                 if path:
                     shutil.rmtree(path, ignore_errors=True)
@@ -5910,8 +5902,7 @@ class CCAdapter(Adapter):
             if getattr(worker, "thread_dir", None):      # the broker-prefetched Zulip thread file's
                 shutil.rmtree(worker.thread_dir, ignore_errors=True)   # per-worker dir goes with the worker too:
                                                           # runs on every exit path (clean, raised, teardown)
-            if getattr(worker, "test_tmpdir", None):
-                shutil.rmtree(worker.test_tmpdir, ignore_errors=True)
+            test_environment.remove_tmpdir(getattr(worker, "test_tmpdir", None))
             if getattr(worker, "ssh_tmpdir", None):
                 shutil.rmtree(worker.ssh_tmpdir, ignore_errors=True)
             if getattr(worker, "ssh_control_dir", None):

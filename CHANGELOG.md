@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Every worker run on every route now has its own temp folder as `TMPDIR`, below `WORKTREES_ROOT` instead of `/tmp`.
+  The broker removes it when the run ends, and removes leftovers of a killed broker at startup. The shared worker rules
+  gained one line about it, so **every worker prompt needs a new signature** before its class starts again.
 - A site can loosen four safety defaults. Without the settings nothing changes, only site config can set them, and
   startup logs a line for each one in use. `EPH_GATE_NONSECRET_PATHS` now also works on Claude Code: **if you already
   set it for hermes or Codex, Claude Code workers in those repos can read the declared files after the upgrade**

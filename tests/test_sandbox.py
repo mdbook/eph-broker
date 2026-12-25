@@ -18,6 +18,7 @@ for key, name in (("BROKER_SITE_ENV", "site.test.conf"), ("BROKER_CONFIG", "brok
                   ("BROKER_PROVENANCE_PATH", "provenance.test.json"),
                   ("BROKER_INBOX_ACCOUNTS", "inbox-accounts.test.json")):
     os.environ.setdefault(key, str(ROOT / "tests" / "fixtures" / name))
+os.environ.setdefault("WORKTREES_ROOT", "/tmp/eph-broker-test")   # run temp folders, never the live broker's root
 
 import sandbox
 import site_env

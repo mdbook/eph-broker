@@ -1,12 +1,24 @@
-"""Broker-side test setup. Configuration is operator-owned, never ticket input."""
+"""Broker-side test setup and every run's temp folder. Configuration is operator-owned, never ticket input."""
+import fcntl
 import json
+import logging
 import os
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import weakref
 
+import sandbox
+
+log = logging.getLogger("eph-broker.test_environment")
+
+_TMP_PREFIX = "r-"
+_tmp_roots = set()      # temp roots this process created or checked; remove_tmpdir() accepts no other parent
+_tmp_locks = {}         # root -> descriptor whose lock marks this process as the broker that owns the root
 _LOCK = threading.Lock()
 _REQUIREMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\[\],<>=!~+\-]*\Z")
 
@@ -64,13 +76,93 @@ def prepare(repo, runner, env):
     return runner, None
 
 
-def apply_tmpdir(env, worker, capability, test_runner=None):
-    """Give each code worker a private, writable, short temp dir across all harnesses."""
-    if capability != "code" or not worker.worktree:
+def private_dir(path, what):
+    """Create `path` if needed and return it. Raises ValueError (the spawn is refused) if it cannot be created or is
+    not a plain directory owned by us and closed to group/other writes, e.g. a planted symlink."""
+    try:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        st = os.lstat(path)
+    except OSError as e:
+        raise ValueError(f"refusing to spawn: {what} {path!r} unavailable ({e.strerror})") from None
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+        raise ValueError(f"refusing to spawn: {what} {path!r} is not a private directory owned by "
+                         "the broker user (fail-closed)")
+    return path
+
+
+def tmp_root():
+    """The parent of every run's temp folder: `t` below WORKTREES_ROOT, so scratch lies on the worktree disk.
+
+    Unset, WORKTREES_ROOT defaults to a place under /tmp. Scratch must not go there, so use the parent of the default
+    code worktrees instead. The names stay short because Unix socket paths are limited to 108 bytes."""
+    base = os.getenv("WORKTREES_ROOT") or "~/.cache/ew"
+    return os.path.join(os.path.realpath(os.path.expanduser(base)), "t")
+
+
+def _open_tmp_root():
+    root = private_dir(tmp_root(), "worker temp root")
+    _tmp_roots.add(root)
+    sandbox.checkouts.add(root)             # other launches must not search folders that come and go
+    return root
+
+
+def remove_tmpdir(path):
+    """Remove one run's temp folder. Refuses anything not directly below a root this process opened.
+
+    Symlinks are removed, never followed, also when the worker replaced the folder itself with one. Never raises."""
+    if not path:
         return
+    root, name = os.path.split(path)
+    if root not in _tmp_roots or not name.startswith(_TMP_PREFIX):
+        log.error("worker temp folder: refusing to remove %r, it is not directly below the broker's own root", path)
+        return
+    try:
+        if os.path.islink(path) or os.path.isfile(path):
+            os.unlink(path)
+            return
+        shutil.rmtree(path, ignore_errors=True)
+        if os.path.lexists(path):
+            # Read-only directories keep their entries. Unlock them through descriptors: a path could be swapped.
+            for _, _, _, fd in os.fwalk(path, follow_symlinks=False):
+                os.fchmod(fd, 0o700)
+            shutil.rmtree(path)
+    except OSError as e:
+        if os.path.lexists(path):
+            log.warning("worker temp folder: could not remove %s: %s", path, e)
+
+
+def sweep_tmpdirs():
+    """At broker startup, remove the temp folders a killed broker left behind. Never raises.
+
+    The root stays locked for the life of this process. A second broker or a test run with the same root skips the
+    sweep, so it cannot delete the folders of live workers."""
+    fd = None
+    try:
+        root = _open_tmp_root()
+        if root not in _tmp_locks:
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _tmp_locks[root], fd = fd, None
+        names = os.listdir(root)
+    except (OSError, ValueError) as e:
+        if fd is not None:
+            os.close(fd)
+        log.warning("worker temp folders: startup sweep of %s skipped (unusable or in use by another broker): %s",
+                    tmp_root(), e)
+        return
+    for name in names:
+        if name.startswith(_TMP_PREFIX):
+            remove_tmpdir(os.path.join(root, name))
+
+
+def apply_tmpdir(env, worker, capability, test_runner=None):
+    """Give every worker a private, writable, short temp dir across all routes and harnesses."""
     if not getattr(worker, "test_tmpdir", None):
-        worker.test_tmpdir = tempfile.mkdtemp(prefix="t-", dir=os.path.dirname(worker.worktree))
+        worker.test_tmpdir = tempfile.mkdtemp(prefix=_TMP_PREFIX, dir=_open_tmp_root())
+        weakref.finalize(worker, remove_tmpdir, worker.test_tmpdir)   # backstop; the run's own cleanup comes first
     env["TMPDIR"] = worker.test_tmpdir
+    if capability != "code":
+        return
     # The sandbox cannot write npm's default ~/.npm. Reuse the per-worktree scratch mount so the cache
     # survives warm turns, is cleaned up with the worker and cannot leak into a proposed git diff.
     env["npm_config_cache"] = os.path.join(worker.test_tmpdir, "npm-cache")

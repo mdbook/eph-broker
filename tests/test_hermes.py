@@ -7,6 +7,7 @@ argv / stdin / env-key names / HERMES_HOME config, and prints stream-json. No re
 import gc, hashlib, json, os, pathlib, shlex, stat, subprocess, sys, tempfile, time
 
 os.environ.setdefault("WORKER_SANDBOX", "off")   # fake CLI; kernel boundary is tested in test_sandbox.py
+os.environ.setdefault("WORKTREES_ROOT", "/tmp/eph-broker-test")   # run temp folders, never the live broker's root
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)

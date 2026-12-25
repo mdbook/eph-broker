@@ -770,6 +770,7 @@ class BootstrapTests(DrainTests):
                 patch.object(app.signal, 'signal'), \
                 patch.object(app, '_sweep_stale_inbox_chat_mcp_configs'), \
                 patch.object(app, '_sweep_stale_thread_dirs'), \
+                patch.object(app.test_environment, 'sweep_tmpdirs') as sweep_tmp, \
                 patch.object(app.threading, 'Thread') as thread, \
                 patch.object(b.liveness, 'start', side_effect=activate), \
                 patch.object(b.zulip_wake, 'start', side_effect=activate), \
@@ -778,6 +779,7 @@ class BootstrapTests(DrainTests):
             server.return_value.serve_forever.side_effect = activate
             app.main()
         assert len(activated) == 4
+        sweep_tmp.assert_called_once_with()
 
     def test_bootstrap_holds_legacy_pending_and_all_immediate_seams(self):
         completed = os.path.join(self.tmp.name, 'completed.json')
@@ -997,11 +999,12 @@ class BootstrapTests(DrainTests):
                     patch.object(app.LivenessDriver, 'start') as liveness, \
                     patch.object(app.zulip_wake.ZulipWake, 'start') as listener, \
                     patch.object(app, '_sweep_stale_inbox_chat_mcp_configs') as sweep_inbox, \
-                    patch.object(app, '_sweep_stale_thread_dirs') as sweep_threads:
+                    patch.object(app, '_sweep_stale_thread_dirs') as sweep_threads, \
+                    patch.object(app.test_environment, 'sweep_tmpdirs') as sweep_tmp:
                 with raises(StateError):
                     app.main()
                 assert not any(mock.called for mock in (scheduler, thread, server, liveness,
-                                                       listener, sweep_inbox, sweep_threads))
+                                                       listener, sweep_inbox, sweep_threads, sweep_tmp))
             assert snapshot(path) == before
             self._assert_owner_released(path)
 

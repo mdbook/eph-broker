@@ -84,7 +84,8 @@ comment is made.
 
 The journal lives next to `EVENTS_LOG` when you set `EVENTS_LOG` explicitly, which you should (the shipped
 unit uses `/var/lib/eph-broker/`). With neither path set there is no journal, and all of this is lost at a restart. Worktrees go under `WORKTREES_ROOT` and per-row directories such as
-`~/.cache/eph-general-worktrees`, and are removed when the worker exits.
+`~/.cache/eph-general-worktrees`, and are removed when the worker exits. So is each run's temp folder
+([worker-runtime.md](worker-runtime.md)).
 
 ### Git ownership and legacy safe-directory cleanup
 

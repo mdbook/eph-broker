@@ -45,8 +45,12 @@ no environment prefix or cache flag is needed. The cache survives resumed turns,
 and is removed with the worker's scratch directory.
 
 Code and issue worktrees default to short roots `~/.cache/ew/c` and `~/.cache/ew/i`. Long subject keys
-use bounded hashes. Each code worker gets a private writable `TMPDIR` next to its worktree, shared
-across its turns and removed when the worker exits. Keep overridden worktree roots short for socket tests.
+use bounded hashes. Keep overridden worktree roots short for socket tests.
+
+Every run on every route gets its own private `TMPDIR`, `$WORKTREES_ROOT/t/r-<random>` (`~/.cache/ew/t/r-<random>`
+when `WORKTREES_ROOT` is unset). Its turns share it. The broker removes it when the run ends, whether it finished,
+failed or was stopped, and at the next start removes what a killed broker left there. It deletes only `r-*` entries
+directly in that `t` folder and never follows a symlink out of one.
 This bounds the worker root, not every nested socket path. Pytest `tmp_path` adds username and test-name
 directories that can still exceed the AF_UNIX limit; socket tests must keep their full paths short.
 

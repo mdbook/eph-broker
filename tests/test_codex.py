@@ -9,6 +9,7 @@ calls, and prints `--json` events. No real Codex, model, login or network.
 import gc, hashlib, json, os, shlex, shutil, signal, stat, subprocess, sys, tempfile, threading, time, unittest
 
 os.environ.setdefault("WORKER_SANDBOX", "off")   # fake CLI; kernel boundary is tested in test_sandbox.py
+os.environ.setdefault("WORKTREES_ROOT", "/tmp/eph-broker-test")   # run temp folders, never the live broker's root
 from unittest.mock import MagicMock, patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))

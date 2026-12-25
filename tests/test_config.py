@@ -20,6 +20,7 @@ os.environ["BROKER_SITE_ENV"] = os.path.join(HERE, "fixtures", "site.test.conf")
 os.environ["BROKER_PROVENANCE_PATH"] = os.path.join(HERE, "fixtures", "provenance.test.json")
 os.environ["BROKER_CONFIG"] = os.path.join(HERE, "fixtures", "broker.test.json")
 os.environ["ROUTES_PATH"] = "/nonexistent/eph-test/routes.json"
+os.environ.setdefault("WORKTREES_ROOT", "/tmp/eph-broker-test")   # run temp folders, never the live broker's root
 import site_env
 
 import routing
@@ -1502,6 +1503,8 @@ app.log.warning = lambda m, *a: lines.append(m % a)
 app.log.info = stop                                   # the "eph-broker up" line comes right after
 app.sandbox.check = app.write_grant.log_startup = app._sweep_stale_inbox_chat_mcp_configs = lambda *a: None
 app._sweep_stale_thread_dirs = app.signal.signal = lambda *a: None
+swept = []
+app.test_environment.sweep_tmpdirs = lambda: swept.append(1)
 from unittest.mock import MagicMock
 app.Broker = app.threading.Thread = MagicMock()
 app.modhost.Host = app.fleet_supervise.start_from_env = app.fleet_clear.start_from_env = MagicMock()
@@ -1510,6 +1513,7 @@ try:
     app.main()
 except Stop:
     pass
+assert swept == [1], "startup removes a crashed broker's temp folders once"
 print(json.dumps([x for x in lines if x.startswith("safety default loosened: ")]))
 """
     p = _loosened_probe(code, WORKER_COMMANDS_UNBLOCKED="rm", WORKER_KEEP_REPO_INSTRUCTIONS="1",

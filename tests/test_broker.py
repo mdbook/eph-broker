@@ -11,6 +11,7 @@ import unittest
 
 # Fake CLI tests verify harness behavior, not the host's namespace support (test_sandbox.py does).
 os.environ.setdefault("WORKER_SANDBOX", "off")
+os.environ.setdefault("WORKTREES_ROOT", "/tmp/eph-broker-test")   # run temp folders, never the live broker's root
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -29968,9 +29969,170 @@ def test_worker_test_environment_short_socket_and_private_tmpdir():
             assert len(os.fsencode(sockpath)) < 108
             with socket.socket(socket.AF_UNIX) as sock:
                 sock.bind(sockpath)
-        env = {"TMPDIR": "unchanged"}; T.apply_tmpdir(env, b, "read")
-        assert env["TMPDIR"] == "unchanged"
+        env = {"TMPDIR": "/nonexistent/parent"}; T.apply_tmpdir(env, b, "read")
+        assert env["TMPDIR"] == b.test_tmpdir
+        T.remove_tmpdir(a.test_tmpdir); T.remove_tmpdir(b.test_tmpdir)
+        assert not os.path.exists(a.test_tmpdir) and not os.path.exists(b.test_tmpdir)
     ok("worker paths bound long repo subjects; private writable TMPDIR supports real AF_UNIX sockets")
+
+
+def test_every_route_gets_its_own_tmpdir_under_worktrees_root():
+    """The worker process of each route sees a private TMPDIR directly below WORKTREES_ROOT/t."""
+    from dataclasses import replace
+    import test_environment as T
+    names = ("_CODE_ROW", "_GENERAL_ROW", "_MR_REVIEW_ROW", "_INFRA_ROW", "_INFRA_GENERAL_ROW", "_ANSIBLE_ROW")
+    rows = [getattr(cc.routing, n) for n in names if hasattr(cc.routing, n)]    # the public export drops some rows
+    assert len(rows) >= 3, rows
+    with tempfile.TemporaryDirectory() as d:
+        root, seen, fake = os.path.join(d, "wt"), os.path.join(d, "seen"), _write_fake_claude(d)
+        mcp = os.path.join(d, "mcp.json")
+        pathlib.Path(mcp).write_text('{"mcpServers": {}}')
+        with open(fake, "w") as f:
+            f.write("#!/usr/bin/env python3\nimport os, tempfile\n"
+                    f"open({seen!r}, 'a').write(os.environ['TMPDIR'] + '\\n')\n"
+                    "assert tempfile.gettempdir() == os.environ['TMPDIR']\n"
+                    "open(os.path.join(os.environ['TMPDIR'], 'probe'), 'w').close()\n" + FAKE_CLAUDE)
+        with patch.dict(os.environ, {"WORKTREES_ROOT": root}):
+            workers = []
+            for i, row in enumerate(rows):
+                a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None,
+                              envelope_parser=EnvelopeParser(), claude_bin=fake)
+                w = Worker(f"vikunja:task:{9380 + i}", f"tmpdir-{i}", d)
+                route = replace(row, adapter="cc", backend="", model="claude-sonnet-5", mcp_config_path=mcp,
+                                env={"PATH": os.defpath})
+                for resume in (False, True):
+                    a._one_turn(w, route, "SYS", "P", resume=resume)
+                workers.append(w)
+            paths = pathlib.Path(seen).read_text().split()
+            assert paths[::2] == paths[1::2] == [w.test_tmpdir for w in workers], "a resumed turn keeps its folder"
+            assert len(set(paths)) == len(rows), paths
+            for path in paths:
+                assert os.path.dirname(path) == os.path.join(os.path.realpath(root), "t"), path
+                assert os.listdir(path) == ["probe"] and stat.S_IMODE(os.stat(path).st_mode) == 0o700, path
+            T.remove_tmpdir(workers[0].test_tmpdir)
+            assert [os.path.exists(p) for p in paths[::2]] == [False] + [True] * (len(rows) - 1), "only that run's"
+        with patch.dict(os.environ):
+            os.environ.pop("WORKTREES_ROOT", None)      # its own default lies under /tmp
+            assert T.tmp_root() == os.path.join(os.path.realpath(os.path.expanduser("~/.cache/ew")), "t")
+    ok("every route gets its own TMPDIR below WORKTREES_ROOT, kept across turns; removal takes only that folder")
+
+
+def test_run_tmpdir_is_gone_after_success_failure_and_stop():
+    """Drive the whole run with a CLI that leaves a clone-like tree, a read-only folder and an outside symlink."""
+    from types import SimpleNamespace
+    for mode in ("success", "failure", "stop"):
+        with tempfile.TemporaryDirectory() as d:
+            root, marker, outside = (os.path.join(d, n) for n in ("wt", "marker", "outside"))
+            cwd = os.path.join(d, "cwd")
+            for p in (cwd, outside):
+                os.mkdir(p)
+            pathlib.Path(outside, "keep.txt").write_text("keep")
+            os.chmod(outside, 0o500)                    # must not be unlocked either
+            fake = os.path.join(d, "fake_claude.py")
+            pathlib.Path(fake).write_text(
+                "#!/usr/bin/env python3\nimport os, time\n"
+                "t = os.environ['TMPDIR']\n"
+                "os.makedirs(t + '/clone/ro')\nopen(t + '/clone/ro/f', 'w').close()\n"
+                f"os.symlink({outside!r}, t + '/clone/link')\nos.symlink({outside!r} + '/keep.txt', t + '/file-link')\n"
+                "os.chmod(t + '/clone/ro', 0o500)\n"
+                f"open({marker!r} + '.new', 'w').write(t)\nos.rename({marker!r} + '.new', {marker!r})\n"
+                f"time.sleep({60 if mode == 'stop' else 0})\n" + FAKE_CLAUDE.split("\n", 1)[1])
+            os.chmod(fake, 0o700)
+            key, posted = "vikunja:task:9388", []
+            wm = SimpleNamespace(make=lambda *a, **k: cwd, remove=lambda k: None)
+            a = CCAdapter(router=SimpleNamespace(route=lambda *args: _route()), worktree_mgr=wm,
+                          prompt_loader=SimpleNamespace(load=lambda *args: "SYS"), envelope_parser=EnvelopeParser(),
+                          claude_bin=fake, cmd_poll_s=0.01, alert_ops=lambda *args, **k: None,
+                          ticket_fetcher=lambda tid: "**title:** t\n**done:** false\n")
+
+            def post(*args, **kw):
+                posted.append(args)
+                if mode == "failure":
+                    raise RuntimeError("the run fails after its turn")
+            a._post_envelope = post
+            with patch.dict(os.environ, {"WORKTREES_ROOT": root}):
+                a.spawn(key, {"task_id": 9388})
+                try:
+                    deadline = time.time() + 30
+                    while time.time() < deadline and not (os.path.exists(marker) and (posted or mode == "stop")):
+                        time.sleep(0.02)
+                    path = pathlib.Path(marker).read_text()
+                    assert os.path.dirname(path) == os.path.join(os.path.realpath(root), "t"), path
+                    if mode != "failure":               # a failed run removes its folder on its own
+                        assert os.path.isdir(path), "the folder lives as long as the run"
+                        a.teardown(key)
+                finally:
+                    a.teardown(key)
+                    a._join(key, timeout=30)
+            assert not os.path.lexists(path), (mode, path)
+            assert os.listdir(os.path.dirname(path)) == [], mode
+            assert pathlib.Path(outside, "keep.txt").read_text() == "keep", mode
+            assert stat.S_IMODE(os.stat(outside).st_mode) == 0o500, mode
+            os.chmod(outside, 0o700)
+    ok("a run's temp folder is gone after success, failure and a stop; symlinks in it leave their targets alone")
+
+
+def test_remove_tmpdir_refuses_paths_outside_its_root():
+    import test_environment as T
+    with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {"WORKTREES_ROOT": os.path.join(d, "wt")}):
+        w = Worker("vikunja:task:9389", "refuse", d)
+        T.apply_tmpdir({}, w, "general")
+        path, root = w.test_tmpdir, T.tmp_root()
+        nested, foreign = os.path.join(path, "r-nested"), os.path.join(root, "notes")
+        outside = os.path.join(d, "r-outside")
+        for p in (nested, foreign, outside):
+            os.mkdir(p)
+        with patch.object(T.log, "error") as refused:
+            bad = (outside, nested, foreign, root, os.path.dirname(root), path + "/", path + "/..",
+                   os.path.join(root, "..", "t", os.path.basename(path)), "r-relative", "/")
+            for p in bad:
+                T.remove_tmpdir(p)
+            assert refused.call_count == len(bad), refused.call_args_list
+        assert all(os.path.isdir(p) for p in (nested, foreign, outside)), "a refused path stays"
+        # A worker that swaps the folder itself for a symlink only loses the link.
+        os.rename(path, os.path.join(d, "moved"))
+        os.symlink(outside, path)
+        T.remove_tmpdir(path)
+        assert not os.path.lexists(path) and os.path.isdir(outside)
+        # The root itself must be a plain private directory: a planted symlink refuses the spawn.
+        os.mkdir(os.path.join(d, "wt2")); os.symlink(outside, os.path.join(d, "wt2", "t"))
+        with patch.dict(os.environ, {"WORKTREES_ROOT": os.path.join(d, "wt2")}):
+            try:
+                T.apply_tmpdir({}, Worker("vikunja:task:9390", "planted", d), "general")
+                raise AssertionError("a symlinked temp root was accepted")
+            except ValueError as e:
+                assert "worker temp root" in str(e), e
+            T.sweep_tmpdirs()                           # logs, never raises
+        assert os.path.isdir(outside)
+    ok("temp folder removal refuses anything not directly below the broker's own root, and a symlinked root")
+
+
+def test_startup_sweep_removes_a_crashed_runs_tmpdir():
+    import fcntl
+    import test_environment as T
+    with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {"WORKTREES_ROOT": os.path.join(d, "wt")}):
+        root, outside = T.tmp_root(), os.path.join(d, "outside")
+        left, foreign = os.path.join(root, "r-crashed"), os.path.join(root, "notes")
+        os.makedirs(root, mode=0o700)
+        for p in (outside, left, foreign):
+            os.mkdir(p)
+        pathlib.Path(outside, "keep.txt").write_text("keep")
+        os.symlink(outside, os.path.join(left, "link"))
+        os.symlink(outside, os.path.join(root, "r-link"))
+        fd = os.open(root, os.O_RDONLY)                 # another broker owns this root
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            T.sweep_tmpdirs()
+            assert os.path.isdir(left), "never sweep below a root another live broker holds"
+        finally:
+            os.close(fd)
+        T.sweep_tmpdirs()
+        try:
+            assert os.listdir(root) == ["notes"], os.listdir(root)
+            assert pathlib.Path(outside, "keep.txt").read_text() == "keep"
+        finally:
+            os.close(T._tmp_locks.pop(root))
+    ok("the startup sweep removes a crashed run's temp folder, not its symlink targets or another broker's folders")
 
 
 def test_worker_ansible_temp_configuration_and_resume():
@@ -30027,7 +30189,7 @@ def test_worker_npm_cache_configuration_and_resume():
         assert caches[0] != caches[1]
         untouched = {}
         T.apply_tmpdir(untouched, workers[0], "read", "npm")
-        assert untouched == {}
+        assert untouched == {"TMPDIR": workers[0].test_tmpdir}, "only code runs get the npm cache"
         for worker, cache in zip(workers, caches):
             shutil.rmtree(worker.test_tmpdir)
             assert not os.path.exists(cache)

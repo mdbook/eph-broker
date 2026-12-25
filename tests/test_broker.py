@@ -565,7 +565,7 @@ const settle = async (post, ok) => { post.done(ok); await new Promise(r => setIm
 def test_dash_worker_replies_render_as_text_and_preserve_old_messages():
     node = shutil.which("node")
     if not node:
-        SKIPPED.append("dash_worker_replies")
+        SKIPPED.append("dash_worker_replies: node unavailable")
         return
     js = r'''
 const assert = require('assert');
@@ -34327,5 +34327,7 @@ if __name__ == "__main__":
             print(f"  - {name}: {type(e).__name__}: {e}")
         sys.exit(1)
     if SKIPPED:
-        print(f"\n{len(SKIPPED)} lane/overlay tests skipped (files not in this tree)")
+        print(f"\n{len(SKIPPED)} tests skipped (files not in this tree, or a tool missing here):")
+        for name in SKIPPED:   # some skips print nothing when they happen; tools/check-skips.py reads these lines
+            print(f"  SKIP  {name}")
     print(f"\nALL {len(PASS)} CHECKS PASSED")

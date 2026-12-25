@@ -18,6 +18,10 @@ from unittest.mock import Mock
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+# The made-up roster and overlay, so the suite also runs in a tree without a deployment's config files.
+for _k, _f in (("BROKER_SITE_ENV", "site.test.conf"), ("BROKER_PROVENANCE_PATH", "provenance.test.json"),
+               ("BROKER_INBOX_ACCOUNTS", "inbox-accounts.test.json"), ("BROKER_CONFIG", "broker.test.json")):
+    os.environ.setdefault(_k, str(Path(__file__).resolve().parent / "fixtures" / _f))
 import actions
 import dash
 import modhost
@@ -631,11 +635,22 @@ def test_app_routes_and_health_do_not_depend_on_module_health(configured, monkey
         "unknown action; one of " + ", ".join(actions.VERBS)
 
 
-def test_real_unix_child_crash_reload_disable_and_proxy(configured, monkeypatch, tmp_path):
+# The example viewer, slow to start and to stop, as on a loaded CI host.
+SLOW_VIEWER = """
+import os, runpy, signal, sys, time
+signal.signal(signal.SIGTERM, lambda *_: (time.sleep(0.3), os._exit(0)))
+time.sleep(0.5)
+runpy.run_path(sys.argv[1], run_name="__main__")
+"""
+
+
+@pytest.mark.parametrize("slow", [False, True])
+def test_real_unix_child_crash_reload_disable_and_proxy(configured, monkeypatch, tmp_path, slow):
     # Some worker sandboxes disallow all sockets. The deterministic tests above
     # still verify the lifecycle, auth, framing, deadline and slot contracts there.
+    viewer = str(Path(__file__).resolve().parents[1] / "examples/viewer.py")
     c = dict(configured.modules["agents"].config,
-             cmd=[sys.executable, str(Path(__file__).resolve().parents[1] / "examples/viewer.py")],
+             cmd=[sys.executable, "-c", SLOW_VIEWER, viewer] if slow else [sys.executable, viewer],
              endpoint=str(tmp_path / "v.sock"), disabled_file=str(tmp_path / "disabled"))
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
@@ -650,18 +665,36 @@ def test_real_unix_child_crash_reload_disable_and_proxy(configured, monkeypatch,
     def launch_logged(*args, **kwargs):
         with log_path.open("ab") as log:
             kwargs["stderr"] = log
-            return launch(*args, **kwargs)
+            child = launch(*args, **kwargs)
+        # Health checks run every 0.05s here, so three of them can fail before Python has even started.
+        # Hold the supervisor until the child has bound its socket; then only a real fault fails a check.
+        deadline = time.monotonic() + 30
+        while not os.path.exists(c["endpoint"]) and child.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return child
+    states, set_state = [], m._state
+    def record_state(state, error=None):
+        states.append(state)
+        set_state(state, error)
+    monkeypatch.setattr(m, "_state", record_state)
     monkeypatch.setattr(modhost.subprocess, "Popen", launch_logged)
     monkeypatch.setattr(modhost, "HEALTH_S", 0.05)
     monkeypatch.setattr(modhost, "POLL_S", 0.02)
     def wait_for(predicate):
-        deadline = time.monotonic() + 8
-        while not predicate() and time.monotonic() < deadline:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            result = predicate()
+            if result:
+                return result
             time.sleep(0.02)
-        assert predicate(), (m.status(), log_path.read_text() if log_path.exists() else "no child log")
+        raise AssertionError((m.status(), log_path.read_text() if log_path.exists() else "no child log"))
+    def up(old=None):
+        # Read the child once: a reload clears it while the state still says "up".
+        child = m.child
+        return child.pid if child is not None and child.pid != old and m.state == "up" else None
     m.start()
     try:
-        wait_for(lambda: m.state == "up")
+        old = wait_for(up)
         assert os.stat(c["endpoint"]).st_mode & 0o777 == 0o600
         h = Handler(path="/viewer/agents/identity")
         modhost.serve(h, configured)
@@ -669,13 +702,12 @@ def test_real_unix_child_crash_reload_disable_and_proxy(configured, monkeypatch,
         h = Handler()
         modhost.serve(h, configured)
         assert h.wfile.getvalue() == b"data: first\n\ndata: second\n\n"
-        old = m.child.pid
+        assert "down" not in states
         os.kill(old, signal.SIGKILL)
-        wait_for(lambda: m.state == "down")
-        wait_for(lambda: m.state == "up" and m.child.pid != old)
-        old = m.child.pid
+        old = wait_for(lambda: up(old))
+        assert "down" in states   # recorded, so a short "down" cannot be missed between two polls
         assert configured.reload("agents")[0] == 200
-        wait_for(lambda: m.state == "up" and m.child.pid != old)
+        wait_for(lambda: up(old))
         Path(c["disabled_file"]).touch()
         wait_for(lambda: m.state == "disabled")
         time.sleep(0.15)

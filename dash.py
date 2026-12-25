@@ -2608,8 +2608,8 @@ def module_page(modules):
                         "border-bottom:0;max-height:calc(100dvh - 48px)}}\n" + FILL_CSS + "</style>")
     page = page.replace("function toggleAgent(e){\n",
                         "function toggleAgent(e){\n  if(e.target.closest('[data-quick-module]')) return;\n")
-    page = page.replace("+ '<td><div class=\"an\"><b>' + esc(a.name ?? '?') + '</b>'",
-                        "+ '<td><div class=\"an\"><b>' + esc(a.name ?? '?') + '</b>' + moduleAffordance(name)")
+    # Only the end of the Fleet row's name cell, so the name's own markup can change.
+    page = page.replace("esc(a.name ?? '?') + '</b>'", "esc(a.name ?? '?') + '</b>' + moduleAffordance(name)")
     return page.replace("loadCan().then(tick);", MODULE_JS.replace("__MODULE_CONFIG__", config) + "\nloadCan().then(tick);")
 
 

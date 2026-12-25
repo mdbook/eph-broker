@@ -82,6 +82,11 @@ gotchas and the "what not to touch" list live in [AGENTS.md](../AGENTS.md); this
   network, no real agent or tracker. Use the fixtures in `tests/fixtures/`.
 - Add tests to the existing suite for the module you change. A new suite file needs a line in
   `tools/check.sh` or it never runs.
+- A test may skip when the host lacks a tool, but it must print why. CI installs tmux, Node and pytest and runs the
+  gate through `tools/check-skips.py`, which fails when a skip names one of those, the logger or sockets. Its
+  `--allow` option lets the bubblewrap and namespace skips pass and lists them at the end of the job, because the
+  CI runner refuses user namespaces. Run the gate on a host that allows them before a merge. A `unittest` suite
+  with such a skip runs with `-v` in `tools/check.sh`.
 - Prompt drift is a test: `python3 tools/render-prompts.py --check` fails if `prompts/` is stale.
 
 ## Lint and format
@@ -109,7 +114,8 @@ gotchas and the "what not to touch" list live in [AGENTS.md](../AGENTS.md); this
 ## Release and deploy
 
 - The version lives in `VERSION`.
-- CI (`.gitlab-ci.yml`): `test` runs `sh tools/check.sh`; `package` builds the RPM from
+- CI (`.gitlab-ci.yml`): `test` runs `sh tools/check.sh` and fails on skipped tmux, Node and pytest tests, but
+  only lists the bubblewrap tests, which its runner cannot run; `package` builds the RPM from
   `packaging/eph-broker.spec` and install-smokes it on EL9; `publish` uploads the RPM and a sha256 checksum
   file to the project's package registry, default branch only.
 - Deploy is not a CI job. A person installs the RPM or pulls the source and restarts the service. The optional
@@ -119,9 +125,9 @@ gotchas and the "what not to touch" list live in [AGENTS.md](../AGENTS.md); this
 ## Known drift
 
 1. Two test files bypass the plain-script rule: `test_dispatch_priority.py` and `test_move_to_front.py` run
-   through `unittest discover`, and `test_modhost.py` is documented as a pytest suite.
-2. `tests/test_modhost.py` is not listed in `tools/check.sh`, so CI never runs it. (`test_codex_canary.py`
-   is opt-in by design and stays out.)
+   through `unittest discover`. A third, `test_modhost.py`, is a pytest suite: `tools/check.sh` skips it on a
+   host without pytest, and CI installs pytest for it.
+2. `test_codex_canary.py` is not in `tools/check.sh`: it is opt-in by design.
 3. Commit types are mixed: `test` and `tests` both appear, and some subjects use an area as the type
    (`dash:`, `codex:`, `mr-review:`) instead of `type(scope):`.
 4. Logger names mostly use the module name with underscores, but `eph-broker.write-grant` uses a hyphen.

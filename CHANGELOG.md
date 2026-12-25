@@ -64,6 +64,11 @@
   allows it. On phones they are 44px tall and no longer make iPhones zoom in, and the section tabs are easier to hit.
 - On phones a picked run no longer shows a stray bar over its number, the message box lines up with Send, and the
   Details arrow is back on the screen. Screen readers get a page heading, and Fleet rows open from a real button.
+- CI now runs the tmux, Node and module host tests it used to skip. New `tools/check-skips.py` runs the
+  test gate and fails when one of them skips. `tools/check.sh` also runs `tests/test_modhost.py` where pytest is
+  installed. The bubblewrap tests still skip in CI, whose runner refuses user namespaces. The job lists them at the
+  end (`--allow`), and they need a run on a host that allows namespaces.
+- The **Quick view** button is back on Fleet rows. A change to the row's markup had dropped it.
 - A Portcullis 0.3 server can judge parts of the code worker's deny floor, off by default. `CODE_FLOOR_JUDGED` names
   the commands the server answers for alone, `CODE_FLOOR_RUN_ONLY` the ones that stay forbidden but may appear in a
   text or a file name. Turns that don't ask a 0.3 server keep the whole floor. See

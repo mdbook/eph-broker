@@ -21,6 +21,9 @@ sh tools/check.sh
 ```
 
 This is the test gate and needs no real agents or network. Run it before you open a pull request.
+Tests that need bubblewrap, tmux, Node or pytest skip where those are missing. To fail on those skips,
+run `python3 tools/check-skips.py sh tools/check.sh`. CI does the same but allows the bubblewrap skips, because its
+runner refuses user namespaces, so run this on a host that allows them if you touch the sandbox.
 
 ## Refreshing screenshots
 

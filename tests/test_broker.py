@@ -32709,6 +32709,7 @@ def test_hold_assignment_and_release_use_normal_dispatch():
             assert not b.route_stamps
             assert sum(c.args[0].startswith("hold:") for c in info.call_args_list) == 1
             released = _hold_event(assignees=[assignee])
+            b.adapter._ticket_fetcher = lambda tid: "**title:** t\n**done:** false\n"   # held events never read it
             if assignee == "fleet":
                 assert b.ingest(released) == "tfa"  # same existing TFA launch seam, never called while held
                 tfa.assert_called_once()

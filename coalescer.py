@@ -79,6 +79,19 @@ WORKER_TRY_LIMIT_DEFAULT = 2
 # A failed sink is retried after these delays (seconds, the last repeats), never dropped.
 TRY_NOTICE_SINKS = ("comment", "alert")
 TRY_NOTICE_BACKOFF = (60, 300, 900, 3600)
+# Work whose ticket could not be read is kept and tried again after these delays (seconds, the last repeats).
+UNREAD_BACKOFF = (5, 30, 60, 300)
+# ... and given up after this many seconds without one good read: a deleted ticket looks like an unreadable one.
+UNREAD_MAX_AGE = 24 * 3600
+
+
+def unread_delay(fails):
+    return UNREAD_BACKOFF[min(fails, len(UNREAD_BACKOFF)) - 1]
+
+
+def awaiting_ticket(pending, now=None):
+    """Is this pending entry waiting out the delay after a failed ticket read? It then holds up nobody else."""
+    return bool(pending.get("unread")) and (time.time() if now is None else now) < pending["spawn_at"]
 
 
 def worker_try_limit():
@@ -347,8 +360,9 @@ def _fsync_dir(path):
 
 class Coalescer:
     def __init__(self, adapter=None, on_close=None, completed_path=None, row_of=None, emit=None, state_store=None,
-                 restore_row=None, slots=None):
+                 restore_row=None, slots=None, held=None):
         self.slots = slots
+        self.held = held or (lambda key: False)   # key -> is a hold recorded for it (app: _held_tickets)
         # key to route row key (app: the ingest route_stamps), for the ROW_CONCURRENCY cap. None means no cap.
         self.row_of = row_of
         self.restore_row = restore_row
@@ -462,6 +476,72 @@ class Coalescer:
             self.pending, self.active_intents = pending, active
             for key, phase in phases.items():
                 self.live[key]["state"] = phase
+            raise
+
+    def retry_unread(self, key):
+        """Put an unstarted launch whose ticket could not be read back into pending, to be tried after a delay.
+
+        Returns the failed reads in a row, 0 when there is nothing to say (a drain parked the launch already, its
+        ticket was put on hold meanwhile, or it was given up here after UNREAD_MAX_AGE), or None when there is no
+        open launch to put back (the caller then gives up as before)."""
+        now = time.time()
+        with self.lock:
+            w = self.live.get(key)
+            if w and w["state"] == "parking":
+                return 0
+            if not w or w["state"] != "open_running":
+                return None
+            since = w.get("unread_since") or now
+            if self.held(key) or now - since >= UNREAD_MAX_AGE:
+                w["fwd_buffer"] = []                     # else settle_self arms the ticket again with these
+                if self.held(key):
+                    log.info("TICKET-UNREAD DROP key=%s: the ticket is on hold", key)
+                else:
+                    log.warning("TICKET-UNREAD DROP key=%s: unreadable for %d hours, its events are dropped",
+                                key, UNREAD_MAX_AGE // 3600)
+                return 0
+            fails = w.get("unread", 0) + 1
+            self._unlaunch(key, w, {"unread": fails, "unread_since": since, "spawn_at": now + unread_delay(fails)})
+            log.info("TICKET-UNREAD key=%s: not started, kept; next try in %ds (failed reads: %d)",
+                     key, unread_delay(fails), fails)
+        self._emit_finished(key, "rejected", w)
+        return fails
+
+    def move_launch(self, key, events=(), requeue=None):
+        """An unstarted launch whose ticket now belongs to another row leaves this one: back into pending with
+        `events` added, for the row the caller has just stamped, or out of the coalescer when requeue() stores what
+        starts it instead (the launcher row). Both commit together. False when there is no open launch to move:
+        a drain that parked it first leads here again."""
+        with self.lock:
+            w = self.live.get(key)
+            if not w or w["state"] != "open_running":
+                return False
+            w["events"].extend(events)
+            self._unlaunch(key, w, {"unread": 0, "unread_since": None, "spawn_at": time.time()}, requeue)
+        self._emit_finished(key, "rejected", w)
+        return True
+
+    def _unlaunch(self, key, w, fields, requeue=None):
+        """Caller holds self.lock and `w` is the open, unstarted live[key]. Move it back into pending with `fields`
+        set, or call requeue() instead. Uses the drain's parking tombstone: the setup thread's settle_self then
+        drops only the live entry."""
+        pending, active = self.pending, self.active_intents
+        entry = {"armed_at": time.time(), **active.get(key, {}), "events": list(w["events"]), **fields}
+        row = (self.row_of(key) if self.row_of else None) or w.get("row")
+        if row:
+            entry["row"] = row
+        try:
+            with self._retirement_transaction():
+                if requeue is None:
+                    self.pending = {**pending, key: entry}
+                else:
+                    requeue()
+                self.active_intents = {k: v for k, v in active.items() if k != key}
+                w["state"] = "parking"
+                self._save_pending()
+        except BaseException:
+            self.pending, self.active_intents = pending, active
+            w["state"] = "open_running"
             raise
 
     def on_event(self, evt):
@@ -584,6 +664,8 @@ class Coalescer:
                 if self.state_store and (self.state_store.error or self.state_store.get("draining", False)
                                          or self.recovery):
                     break
+                if awaiting_ticket(self.pending[key], now):
+                    continue
                 if self.state_store and not priority and now < self.pending[key]["spawn_at"]:
                     break  # durable admission is FIFO; no overtaking a debounce/capped head
                 if now >= self.pending[key]["spawn_at"]:
@@ -594,7 +676,7 @@ class Coalescer:
                     # FORK-DELTA(R3): D3 required-add - do NOT fire a pending spawn while a same-subject
                     # worker is still `closing` (it would collide on that subject's git-worktree path).
                     # Leave it armed; it fires on a later tick, once finish_close() has popped live[key].
-                    if key in self.live and self.live[key]["state"] == "closing":
+                    if key in self.live and self.live[key]["state"] in ("closing", "parking"):
                         if self.state_store and not priority:
                             break
                         continue
@@ -643,6 +725,8 @@ class Coalescer:
                         if key == front:
                             self.slots.promote(key, pending=True, reserve=True)
                         self._would_spawn(key, pending["events"], now)
+                        if pending.get("unread"):    # the delay keeps growing over failed reads in a row
+                            self.live[key].update(unread=pending["unread"], unread_since=pending.get("unread_since"))
                         if key in contexts:
                             repo, followup = contexts[key]
                             self.live[key]["dispatch"] = (repo, followup)
@@ -768,7 +852,7 @@ class Coalescer:
         # Keep blocker identities as well as repos so all operator surfaces explain the same rule.
         followups = {}
         for key, (repo, followup) in contexts.items():
-            if repo and followup and key not in self.completed:
+            if repo and followup and key not in self.completed and not awaiting_ticket(self.pending[key]):
                 followups.setdefault(repo, set()).add(key)
         for key, w in self.live.items():
             repo, followup = w.get("dispatch") or (None, False)

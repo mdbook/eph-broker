@@ -118,6 +118,35 @@ input, route stamps and rerun/comment context survive restart as ordinary queued
 work, never as `coalescer.recovery`. Already-admitted agents retain their normal
 warm-turn and publication lifecycle.
 
+### The ticket is read again before work starts
+
+A queued event says what its ticket looked like when the event was sent. Before it
+starts anything, the broker reads the ticket again, on the interactive (launcher) route
+and on every worker route:
+
+- The ticket is done, has a [hold label](configuration.md#hold-labels), or is no longer
+  assigned to any route: the event is dropped and one log line with `DROP` and the reason
+  is written. Assigning or releasing the ticket again starts it. If the tracker returns a
+  ticket but its assignees cannot be trusted (a fallback or cut-off read), its assignees
+  are not checked.
+- The ticket lost the assignee or label that starts this route, but has one that starts
+  another: it starts there, once, and a log line with `MOVED` names the route. The
+  launcher route counts too.
+- The ticket cannot be read: nothing starts and the work is kept, as queued intake or as
+  a pending entry. It is tried again after 5, 30 and 60 seconds, then every 5 minutes,
+  and ops gets one alert. Other tickets go on meanwhile, also with
+  `DISPATCH_PRIORITY=fifo`. If a hold label arrives meanwhile, the kept events are
+  dropped, and removing the label starts the ticket as usual. If a newer event for the
+  ticket is dispatched meanwhile, on any route, the older kept events are dropped too: the
+  person behind the newest event counts as the one who assigned the ticket.
+- The ticket stays unreadable for 24 hours: its events are dropped with one warning in
+  the log. A deleted ticket looks the same as one that cannot be read, and must not wait
+  in the queue for good. Assign the ticket again if it was a long outage.
+
+A comment that arrives outside a drain on a ticket that cannot be read is rejected, as
+before; a comment that was queued is kept. Without a durable path, events for the
+launcher route wait in memory and a restart loses them.
+
 ### One-shot release canary
 
 The release train can probe the live gate without lifting drain. After confirming the normal drain idle

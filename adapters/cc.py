@@ -2739,8 +2739,11 @@ class CCAdapter(Adapter):
                  zulip_account=None, chat_reply=None, hermes=None, agent_dm=None,
                  api_overload_delays_s=None, api_overload_sleep=None,
                  zulip_row_admits=None, on_mr_opened=None, zulip_history=None, zulip_thread_lookback=None,
-                 codex=None, cd_tier_cfg=None, mr_head_reader=None):
+                 codex=None, cd_tier_cfg=None, mr_head_reader=None, on_left_row=None):
         self.router = router                  # routing.Router: key -> Route(cwd/model/prompt_class/zbus_env/read_only)
+        # on_left_row(key, ticket) -> the row an unstarted launch was moved to because its ticket now belongs there
+        # (app._move_launch), or None: no row wants it, drop it. Default: always drop.
+        self._on_left_row = on_left_row or (lambda key, ticket: None)
         self.worktree_mgr = worktree_mgr      # worktree.WorktreeManager
         self.prompt_loader = prompt_loader    # prompts.PromptLoader (sha256 hash-gate)
         self.envelope_parser = envelope_parser  # envelope.parse / EnvelopeParser
@@ -4662,9 +4665,16 @@ class CCAdapter(Adapter):
                 # rate-limit bucket. Without it, wake_ops falls back to notify._subject_key(text), which
                 # DIGIT-COLLAPSES the ticket id, so every ticket-abort alert shares ONE bucket and goes silent
                 # after _PER_SUBJECT_CAP, which silently blackholed every labelled ticket.
-                self._alert_ops(f"eph worker {key} aborted: ticket #{_task_id} fetch returned no body "
-                                f"(fail-closed, no contextless spawn){self._dash_url(_ref)}", subject=f"abort:{key}")
-                self._note_review_refused(key, brief, run_id, "the ticket could not be read")
+                # Keep the work: it goes back to pending and is tried again after a delay (0 = already settled there).
+                fails = self.coalescer.retry_unread(key) if self.coalescer is not None else None
+                if fails and choice and not getattr(self, "state_store", None):
+                    self.queue_model_choice(key, choice)     # with a journal the parked intent carries the pick
+                if fails is None or fails == 1:              # say it once, not on every retry
+                    self._alert_ops(f"eph worker {key} aborted: ticket #{_task_id} fetch returned no body "
+                                    f"(fail-closed, no contextless spawn{'; it is tried again' if fails else ''})"
+                                    f"{self._dash_url(_ref)}", subject=f"abort:{key}")
+                if fails is None:
+                    self._note_review_refused(key, brief, run_id, "the ticket could not be read")
                 return
             # A comment-respawn (app._comment_respawn) queues the human comment(s) that woke
             # this spawn; merge the whole queued thread onto the fetched ticket text so the FIRST turn sees
@@ -4706,6 +4716,22 @@ class CCAdapter(Adapter):
                 # mark completed, same as a real run; it just never needed the worktree cut to know that.
                 attempted = True
                 return
+            # The ticket may have been put on hold, unassigned or handed to another row while this event waited. Only
+            # the ticket's own subject is asked: a review or an MR note names a ticket without being assigned to its
+            # row. Not stamped completed: releasing or assigning the ticket again must start it.
+            left_row = getattr(self.router, "left_row", None)
+            if ticket is not None and tickets.vikunja_id(key) is not None:
+                if site_env.has_hold_label(ticket.labels):
+                    log.info("spawn DROP (ticket has a hold label): key=%s run_id=%s -> not spawned", key, run_id)
+                    return
+                if left_row is not None and left_row(key, getattr(route, "row_key", None), ticket):
+                    new_row = self._on_left_row(key, ticket)
+                    if new_row is None:
+                        log.info("spawn DROP (ticket no longer assigned to route %s): key=%s run_id=%s -> not spawned",
+                                 route.row_key, key, run_id)
+                    elif choice and new_row != "tfa" and not getattr(self, "state_store", None):
+                        self.queue_model_choice(key, choice)     # with a journal the moved intent carries the pick
+                    return
             if getattr(route, "row_key", None) == "code/ui" and not route.browser_mcp_config:
                 # Missing UI plumbing is fixable, not a completed run. Never cut a worktree or silently
                 # launch a browser-free UI worker; use the existing waiting-on-operator ticket label.

@@ -204,6 +204,12 @@ class BrokerState:
                                    (int(limit),)).fetchall()
         return [(r[0], r[1], json.loads(r[2]), r[3]) for r in rows]
 
+    def is_queued(self, item_id):
+        """Is this row still waiting? A pass over a queued() snapshot asks, because handling one row can drop others."""
+        with self.atomic():
+            return self.db.execute("SELECT 1 FROM intake WHERE id=? AND phase='queued'",
+                                   (item_id,)).fetchone() is not None
+
     def status(self):
         with self.atomic():
             counts = dict(self.db.execute("SELECT phase,count(*) FROM intake GROUP BY phase"))

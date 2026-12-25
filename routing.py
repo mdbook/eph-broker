@@ -2891,10 +2891,27 @@ class Router:
             stamp = self.stamps.get(key)
             if stamp is not None:
                 return stamp
+        return self.signal_row(key, evt)
+
+    def signal_row(self, key, evt):
+        """The first row this event's own assignees, labels or source start, whatever the subject is stamped with,
+        or None."""
         for ns, _route_pred, classify_pred, tmpl in self.rows:
             if key.startswith(ns) and classify_pred(evt):
                 return tmpl.row_key          # equals domain except for rows that share one (infra/general)
         return None
+
+    def left_row(self, key, row_key, ticket):
+        """True when a freshly read ticket no longer carries the assignee or label that starts `row_key`.
+        The row's own strict matcher decides, so a ticket that would match an earlier row first still counts as
+        this row's. False when the tracker could not vouch for the assignees (None: a fallback or cut-off read)
+        and for a row no ticket field starts: neither shows that the ticket left."""
+        if ticket.assignees is None:
+            return False
+        evt = {"source": "vikunja", "assignees": ticket.assignees, "labels": ticket.labels}
+        preds = [classify_pred for ns, _route_pred, classify_pred, tmpl in self.rows
+                 if key.startswith(ns) and tmpl.row_key == row_key and classify_pred is not None]
+        return bool(preds) and not any(pred(evt) for pred in preds)
 
     def route(self, key, evt):
         # If the row was stamped at ingest, it is authoritative (the raw-event signal was captured

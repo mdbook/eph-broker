@@ -121,8 +121,8 @@ way can't be re-run by comment.
 ## When a fetch fails
 
 If the fetch fails, the broker waits about two seconds and tries once more. If that fails too, it doesn't start
-the worker, logs `spawn ABORT (ticket fetch failed)` and sends an escalation. The ticket isn't marked as
-finished, so the next event on it tries again.
+the worker, logs `spawn ABORT (ticket fetch failed)` and sends an escalation. The work is kept and tried again with
+a growing delay, see [drain.md](drain.md#the-ticket-is-read-again-before-work-starts).
 
 ## Events your tap sends
 

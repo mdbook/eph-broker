@@ -15,6 +15,13 @@
 - A dashboard module gets a short list of environment variables instead of the broker's whole environment with its
   tokens. The Agents module needs no change. **If you run your own module**, name what else it reads in the new
   `BROKER_MODULE_<NAME>_ENV`. See [docs/modules.md](docs/modules.md#module-server-contract).
+- A ticket that was closed or unassigned while its event waited in a drain no longer gets an agent. The launcher route
+  started one without looking at the ticket's state, and the worker routes did not notice a lost assignment. If the
+  ticket cannot be read, the event is now kept and tried again: before, the launcher started an agent anyway and the
+  worker routes lost the event. After 24 hours it is dropped with a warning. A ticket that moved to another route
+  while it waited starts there, once. An event kept for an unreadable ticket is dropped when a newer one for that ticket
+  is dispatched. A ticket with a hold label never starts, and `/rerun` now refuses it with a 409.
+  See [docs/drain.md](docs/drain.md#the-ticket-is-read-again-before-work-starts).
 - The fleetctl context watcher force-clears an idle agent whose folder belongs to another account; git used to refuse
   that folder and the agent was never cleared. It runs no program the agent's repo config names. When the tree holds
   back a force-clear, the log says why, once until the reason changes. New setting `FLEETCTL_CONTEXT_IGNORE_FILES`

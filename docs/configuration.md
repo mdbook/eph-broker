@@ -174,6 +174,9 @@ Removing the last matching hold label uses the normal assignment/coalescer path,
 The bundled n8n tap sends label names. For id matching, your tap must also send `label_ids: [123]`, or
 full label objects in `labels` with `id` and `title`; names are sufficient with the bundled tap.
 
+The broker checks the label once more on the ticket it reads right before a start, by name only: a label id
+in `hold_labels` is matched on events, not there. `/rerun` refuses a ticket that has a hold label (409).
+
 ## The settings file
 
 `site_env.py` also loads `config/site.conf` (start from `config/site.example.conf`), or any file named by

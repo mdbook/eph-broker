@@ -27,8 +27,8 @@ from adapters.stub import StubAdapter
 def event(tid, **extra):
     return {'source': 'vikunja', 'task_id': tid if tid >= 9000 else tid + 9000, 'event_name': 'task.updated', 'doer': 'owner', 'assignees': ['eph'], 'labels': [], **extra}
 
-def ticket():
-    return '**id:** 9610\n**title:** fix\n**description:** <p>fix</p>\n**done:** false\n**assignees:** [\n  {\n    "id": 1,\n    "username": "dev"\n  }\n]\n**hex_color:** \n**created_by:** {\n  "id": 6,\n  "username": "owner"\n}\n'
+def ticket(assignee='dev'):
+    return '**id:** 9610\n**title:** fix\n**description:** <p>fix</p>\n**done:** false\n**assignees:** [\n  {\n    "id": 1,\n    "username": "dev"\n  }\n]\n**hex_color:** \n**created_by:** {\n  "id": 6,\n  "username": "owner"\n}\n'.replace('"dev"', f'"{assignee}"')
 
 @contextmanager
 def raises(error):
@@ -501,6 +501,7 @@ class DrainTests:
 
     def test_tfa_launch_deferred_ordered_and_ttl_dedup_persists(self):
         b = self.broker()
+        b.adapter._ticket_fetcher = lambda tid: ticket('fleet')
         b.set_drain(True)
         b.ingest(event(70))
         b.ingest(event(71, assignees=['fleet']))

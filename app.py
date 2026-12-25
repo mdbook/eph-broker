@@ -75,6 +75,7 @@ CONCURRENCY = int(os.getenv("CONCURRENCY", "5"))                  # global cap (
 # does this for ephemeral rows; a tfa row is launched outside it, so it needs its own small guard).
 SPAWN_SH = os.getenv("SPAWN_SH", "")   # from site.conf; unset means the TFA launch fails (logged)
 TFA_DEDUP_S = int(os.getenv("TFA_DEDUP_S", "300"))   # Limitation: fixed TTL; a burst is seconds apart, re-assign after 5m re-spawns
+MOVED_DOER = "ticket-moved"   # doer of the broker's own event for a ticket that changed rows; nobody trusts it
 RERUN_SEEN_TTL_S = 86400   # comment rerun: a (key, comment_id) is remembered this long (bounded dedup)
 # CD BLOCK-retry: a queued informed re-review (see Broker._cd_redispatch) is DEFERRED until the blocked
 # reviewer closes. The queue is durable (broker-state "cd_retry_pending") so a restart between the defer and
@@ -490,6 +491,11 @@ class Broker:
                                                             on_failure=self._note_handoff_failure,
                                                             fetch=lambda tid: self._ticket_text(tid))
         self.notice_thread = None            # the last failure notice (tests join it)
+        self._unread_tickets = {}            # ref -> (failed reads in a row, next read at)
+        self._unread_told = set()            # refs of _unread_tickets ops was alerted about
+        self._unread_since = self.state.get("unread_since", {}) if self.state else {}   # ref -> first failed read
+        self._kept_events = []               # without a journal: (event, internal) to take in again on a later tick
+        self._kept_current = None            # the entry of _kept_events being handled right now
         self._stuck_alerts = {}              # stuck intake id -> (failed alert tries, next try at); None = delivered
         self._stuck_alert_thread = None
         # `live` lets classify() forward a human comment ONLY into a worker live on that subject.
@@ -558,6 +564,8 @@ class Broker:
             mr_note_poster=gitlab_mr.post_mr_note,
             # A review can wait in the queue (a drain) while its MR moves: ask GitLab for the head at launch.
             mr_head_reader=gitlab_mr.mr_head,
+            # A ticket can change hands while its event waits: the setup asks which row it belongs to now.
+            on_left_row=self._move_launch,
             # A blocked worker turn is parked on the operator: apply the parked label (PARKED_LABEL_ID) alongside the
             # existing blocked ticket comment
             # (poster.py owns no secrets; mcp.sh owns auth).
@@ -623,6 +631,7 @@ class Broker:
                                    emit=events.emit,
                                    slots=self.semaphore,
                                    state_store=self.state,
+                                   held=lambda key: key in self._held_tickets,
                                    restore_row=lambda key, row: self.route_stamps.__setitem__(key, row))
         self.route_stamps.update(self.coalescer.restored_rows)
         if self.state:
@@ -659,7 +668,8 @@ class Broker:
         self.liveness.period = C.TICK
         self.zulip_wake.start()  # enabling either flag after startup must also start reconciliation
 
-    def ingest(self, evt, internal=False):
+    def ingest(self, evt, internal=False, waiting=None):
+        """Take in one event. `waiting` is its entry in _kept_events when it is taken in again."""
         if evt.get("source") == "mail":
             # Validate before durable admission, including while draining. Producer fields such as
             # task_id/doer/event_name must never become trusted routing or worker-brief metadata.
@@ -675,9 +685,26 @@ class Broker:
             evt = {k: evt[k] for k in ("source", "account") + C.MAIL_FIELDS if k in evt}
             evt["event_name"] = "mail.received"
         payload = {"event": evt, "internal": internal}
+        # A comment handled as it arrives still fails closed on an unreadable ticket: most comments are on tickets
+        # that are not the broker's. One that waited in the journal is kept there (_dispatch_queued).
+        keep = evt.get("event_name") not in NON_TRIGGERING_EVENTS
         if self.state is None:
-            return self._with_ticket(lambda: self._needs_ticket("event", payload),
-                                     lambda: self._ingest(evt, internal=internal))
+            def handle():
+                if waiting is not None and not any(k is waiting for k in self._kept_events):
+                    return None                       # dropped while its ticket was read (_drop_kept)
+                if keep and self._keep_unread("event", payload):
+                    if waiting is None and C.normalize(evt) in self._unread_since:   # else it was just given up
+                        self._kept_events.append((evt, internal))
+                    return C.normalize(evt)
+                if waiting is None:
+                    return self._ingest(evt, internal=internal)
+                self._kept_current = waiting
+                try:
+                    return self._ingest(evt, internal=internal)
+                finally:
+                    self._kept_current = None
+                    self._kept_events = [k for k in self._kept_events if k is not waiting]
+            return self._with_ticket(lambda: self._needs_ticket("event", payload), handle)
 
         def blocked():
             return (self.state.get("draining", False) or self.state.head() or self.coalescer.recovery
@@ -692,7 +719,7 @@ class Broker:
                 return self._ingest(evt, internal=False)  # reject BEFORE durable admission
             wait = blocked()
             item_id = self.state.enqueue("event", payload)
-            if wait:
+            if wait or (keep and self._keep_unread("event", payload)):
                 return C.normalize(evt)
             return self._dispatch_intake(item_id, "event", payload)
         return self._with_ticket(need, admit)
@@ -709,6 +736,8 @@ class Broker:
             if kind == "rerun":
                 return None if key in self.coalescer.live or key in self.coalescer.pending else ref
             evt = payload["event"]
+            if self._event_held(key, evt):
+                return None                       # stopped by its hold label, whatever the ticket says
             if evt.get("event_name") not in NON_TRIGGERING_EVENTS:
                 fresh = time.time() - self._tfa_launched.get(key, 0) >= TFA_DEDUP_S
                 return ref if fresh and self.router.classify(key, evt) == "tfa" else None
@@ -745,13 +774,104 @@ class Broker:
             self._fetched_tickets = prior
 
     def _fetch_ticket(self, ref):
-        """Read a ticket from its tracker; None when that fails (callers fail closed)."""
+        """Read a ticket from its tracker; None when that fails (callers fail closed). Failed reads in a row are
+        counted per ticket, so queued work asks for it again with a growing delay."""
+        ticket = None
         try:
             t = self.adapter.tracker(ref)
-            return t.fetch(ref) if t is not None else None
+            ticket = t.fetch(ref) if t is not None else None
         except Exception as e:
             log.warning("ticket fetch failed ref=%s: %s", ref, e)
-            return None
+        with self.coalescer.lock:
+            if ticket is not None:
+                self._forget_unread(ref)
+            else:
+                fails = self._unread_tickets.get(ref, (0, 0))[0] + 1
+                self._unread_tickets[ref] = (fails, time.time() + C.unread_delay(fails))
+        return ticket
+
+    def _awaiting_ticket(self, ref):
+        """Is this ticket's next read still held back after a failed one? Not for a read made for this very pass:
+        its outcome, also a failed one, is still to be handled."""
+        return ref not in self._fetched_tickets and time.time() < self._unread_tickets.get(ref, (0, 0))[1]
+
+    def _keep_unread(self, kind, payload):
+        """True when this intake needs a ticket that was just read without success: the caller keeps the intake for
+        a later try and starts nothing. Ops hears of it once. After C.UNREAD_MAX_AGE without a good read, everything
+        kept for the ticket is dropped here instead. Caller holds coalescer.lock."""
+        ref = self._needs_ticket(kind, payload)
+        if ref is None or ref not in self._fetched_tickets or self._ticket(ref) is not None:
+            return False
+        now = time.time()
+        if ref not in self._unread_since:
+            self._unread_since[ref] = now
+            self._save_unread_since()
+        elif now - self._unread_since[ref] >= C.UNREAD_MAX_AGE:
+            log.warning("intake DROP: ticket %s was unreadable for %d hours, its events are dropped", ref,
+                        C.UNREAD_MAX_AGE // 3600)
+            self._drop_kept(ref, ("event", "rerun"))
+            return True
+        fails, _at = self._unread_tickets.get(ref, (1, 0))
+        log.warning("intake: ticket %s could not be read (failed reads: %d) -> event kept, tried again in %ds",
+                    ref, fails, C.unread_delay(fails))
+        if ref not in self._unread_told:
+            self._unread_told.add(ref)
+            threading.Thread(target=self._alert_unread, args=(ref,), name="unread-ticket-alert", daemon=True).start()
+        return True
+
+    def _save_unread_since(self):
+        if self.state:
+            self.state.put("unread_since", self._unread_since)
+
+    def _forget_unread(self, ref):
+        """The ticket was read, or nothing waits for it any more: a later failed read counts from the start."""
+        self._unread_tickets.pop(ref, None)
+        self._unread_told.discard(ref)
+        if self._unread_since.pop(ref, None) is not None:
+            self._save_unread_since()
+
+    def _drop_kept(self, key, kinds=("event",), left_row=None):
+        """Drop the intake waiting for this ticket. While a row is being handled, only what came before it, and with
+        `left_row` also later events that name that route: a read just showed that the ticket is not there any more.
+        Caller holds coalescer.lock. Returns how many were dropped."""
+        def stale(evt):
+            return left_row is not None and self.router.signal_row(key, evt) == left_row
+        before = next((n for n, k in enumerate(self._kept_events) if k is self._kept_current), len(self._kept_events))
+        stay = [k for n, k in enumerate(self._kept_events) if C.normalize(k[0]) != key or k is self._kept_current
+                or (n > before and not stale(k[0]))]
+        dropped, self._kept_events = len(self._kept_events) - len(stay), stay
+        if self.state:
+            current = self.state.status()["dispatching_ids"]
+            for item_id, kind, payload, _arrived in self.state.queued(limit=-1):
+                if (kind in kinds and self._intake_subject(kind, payload) == key
+                        and (not current or item_id < current[0] or (kind == "event" and stale(payload["event"])))):
+                    self.state.finish(item_id)
+                    dropped += 1
+        self._forget_unread(key)
+        return dropped
+
+    def _alert_unread(self, ref):
+        try:
+            self.adapter._alert_ops(f"{ref} could not be read, so nothing was started for it. Its event is kept and "
+                                    "tried again.", subject=f"abort:{ref}")
+        except Exception as e:
+            log.warning("unread ticket alert for %s failed: %s", ref, e)
+
+    def _retry_kept_events(self):
+        """Without a journal, kept events wait in memory: take in again those whose ticket is due for a read."""
+        with self.coalescer.lock:
+            due = [k for k in self._kept_events if not self._awaiting_ticket(C.normalize(k[0]))]
+        for entry in due:                    # each keeps its place until handled, so a newer event can still drop it
+            self.ingest(entry[0], internal=entry[1], waiting=entry)
+
+    def _fifo_row(self, rows):
+        """The oldest queued (kind, payload, ...) that is not waiting for an unreadable ticket, or None: one ticket
+        nobody can read must not hold up the others."""
+        return next((r for r in rows if not self._awaiting_ticket(self._needs_ticket(r[0], r[1]))), None)
+
+    def _fifo_blocked(self):
+        """FIFO: a subject already taken in goes first, unless it only waits for its ticket to become readable."""
+        return any(not C.awaiting_ticket(p) for p in self.coalescer.pending.values())
 
     def _fetch_queued_tickets(self):
         """The tickets this tick's queued intake reads, fetched before tick() takes the lock."""
@@ -764,17 +884,25 @@ class Broker:
             rows = [(kind, payload) for _, kind, payload, _ in self.state.queued(limit=-1)]
             if not C.reviews_first():          # FIFO handles the head, and what belongs to a subject it already took
                 chosen = {*self.coalescer.pending, self.semaphore.front}
-                rows = [r for i, r in enumerate(rows)
-                        if self._intake_subject(*r) in chosen or (i == 0 and not self.coalescer.pending)]
+                head = None if self._fifo_blocked() else self._fifo_row(rows)
+                rows = [r for r in rows if self._intake_subject(*r) in chosen or r is head]
             refs = {self._needs_ticket(*r): None for r in rows}     # ordered, each ticket once
-        return {ref: self._fetch_ticket(ref) for ref in refs if ref is not None}
+            refs = [ref for ref in refs if ref is not None and not self._awaiting_ticket(ref)]
+        return {ref: self._fetch_ticket(ref) for ref in refs}
 
     def _dispatch_queued(self, item_id, kind, payload):
         """Handle one queued row inside tick(). False when it needs a ticket this tick did not fetch (it arrived, or
-        its worker closed, during the fetch): tick() then stops there, and the next one fetches it."""
+        its worker closed, during the fetch): tick() then stops there, and the next one fetches it. A row whose
+        ticket could not be read stays queued, and the rows behind it go on."""
+        if not self.state.is_queued(item_id):
+            return True                       # dropped by a row handled earlier in this pass (_drop_kept)
         ref = self._needs_ticket(kind, payload)
         if ref is not None and ref not in self._fetched_tickets:
-            return False
+            return self._awaiting_ticket(ref)
+        if self._keep_unread(kind, payload):
+            return True
+        if self._unread_since.pop(self._intake_subject(kind, payload), None) is not None:
+            self._save_unread_since()         # handled without a read (a worker is live now): it waits no longer
         self._dispatch_intake(item_id, kind, payload)
         return True
 
@@ -1019,6 +1147,7 @@ class Broker:
             if row:
                 self.route_stamps.setdefault(key, row)
         self._held_tickets = set(self.state.get("held_tickets", []))
+        self._unread_since = self.state.get("unread_since", {})
         self._tfa_launched = self.state.get("tfa_launched", {})
         with self._rerun_lock:
             self._rerun_seen = {(key, cid): ts for key, cid, ts in self.state.get("rerun_seen", [])}
@@ -1084,6 +1213,7 @@ class Broker:
     def tick(self):
         self.adapter.results.tick()          # finished work: due in a drain or a held scheduler too
         self._alert_stuck_intake()
+        self._retry_kept_events()
         if self._schedule() is False:        # stopped at a row whose ticket wasn't fetched: once more, with it
             self._schedule()
         self._cd_retry_send_owed()
@@ -1139,13 +1269,14 @@ class Broker:
                             if not self._dispatch_queued(item_id, kind, payload):
                                 return False  # same reason as above
             self.coalescer.tick()
-            if not self.state or self.state.get("draining", False) or self.coalescer.pending \
+            if not self.state or self.state.get("draining", False) or self._fifo_blocked() \
                     or self.coalescer.recovery:
                 return
-            head = self.state.head()
-            if head is None or head[3] != "queued":
+            head = self._fifo_row([(kind, payload, item_id)
+                                   for item_id, kind, payload, _arrived in self.state.queued(limit=-1)])
+            if head is None:
                 return
-            item_id, kind, payload, _phase = head
+            kind, payload, item_id = head
             return self._dispatch_queued(item_id, kind, payload)
 
     def _dispatch_intake(self, item_id, kind, payload):
@@ -1206,6 +1337,14 @@ class Broker:
                     self._mr_iterations = receipts
             return admitted
 
+    def _event_held(self, key, evt):
+        """Does a hold label stop this event? Reads only; _hold_ticket records the answer."""
+        if evt.get("source") != "vikunja" or not site_env.CONFIG.get("hold_labels", ["blocked"]):
+            return False
+        if "labels" in evt or "label_ids" in evt:
+            return site_env.has_hold_label(evt.get("labels"), evt.get("label_ids"))
+        return key in self._held_tickets
+
     def _hold_ticket(self, key, evt):
         """Stop held Vikunja intake before any launch path, including the interactive TFA row.
 
@@ -1217,8 +1356,7 @@ class Broker:
         if evt.get("source") != "vikunja" or not site_env.CONFIG.get("hold_labels", ["blocked"]):
             return False
         was_held = key in self._held_tickets
-        held = (site_env.has_hold_label(evt.get("labels"), evt.get("label_ids"))
-                if "labels" in evt or "label_ids" in evt else was_held)
+        held = self._event_held(key, evt)
         if held != was_held:
             if held:
                 self._held_tickets.add(key)
@@ -1227,6 +1365,8 @@ class Broker:
                 self._held_tickets.discard(key)
             if self.state:
                 self.state.put("held_tickets", sorted(self._held_tickets))
+        if held:
+            self._drop_kept(key)            # an older snapshot without the label must not release the hold later
         if held and key in self.coalescer.pending:
             self.coalescer.pending.pop(key)
             self.coalescer._save_pending()
@@ -1282,18 +1422,31 @@ class Broker:
             log.info("INGEST REJECT (allowlist): key=%s is not a known row -> dropped (total=%d)",
                      key, self.rejected)
             return None                       # allowlist reject: only known rows are admitted
+        return self._dispatch(key, row, kept)
+
+    def _dispatch(self, key, row, evt):
+        """The one way from intake to work, for every route: events, comments that start a worker again, reruns.
+        A kept event never outlives a newer one for the same ticket: replayed later, it would join the newer
+        event's worker through the stamp, and its doer would count as the one who assigned the ticket."""
+        with self.coalescer.lock:
+            dropped = self._drop_kept(key)
+            if dropped:
+                log.info("intake: key=%s: %d older kept event(s) dropped, a newer one is dispatched", key, dropped)
+            return self._dispatch_to_row(key, row, evt)
+
+    def _dispatch_to_row(self, key, row, evt):
         # @fleet: the "tfa" domain is a FULL interactive TFA, launched OUTSIDE the coalescer:
         # the broker shells out to spawn.sh (real tmux agent, attachable in-pane), never a claude -p worker.
         # NB: classify() returns the DOMAIN STRING (not a Route), so compare the string.
         if row == "tfa":
-            return self._launch_tfa(key, kept)
+            return self._launch_tfa(key, evt)
         # Stamp at ingest, threaded through to route(). NEVER for a forward-only comment:
         # it only REUSES an existing stamp; re-writing it could resurrect the stamp of a subject that closed
         # between classify and on_event (on_close popped it), and a stale stamp re-admits later signal-less
         # events through DEDUP-CLEAR and a spawn.
-        if kept.get("event_name") not in NON_TRIGGERING_EVENTS:
+        if evt.get("event_name") not in NON_TRIGGERING_EVENTS:
             self.route_stamps[key] = row
-        return self.coalescer.on_event(kept)
+        return self.coalescer.on_event(evt)
 
     def _worker_event(self, evt):
         """An iteration's new head needs a fresh review, not a forward into an older reviewer."""
@@ -1748,10 +1901,9 @@ class Broker:
                 return False
             self.adapter.queue_repo_rerun(key, str(evt.get("comment") or ""))
             self._save_rerun_seen()
-            self.route_stamps[key] = domain
             log.info("REPO-RERUN key=%s: human comment (%s) on a ladder-parked ticket -> re-arming", key,
                      evt.get("doer"))
-            self.coalescer.on_event({**evt, "event_name": "task.comment.rerun"})
+            self._dispatch(key, domain, {**evt, "event_name": "task.comment.rerun"})
             return True
         except StateError:
             raise
@@ -1826,10 +1978,9 @@ class Broker:
                 return False
             self.adapter.queue_comment_respawn(key, str(evt.get("comment") or ""), evt.get("doer"))
             self._save_rerun_seen()
-            self.route_stamps[key] = domain
             log.info("COMMENT-RESPAWN key=%s domain=%s: human comment (%s) on a spun-down ticket -> re-spawning",
                      key, domain, evt.get("doer"))
-            self.coalescer.on_event({**evt, "event_name": "task.comment.rerun"})
+            self._dispatch(key, domain, {**evt, "event_name": "task.comment.rerun"})
             return True
         except StateError:
             raise
@@ -1942,6 +2093,9 @@ class Broker:
         if ticket.done:
             audit("refused-ticket-done", key)
             return 409, {"ok": False, "error": "ticket is done"}
+        if site_env.has_hold_label(ticket.labels):       # its start would be dropped: say so instead of a 200
+            audit("refused-ticket-held", key)
+            return 409, {"ok": False, "error": "ticket has a hold label; remove it first"}
         parked = self.adapter.repo_parked(key)
         domain = parked or routing.comment_respawn_domain(ticket.assignees, ticket.labels)
         if domain is None:
@@ -1968,9 +2122,8 @@ class Broker:
         with self.coalescer.lock:             # an operator rerun IS a re-engagement: clear a finished run's dedup stamp
             if key not in self.coalescer.live and self.coalescer.completed.pop(key, None) is not None:
                 self.coalescer._save_completed()
-        self.route_stamps[key] = domain
-        self.coalescer.on_event({"source": "vikunja", "event_name": "task.comment.rerun", "task_id": tid,
-                                 "doer": caller, "comment": note})
+        self._dispatch(key, domain, {"source": "vikunja", "event_name": "task.comment.rerun", "task_id": tid,
+                                     "doer": caller, "comment": note})
         audit("re-armed" + (f" model={model}" if model else "") + (" tries-reset" if deliberate else ""), key, domain)
         out = {"ok": True, "subject_key": key, "domain": domain, "parked": bool(parked)}
         if model:
@@ -1998,6 +2151,50 @@ class Broker:
         except Exception as e:
             log.warning("repo-parked prune failed key=%s: %s", key, e)
 
+    @staticmethod
+    def _moved_event(key, ticket):
+        """What stands in for the event of a ticket that changed hands while it waited: the ticket as it is now.
+        Nobody knows from here who moved it, so it carries MOVED_DOER and never the old event's trusted doer."""
+        return {"source": "vikunja", "event_name": "task.updated", "task_id": tickets.vikunja_id(key),
+                "doer": MOVED_DOER, "assignees": list(ticket.assignees), "labels": list(ticket.labels)}
+
+    def _move_launch(self, key, ticket):
+        """A worker's setup read its ticket and found it on another row (CCAdapter._run_worker). Stamp the row it
+        belongs to now and start it there. Returns that row, or None when no row matches: the caller drops it.
+
+        A worker row takes over the pending entry with all its events. The launcher row has none, so its event goes
+        through intake again, which journals the launch and reads the ticket like any other."""
+        evt = self._moved_event(key, ticket)
+        with self.coalescer.lock:
+            row = self.router.signal_row(key, evt)
+            if row is None or key in self._held_tickets:      # held since the read: nothing may start
+                return None
+            moved, prior = False, self.route_stamps.pop(key, None)
+            if row != "tfa":
+                self.route_stamps[key] = row
+            try:
+                if row == "tfa":
+                    moved = self.coalescer.move_launch(key, requeue=lambda: self._requeue(evt))
+                else:
+                    # The mover's own event may be in already, and its doer is the one that counts.
+                    known = any(self.router.signal_row(key, e) == row
+                                for e in self.coalescer.live.get(key, {}).get("events", ()))
+                    moved = self.coalescer.move_launch(key, () if known else (evt,))
+            finally:
+                if not moved:                # a drain parked it first: its next start leads here again
+                    self.route_stamps.pop(key, None)
+                    if prior is not None:
+                        self.route_stamps[key] = prior
+            if moved:
+                log.info("spawn MOVED key=%s: route %s -> %s", key, prior, row)
+            return row
+
+    def _requeue(self, evt):
+        if self.state:
+            self.state.enqueue("event", {"event": evt, "internal": False})
+        else:
+            self._kept_events.append((evt, False))
+
     def _launch_tfa(self, key, evt):
         """@fleet: launch a REAL interactive temp fleet agent via spawn.sh (POOL bot + detached tmux, own bus
         identity, attachable via `tmux attach`, lives until spun down) seeded with the ticket. Fire-and-forget:
@@ -2024,6 +2221,33 @@ class Broker:
         if task_id and _live_tfa_session(task_id):
             log.info("TFA dupe-guard: live session for task=%s -> skip", task_id)
             return key
+        # The event may have waited in the queue (a drain) while its ticket was closed or handed on, so the ticket
+        # as it is NOW decides, not the event. The code route asks the same in CCAdapter._run_worker.
+        ref = tickets.vikunja_ref(task_id)
+        tracker, ticket = self.adapter.tracker(ref), None
+        if task_id:
+            try:
+                ticket = self._ticket(ref)
+            except Exception as e:
+                log.warning("TFA ticket fetch failed key=%s: %s", key, e)
+        if ticket is not None:
+            why = ("ticket is done" if ticket.done else
+                   "ticket has a hold label" if site_env.has_hold_label(ticket.labels) else None)
+            if why is None and self.router.left_row(key, "tfa", ticket):
+                moved = self._moved_event(key, ticket)
+                row = self.router.signal_row(key, moved)
+                if row is not None:
+                    log.info("TFA MOVED key=%s: the ticket now belongs to route %s", key, row)
+                    self._drop_kept(key, left_row="tfa")     # this read is newer than they are
+                    self.route_stamps[key] = row
+                    return self.coalescer.on_event(moved)
+                why = "ticket is no longer assigned to this route"
+            if why:
+                log.info("TFA DROP key=%s: %s -> not started", key, why)
+                return None
+        elif task_id and tracker is not None:  # intake keeps such an event before it gets here (_keep_unread)
+            log.warning("TFA launch refused key=%s: the ticket could not be read", key)
+            return None
         self._tfa_launched[key] = now
         # pull the tfa row TEMPLATE (repo/backend) straight from the router, with no with_model()/fleet-model.sh
         # (a tfa row has no CCAdapter model; its model/effort come from spawn.sh's own registry).
@@ -2033,15 +2257,7 @@ class Broker:
         # per-ticket cwd so spawn.sh names the tmux session tfa-<backend>-task-<id> (identifiable when several
         # @fleet TFAs run at once); spawn.sh mkdir -p's it. A full TFA cd's out to any repo the ticket needs.
         cwd = os.path.join(base, f"task-{task_id}") if task_id else base
-        brief = ""
-        ref = tickets.vikunja_ref(task_id)
-        tracker = self.adapter.tracker(ref)
-        if task_id:
-            try:
-                ticket = self._ticket(ref)
-                brief = (ticket.text if ticket is not None else None) or ""
-            except Exception as e:
-                log.warning("TFA ticket fetch failed key=%s: %s", key, e)
+        brief = (ticket.text if ticket is not None else None) or ""
         kickoff = _launcher_kickoff(task_id, backend, brief)
         try:
             # SCRUB the TFA launch env: do NOT inherit the broker's full os.environ.

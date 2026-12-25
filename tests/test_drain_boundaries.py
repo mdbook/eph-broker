@@ -1,5 +1,10 @@
 """Inert regressions at durable intake and worker retirement boundaries."""
+import contextlib
+import json
+import logging
 import sqlite3
+import time
+import unittest
 from unittest.mock import patch
 
 from test_drain import C, DrainTests, StateError, app, event, needs_mail_and_chat_rows, os, raises, ticket
@@ -12,6 +17,7 @@ class Interrupted(BaseException):
 class BoundaryTests(DrainTests):
     def test_immediate_tfa_http_retry_after_launch_write_failure_is_held(self):
         b = self.broker()
+        b.adapter._ticket_fetcher = lambda tid: ticket('fleet')
         launches = []
 
         def launch(*args, **kwargs):
@@ -34,6 +40,7 @@ class BoundaryTests(DrainTests):
 
     def test_immediate_tfa_crash_before_receipt_persistence_is_held(self):
         b = self.broker()
+        b.adapter._ticket_fetcher = lambda tid: ticket('fleet')
         launches = []
 
         def launch(*args, **kwargs):
@@ -50,6 +57,7 @@ class BoundaryTests(DrainTests):
 
     def test_fresh_tfa_waits_for_pending_fifo_head(self):
         b = self.broker()
+        b.adapter._ticket_fetcher = lambda tid: ticket('fleet')
         b.set_drain(True)
         b.ingest(event(9203))
         b.set_drain(False)
@@ -248,6 +256,7 @@ class BoundaryTests(DrainTests):
 
     def test_failed_launcher_is_reported_and_other_tickets_run(self):
         b = self.broker()
+        b.adapter._ticket_fetcher = lambda tid: ticket('fleet')
         comments, alerts = self._notices(b)
         with patch.object(app, '_live_tfa_session', return_value=False), \
                 patch.object(app.subprocess, 'Popen', side_effect=FileNotFoundError('made-up <launcher>')) as launch:
@@ -309,7 +318,8 @@ class BoundaryTests(DrainTests):
                 for name, send in kinds.items():
                     b, free = self.broker(), []
                     b.adapter.dispatch_context = lambda key, brief: (None, False)
-                    b.adapter._ticket_fetcher = lambda tid: free.append(self._lock_is_free(b)) or ticket()
+                    b.adapter._ticket_fetcher = lambda tid: free.append(self._lock_is_free(b)) or ticket(
+                        'fleet' if name == 'fleet' else 'dev')
                     with patch.dict(os.environ, {'DISPATCH_PRIORITY': policy}), \
                             patch.object(app, '_live_tfa_session', return_value=False), \
                             patch.object(app, '_tfa_self_assign', return_value=None), \
@@ -545,6 +555,503 @@ class BoundaryTests(DrainTests):
         b = self.restart(b)
         assert b.drain_status()['dispatching'] == 1
         assert self.handler(b, '/health').do_GET()[0] == 503
+
+    # ---- the ticket as it is when queued work starts decides, on the fleet route and on the code route ----
+    @contextlib.contextmanager
+    def _route(self, assignee, policy):
+        """A broker whose starts on this route are counted: launcher calls for fleet, worktree cuts of the real
+        worker setup for dev and eph. state['rows'] lists the row of each start. Yields (broker, ticket state,
+        starts, run), where run() ticks at a moved clock."""
+        starts, now = [], [time.time()]
+        state = {'assignees': [assignee], 'labels': [], 'done': False, 'readable': True, 'rows': []}
+
+        def fetch(tid):
+            if not state['readable']:
+                return None
+            names = json.dumps([{'id': 1, 'username': a} for a in state['assignees']], indent=2)
+            labels = json.dumps([{'id': 1, 'title': name} for name in state['labels']], indent=2)
+            return (f'**id:** {tid}\n**title:** fix\n**description:** <p>repo: /srv/git/sample-app</p>\n'
+                    f"**done:** {str(state['done']).lower()}\n**assignees:** {names}\n"
+                    + (f'**labels:** {labels}\n' if state['labels'] else '') +
+                    '**hex_color:** \n**created_by:** {\n  "id": 6,\n  "username": "owner"\n}\n')
+
+        def cut(key, *args, **kwargs):
+            starts.append(key)
+            state['rows'].append(b.route_stamps.get(key))
+            raise RuntimeError('made-up stop at the worktree cut')
+
+        def launch(argv, **kwargs):
+            if argv[0] != app.SPAWN_SH:
+                raise FileNotFoundError(argv[0])          # worker setup also asks git; nothing real runs here
+            starts.append('vikunja:task:' + argv[-2].rsplit('-', 1)[1])
+            state['rows'].append('tfa')
+            return object()
+
+        b = self.broker()
+        del b.adapter.spawn                      # the real one: setup runs in its own thread
+        b.adapter.dispatch_context = lambda key, brief: (None, False)
+        b.adapter._ticket_fetcher, b.adapter._ticket_fetch_sleep = fetch, lambda s: None
+
+        def run(seconds=0, n=4):
+            now[0] += seconds
+            for _ in range(n):
+                b.tick()
+                deadline = time.monotonic() + 5
+                while b.coalescer._dispatch_resolving and time.monotonic() < deadline:
+                    time.sleep(0.001)                     # reviews-first holds new work during this lookup
+                for t in list(b.adapter._threads.values()):
+                    t.join(10)
+                    assert not t.is_alive()
+        with patch.dict(os.environ, {'DISPATCH_PRIORITY': policy, 'REPO_INFER_ENABLED': '0'}), \
+                patch.object(app.time, 'time', side_effect=lambda: now[0]), \
+                patch.object(app.routing, 'code_repo_allowed', return_value=True), \
+                patch.object(app.routing, 'general_repo_allowed', return_value=True), \
+                patch.object(app.routing, 'resolve_model', return_value='claude-sonnet-5'), \
+                patch.object(b.adapter.worktree_mgr, 'make', side_effect=cut), \
+                patch.object(b.adapter.worktree_mgr, 'remove'), \
+                patch.object(b.adapter, '_flush_ops'), \
+                patch.object(app, '_live_tfa_session', return_value=False), \
+                patch.object(app, '_tfa_self_assign', return_value=None), \
+                patch.object(b.adapter.tracker('vikunja:task:9300'), 'comment', return_value=True), \
+                patch.object(app.subprocess, 'Popen', side_effect=launch):
+            yield b, state, starts, run
+
+    def _each_route(self, check):
+        for assignee in ('fleet', 'dev'):
+            for policy in ('fifo', 'reviews-first'):
+                with self._route(assignee, policy) as env:
+                    try:
+                        check(assignee, *env)
+                    except AssertionError as e:
+                        raise AssertionError(f'{assignee} route, {policy}: {e}') from e
+                self.tearDown()
+                self.setUp()
+
+    def _dropped_in_drain(self, change, reason):
+        def check(assignee, b, state, starts, run):
+            b.set_drain(True)
+            b.ingest(event(9300, assignees=[assignee]))
+            state.update(change)
+            with self._logged() as lines:
+                b.set_drain(False)
+                run()
+                run(600)
+            assert starts == [], starts
+            assert not b.coalescer.pending and not b.coalescer.live and b.state.status()['queued'] == 0
+            drops = [line for line in lines if 'DROP' in line]
+            assert len(drops) == 1 and reason in drops[0] and 'vikunja:task:9300' in drops[0], drops
+            # Assigned and open again: a new event starts it, so the drop did not poison the ticket.
+            state.update(assignees=[assignee], labels=[], done=False)
+            b.ingest(event(9300, assignees=[assignee]))
+            run()
+            assert starts == ['vikunja:task:9300'], starts
+        self._each_route(check)
+
+    @contextlib.contextmanager
+    def _logged(self):
+        lines = []
+        handler = logging.Handler()
+        handler.emit = lambda record: lines.append(record.getMessage())
+        root = logging.getLogger('eph-broker')
+        level = root.level
+        root.setLevel(logging.INFO)
+        root.addHandler(handler)
+        try:
+            yield lines
+        finally:
+            root.removeHandler(handler)
+            root.setLevel(level)
+
+    def test_ticket_closed_in_a_drain_starts_nothing(self):
+        self._dropped_in_drain({'done': True}, 'done')
+
+    def test_ticket_unassigned_in_a_drain_starts_nothing(self):
+        self._dropped_in_drain({'assignees': []}, 'no longer assigned')
+
+    def test_ticket_handed_to_someone_else_in_a_drain_starts_nothing(self):
+        self._dropped_in_drain({'assignees': ['owner']}, 'no longer assigned')
+
+    def test_ticket_still_open_after_a_drain_starts_once(self):
+        def check(assignee, b, state, starts, run):
+            b.set_drain(True)
+            for _ in range(3):
+                b.ingest(event(9300, assignees=[assignee]))
+            b.set_drain(False)
+            run()
+            run(60)
+            assert starts == ['vikunja:task:9300'], starts
+            assert b.state.status()['queued'] == 0
+        self._each_route(check)
+
+    def test_unreadable_ticket_is_kept_and_starts_once_when_readable(self):
+        def check(assignee, b, state, starts, run):
+            alerts = []
+            b.adapter._alert_ops = lambda msg, subject=None: alerts.append(msg) or True
+            readable, reads = b.adapter._ticket_fetcher, []
+            b.adapter._ticket_fetcher = lambda tid: reads.append(tid) or (None if tid == 9300 and not state['readable']
+                                                                          else readable(9300))
+            state['readable'] = False
+            b.set_drain(True)
+            b.ingest(event(9300, assignees=[assignee]))
+            b.set_drain(False)
+            run()
+            first = reads.count(9300)
+            run()
+            assert first and reads.count(9300) == first, 'no new read before the delay is over'
+            for seconds in (5, 30, 60, 300, 300):
+                run(seconds)
+            assert starts == [], starts
+            assert b.state.status()['queued'] + len(b.coalescer.pending) == 1, 'the event is kept'
+            assert b.state.error is None and not b.coalescer.recovery
+            for t in app.threading.enumerate():
+                if t.name == 'unread-ticket-alert':
+                    t.join(5)
+            assert len(alerts) == 1 and '9300' in alerts[0], alerts
+            state['readable'] = True
+            run(300)
+            run(300)
+            assert starts == ['vikunja:task:9300'], starts
+            assert b.state.status()['queued'] == 0 and not b.coalescer.pending
+        self._each_route(check)
+
+    def test_unreadable_ticket_does_not_hold_up_others_and_survives_a_restart(self):
+        def check(assignee, b, state, starts, run):
+            fetch = b.adapter._ticket_fetcher
+            b.adapter._ticket_fetcher = lambda tid: None if tid == 9300 else fetch(tid)
+            b.set_drain(True)
+            b.ingest(event(9300, assignees=[assignee]))
+            b.ingest(event(9301, assignees=[assignee]))
+            b.set_drain(False)
+            run()
+            assert starts == ['vikunja:task:9301'], starts
+            b = self.restart(b)
+            assert b.state.status()['queued'] + len(b.coalescer.pending) == 1
+            assert not b.coalescer.recovery
+        self._each_route(check)
+
+    def test_event_that_finds_its_ticket_unreadable_outside_a_drain_is_kept(self):
+        def check(assignee, b, state, starts, run):
+            state['readable'] = False
+            b.ingest(event(9300, assignees=[assignee]))
+            run()
+            assert starts == [], starts
+            state['readable'] = True
+            run(5)
+            assert starts == ['vikunja:task:9300'], starts
+        self._each_route(check)
+
+    def test_queued_comment_and_rerun_wait_for_a_readable_ticket(self):
+        comment = event(9300, event_name='task.comment.created', assignees=[], comment='<p>again</p>', comment_id=9300)
+        for policy in ('fifo', 'reviews-first'):
+            for send in (lambda b: b.ingest(dict(comment)), lambda b: b.ops_rerun(9300)):
+                with self._route('dev', policy) as (b, state, starts, run):
+                    state['readable'] = False
+                    b.set_drain(True)
+                    send(b)
+                    b.set_drain(False)
+                    run()
+                    assert starts == [] and b.state.status()['queued'] == 1, (policy, starts)
+                    state['readable'] = True
+                    run(5)
+                    assert starts == ['vikunja:task:9300'], (policy, starts)
+                self.tearDown()
+                self.setUp()
+
+    def test_ticket_blocked_in_a_drain_starts_nothing(self):
+        self._dropped_in_drain({'labels': ['Blocked']}, 'hold label')
+
+    def _all_dropped(self, b):
+        return not b.coalescer.pending and not b.coalescer.live and b.state.status()['queued'] == 0
+
+    def test_ticket_blocked_while_unreadable_starts_nothing_and_stays_held(self):
+        def check(assignee, b, state, starts, run):
+            state['readable'] = False
+            b.ingest(event(9300, assignees=[assignee]))
+            run()
+            b.ingest(event(9300, assignees=[assignee], labels=['blocked']))
+            state['labels'] = ['blocked']
+            run()
+            assert self._all_dropped(b), 'the hold drops what was kept'
+            state['readable'] = True
+            run(300)
+            run(300)
+            assert starts == [], starts
+            assert b._held_tickets == {'vikunja:task:9300'} == set(b.state.get('held_tickets'))
+            sparse = event(9300)
+            del sparse['assignees'], sparse['labels']
+            b.ingest(sparse)
+            run()
+            assert starts == [] and b._held_tickets, 'an update without labels does not release it'
+            state['labels'] = []
+            b.ingest(event(9300, assignees=[assignee]))
+            run()
+            assert starts == ['vikunja:task:9300'] and not b._held_tickets, starts
+        self._each_route(check)
+
+    def test_hold_that_arrives_during_the_failing_read_is_not_armed_again(self):
+        for policy in ('fifo', 'reviews-first'):
+            with self._route('dev', policy) as (b, state, starts, run):
+                def fetch(tid):
+                    b._hold_ticket('vikunja:task:9300', event(9300, labels=['blocked']))
+
+                b.adapter._ticket_fetcher = fetch
+                b.ingest(event(9300, assignees=['dev']))
+                run()
+                assert self._all_dropped(b) and b._held_tickets, (policy, b.coalescer.pending)
+            self.tearDown()
+            self.setUp()
+
+    def test_rerun_of_a_held_ticket_is_refused(self):
+        with self._route('dev', 'reviews-first') as (b, state, starts, run):
+            state['labels'] = ['blocked']
+            code, body = b.ops_rerun(9300)
+            assert code == 409 and 'hold label' in body['error'], (code, body)
+            run()
+            assert starts == [] and self._all_dropped(b)
+
+    def test_ticket_moved_to_another_row_in_a_drain_starts_there_once(self):
+        ui = app.routing.CODE_UI_ROW_LABEL
+        moves = (  # assignees and labels before, the same after, the row that starts
+            (['dev'], [], ['eph'], [], 'general'),
+            (['dev'], [], ['fleet'], [], 'tfa'),
+            ([], [ui], ['dev'], [], 'code'),
+            (['fleet'], [], ['dev'], [], 'code'),
+            (['fleet'], [], ['eph'], [], 'general'))
+        for before, old_labels, after, new_labels, row in moves:
+            for policy in ('fifo', 'reviews-first'):
+                for told in (False, True):       # does the event of the move itself wait in the queue too?
+                    with self._route(None, policy) as (b, state, starts, run):
+                        b.set_drain(True)
+                        b.ingest(event(9300, assignees=before, labels=old_labels))
+                        if told:
+                            b.ingest(event(9300, assignees=after, labels=new_labels))
+                        state.update(assignees=after, labels=new_labels)
+                        b.set_drain(False)
+                        run()
+                        run(60)
+                        case = (before, old_labels, after, policy, told, state['rows'])
+                        assert state['rows'] == [row], case
+                        assert self._all_dropped(b) and not b.route_stamps and not b.coalescer.recovery, case
+                    self.tearDown()
+                    self.setUp()
+
+    def test_moved_ticket_never_keeps_the_trust_of_the_old_event(self):
+        """An infra row grants live writes by the doer who assigned it: here nobody knows who that was."""
+        for told in (False, True):
+            with self._route('dev', 'reviews-first') as (b, state, starts, run):
+                briefs, real = [], b.adapter.spawn
+                b.adapter.spawn = lambda key, brief: briefs.append(brief) or real(key, brief)
+                b.set_drain(True)
+                b.ingest(event(9300, assignees=['dev']))
+                if told:
+                    b.ingest(event(9300, assignees=['eph'], doer='mover'))
+                state['assignees'] = ['eph']
+                b.set_drain(False)
+                run()
+                assert [x['last_doer'] for x in briefs][-1] == ('mover' if told else app.MOVED_DOER), briefs
+            self.tearDown()
+            self.setUp()
+
+    def _each_journal(self, check):
+        """check(b, state, starts, run, briefs) on a fleet ticket that cannot be read: with a journal under both
+        policies, and without one. `briefs` collects what each worker start was given."""
+        path = self.path
+        for policy, journal in (('fifo', True), ('reviews-first', True), ('fifo', False)):
+            self.path = path if journal else ''
+            with self._route('fleet', policy) as (b, state, starts, run):
+                briefs, real = [], b.adapter.spawn
+                b.adapter.spawn = lambda key, brief: briefs.append(brief) or real(key, brief)
+                assert (b.state is not None) == journal
+                if not journal:
+                    self.brokers = []            # tearDown closes journals; this broker has none
+                state['readable'] = False
+                try:
+                    check(b, state, starts, run, briefs)
+                    assert not b._kept_events and not b.coalescer.pending and not b._unread_since
+                    assert not journal or b.state.status()['queued'] == 0
+                except AssertionError as e:
+                    raise AssertionError(f'{policy}, journal={journal}: {e}') from e
+            self.tearDown()
+            self.setUp()
+            path = self.path
+
+    def test_older_kept_event_never_follows_a_newer_one(self):
+        """The doer of the last event gets the write grant of an infra row: it must be who moved the ticket there."""
+        if 'INFRA_ASSIGNEE' not in vars(app.routing):
+            raise unittest.SkipTest('no built-in infra row in this tree')
+        infra = app.routing.INFRA_ASSIGNEE
+
+        def check(times, window, b, state, starts, run, briefs):
+            C.INITIAL_DEFAULT = window       # replayed, the older event joins the burst (10) or starts again (0)
+            for _ in range(times):
+                b.ingest(event(9300, assignees=['fleet'], doer='owner'))
+            run()
+            assert starts == [], starts
+            state['assignees'] = [infra]
+            b.ingest(event(9300, assignees=[infra], doer='mover'))
+            state['readable'] = True
+            run()                            # the older event still waits for its next read
+            run(5)
+            run(300)
+            assert state['rows'] == ['infra'], state['rows']
+            assert [x['last_doer'] for x in briefs] == ['mover'], briefs
+        failed = []
+        for times in (1, 2):
+            for window in (0, 10):
+                try:
+                    self._each_journal(lambda *env: check(times, window, *env))
+                except AssertionError as e:
+                    failed.append(f'{times} kept, window {window}: {e}')
+                    self.tearDown()
+                    self.setUp()
+        assert not failed, '\n'.join(failed)
+
+    def test_kept_events_of_a_moved_ticket_lend_it_no_trust(self):
+        """The event of the move itself never arrives, or waits behind the kept ones."""
+        if 'INFRA_ASSIGNEE' not in vars(app.routing):
+            raise unittest.SkipTest('no built-in infra row in this tree')
+        infra = app.routing.INFRA_ASSIGNEE
+
+        def check(told, b, state, starts, run, briefs):
+            for _ in range(2):
+                b.ingest(event(9300, assignees=['fleet'], doer='owner'))
+            if told:
+                b.state.enqueue('event', {'event': event(9300, assignees=[infra], doer='mover'), 'internal': False})
+            state.update(assignees=[infra], readable=True)
+            run(5)
+            run(300)
+            assert state['rows'] == ['infra'], state['rows']
+            assert [x['last_doer'] for x in briefs] == ['mover' if told else app.MOVED_DOER], briefs
+        self._each_journal(lambda *env: check(False, *env))
+        self._each_journal(lambda b, *env: check(b.state is not None, b, *env))
+
+    def test_rerun_drops_the_older_kept_event(self):
+        def check(b, state, starts, run, briefs):
+            b.ingest(event(9300, assignees=['fleet'], doer='mover'))
+            run()
+            state.update(assignees=['dev'], readable=True)
+            b.ops_rerun(9300)
+            run(5)
+            run(300)
+            assert state['rows'] == ['code'], state['rows']
+            assert all(x['last_doer'] != 'mover' for x in briefs), briefs
+        self._each_journal(check)
+
+    def test_older_event_alone_still_starts_once(self):
+        def check(b, state, starts, run, briefs):
+            b.ingest(event(9300, assignees=['fleet'], doer='owner'))
+            run()
+            b.ingest(event(9300, assignees=[], doer='mover'))    # starts no route, so it replaces nothing
+            run()
+            assert starts == [], starts
+            state['readable'] = True
+            run(300)
+            run(300)
+            assert state['rows'] == ['tfa'], state['rows']
+        self._each_journal(check)
+
+    def test_newer_event_during_the_read_of_a_kept_one_replaces_it(self):
+        """Without a journal the kept event is out for a read, lock released, when the newer one is dispatched."""
+        self.path = ''
+        with self._route('fleet', 'fifo') as (b, state, starts, run):
+            self.brokers = []
+            state['readable'] = False
+            b.ingest(event(9300, assignees=['fleet']))
+            fetch, briefs = b.adapter._ticket_fetcher, []
+
+            def racing(tid):
+                b.adapter._ticket_fetcher = fetch
+                state.update(assignees=['dev'], readable=True)
+                b.ingest(event(9300, assignees=['dev'], doer='mover'))
+                return fetch(tid)
+
+            b.adapter._ticket_fetcher = racing
+            with patch.object(b.adapter, 'spawn', side_effect=lambda key, brief: briefs.append(brief)):
+                run(5)
+            assert [(x['last_doer'], x['n_events']) for x in briefs] == [('mover', 1)], briefs
+            assert starts == [] and not b._kept_events
+
+    def test_moved_ticket_without_a_journal_starts_there_once(self):
+        with self._route('dev', 'reviews-first') as (b, state, starts, run):
+            pass
+        self.path = ''
+        for after, row in (('eph', 'general'), ('fleet', 'tfa')):
+            self.brokers = []
+            with self._route('dev', 'reviews-first') as (b, state, starts, run):
+                self.brokers = []                # tearDown closes journals; this broker has none
+                assert b.state is None
+                state['assignees'] = [after]
+                b.ingest(event(9300, assignees=['dev']))
+                run()
+                run(60)
+                assert state['rows'] == [row], (after, state['rows'])
+                assert not b.coalescer.pending and not b._kept_events
+
+    def test_ticket_unreadable_for_a_day_is_dropped_with_one_warning(self):
+        def check(assignee, b, state, starts, run):
+            state['readable'] = False
+            b.set_drain(True)
+            b.ingest(event(9300, assignees=[assignee]))
+            b.ingest(event(9300, assignees=[assignee]))
+            b.set_drain(False)
+            with self._logged() as lines:
+                run()
+                run(23 * 3600)
+                assert not self._all_dropped(b), 'kept for a day'
+                run(3600)
+                run(600)
+            assert self._all_dropped(b), (b.coalescer.pending, b.state.status())
+            drops = [line for line in lines if 'DROP' in line]
+            assert len(drops) == 1 and '24 hours' in drops[0] and 'vikunja:task:9300' in drops[0], drops
+            assert not b._unread_since and not b._unread_tickets
+            # The day starts anew for a later event.
+            b.ingest(event(9300, assignees=[assignee]))
+            run()
+            assert not self._all_dropped(b)
+            state['readable'] = True
+            run(5)
+            assert starts == ['vikunja:task:9300'], starts
+        self._each_route(check)
+
+    def test_unreadable_day_is_counted_across_a_restart(self):
+        for assignee in ('fleet', 'dev'):
+            with self._route(assignee, 'reviews-first') as (b, state, starts, run):
+                state['readable'] = False
+                b.ingest(event(9300, assignees=[assignee]))
+                run()
+                first = dict(b._unread_since) or b.coalescer.pending['vikunja:task:9300']['unread_since']
+                b = self.restart(b)
+                again = dict(b._unread_since) or b.coalescer.pending['vikunja:task:9300']['unread_since']
+                assert first and first == again, (assignee, first, again)
+            self.tearDown()
+            self.setUp()
+
+    def test_live_comment_on_an_unreadable_ticket_is_still_rejected(self):
+        with self._route('dev', 'reviews-first') as (b, state, starts, run):
+            state['readable'] = False
+            b.ingest(event(9300, event_name='task.comment.created', assignees=[], comment='<p>hi</p>', comment_id=1))
+            assert b.state.status()['queued'] == 0 and b.rejected == 1
+
+    def test_unreadable_ticket_without_a_journal_waits_in_memory(self):
+        launched, now, readable = [], [time.time()], [False]
+        b = app.Broker(state_path='')
+        assert b.state is None
+        b.adapter._ticket_fetcher = lambda tid: ticket('fleet') if readable[0] else None
+        b.adapter._alert_ops = lambda msg, subject=None: True
+        with patch.object(app.time, 'time', side_effect=lambda: now[0]), \
+                patch.object(app, '_live_tfa_session', return_value=False), \
+                patch.object(app, '_tfa_self_assign', return_value=None), \
+                patch.object(b.adapter.tracker('vikunja:task:9610'), 'comment', return_value=True), \
+                patch.object(app.subprocess, 'Popen', side_effect=lambda *a, **k: launched.append(a) or object()):
+            b.ingest(event(9610, assignees=['fleet']))
+            self.pump(b)
+            now[0] += 5
+            self.pump(b)
+            assert launched == [] and len(b._kept_events) == 1
+            readable[0] = True
+            now[0] += 30
+            self.pump(b)
+        assert len(launched) == 1 and b._kept_events == []
 
     def test_durable_force_close_keeps_forward_only_comment_drop_policy(self):
         b = self.broker()

@@ -11075,7 +11075,7 @@ def test_forge_allowlist_env_overridable_and_non_triggering_intact():
 
 
 def test_broker_binds_loopback_not_all_interfaces():
-    """SECURITY: the broker MUST bind loopback only. Binding 0.0.0.0 bypasses the
+    """SECURITY: the broker MUST bind loopback unless the operator sets BIND_HOST. Binding 0.0.0.0 bypasses the
     broker.example.test Caddy vhost's IP-guard (remote_ip 192.0.2.4/32 = the n8n host) and exposes
     POST /event unauthenticated to the whole 198.51.100.0/24 LAN (HMAC is defense-in-depth, not always set).
     Regression guard against a revert to 0.0.0.0."""
@@ -16822,6 +16822,10 @@ def test_save_commits_preserves_only_existing_commits():
             with patch.object(W, "_gitlab_push_url", return_value=bare):
                 saved = wm.save_commits(key)
                 assert saved == wm.save_commits(key), "recovery is idempotent"
+            on_port = "https://g.example:8443/a/b.git"     # the links keep a port; insteadOf stands in for the host
+            with patch.object(W, "_gitlab_push_url", return_value=on_port), \
+                    patch.object(W, "_wt_cred_args", return_value=["-c", f"url.{bare}.insteadOf={on_port}"]):
+                assert wm.save_commits(key)["commit_url"] == f"https://g.example:8443/a/b/-/commit/{head}"
             assert saved["sha"] == head and saved["branch"].endswith("-wip"), saved
             assert git("status", "--porcelain") == before, "neither index nor worktree may change"
             assert git("rev-parse", "HEAD") == head, "no broker commit or identity rewrite"
@@ -28331,7 +28335,21 @@ def test_site_overlay_and_push_hosts_fail_closed():
                              ("g.example", "https://g.example/a/b.git", True),
                              ("g.example, H.example", "https://h.example/a/b.git", True),
                              ("g.example", "https://g.example.evil/a/b.git", False),
-                             ("g.example", _GL_PUSH_URL, False)]:
+                             ("g.example", _GL_PUSH_URL, False),
+                             # a port has to be named, on that host only, and never lifts the https rule
+                             ("g.example:8443", "https://g.example:8443/a/b.git", True),
+                             ("G.example:8443", "https://g.example:8443/a/b.git", True),
+                             ("g.example:8443", "https://g.example/a/b.git", False),
+                             ("g.example:8443", "https://g.example:9443/a/b.git", False),
+                             ("g.example:8443", "https://h.example:8443/a/b.git", False),
+                             ("g.example", "https://g.example:8443/a/b.git", False),
+                             ("g.example:443", "https://g.example/a/b.git", True),
+                             ("g.example", "https://g.example:443/a/b.git", True),
+                             ("g.example:8443", "http://g.example:8443/a/b.git", False),
+                             ("g.example:8443", "ssh://git@g.example:8443/a/b.git", False),
+                             ("g.example:8443", "https://u:made-up@g.example:8443/a/b.git", False),
+                             ("g.example:99999", "https://g.example:99999/a/b.git", False),
+                             ("none:8443", "https://:8443/a/b.git", False)]:
             url["v"] = u
             with _Env(BROKER_PUSH_HOSTS=hosts):
                 try:
@@ -28347,8 +28365,8 @@ def test_site_overlay_and_push_hosts_fail_closed():
 
 def test_nits_no_raise_tid_regex_bad_hosts_ctrl_chars():
     """ticket_url never raises on stray braces; the ticket-id regex is derived
-    from TICKET_URL_TEMPLATE (none when unset); GITLAB_API derives from GITLAB_WEB_URL; non-bare
-    BROKER_PUSH_HOSTS entries are flagged; a push URL with a tab/CR/LF/space is refused (urlsplit drops them)."""
+    from TICKET_URL_TEMPLATE (none when unset); GITLAB_API derives from GITLAB_WEB_URL; BROKER_PUSH_HOSTS
+    entries that are not host or host:port are flagged, at startup and on reload; a push URL with a tab/CR/LF/space is refused (urlsplit drops them)."""
     import site_env, worktree as W, routing as RT
     from adapters import cc as CCM
     with _Env(TICKET_URL_TEMPLATE="https://t.example/{x}/{}"):
@@ -28367,10 +28385,21 @@ def test_nits_no_raise_tid_regex_bad_hosts_ctrl_chars():
         assert site_env.gitlab_api_url() == "https://api.example/v4"
     with _Env(GITLAB_API=None, GITLAB_WEB_URL=None):
         assert site_env.gitlab_api_url() == ""
-    with _Env(BROKER_PUSH_HOSTS="g.example, https://h.example, h.example:443, *.x.example, a/b"):
-        assert site_env.bad_push_hosts() == ["*.x.example", "a/b", "h.example:443", "https://h.example"]
-    with _Env(BROKER_PUSH_HOSTS="g.example,H.example"):
+    import runtime_settings
+    bad = ["*.x.example", ":8443", "a/b", "h.example:", "h.example:0", "h.example:08443", "h.example:65536",
+           "h.example:8443/x", "h.example:x", "https://h.example"]
+    with _Env(BROKER_PUSH_HOSTS="g.example, " + ", ".join(bad)):
+        assert site_env.bad_push_hosts() == sorted(bad), site_env.bad_push_hosts()
+    for entry in bad:
+        try:
+            runtime_settings._push_hosts("g.example," + entry)
+            raise AssertionError(entry)
+        except ValueError:
+            pass
+    with _Env(BROKER_PUSH_HOSTS="g.example,H.example,h.example:443,h.example:8443"):
         assert site_env.bad_push_hosts() == []
+        assert site_env.push_hosts() == {"g.example", "h.example", "h.example:8443"}
+    assert runtime_settings._push_hosts("g.example,H.example:8443") == "g.example,H.example:8443"
     orig_git, orig_rw = W._git, W._push_url_rewritten
     url = {"v": ""}
     W._git = lambda repo, *a, **k: url["v"] if a[:1] == ("remote",) else ""

@@ -285,13 +285,33 @@ def gitlab_api_url():
 _BARE_HOST = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*")
 
 
+_PUSH_PORT = re.compile(r"[1-9][0-9]{0,4}")
+
+
+def valid_push_host(entry):
+    """Whether a BROKER_PUSH_HOSTS entry is a lowercase `host` or `host:port`, the only forms the guard can match."""
+    host, colon, port = entry.partition(":")
+    return bool(_BARE_HOST.fullmatch(host)) and (
+        not colon or bool(_PUSH_PORT.fullmatch(port)) and int(port) <= 65535)
+
+
 def bad_push_hosts():
-    """BROKER_PUSH_HOSTS entries that can never match a push URL's hostname (scheme, port, path, userinfo,
-    wildcard...): the guard compares bare lowercase hostnames, so these silently allow nothing."""
-    return sorted(h for h in push_hosts() if not _BARE_HOST.fullmatch(h))
+    """BROKER_PUSH_HOSTS entries that can never match a push URL (scheme, path, userinfo, wildcard, bad port...),
+    so these silently allow nothing."""
+    return sorted(h for h in push_hosts() if not valid_push_host(h))
 
 
 def push_hosts():
-    """Allowlist: the ONLY hosts a worker branch may be pushed to (BROKER_PUSH_HOSTS, comma list).
-    Unset/empty = nothing may be pushed (fail closed)."""
-    return frozenset(h.strip().lower() for h in os.getenv("BROKER_PUSH_HOSTS", "").split(",") if h.strip())
+    """Allowlist: the ONLY hosts a worker branch may be pushed to (BROKER_PUSH_HOSTS, comma list of `host` or
+    `host:port`). A bare host means the https port, so `host:443` is the same entry; any other port has to be
+    named. Unset/empty = nothing may be pushed (fail closed)."""
+    entries = (h.strip().lower() for h in os.getenv("BROKER_PUSH_HOSTS", "").split(","))
+    return frozenset(h[:-4] if h.endswith(":443") and valid_push_host(h) else h for h in entries if h)
+
+
+def push_host_of(url):
+    """The push_hosts() entry a urlsplit() result needs: `host`, or `host:port` for a port other than 443.
+    "" without a host. Raises ValueError on a malformed port."""
+    if not url.hostname:
+        return ""
+    return url.hostname if url.port in (None, 443) else f"{url.hostname}:{url.port}"

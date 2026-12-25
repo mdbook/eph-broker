@@ -11,22 +11,54 @@ This is an estimate from reading the steps, not a timed install. You need these 
   and logged in as that user (run `claude` once and sign in), on an account that can pay for workers. An API key in
   the broker's environment is not passed to workers;
 - a GitLab project, and a GitLab bot user with a token (below);
-- a checkout of that project on the host with an https `origin` (the second clone below).
+- a checkout of that project on the host with an https `origin` ([below](#check-out-the-repo-the-worker-will-change)).
 
 Run everything below as the user the broker will run as.
 
 ```sh
 git clone https://github.com/mdbook/eph-broker
 cd eph-broker
-git clone https://gitlab.example.com/group/app.git /srv/git/app    # the repo the worker will change
 # Public source checkout: create your own settings from the examples.
 cp config/provenance.example.json config/provenance.json
 cp config/site.example.conf config/site.conf
 ```
 
 **Make the GitLab bot token.** Create a bot user (or use a project access token) with the Developer role on the
-project, and give it a token with scope `api`. That token is `GITLAB_MR_TOKEN` below. Make up a second random
-string for `GITLAB_WEBHOOK_TOKEN`.
+project, and give it a token with scope `api`. That token is `GITLAB_MR_TOKEN` below, and it also goes in the
+credential line in the next section. Make up a second random string for `GITLAB_WEBHOOK_TOKEN`.
+
+## Check out the repo the worker will change
+
+First make a directory for checkouts that the broker's user owns. Skip this if `/srv/git` already exists and that
+user can write to it. If the user has no `sudo`, have an admin run it with the user's name and group filled in:
+
+```sh
+sudo install -d -o "$(id -un)" -g "$(id -gn)" /srv/git
+```
+
+Then create the credential file, readable by you only:
+
+```sh
+touch ~/.git-credentials
+chmod 600 ~/.git-credentials
+```
+
+Open it in an editor and add one line for exactly this repo's path. `<user>` is the token's user name
+([repo-push-cred.md](repo-push-cred.md) has the details):
+
+```text
+https://<user>:<token>@gitlab.example.com/group/app.git
+```
+
+Now clone. The two `-c` options are saved in this checkout only, so the broker's later fetches find the credential too:
+
+```sh
+git clone -c credential.helper=store -c credential.useHttpPath=true https://gitlab.example.com/group/app.git /srv/git/app
+```
+
+If GitLab refuses the login, git removes the line from `~/.git-credentials`, so add it again before you retry.
+
+## Configure and start the broker
 
 `provenance.json` lists your bot and service accounts, so the broker ignores the edits they make. Put your
 GitLab bot user in it ([configuration.md](configuration.md#who-counts-as-an-agent)); a minimal file is:
@@ -82,13 +114,11 @@ GITLAB_WEBHOOK_TOKEN=<the random string>
 `X-Gitlab-Token`. A third, `BROKER_HMAC_SECRET`, only matters once a tracker tap sends `POST /event`: the broker
 refuses unsigned events, so it has to be set and the tap has to sign.
 
-Then set up the user the broker runs as:
+The user the broker runs as also needs:
 
-- a push credential for the repo: one line for exactly that repo's path in `~/.git-credentials`, like
-  `https://<user>:<token>@gitlab.example.com/group/app.git`
-  ([docs/repo-push-cred.md](repo-push-cred.md) has the details);
 - a git identity for the worker's commits (`git config --global user.name` and `user.email`);
-- write access to the checkout's `.git`, because each worker gets a `git worktree` of it.
+- write access to the checkout's `.git`, because each worker gets a `git worktree` of it. If you cloned it as that
+  user, you have this already.
 
 Read the four shipped prompts in `prompts/`. The public source already includes their hashes in
 `approved-prompts.json`; keep those hashes if the prompts are unchanged, or sign your own ([docs/prompts.md](prompts.md)). Start the broker with the secrets in its environment

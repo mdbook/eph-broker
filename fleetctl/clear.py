@@ -212,11 +212,12 @@ class ClearDriver:
 
     def _await_idle(self, observe):
         """None once `observe()` reads idle, else why /new must not be sent. A self-request arrives mid-turn: give
-        that turn time to finish, but never reset unknown state."""
+        that turn time to finish, but never reset unknown state. A gateway too busy to answer one read in time is
+        asked again until the same deadline; any definite answer but busy ends the wait."""
         deadline = self.clock() + self.gate.idle_wait_s
         while True:
             cur = observe()
-            if cur.state != BUSY:
+            if cur.state not in (BUSY, TIMEOUT):
                 break
             left = deadline - self.clock()
             if left <= 0:

@@ -40,8 +40,6 @@ It is for people who already file work as tickets and want an agent to take a fi
 
 **Real code changes need a paid or otherwise funded agent account.** The default agent is [Claude Code](https://www.anthropic.com/claude-code), installed and logged in as the broker's OS user. [hermes-agent](docs/hermes.md) is also supported. The preview below needs no account, repo or token.
 
-Workers with a configured `ZBUS_ENV` may DM fleet bots using `AGENT_DM_RECIPIENTS` (default `*-bot@*`), except `AGENT_DM_DENY` (default `*-driver-bot@*`, deny wins). This does not create bus identities or allow channel posts. The Hermes general arm allows a valid DM before the exec judge; other commands still go through the judge. See [settings](docs/settings.md).
-
 ## Quick start
 
 You need Linux, git, and either Python 3.9+ or [Docker Engine](https://docs.docker.com/engine/install/) with the [Compose plugin](https://docs.docker.com/compose/install/linux/). Allow about 10 minutes.
@@ -52,7 +50,9 @@ cd eph-broker
 docker compose up --build -d
 ```
 
-Open [the dashboard](http://127.0.0.1:8787/dash.html). [Health](http://127.0.0.1:8787/health) should show `"ok": true` and no live workers. If `docker compose ps` is not healthy, check `docker compose logs broker`. Port 8787 must be free. Stop with `docker compose down`; add `-v` to delete the preview state.
+Open [the dashboard](http://127.0.0.1:8787/dash.html). [Health](http://127.0.0.1:8787/health) should show `"ok": true` and no live workers. If `docker compose ps` is not healthy, check `docker compose logs broker`. Stop with `docker compose down`; add `-v` to delete the preview state.
+
+Port 8787 taken? Pick another one with `PORT=8788 docker compose up --build -d`, and use it in the links.
 
 No Docker? From the same checkout, no packages needed:
 
@@ -72,6 +72,7 @@ The shortest supported path uses GitLab issues. It needs more than a service sta
 - Claude Code logged in for a dedicated broker user, on an account that can pay for workers.
 - A GitLab project and a bot with Developer access and an `api` token.
 - A local checkout of that project with an HTTPS origin, a push credential and a git identity.
+- The GitLab host in `BROKER_PUSH_HOSTS`, as `host` or `host:port`. The broker pushes over HTTPS only, never SSH or plain HTTP.
 - Your allowed issue authors, bot account names and approved worker prompts.
 - A reverse proxy and a GitLab issue webhook.
 
@@ -164,7 +165,7 @@ See [Refreshing screenshots](CONTRIBUTING.md#refreshing-screenshots) for the rep
 
 ## Security
 
-Run it isolated, with only the repos and credentials it needs, not your everyday login. **A container around the broker does not isolate workers from broker credentials**: workers run as the broker's OS user, and tool permissions are not a sandbox. The dashboard has no built-in login, so keep it on loopback and use an authenticating reverse proxy for remote access. Read the [security model](docs/security.md) before enabling webhooks.
+Run it isolated, with only the repos and credentials it needs, not your everyday login. **A container around the broker does not isolate workers from broker credentials**: workers run as the broker's OS user, and tool permissions are not a sandbox. The dashboard has no built-in login, so keep it on loopback and use an authenticating reverse proxy for remote access. Read the [security model](docs/security.md) before enabling webhooks. To report a hole in the broker itself, see [SECURITY.md](SECURITY.md).
 
 ## Limits
 

@@ -16,6 +16,10 @@ sys.path.insert(0, ROOT)
 _TMP = tempfile.mkdtemp(prefix="steer-test-")
 os.environ["BROKER_STEER_ROOT"] = _TMP
 os.environ.setdefault("EVENTS_LOG", os.path.join(_TMP, "events.jsonl"))
+# The suite's own made-up settings and roster, never the deployment's: a fresh checkout has none
+for _k, _f in (("BROKER_SITE_ENV", "site.test.conf"), ("BROKER_CONFIG", "broker.test.json"),
+               ("BROKER_PROVENANCE_PATH", "provenance.test.json")):
+    os.environ[_k] = os.path.join(ROOT, "tests", "fixtures", _f)
 
 import steer
 import coalescer as C

@@ -4,7 +4,7 @@
     {
       "id": "docs",
       "match": {"label": "eph:docs"},
-      "prompt": "docs/writer",
+      "prompt": "code/change-proposer",
       "capability": "code",
       "repo": "/srv/git/docs-site"
     },

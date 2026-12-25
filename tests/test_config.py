@@ -1220,7 +1220,8 @@ def test_live_launch_policy_and_optional_rows_reload_without_restart():
 
 def test_live_fractional_constraints_reach_turn_budget_without_immediate_exhaustion():
     from adapters import cc
-    with _live_broker() as (b, path):
+    # About turn time limits, not the sandbox: the CI image has no bwrap.
+    with patch.dict(os.environ, {"WORKER_SANDBOX": "off"}), _live_broker() as (b, path):
         assert b.adapter.inbox_suppress_progress_caps is True
         _reload(b, path, constraints={"wall_clock_s": 0.5, "wall_clock_by_capability": {"code": 0.75},
                                      "max_turns": 9, "max_forwards": 3, "inbox_suppress_progress_caps": False})

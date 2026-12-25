@@ -6,6 +6,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -140,7 +141,9 @@ def test_ci_installs_the_tools_and_refuses_skips():
     assert any("pip install" in ln and "playwright==" in ln for ln in lines), job
     assert any("playwright install --with-deps" in ln and ln.endswith(" chromium") for ln in lines), job
     gate = shlex.split(next(ln for ln in lines if "tools/check-skips.py" in ln))
-    assert gate[:4] == ["-", "python3", "tools/check-skips.py", "--allow"] and gate[5:] == ["sh", "tools/check.sh"], gate
+    assert gate[:4] == ["-", "python3", "tools/check-skips.py", "--allow"], gate
+    # both parts of the gate, in parallel jobs
+    assert gate[5:] == ["sh", "tools/check.sh", "$PART"] and "- PART: [repo, export]" in lines, gate
     allow = re.compile(gate[4], re.I)
     for why in ("bubblewrap not installed", "no bwrap installed", "host disallows bubblewrap namespaces: denied"):
         assert not check_skips.needed_skip(f"  SKIP  x: {why}", allow), why

@@ -2833,10 +2833,11 @@ def test_real_hermes_refuses_a_gate_that_fails_to_load():
 # =====================================================================================================
 # general = eph-gate floors FIRST, then the policy judge (fake wrapper; no real hook / bus / 4B)
 # =====================================================================================================
+# One copy for every tree: the provider hands the wrapper its directory as PORTCULLIS_GATE_DIR
 _FAKE_WRAPPER = r'''#!/usr/bin/env python3
 import json, os, sys
 ev = json.load(sys.stdin)
-d = os.environ["JUDGE_DIR"]
+d = os.environ["PORTCULLIS_GATE_DIR"]
 ev["_proj"] = os.environ.get("CLAUDE_PROJECT_DIR")
 open(os.path.join(d, "calls.jsonl"), "a").write(json.dumps(ev) + "\n")
 mode = open(os.path.join(d, "fake-mode")).read().strip()
@@ -2930,7 +2931,7 @@ def test_item3_judge_never_sees_worktree_as_project_dir():
                            ("write_file", {"path": ".claude/settings.local.json", "content": "{}"}),
                            ("terminal", {"command": "echo hi >> AUTHORIZED.md"}),
                            ("terminal", {"command": "cp x .claude/settings.json"}),
-                           ("terminal", {"command": "cat ~/.eph-judge/eph-general/decisions.jsonl"})):
+                           ("terminal", {"command": f"cat ~/.{_GATE_TERMS}/eph-general/decisions.jsonl"})):
             v = G.decide(tool, args, p)
             assert not v.allowed and v.kind == "floor" and v.sha is None, (tool, args, v)
         assert len(_calls(gd)) == n, "a policy-source floor deny must never reach the judge"

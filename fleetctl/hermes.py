@@ -18,7 +18,7 @@ import urllib.parse
 
 from fleetctl import control_socket
 from fleetctl.control_socket import CONNECT_TIMEOUT_S, MAX_BYTES
-from fleetctl.panes import BUSY, IDLE, UNKNOWN, Classification
+from fleetctl.panes import BUSY, IDLE, TIMEOUT, UNKNOWN, Classification
 
 HEALTH_TIMEOUT_S = 5
 HEALTH_MAX_BYTES = 65536
@@ -95,6 +95,8 @@ def queue(row):
     lines, why = call(row, {"op": "queue"}, timeout=CONNECT_TIMEOUT_S, stop_on="queue")
     if lines is None:
         return None, why
+    if control_socket.queue_timed_out(lines):
+        return None, control_socket.NO_ANSWER
     reply = next((d for d in lines if d.get("type") == "queue"), {})
     if type(reply.get("busy")) is not bool:
         return None, "queue op gave no busy flag"
@@ -104,7 +106,7 @@ def queue(row):
 def observe(row):
     reply, why = queue(row)
     if reply is None:
-        return Classification(UNKNOWN, None, why)
+        return Classification(TIMEOUT if why == control_socket.NO_ANSWER else UNKNOWN, None, why)
     if reply["busy"]:
         return Classification(BUSY, None, "gateway is busy")
     return Classification(IDLE, "", "gateway is idle")

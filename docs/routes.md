@@ -11,7 +11,7 @@ which of the built-in capabilities it gets. Start from `config/routes.example.js
     {
       "id": "docs",
       "match": {"label": "eph:docs"},
-      "prompt": "docs/writer",
+      "prompt": "code/change-proposer",
       "capability": "code",
       "repo": "/srv/git/docs-site"
     }

@@ -12,6 +12,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(HERE, "fixtures"))
+# The suite's own made-up settings and roster, never the deployment's: a fresh checkout has none
+for _k, _f in (("BROKER_SITE_ENV", "site.test.conf"), ("BROKER_CONFIG", "broker.test.json"),
+               ("BROKER_PROVENANCE_PATH", "provenance.test.json")):
+    os.environ[_k] = os.path.join(HERE, "fixtures", _f)
 
 from fleetctl import supervise as S
 from fleetctl import bus as B

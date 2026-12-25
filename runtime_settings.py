@@ -294,8 +294,8 @@ def extra_secret_file_globs(value):
 
 
 def _push_hosts(value):
-    if any(not site_env._BARE_HOST.fullmatch(host.lower()) for host in csv(value)):
-        raise ValueError("expected bare push hosts")
+    if any(not site_env.valid_push_host(host.lower()) for host in csv(value)):
+        raise ValueError("expected push hosts as host or host:port")
     return text(value)
 
 

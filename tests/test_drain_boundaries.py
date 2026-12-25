@@ -1067,7 +1067,8 @@ class BoundaryTests(DrainTests):
 if __name__ == '__main__':
     import sys
     import traceback
-    failures = []
+    import unittest
+    failures, skipped = [], 0
     tests = sorted(n for n in BoundaryTests.__dict__ if n.startswith('test_'))
     for name in tests:
         fixture = BoundaryTests()
@@ -1075,11 +1076,14 @@ if __name__ == '__main__':
         try:
             getattr(fixture, name)()
             print('PASS ' + name)
+        except unittest.SkipTest as exc:
+            skipped += 1
+            print(f'SKIP {name}: {exc}')
         except BaseException:
             failures.append(name)
             traceback.print_exc()
             print('FAIL ' + name)
         finally:
             fixture.tearDown()
-    print(f'{len(tests) - len(failures)} passed, {len(failures)} failed')
+    print(f'{len(tests) - len(failures) - skipped} passed, {len(failures)} failed, {skipped} skipped')
     sys.exit(bool(failures))

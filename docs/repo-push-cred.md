@@ -17,7 +17,9 @@ https://<user>:<token>@gitlab.example.com/group/app.git
   host-only line (`https://<user>:<token>@gitlab.example.com`) won't match. Write the path the same way the
   checkout's origin does, with or without `.git`.
 - The broker only reads the store; a failed push never rewrites or erases a line.
-- The checkout's origin must be `https://` on a host listed in `BROKER_PUSH_HOSTS`. The broker pushes to that
+- The checkout's origin must be `https://` on a host listed in `BROKER_PUSH_HOSTS`. If GitLab runs on another port than
+  443, name the port in all three places: the origin, the credential line and `BROKER_PUSH_HOSTS`
+  (`gitlab.example.com:8443`). The broker pushes to that
   URL and refuses an ssh origin, or a URL with a token embedded in it.
 
 This is separate from `GITLAB_MR_TOKEN`, which the broker uses for the API (opening the MR and posting notes).

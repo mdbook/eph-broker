@@ -152,7 +152,8 @@ class SandboxTests(unittest.TestCase):
         config, key, known, resolver = self.mcp_files()
         os.environ["WORKER_MCP_SSH_CONFIG"] = str(config)
         for capability, granted in (("code", True), ("inbox", True), ("general", True),
-                                    ("inbox-chat", True), ("read", False), ("write", False),
+                                    # its only bridge is the recall wrapper, which the public tree does not ship
+                                    ("inbox-chat", bool(cc._HS_RECALL)), ("read", False), ("write", False),
                                     ("mr-review", False), ("unknown", False)):
             with self.subTest(capability=capability):
                 worker = cc.Worker("vikunja:task:9251", "run", str(self.wt))

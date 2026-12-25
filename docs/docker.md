@@ -11,6 +11,8 @@ From the checkout, run `docker compose up --build -d`, then visit
 `http://127.0.0.1:8787/dash.html`. No config copy, prompt approval or token is needed for this preview.
 `docker compose ps` should show healthy after startup. Health checks use Python inside the container;
 curl is not required. If startup fails, check `docker compose logs broker` and that port 8787 is free.
+For another port, set `PORT` on every start, as in `PORT=8788 docker compose up --build -d`, or put it in a `.env` file
+next to `compose.yaml`. The health check follows it.
 
 `docker compose down` stops it and keeps the named state volume. Add `-v` only to delete preview state.
 To rebuild after updating the checkout, run the start command again.

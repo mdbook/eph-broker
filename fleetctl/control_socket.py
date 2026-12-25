@@ -12,6 +12,7 @@ import time
 
 MAX_BYTES = 1 << 20
 CONNECT_TIMEOUT_S = 5
+NO_ANSWER = "the agent's gateway did not answer in time"
 
 
 def call(path, request, timeout, stop_on=None, peer_uid=None):
@@ -76,6 +77,12 @@ def call(path, request, timeout, stop_on=None, peer_uid=None):
     except (OSError, TypeError, ValueError):
         # Do not include arbitrary server or OS text (or pane contents) in pages.
         return None, "command socket unusable"
+
+
+def queue_timed_out(lines):
+    """True when a queue request was sent but its time ran out with neither a queue nor an error reply. A malformed
+    queue reply or an error is an answer, even when the call then waited in vain for more."""
+    return verdict(lines)[2] == "timeout" and not any(d.get("type") in ("queue", "error") for d in lines)
 
 
 def verdict(lines):

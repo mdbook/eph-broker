@@ -1,5 +1,7 @@
 """The source and Docker previews use neutral config without account or socket access."""
 from contextlib import contextmanager
+import hashlib
+import http.server
 import importlib.util
 import json
 import os
@@ -10,6 +12,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -31,9 +34,11 @@ def _preview_directory():
         os.umask(mask)
 
 
-def _check_preview(root, state):
+def _check_preview(root, state, listen=("127.0.0.1", 8787), **settings):
     # Match the README's explicit paths, with no inherited deployment settings or tokens.
     env = {
+        **settings,
+        "EXPECT_LISTEN": json.dumps(listen),
         "PATH": os.environ.get("PATH", ""),
         "HOME": str(state),
         "TMPDIR": str(state),
@@ -43,7 +48,7 @@ def _check_preview(root, state):
         "PYTHONDONTWRITEBYTECODE": "1",
     }
     probe = r'''
-import io, os, sys
+import io, json, os, sys
 from unittest.mock import patch
 
 # Observe real startup writes, including imports and the cleanup sweeps. The
@@ -80,7 +85,7 @@ assert app.HMAC_SECRET_ENV == "BROKER_HMAC_SECRET"
 
 class Server:
     def __init__(self, address, handler):
-        assert address == ("127.0.0.1", 8787)
+        assert address == tuple(json.loads(os.environ["EXPECT_LISTEN"])), address
         assert handler is app.Handler
 
     def serve_forever(self):
@@ -117,11 +122,51 @@ with patch.object(app, "ThreadingHTTPServer", Server), \
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert (state / "broker-state.sqlite3").is_file()
+    return result.stderr
 
 
 def test_source_preview_starts_without_site_overlay():
     with _preview_directory() as state:
-        _check_preview(ROOT, state)
+        assert "BIND_HOST" not in _check_preview(ROOT, state)
+
+
+def test_bind_host_defaults_to_loopback_and_warns_otherwise():
+    for value, host in (("", "127.0.0.1"), (" ", "127.0.0.1"), ("127.0.0.1", "127.0.0.1"),
+                        ("192.0.2.10", "192.0.2.10"), ("0.0.0.0", "0.0.0.0")):
+        with _preview_directory() as state:
+            log = _check_preview(ROOT, state, (host, 8788), BIND_HOST=value, PORT="8788")
+        assert (f"BIND_HOST={host}: the broker is not limited to 127.0.0.1" in log) is (host != "127.0.0.1"), (value, log)
+
+
+def test_compose_port_reaches_the_broker_and_its_health_check():
+    """Run compose.yaml's own health check against a listener on the port Compose would pass."""
+    text = (ROOT / "compose.yaml").read_text()
+    assert re.findall(r'^    environment:\n      PORT: "(.+)"$', text, re.M) == ["${PORT:-8787}"], text
+    command = json.loads(re.search(r"^      test: (\[.*\])$", text, re.M).group(1))
+    assert command[:3] == ["CMD", "python", "-c"] and "$" not in command[3], command
+    assert "PORT=8788 docker compose up" in (ROOT / "README.md").read_text()
+    seen = []
+
+    class Health(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Health)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        env = {"PATH": os.environ.get("PATH", ""), "PORT": str(server.server_port)}
+        subprocess.run([sys.executable, *command[2:]], env=env, check=True, capture_output=True, timeout=15)
+        assert seen == ["/health"], seen
+    finally:
+        server.shutdown()
+        server.server_close()
+    refused = subprocess.run([sys.executable, *command[2:]], env=env, capture_output=True, timeout=15)
+    assert refused.returncode, "the check must fail once nothing listens on that port"
 
 
 def test_image_runtime_files_are_sufficient():
@@ -277,6 +322,34 @@ def test_first_merge_request_guide_keeps_secrets_hidden():
         assert secrets and all(hidden(p) for p in secrets), secrets
         events = re.search(r"^EVENTS_LOG=(/\S+)$", guide, re.M).group(1)
         assert not hidden(events.replace("/home/owner", "~", 1)) and not events.startswith("/tmp/"), events
+
+
+def test_first_merge_request_guide_can_clone_before_it_needs_the_checkout():
+    """The checkout's directory and credential come first, and the clone is told to use that credential."""
+    guide = (ROOT / "docs/first-merge-request.md").read_text()
+    steps = [guide.index(step) for step in ("with scope `api`", 'install -d -o "$(id -un)" -g "$(id -gn)" /srv/git\n',
+                                            "chmod 600 ~/.git-credentials\n", "@gitlab.example.com/group/app.git\n",
+                                            "git clone -c credential.helper=store ")]
+    assert steps == sorted(steps), steps
+    assert guide.count(" /srv/git/app\n") == 1, "one clone, after its preparation"
+
+
+def test_example_route_uses_a_prompt_that_ships():
+    routes = json.loads((ROOT / "config/routes.example.json").read_text())["routes"]
+    prompt = routes[0]["prompt"]
+    signed = json.loads((ROOT / "approved-prompts.json").read_text())
+    assert signed[prompt] == hashlib.sha256((ROOT / "prompts" / (prompt + ".md")).read_bytes()).hexdigest(), prompt
+    with _preview_directory() as home:
+        shipped = home / "public"
+        _public_tree(shipped)
+        assert (shipped / "prompts" / (prompt + ".md")).is_file(), prompt
+        assert prompt in json.loads((shipped / "approved-prompts.json").read_text()), prompt
+
+
+def test_security_policy_names_a_private_channel():
+    text = (ROOT / "SECURITY.md").read_text()
+    assert "/security/advisories/new)" in text and "public issue" in text
+    assert "(SECURITY.md)" in (ROOT / "README.md").read_text()
 
 
 def _public_tree(out):
@@ -529,15 +602,7 @@ def test_screenshot_capture_views_and_browser_cleanup():
 
 
 if __name__ == "__main__":
-    test_source_preview_starts_without_site_overlay()
-    test_image_runtime_files_are_sufficient()
-    test_docker_smoke_isolated_and_cleans_up()
-    test_docker_smoke_failures_report_logs_and_clean_up()
-    test_quickstart_document_links_exist()
-    test_relative_doc_links_and_anchors_resolve()
-    test_first_merge_request_guide_keeps_secrets_hidden()
-    test_first_merge_request_guide_starts_the_broker()
-    test_screenshot_demo_is_synthetic_and_read_only()
-    test_screenshot_broker_cleanup_on_capture_failure()
-    test_screenshot_capture_views_and_browser_cleanup()
+    for _name, _test in list(globals().items()):
+        if _name.startswith("test_") and callable(_test):
+            _test()
     print("quickstart preview checks passed")

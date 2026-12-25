@@ -6,7 +6,8 @@ that split intact, and the last section is about where it leaks.
 
 ## What comes in
 
-The broker binds to 127.0.0.1 only. Anything that reaches it from outside goes through your reverse proxy.
+The broker binds to 127.0.0.1 unless you set `BIND_HOST`, so anything from outside goes through your reverse proxy.
+Another address skips that proxy, and the dashboard has no login of its own, so startup logs a warning.
 
 | Endpoint | Check |
 |---|---|
@@ -41,9 +42,10 @@ the broker on 127.0.0.1 behind a reverse proxy that buffers request bodies and l
 
 The author check looks at whoever triggered the event, which is the issue's author only for a newly opened
 issue. If you add a reopen event to `ISSUE_TRIGGERING_EVENTS`, a listed user reopening someone else's issue
-hands that issue's text to a worker. A GitHub tap that sends issues to `/event` must put the webhook's
-`sender.login` in `doer`, and sign the event. No GitHub tap ships; [configuration.md](configuration.md#github-issues)
-has the event shape it has to send.
+hands that issue's text to a worker. GitHub's own issue webhook goes straight to `/webhooks/github`, which only takes
+newly opened issues. If you send GitHub issues to `/event` through a tap of your own instead, the tap must put the
+webhook's `sender.login` in `doer` and sign the event; [configuration.md](configuration.md#github-issues) has the event
+shape.
 
 Ticket text and comments are written by people, so they're handled as untrusted input. Comments forwarded to
 a running worker are wrapped and labelled as data. Authors listed in `untrusted_authors` in
@@ -479,7 +481,7 @@ Details are in [hermes.md](hermes.md); the security-relevant parts are these.
 ## What goes out
 
 Only the broker publishes. Before a push it resolves the remote URL and refuses unless it's `https://` on a
-host in `BROKER_PUSH_HOSTS`, and it refuses if repo-local `insteadOf` or `pushInsteadOf` rules would rewrite
+host (and port, if not 443) in `BROKER_PUSH_HOSTS`, and it refuses if repo-local `insteadOf` or `pushInsteadOf` rules would rewrite
 that URL again. Code and general workers are pushed to a fresh `eph/...` branch, and an assertion in
 `worktree.publish_mr` stops any push to the MR's target branch. MRs are opened with `GITLAB_MR_TOKEN`; the
 worker never sees it. GitLab runs quick actions such as `/merge` or `/approve` that start a line in a note or

@@ -1133,7 +1133,7 @@ class BootstrapTests(DrainTests):
 
 
 if __name__ == '__main__':
-    failures = []
+    failures, skipped = [], 0
     tests = [(cls, name) for cls in (DrainTests, BootstrapTests, CanaryTests)
              for name in sorted(cls.__dict__) if name.startswith('test_')]
     for cls, name in tests:
@@ -1142,6 +1142,9 @@ if __name__ == '__main__':
         try:
             getattr(fixture, name)()
             print('PASS ' + name)
+        except unittest.SkipTest as exc:
+            skipped += 1
+            print(f'SKIP {name}: {exc}')
         except BaseException as exc:
             failures.append(name)
             import traceback
@@ -1149,7 +1152,7 @@ if __name__ == '__main__':
             print('FAIL ' + name)
         finally:
             fixture.tearDown()
-    print(f'{len(tests) - len(failures)} passed, {len(failures)} failed')
+    print(f'{len(tests) - len(failures) - skipped} passed, {len(failures)} failed, {skipped} skipped')
     # Keep the new scheduling regressions on the same tools/check.sh gate without
     # requiring pytest on a stdlib-only broker installation.
     import unittest

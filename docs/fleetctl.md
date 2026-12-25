@@ -231,7 +231,7 @@ limit and byte cap as Codex:
 
 - `{"op":"queue"}` must answer `type: "queue"` with a boolean `busy`, else the state is unknown and nothing is cleared.
   Its `session_id` names the main session.
-- A clear waits up to `FLEETCTL_IDLE_WAIT_S` for idle, then sends
+- A clear waits up to `FLEETCTL_IDLE_WAIT_S` for idle, asking again when a reply takes over 5 seconds, then sends
   `{"op":"say","text":"/new","when":"idle","silent":true}` with a 20-second limit. `finished` or `held` without an error
   means the reset was accepted. `held` means a turn started in between and `/new` runs when that turn ends. The boot
   nudge then goes out as a second `say` and queues behind it.
@@ -994,9 +994,9 @@ takes the agent name, passed as `marker=` to `ClearDriver`.
 
 For `harness: "codex"`, the same sender, host, stood-down, single-request and cooldown guards apply, but no pane
 keys are sent. The driver polls `{"op":"queue"}` until idle, waiting up to `FLEETCTL_IDLE_WAIT_S` for a busy
-turn or queue to finish (each peek has 5-second connect/read timeouts). A busy timeout or unknown state refuses
-and pages once. This lets an agent send `clear-request` as its last action before ending its turn. Once idle,
-it sends exactly:
+turn or queue to finish (each peek has 5-second connect/read timeouts). A peek whose reply times out is repeated
+until the same deadline. A busy timeout, no reply in time or unknown state refuses and pages once. This lets an
+agent send `clear-request` as its last action before ending its turn. Once idle, it sends exactly:
 
 ```json
 {"op":"say","text":"/new","when":"idle","boot":"<configured boot nudge>"}

@@ -61,10 +61,11 @@ from broker_state import STUCK_INTAKE, BrokerState, StateError
 log = logging.getLogger("eph-broker.app")
 
 PORT = int(os.getenv("PORT", "8787"))  # match the reverse proxy, systemd unit and CI (was 8080, a leftover from the old prototype)
-# Loopback ONLY. A reverse proxy on the same host (IP-guarded to the webhook sender) is the sole front door; it
-# reaches this via host loopback. Binding 0.0.0.0 bypasses that guard and exposes /event unauthenticated to the
-# whole LAN (HMAC is defense-in-depth, not always set).
-BIND_HOST = "127.0.0.1"
+# Loopback by default. A reverse proxy on the same host (IP-guarded to the webhook sender) is the sole front door; it
+# reaches this via host loopback. Any other address bypasses that guard: the dashboard has no login and /event may
+# be unsigned (HMAC is defense-in-depth, not always set), so main() warns. Empty means the default, never "every interface".
+LOOPBACK = "127.0.0.1"
+BIND_HOST = os.getenv("BIND_HOST", "").strip() or LOOPBACK
 CONFIG_DIR = config_paths.config_dir()
 PROMPTS_DIR = config_paths.prompts_dir()
 APPROVED_PROMPTS = config_paths.approved_path()
@@ -2804,9 +2805,13 @@ def main():
     BROKER.fleet_context = fleet_context.start_from_env(BROKER.fleet_clear)   # None unless FLEETCTL_CONTEXT is on
     if not site_env.push_hosts():   # fail closed, but say why every worker push will be refused
         log.warning("BROKER_PUSH_HOSTS unset (no %s): every worker branch push will be refused", site_env.SITE_ENV)
-    if site_env.bad_push_hosts():   # e.g. "https://h" or "h:443" never equals a URL hostname, so it allows nothing
-        log.warning("BROKER_PUSH_HOSTS entries %s are not bare hostnames and will never match a push URL",
+    if site_env.bad_push_hosts():   # e.g. "https://h" or "h/path" never matches a push URL, so it allows nothing
+        log.warning("BROKER_PUSH_HOSTS entries %s are not host or host:port and will never match a push URL",
                     site_env.bad_push_hosts())
+    if BIND_HOST != LOOPBACK:
+        log.warning("BIND_HOST=%s: the broker is not limited to %s. The dashboard has no login, so anyone who can "
+                    "reach this address can read it; put a firewall or an authenticating proxy in front "
+                    "(docs/security.md)", BIND_HOST, LOOPBACK)
     if routing.FLEET_ASSIGNEE_ALT and not provenance.LEASE_PATTERN:
         log.warning("LAUNCHER_LEASE_PATTERN unset: agents the launcher starts are not assigned to their tickets, and "
                     "edits by their leased names count as a person's")

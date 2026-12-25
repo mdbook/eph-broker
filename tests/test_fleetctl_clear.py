@@ -25,6 +25,8 @@ from fleetctl import codex, hermes
 from fleetctl.panes import BUSY, IDLE, UNKNOWN
 from codex_socket import CodexSocket
 
+# What control_socket.call returns when the reply deadline passes, sent by the fake server so no test waits for it.
+TIMED_OUT = [{"type": "done", "reason": "timeout"}]
 RULE = "─" * 40
 NUDGE = C.DEFAULT_NUDGE
 HOST = "box-a"
@@ -263,6 +265,24 @@ class CodexTests(unittest.TestCase):
             self.assertEqual(len(pager.pages), 1)
             self.assertNotIn("agent-a", drv._running)
 
+    def test_timed_out_reply_is_polled_again_until_idle(self):
+        with CodexSocket([self.busy, TIMED_OUT, self.busy, self.idle, self.boot]) as server:
+            drv, pager = self.run_request(server)
+            self.assertTrue(drv.results["agent-a"].ok, drv.results["agent-a"])
+            self.assertEqual(server.requests, [{"op": "queue"}] * 4 +
+                             [{"op": "say", "text": "/new", "when": "idle", "boot": NUDGE}])
+            self.assertEqual(pager.pages, [])
+
+    def test_timed_out_replies_until_the_deadline_refuse_without_reset(self):
+        with CodexSocket([TIMED_OUT] * 11) as server:
+            drv, pager = self.run_request(server)
+            self.assertFalse(drv.results["agent-a"].ok)
+            self.assertIn("gateway did not answer in time", drv.results["agent-a"].reason)
+            self.assertEqual(drv.clock(), 1005.0)
+            self.assertEqual(server.requests, [{"op": "queue"}] * 11)
+            self.assertNotIn("agent-a", drv._last)
+            self.assertEqual(len(pager.pages), 1)
+
     def test_busy_then_unknown_queue_refuses_without_reset(self):
         with CodexSocket([self.busy, [{"type": "queue"}]]) as server:
             drv, pager = self.run_request(server)
@@ -440,6 +460,28 @@ class HermesTests(unittest.TestCase):
             drv, pager = self.request(server.path)
             self.refused(drv, pager, "timed out waiting for idle", False)
             self.assertEqual(server.requests, [{"op": "queue"}] * 11)
+
+    def test_timed_out_reply_is_polled_again_until_idle(self):
+        with CodexSocket([self.busy, TIMED_OUT, self.idle, self.finished, self.accepted]) as server:
+            drv, pager = self.request(server.path)
+            self.assertTrue(drv.results["agent-a"].ok, drv.results["agent-a"])
+            self.assertEqual(server.requests, [{"op": "queue"}] * 3 + [self.new, self.nudge])
+            self.assertEqual(pager.pages, [])
+
+    def test_timed_out_replies_until_the_deadline_refuse_without_new(self):
+        with CodexSocket([TIMED_OUT] * 11) as server:
+            drv, pager = self.request(server.path)
+            self.refused(drv, pager, "gateway did not answer in time", False)
+            self.assertNotIn("no busy flag", drv.results["agent-a"].reason)
+            self.assertEqual(drv.clock(), 1005.0)
+            self.assertEqual(server.requests, [{"op": "queue"}] * 11)
+
+    def test_definite_answer_before_a_timeout_refuses_at_once(self):
+        for reply in ({"type": "error", "error": "SECRET"}, {"type": "queue", "busy": "SECRET"}):
+            with self.subTest(reply=reply), CodexSocket([self.busy, [reply] + TIMED_OUT]) as server:
+                drv, pager = self.request(server.path)
+                self.refused(drv, pager, "no busy flag", False)
+                self.assertEqual(server.requests, [{"op": "queue"}] * 2)
 
     def test_busy_refusal_sends_no_nudge_and_starts_no_cooldown(self):
         reply = [{"type": "error", "error": "busy: SECRET draft"}, {"type": "done", "reason": "rejected"}]

@@ -37,8 +37,8 @@ commit SHA. Configure the repo catalog and its local mappings even if repo infer
 denied, archived or unknown companions are refused. The broker uses catalog origin/clone URLs and its own
 fetch credentials, never worker credentials or ticket-supplied URLs.
 
-For a portcullis-site repo row, optional `test_env: {"PORTCULLIS_SRC": "src"}` binds the site's core
-selector to `<worktree>/.companions/core/src`. This is the only reviewed `test_env` name; arbitrary
+If the repo's tests find the companion's source through the `PORTCULLIS_SRC` variable, the optional
+`test_env: {"PORTCULLIS_SRC": "src"}` sets it to `<worktree>/.companions/core/src`. This is the only reviewed `test_env` name; arbitrary
 runtime or loader variables are refused. Values must be relative directory paths within that companion,
 without `.` or `..` components or escaping symlinks. Duplicate bindings across companions are refused.
 The binding reaches the worker and test shells on all harnesses, including warm turns, so the worker runs
@@ -197,7 +197,7 @@ from refusing to touch a file that holds none.
 
 | Key | Meaning | If unset |
 |---|---|---|
-| `BROKER_PUSH_HOSTS` | Comma list of bare hostnames a worker branch may be pushed to (https only). | No pushes |
+| `BROKER_PUSH_HOSTS` | Comma list of hosts a worker branch may be pushed to, each `host` or `host:port` (https only; a bare host means port 443). | No pushes |
 | `GITLAB_WEB_URL` / `GITLAB_API` | GitLab web root; the API defaults to `<web>/api/v4`. | No MRs, no repo catalog |
 | `TICKET_URL_TEMPLATE` | Ticket link format, `{}` is the ticket id, e.g. `https://tracker.example.com/tasks/{}`. | Plain `#<id>` |
 | `BROKER_MCP_SH` | Absolute path of the script you write for tracker ticket reads, comments and labels ([tracker-script.md](tracker-script.md)). | No tracker ticket can start a worker |
@@ -239,7 +239,7 @@ from refusing to touch a file that holds none.
 | `<ROW>_ADAPTER` | The harness a built-in row's workers run on: `cc`, `hermes` or `codex`, see [Choosing a row's harness](#choosing-a-rows-harness). Runtime file changes apply to new routes on SIGHUP; invalid values keep the previous policy. | `cc` |
 | `CODEX_AUTH_FILE`, `CODEX_BACKEND`, `CODEX_BIN`, `CODEX_HOME_ROOT`, `CODEX_SANDBOX_NETWORK` | The Codex harness, see [The Codex harness](#the-codex-harness). | Codex workers are refused |
 
-Process settings read by `app.py`: `PORT` (8787), `CONCURRENCY` (5), `CONFIG_DIR`, `PROMPTS_DIR`,
+Process settings read by `app.py`: `PORT` (8787), `BIND_HOST` (127.0.0.1), `CONCURRENCY` (5), `CONFIG_DIR`, `PROMPTS_DIR`,
 `APPROVED_PROMPTS`, `WORKTREES_ROOT`, `EVENTS_LOG`, `BROKER_MAX_BODY` (largest POST body in bytes, 1048576).
 `routing.py` reads `ROUTES_PATH` (default
 `CONFIG_DIR/routes.json`), the file with your own agent types ([routes.md](routes.md)). Everything else is in
@@ -1008,7 +1008,7 @@ Off by default, and the dashboard stays read-only until you turn them on. With t
 unsettled, and change each row's backend, model and concurrency cap. Each one goes through
 `POST /actions/<verb>`.
 
-The broker only listens on 127.0.0.1, but anything else on that host can still reach it and set any header it
+The broker listens on 127.0.0.1 by default, but anything else on that host can still reach it and set any header it
 wants, so trusting a username header alone isn't enough. Your proxy also sends a secret the broker checks, which
 proves the request came through the proxy's SSO-protected route.
 

@@ -18,7 +18,8 @@ Removing an entry restores its startup value. Bootstrap paths, ports and identit
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PORT` | `8787` | Port on 127.0.0.1 the broker listens on. |
+| `PORT` | `8787` | Port the broker listens on. Compose passes it on too: `PORT=8788 docker compose up -d`. |
+| `BIND_HOST` | `127.0.0.1` | IPv4 address the broker listens on. Any other value logs a warning at startup, because the dashboard has no login: put a firewall or an authenticating proxy in front ([security.md](security.md#what-comes-in)). `0.0.0.0` is every interface; empty means the default. Compose does not pass it on. |
 | `CONCURRENCY` | `5` | Most active turns at once. Positive integer; SIGHUP resizes the existing gate. Growth wakes waiters immediately; shrink never kills holders. |
 | `BROKER_CONFIG_DIR` | unset in source; `/etc/eph-broker` in the RPM service | Bootstrap root for site JSON, broker config and `site.conf`, not prompts or approvals. Set in the process environment, not in the file it selects. Existing sites are never overwritten or filled in by upgrades. |
 | `CONFIG_DIR` | `BROKER_CONFIG_DIR`, else `config/` next to `app.py` | Legacy override for site JSON, broker config and `site.conf`; does not move prompts or approvals. |
@@ -256,7 +257,7 @@ The secrets themselves are in [configuration.md](configuration.md#secrets). Thes
 | `GITLAB_WEB_URL` | unset | GitLab web root. Unset: no MRs and no repo catalog. |
 | `GITLAB_API` | `<GITLAB_WEB_URL>/api/v4` | GitLab API root. |
 | `GITLAB_MR_TIMEOUT` | `15` | Seconds per GitLab API call. |
-| `BROKER_PUSH_HOSTS` | unset | Comma list of bare host names a worker branch may be pushed to, over https. Unset: no pushes. |
+| `BROKER_PUSH_HOSTS` | unset | Comma list of hosts a worker branch may be pushed to, each `host` or `host:port`, always over https. A bare host allows port 443 only. Unset: no pushes. |
 | `REPO_CRED_FILE` | `~/.git-credentials` | The credential store the broker pushes with ([repo-push-cred.md](repo-push-cred.md)). |
 
 ### Worker commit identity
@@ -482,6 +483,8 @@ A Codex reviewer's PASS never auto-merges under CD: only `cc` verdicts (and herm
 do.
 
 ## Notifications
+
+Workers with a configured `ZBUS_ENV` may DM fleet bots using `AGENT_DM_RECIPIENTS` (default `*-bot@*`), except `AGENT_DM_DENY` (default `*-driver-bot@*`, deny wins). This does not create bus identities or allow channel posts. The Hermes general arm allows a valid DM before the exec judge; other commands still go through the judge.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -766,7 +769,7 @@ variable when it needs it; it says nothing about whether a file reload applies.
 | `MENTION_HANDOFF_ENABLED`, `MENTION_HANDOFF_DEDUP_S`, `MENTION_HANDOFF_PROJECTS` | Mixed startup/on-demand | **Hot** |
 | `ZULIP_WAKE_ENABLED`, `ZULIP_AUTOREPLY_ENABLED`, `ZULIP_WAKE_SENDERS`, `ZULIP_WAKE_BOT_SENDERS`, `ZULIP_AUTOREPLY_EXCLUDE`, `ZULIP_AUTOREPLY_TEXT`, `ZULIP_AUTOREPLY_WINDOW_S`, `ZULIP_WAKE_POLL`, `ZULIP_AUTOREPLY_POLL`, `ZULIP_RECONCILE_S`, `ZULIP_MAX_AGE_S`, `ZULIP_HISTORY_TIMEOUT_S`, `ZULIP_REGISTRY_TTL_S`, `ZULIP_BOT_CACHE_TTL_S` | On demand | **Hot** on next reconciliation/listener launch; enabling after an all-off startup starts one reconciliation loop; existing listeners keep launch arguments |
 | `BROKER_HMAC_MODE`, `BROKER_STREAM_ENABLED`, `BROKER_STREAM_MAX`, `BROKER_STREAM_MAX_S`, `BROKER_ACTIONS_ENABLED`, `BROKER_STEER_MID_TURN`, `TICKET_URL_TEMPLATE`, `DASH_INSTANCE_NAME`, `AGENT_DM_RECIPIENTS`, `AGENT_DM_DENY` | On demand | **Hot**; new requests/turn grants only |
-| `PORT`, `BROKER_CONFIG_DIR`, `BROKER_CONFIG`, `BROKER_SITE_ENV`, `CONFIG_DIR`, `PROMPTS_DIR`, `APPROVED_PROMPTS`, `ROUTES_PATH`, `ROUTING_OVERRIDES_FILE`, `BROKER_PROVENANCE_PATH`, `BROKER_PROVENANCE_NEUTRAL`, `BROKER_INBOX_ACCOUNTS`, `BROKER_STATE_PATH`, `BROKER_DRAIN_ON_NEW_JOURNAL`, `EVENTS_LOG`, `COMPLETED_PATH`, `PENDING_MAX_AGE`, `BROKER_MODULES`, `BROKER_MODULE_<NAME>_*`, `XDG_STATE_HOME` | Bootstrap | **Needs restart**: listener, journal recovery, prompt authority and child-process wiring; not runtime policy |
+| `PORT`, `BIND_HOST`, `BROKER_CONFIG_DIR`, `BROKER_CONFIG`, `BROKER_SITE_ENV`, `CONFIG_DIR`, `PROMPTS_DIR`, `APPROVED_PROMPTS`, `ROUTES_PATH`, `ROUTING_OVERRIDES_FILE`, `BROKER_PROVENANCE_PATH`, `BROKER_PROVENANCE_NEUTRAL`, `BROKER_INBOX_ACCOUNTS`, `BROKER_STATE_PATH`, `BROKER_DRAIN_ON_NEW_JOURNAL`, `EVENTS_LOG`, `COMPLETED_PATH`, `PENDING_MAX_AGE`, `BROKER_MODULES`, `BROKER_MODULE_<NAME>_*`, `XDG_STATE_HOME` | Bootstrap | **Needs restart**: listener, journal recovery, prompt authority and child-process wiring; not runtime policy |
 | `WORKTREES_ROOT`, `TMPDIR`, `TURN_CAPTURE_DIR`, `FLEET_USAGE_FILE`, `SPAWN_MODELS_JSON`, `VLLM_CC_ENV`, `FLEET_MODEL_SH`, `SPAWN_SH`, `BROKER_MCP_SH`, `NOTIFY_ZBUS`, `NOTIFY_ZBUS_ENV`, `HERMES_BIN`, `HERMES_HOME_ROOT`, `CODEX_BIN`, `CODEX_HOME_ROOT`, `CODEX_AUTH_FILE`, `ZULIP_THREAD_ROOT`, `ZULIP_STATE_DIR`, `ZULIP_REGISTRY_PATH`, `ZULIP_MCP_SCRIPT`, `ZULIP_UV_BIN` | Bootstrap paths | **Needs restart**: executable, credential and storage roots stay fixed |
 | Row `*_REPO`, `*_REPO_PATH`, `*_WORKTREE_BASE`, `*_MCP_CONFIG`, `INBOX_MCP_CONFIG_DIR`, `CODE_BROWSER_MCP_CONFIG`, `WIKI_CONTENT_SUBDIR`, `*_PUBLISH_REF`, `*_MR_TARGET_REF`, `*_BRANCH_PREFIX`, `CODE_REPO_RUNNER_SEEDS`, `TFA_CWD_BASE` | Bootstrap repo wiring | **Needs restart**: repository/publish authority and filesystem roots |
 | Row `*_AGENT`, `*_ASSIGNEE`, `*_ROW_LABEL`, `*_ROW_SOURCE`, `*_ZBUS_ENV`, `INFRA_GENERAL_LABEL`, `GITHUB_ISSUE_SOURCE`, `GITLAB_ISSUE_SOURCE`, `GITHUB_BOT_LOGIN`, `<ROW>_GIT_NAME`, `<ROW>_GIT_EMAIL`, `<ROW>_GIT_IDENTITY_ENABLED`, `DEV_VIKUNJA_UID`, `MENTION_HANDOFF_USER`, `MENTION_HANDOFF_UID`, `RERUN_CALLER`, `PARKED_LABEL_ID` | Bootstrap identities | **Needs restart**: routing, provenance and audit identity must stay consistent |

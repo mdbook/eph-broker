@@ -224,7 +224,7 @@ def _push_cred_args(base_repo):
     return repo_catalog.broad_cred_git_args_for_path(base_repo)
 
 
-from site_env import push_hosts   # the ONLY hosts a worker branch may ever be pushed to (fail closed)
+from site_env import push_host_of, push_hosts   # the ONLY hosts a worker branch may ever be pushed to (fail closed)
 
 
 class PushTargetRefused(RuntimeError):
@@ -236,8 +236,8 @@ def _gitlab_push_url(path, remote):
     https://<a BROKER_PUSH_HOSTS host>/<...>; otherwise raise PushTargetRefused BEFORE any push. The worker push used to
     go to whatever `origin` was, with ambient creds that include a GitHub token (one push went to a public
     upstream on github.com, which GitHub rejected with a 403). The remote's NAME proves nothing, so callers
-    push to the returned URL, never to the remote name. ssh/file/other-host URLs, and URLs with an embedded
-    password (it would end up in argv), are refused too."""
+    push to the returned URL, never to the remote name. ssh/file/other-host URLs, a port the allowlist does not
+    name, and URLs with an embedded password (it would end up in argv), are refused too."""
     import urllib.parse
     try:
         url = _git(path, "remote", "get-url", "--push", remote, env=_wt_env(path))
@@ -248,7 +248,7 @@ def _gitlab_push_url(path, remote):
     try:
         u = urllib.parse.urlsplit(url)
         # u.password: a token embedded in the URL would land in the push argv -> refuse (creds come from helpers)
-        ok = (u.scheme == "https" and u.hostname in hosts and u.port is None and len(u.path) > 1
+        ok = (u.scheme == "https" and push_host_of(u) in hosts and len(u.path) > 1
               and not u.password and all(0x20 < ord(c) < 0x7f for c in url))   # urlsplit drops tab/CR/LF
     except ValueError:
         ok = False
@@ -925,7 +925,7 @@ class WorktreeManager:
         # Build browser links from the validated push destination, without any URL username.
         u = urllib.parse.urlsplit(push_url)
         project_path = u.path[:-4] if u.path.endswith(".git") else u.path.rstrip("/")
-        web = urllib.parse.urlunsplit((u.scheme, u.hostname or "", project_path, "", ""))
+        web = urllib.parse.urlunsplit((u.scheme, push_host_of(u), project_path, "", ""))
         log.info("save_commits key=%s: preserved %s on %s", key, head, branch)
         return {"branch": branch, "sha": head,
                 "branch_url": f"{web}/-/tree/{urllib.parse.quote(branch, safe='')}",

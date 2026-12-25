@@ -99,7 +99,7 @@ sudo systemctl enable --now eph-broker
 curl -s 127.0.0.1:8787/health
 ```
 
-The broker only listens on 127.0.0.1 (`BIND_HOST` in `app.py`). Put a reverse proxy in front of it for webhooks
+The broker listens on 127.0.0.1 unless you set [`BIND_HOST`](settings.md#process-and-files). Put a reverse proxy in front of it for webhooks
 and the dashboard.
 
 ## Wiring the webhooks

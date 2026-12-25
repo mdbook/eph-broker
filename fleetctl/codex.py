@@ -9,7 +9,7 @@ import os
 from fleetctl import control_socket
 # The client moved to control_socket. verdict and the client's modules stay reachable here for callers and tests.
 from fleetctl.control_socket import CONNECT_TIMEOUT_S, MAX_BYTES, socket, struct, time, verdict  # noqa: F401
-from fleetctl.panes import BUSY, IDLE, UNKNOWN, Classification
+from fleetctl.panes import BUSY, IDLE, TIMEOUT, UNKNOWN, Classification
 
 NEW_TIMEOUT_S = 60
 STATUS_MAX_AGE_S = 300
@@ -37,6 +37,8 @@ def observe(row):
     lines, why = call(row, {"op": "queue"}, timeout=CONNECT_TIMEOUT_S)
     if lines is None:
         return Classification(UNKNOWN, None, why)
+    if control_socket.queue_timed_out(lines):
+        return Classification(TIMEOUT, None, control_socket.NO_ANSWER)
     queue = next((d for d in lines if d.get("type") == "queue"), {})
     if "busy" not in queue:
         return Classification(UNKNOWN, None, "queue op gave no busy flag")

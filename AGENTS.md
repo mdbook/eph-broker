@@ -63,12 +63,12 @@ python3 tests/test_routes.py
 ```
 
 Each test file is a plain script with stdlib `assert`s and a `__main__` runner, not a pytest suite. Run as a
-script, `tests/test_broker.py` forces its own fixture overlays (`tests/fixtures/site.test.env`,
-`provenance.test.json` and the rest) so the run never reads the deployment's `config/site.env` or
+script, `tests/test_broker.py` forces its own fixture overlays (`tests/fixtures/site.test.conf`,
+`provenance.test.json` and the rest) so the run never reads the deployment's `config/site.conf` or
 `config/provenance.json`. Prefer the script form, and treat `sh tools/check.sh` as the result that counts.
 
 Run the broker locally with nothing attached (after copying `config/provenance.example.json` to
-`config/provenance.json` and `config/site.example.env` to `config/site.env`):
+`config/provenance.json` and `config/site.example.conf` to `config/site.conf`):
 
 ```sh
 EVENTS_LOG=$PWD/events.jsonl python3 app.py
@@ -83,7 +83,7 @@ curl -s 127.0.0.1:8787/health
   suite that covers the module you change. A new suite file has to be added to `tools/check.sh` or it never
   runs.
 - Settings come from environment variables with defaults in code. A new variable goes in
-  [docs/settings.md](docs/settings.md); neutral example values go in `config/site.example.env`.
+  [docs/settings.md](docs/settings.md); neutral example values go in `config/site.example.conf`.
 - Docs voice: plain and direct, no em dashes. Use example hosts (`gitlab.example.com`) and documentation
   address ranges (192.0.2.0/24, 198.51.100.0/24), never a real host, address or account.
 - Test data uses ticket ids in the 9000 to 9999 range.
@@ -129,7 +129,7 @@ Details in [docs/prompts.md](docs/prompts.md).
 
 Unless the task is specifically about them:
 
-- Deployment config: `config/site.env`, `config/provenance.json`, `config/inbox-accounts.json`,
+- Deployment config: `config/site.conf`, `config/provenance.json`, `config/inbox-accounts.json`,
   `config/deploy-paths.json`, `config/pool-vikunja-ids.json` and
   `packaging/eph-broker.service.d/05-site.conf`. These hold one site's settings. Change the
   `*.example.*` templates instead.

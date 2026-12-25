@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- A fleetctl clear for a Hermes or Codex agent is no longer refused because one status reply was slow. The broker asks
+  again until `FLEETCTL_IDLE_WAIT_S` is over, and still sends `/new` only after an idle answer. If the time runs out
+  on a slow reply, the refusal says that the agent's gateway did not answer in time.
+- The turn time limit test in `tests/test_config.py` no longer needs bubblewrap, so CI passes again.
+- `sh tools/check.sh` passes on a fresh public checkout with no site config, and CI runs that whole gate on the public
+  tree.
+- `BROKER_PUSH_HOSTS` takes `host:port` for a GitLab on another port. Pushes stay HTTPS only, and a bare host still
+  allows port 443 only.
+- New setting `BIND_HOST` (default `127.0.0.1`). Any other address logs a warning at startup.
+- `PORT` works with Compose, health check included.
+- The [first merge request guide](docs/first-merge-request.md) sets up the checkout directory and the push credential
+  before the clone. [SECURITY.md](SECURITY.md) says how to report a security hole privately.
 - The worker sandbox closes three gaps. A worker can commit but no longer change the shared `.git/config`, hooks,
   attributes or worktree pointers. Its `~/.claude` settings, hooks, plugins, skills, agents and commands are read-only,
   while the login and sessions stay writable. Files on the secret-file list are hidden in the home directory, the base

@@ -31,6 +31,8 @@ Modules:
   heartbeat the heartbeat plan: who is due, who gets a reminder, who is escalated. It sends nothing.
   heartbeat_sender  sends what the plan says every minute, takes the answers and pages about an agent that stays silent.
   models    the ModelPolicy interface: an agent's model and effort per mode, from a JSON file or a site's command.
+  usage     reads plan usage and works out which mode it calls for. It changes nothing.
+  ratchet   changes the mode to what usage calls for, and back after the reset.
 
 The pieces are pluggable behind small interfaces. This file picks the session runtime from settings:
 

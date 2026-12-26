@@ -766,9 +766,13 @@ reads the registry until both `BROKER_HOST` and `FLEETCTL_REGISTRY_PATH` are set
 | `FLEETCTL_LEASE_POOL_PATH` | unset (off) | JSON file of bot identities that temporary agents can borrow ([format](fleetctl.md#identity-leases)). `fleetctl start` uses it. |
 | `FLEETCTL_LEASE_STATE_DIR` | unset (off) | Private folder (mode 0700) for the lease state. Needed with `FLEETCTL_LEASE_POOL_PATH`. |
 | `FLEETCTL_LEASE_TTL_S` | `3600` | Seconds until a lease that is not renewed expires (at least 1). An expired lease is lent again only when its owner is known to be gone. |
-| `FLEETCTL_USAGE_MIN_PCT`, `FLEETCTL_USAGE_LEAN_PCT`, `FLEETCTL_USAGE_LEAN_PROJECTED_PCT` | `98`, `90`, `110` | Plan usage that calls for min; for lean; and the projected use at the reset that lean also needs ([fleetctl.md](fleetctl.md#plan-usage)). Nothing reads the `FLEETCTL_USAGE_` settings yet. |
+| `FLEETCTL_USAGE_MIN_PCT`, `FLEETCTL_USAGE_LEAN_PCT`, `FLEETCTL_USAGE_LEAN_PROJECTED_PCT` | `98`, `90`, `110` | Plan usage that calls for min; for lean; and the projected use at the reset that lean also needs ([fleetctl.md](fleetctl.md#plan-usage)). |
 | `FLEETCTL_USAGE_MAX_AGE_S` | `3600` | A usage reading older than this many seconds is not used. |
 | `FLEETCTL_USAGE_LOOSEN_AFTER_S`, `FLEETCTL_USAGE_LOOSEN_MARGIN_PCT` | `1800`, `5` | Seconds a mode set by usage stays at least, and how many points below its limit every window must be before it is loosened. |
+| `FLEETCTL_USAGE_FILES` | unset | Comma-separated `KEY:account=/absolute/path` entries: the usage snapshots that count for each mode line, for example `FLEET_MODE:main=/run/eph-broker/usage.json`. A bad entry logs an error and keeps `FLEETCTL_RATCHET` off. |
+| `FLEETCTL_RATCHET` | `off` | `on` tightens and loosens the mode by plan usage ([fleetctl.md](fleetctl.md#letting-usage-change-the-mode)), `log` only logs what it would do. Needs `FLEETCTL_MODE_PATH` and `FLEETCTL_USAGE_FILES`. Any other value logs an error and counts as off. |
+| `FLEETCTL_RATCHET_PERIOD_S` | `300` | Seconds between two looks at the usage (at least 1). |
+| `FLEETCTL_RATCHET_PAGE_TO` | unset | Name to DM about a mode change or usage that can't be read. Unset, or no bus: the broker log only. |
 | `FLEETCTL_MODE_PATH` | unset (off) | Text file with the fleet's operating mode on a line like `FLEET_MODE: lean` ([fleetctl.md](fleetctl.md#the-fleet-mode)). Agents that list the mode in `stand_down_modes` are [not restarted](fleetctl.md#standing-an-agent-down-by-mode). |
 | `FLEETCTL_MODE_KEYS` | unset | Comma-separated `harness=KEY` pairs for harnesses with their own mode line, for example `codex=CHATGPT_MODE`. Every other harness uses `FLEET_MODE`. A bad entry is logged and left out. |
 | `FLEETCTL_MODE_AFTER_CMD` | unset | Command that `fleetctl mode set` runs after a change, without a shell or arguments, for example a script that commits the mode file ([fleetctl.md](fleetctl.md#changing-the-mode)). If it fails, the change stays. |

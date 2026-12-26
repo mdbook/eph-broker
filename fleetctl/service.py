@@ -1,8 +1,8 @@
 """fleetctl/service.py: start and stop the control plane's parts, inside the broker or as a process of their own.
 
-FLEETCTL_ROLE says which process runs the supervise loop, the clear driver, the context watcher and the heartbeat:
-`embedded` (the default) is the broker, `separate` is `python3 -m fleetctl serve`, so that restarting the broker leaves them alone. The
-other process refuses, and an unknown value makes both refuse.
+FLEETCTL_ROLE says which process runs the supervise loop, the clear driver, the context watcher, the heartbeat and the
+usage ratchet: `embedded` (the default) is the broker, `separate` is `python3 -m fleetctl serve`, so that restarting the
+broker leaves them alone. The other process refuses, and an unknown value makes both refuse.
 
 Two control planes on one box would start the same agent twice and type into the same pane, so whoever runs the parts
 holds a lock file in FLEETCTL_STATE_DIR until it exits. The kernel drops the lock with the process, so a crash leaves
@@ -27,8 +27,8 @@ import signal
 import threading
 
 import site_env
-from fleetctl import (api_actions, bus, clear, context, fleet_api, heartbeat_sender, mode_restarts, panes, registry, report,
-                      restarts, status, supervise, watchdog)
+from fleetctl import (api_actions, bus, clear, context, fleet_api, heartbeat_sender, mode_restarts, panes, ratchet,
+                      registry, report, restarts, status, supervise, watchdog)
 
 log = logging.getLogger("eph-broker.fleetctl.service")
 
@@ -40,11 +40,11 @@ LOCK_NAME = "control-plane.lock"
 REPORT_PERIOD_S = 30.0      # longest wait between two watchdog pings of a `serve` without a supervisor
 
 # In start order. The first STATUS_PARTS are the arguments of fleetctl/status.py. None for a part that does not run.
-Parts = collections.namedtuple("Parts", "supervisor clear context heartbeat", defaults=(None,))
+Parts = collections.namedtuple("Parts", "supervisor clear context heartbeat ratchet", defaults=(None, None))
 STATUS_PARTS = 3
 OFF = Parts(None, None, None)
-MODULES = Parts(supervise, clear, context, heartbeat_sender)
-NAMES = Parts("supervise", "clear", "context", "heartbeat")
+MODULES = Parts(supervise, clear, context, heartbeat_sender, ratchet)
+NAMES = Parts("supervise", "clear", "context", "heartbeat", "ratchet")
 
 
 class LockHeld(ValueError):
@@ -60,7 +60,8 @@ def start_all():
     mode_restarts.connect(supervisor, state_dir())
     watcher = context.start_from_env(driver)
     report.connect(supervisor, watcher)
-    return Parts(supervisor, driver, watcher, heartbeat_sender.start_from_env(driver, supervisor, state_dir()))
+    return Parts(supervisor, driver, watcher, heartbeat_sender.start_from_env(driver, supervisor, state_dir()),
+                 ratchet.start_from_env(state_dir()))
 
 
 def stop_all(parts):
@@ -136,11 +137,13 @@ def _build():
     """New Parts from the current settings, not started. Raises ValueError naming everything that is wrong."""
     problems = [] if role() == SEPARATE else ["FLEETCTL_ROLE is no longer separate (restart to change the role)"]
     supervisor, driver = supervise.from_env(), clear.from_env()
-    parts = Parts(supervisor, driver, context.from_env(driver), heartbeat_sender.from_env(driver))
+    parts = Parts(supervisor, driver, context.from_env(driver), heartbeat_sender.from_env(driver), ratchet.from_env())
     for name, module, part in zip(NAMES, MODULES, parts):
         if part is None:
             if module.enabled():
                 problems.append("%s is turned on but its settings are not valid" % name)
+            continue
+        if part is parts.ratchet:       # it reads no registry
             continue
         # A new part has no last good copy to fall back on, so a file that can't be read now must not replace one.
         part.loader.load()
@@ -253,8 +256,8 @@ class Service:
         """Build new parts from the site config as it is now and swap them in, or keep the old ones and log why."""
         before = dict(os.environ)
         for part in self.parts:
-            if part is not None:
-                part.loader.pin()       # a sweep during the build must not see the new registry path or host
+            if part is not None and part is not self.parts.ratchet:
+                part.loader.pin()      # a sweep during the build must not see the new registry path or host
         try:
             missing = [path for path in self.files if not os.path.exists(path)]
             if missing:                 # it would read as "no settings" and turn everything off
@@ -281,6 +284,7 @@ class Service:
         mode_restarts.connect(new.supervisor, self.folder, old.supervisor)
         report.connect(new.supervisor, new.context)
         heartbeat_sender.connect(new.heartbeat, new.supervisor, self.folder, old.heartbeat)
+        ratchet.connect(new.ratchet, self.folder, old.ratchet)
         for part in new:
             if part is not None:
                 part.start()

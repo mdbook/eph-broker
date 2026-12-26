@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- fleetctl can switch the fleet to a cheaper mode when plan usage nears its limit, and back after the reset. It only goes
+  back from a mode it set itself, and sends one message per change. Off by default: `FLEETCTL_RATCHET=log` only logs what
+  it would do, `on` does it. It needs `FLEETCTL_MODE_PATH` and `FLEETCTL_USAGE_FILES`. See
+  [docs/fleetctl.md](docs/fleetctl.md#letting-usage-change-the-mode).
 - The launcher row can start a ticket's interactive agent on another box, through the signed API of `fleetctl serve`. The
   broker follows the start, also after a restart, and comments on the ticket how it went. Off by default:
   `LAUNCHER_BACKEND=fleet` and `LAUNCHER_FLEET_HOST`. See

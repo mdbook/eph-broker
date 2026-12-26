@@ -13,7 +13,7 @@ lean needs a high percentage and a projection past the plan. Only the hard limit
 Fail closed: a reading that is expired, old or malformed calls for no mode, and it also blocks loosening, because
 nobody knows what that window holds. A mode somebody else set is tightened when needed and never loosened.
 
-Nothing calls this module yet. Settings are in docs/fleetctl.md.
+fleetctl/ratchet.py applies the answers. Settings are in docs/fleetctl.md.
 """
 import abc
 import collections
@@ -36,8 +36,9 @@ WINDOWS = (("five_hour", 5 * 3600), ("seven_day", 7 * 86400))      # the snapsho
 Reading = collections.namedtuple("Reading", "axis account window percent resets_at window_s wrote_at")
 # The mode to go back to, and when this tool last set the current one.
 Remembered = collections.namedtuple("Remembered", "mode set_at")
-# mode is the current one when nothing should change; reason is one line for a log or a message.
-Decision = collections.namedtuple("Decision", "mode reason")
+# mode is the current one when nothing should change; reason is one line for a log or a message. reading is the one that
+# a change goes by: the one that calls for the tighter mode, or the highest percentage when loosening.
+Decision = collections.namedtuple("Decision", "mode reason reading", defaults=(None,))
 Limits = collections.namedtuple("Limits", "min_pct lean_pct lean_projected_pct max_age_s loosen_after_s loosen_margin_pct")
 DEFAULT_LIMITS = Limits(min_pct=98.0, lean_pct=90.0, lean_projected_pct=110.0, max_age_s=3600.0,
                         loosen_after_s=1800.0, loosen_margin_pct=5.0)
@@ -172,7 +173,7 @@ def decide(readings, current, set_by, remembered, now, limits=DEFAULT_LIMITS):
         rank, r = max(calls, key=lambda call: call[0])
         if rank > MODES.index(current):
             return Decision(MODES[rank], "%s of %s is at %g%%, heading for %.0f%% at the reset" % (
-                r.window, r.account, r.percent, projected(r, now, limits)))
+                r.window, r.account, r.percent, projected(r, now, limits)), r)
 
     if set_by != SET_BY:
         return Decision(current, "no tighter mode is called for, and this tool did not set the current one")
@@ -188,7 +189,8 @@ def decide(readings, current, set_by, remembered, now, limits=DEFAULT_LIMITS):
     limit = limits.lean_pct if MODES.index(target) < MODES.index(LEAN) else limits.min_pct
     if any(r.percent > limit - limits.loosen_margin_pct for r in usable):
         return Decision(current, "a window is not yet %g points below %g%%" % (limits.loosen_margin_pct, limit))
-    return Decision(target, "every window is at least %g points below %g%%" % (limits.loosen_margin_pct, limit))
+    return Decision(target, "every window is at least %g points below %g%%" % (limits.loosen_margin_pct, limit),
+                    max(usable, key=lambda r: r.percent))
 
 
 def _heat(reading, now, limits):

@@ -40,6 +40,10 @@ class ModeSource(abc.ABC):
         """(mode, error) for one axis, never raises. mode is always one of MODES: DEFAULT_MODE when it cannot be told.
         error is "" when all is well. A text next to a usable mode is a warning about the source."""
 
+    def set_by(self, axis):
+        """Who set the axis's mode, or None when that can't be told. The default can't tell."""
+        return None
+
     def axes(self):
         """Every axis that a row can be on, DEFAULT_KEY first."""
         return [DEFAULT_KEY] + sorted(set(self.keys.values()) - {DEFAULT_KEY})
@@ -70,6 +74,15 @@ class FileModeSource(ModeSource):
             return self._report(None, DEFAULT_MODE, "mode file unusable: %s" % e)
         self._report(None, None, "")
         return self._report(axis, *self._pick(axis, values))
+
+    def set_by(self, axis):
+        """The value of the one `KEY_BY` line, None without exactly one."""
+        try:
+            with open(self.path, encoding="utf-8", errors="replace") as f:
+                values = [line.partition(":")[2].strip() for line in f if line.startswith(axis + "_BY:")]
+        except OSError:
+            return None
+        return values[0] if len(values) == 1 else None
 
     def _pick(self, axis, values):
         """(mode, error) from every value the file gives this axis."""

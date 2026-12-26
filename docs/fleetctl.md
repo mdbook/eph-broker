@@ -1781,7 +1781,7 @@ The store passes `bot_env` paths on and never opens the files. Two rows with the
 ## Plan usage
 
 `fleetctl/usage.py` works out which mode (high, normal, lean, min or zero) the current plan usage calls for. It
-changes nothing, and nothing calls it yet.
+changes nothing itself; [the ratchet](#letting-usage-change-the-mode) acts on it.
 
 A `UsageSource` returns readings. The shipped `FileUsageSource` reads one JSON file per account, with times in epoch
 seconds:
@@ -1805,6 +1805,31 @@ going back to normal, the min limit when going back to lean. A window without a 
 the remembered mode is high, it goes back to normal.
 
 The numbers are the `FLEETCTL_USAGE_` settings in [settings.md](settings.md#fleet-control-plane).
+
+### Letting usage change the mode
+
+`fleetctl/ratchet.py` asks `decide` every 5 minutes and writes the answer into [the mode file](#the-fleet-mode), for each
+mode line on its own. The file needs the three lines that [`mode set`](#changing-the-mode) needs. Start with `log`:
+
+```sh
+FLEETCTL_RATCHET=log
+FLEETCTL_USAGE_FILES=FLEET_MODE:main=/run/eph-broker/usage.json,FLEET_MODE:second=/run/eph-broker/usage-2.json
+FLEETCTL_RATCHET_PAGE_TO=operator
+```
+
+`log` says what `on` would do, also when the mode file would refuse the change. It writes, sends and saves nothing.
+
+- **Whose mode.** It writes `usage` as `KEY_BY` and loosens only while that name still stands there with the mode it set.
+  A change by a person at the same moment wins. Give your own name with `--by`, not `usage`.
+- **A looser mode set by a person is tightened again** at the next look while usage still calls for it. To keep it, set
+  `FLEETCTL_RATCHET` to `log` first.
+- **Memory.** The mode to go back to is in `ratchet-KEY.json` in `FLEETCTL_STATE_DIR`, so a restart changes nothing.
+  Without a usable file nothing is loosened: set the mode yourself.
+- **Messages.** One message per change goes to `FLEETCTL_RATCHET_PAGE_TO` with the old and new mode, the window, its
+  percentage and its reset time. An account without any usable reading for an hour is paged once. An unsent message is
+  tried again at every look.
+- It never sets `high` or `zero`. Unlike `mode set`, it doesn't tell the agents and doesn't run `FLEETCTL_MODE_AFTER_CMD`.
+- Run it on one box only when several share a mode file: the memory is per box.
 
 ## The fleet mode
 
@@ -2061,8 +2086,8 @@ the broker log. Like the dashboard, both endpoints have no login ([security.md](
 
 ## Its own process
 
-By default the supervise loop, the clear driver, the context watcher and the heartbeat run inside the broker, so restarting it
-restarts them too. To keep them apart:
+By default the supervise loop, the clear driver, the context watcher, the heartbeat and the usage ratchet run inside the
+broker, so restarting it restarts them too. To keep them apart:
 
 1. If the broker's unit is `Type=notify` ([Watchdog](#watchdog-systemd)), set it back to `Type=simple` and take out
    `WatchdogSec` first (after editing a unit file by hand, run `systemctl daemon-reload`). A broker that does not run the supervise loop never reports ready and never pings, so systemd
@@ -2079,7 +2104,7 @@ curl -s 127.0.0.1:8788/health
 
 ```json
 {"ok": true, "role": "separate", "idle": false, "last_reload_ok": null,
- "parts": {"supervise": "on", "clear": "refused", "context": "off", "heartbeat": "off"}, "fleetctl": {"...": "as in the broker"}}
+ "parts": {"supervise": "on", "clear": "refused", "context": "off", "heartbeat": "off", "ratchet": "off"}, "fleetctl": {"...": "as in the broker"}}
 ```
 
 `refused` is a part that is turned on but could not start because of its settings; the log says why. With nothing turned
@@ -2281,6 +2306,8 @@ covers preparing the command gate: its values, each refusal, the clean-up and `F
 deferral, a stood-down row, a folder that cannot be written, a full disk, a damaged file and a time in the future.
 `tests/test_fleetctl_heartbeat_sender.py` covers sending them: the dry run, answers, silence up to the page, the pause, a
 failing bus and registry, the template and a restart in the middle of an episode.
+`tests/test_fleetctl_ratchet.py` covers the mode by plan usage: log mode, tightening once and twice, loosening, a person's
+change before and during a write, a restart, lost memory, old readings, two axes and two accounts.
 `tests/test_fleetctl_service.py` covers both roles, the lock, and the real `serve` command: idle, good and bad reloads,
 SIGTERM, a start with no ticket settings and systemd pings without a supervise loop. It also checks the packaged unit and
 the spec's lines for it, with `systemd-analyze verify` where that exists.

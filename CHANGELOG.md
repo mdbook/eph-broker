@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- More fixes for `LAUNCHER_BACKEND=fleet`: a start that may have reached the other box never ends without a comment, and
+  none that the box said was `running` ends as "nothing ran" after a repeat. A box that is down is asked once in 30 seconds.
 - fleetctl's pages and graphs stay true after a disk error, a reload or a removed agent. A state folder that works again is
   no longer paged. A new agent under the name of a removed one is paged about when it stays silent. An account whose usage
   file is no longer written gets one page that names its windows, not two. An agent state that empties during a reload is

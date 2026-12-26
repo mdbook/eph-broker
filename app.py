@@ -658,7 +658,6 @@ class Broker:
                             break
             self.coalescer._checkpoint()
         self._box_sessions = {}              # ref -> (Ticket, the box's session names or None), read together
-        self._pass = threading.local()       # .box_silent: did the other box fail to answer in this tick() already?
         if fleet is None and self.state and self.state.get(fleet_launcher.STATE_KEY, {}):
             log.warning("fleet launcher: LAUNCHER_BACKEND is script, but the journal still holds starts on another box "
                         "that nobody follows now: %s. Set it back to fleet until they are over.",
@@ -810,10 +809,7 @@ class Broker:
         # An event of the launcher's row also needs to know what runs on the other box, and waits like for a ticket.
         ask_box = (self.fleet_launches is not None and ticket is not None and not self._closed_or_held(ticket)
                    and not self.router.left_row(ref, "tfa", ticket))
-        silent = getattr(self._pass, "box_silent", None)       # None outside of tick()
-        names = self.fleet_launches.sessions() if ask_box and not silent else None
-        if ask_box and names is None and silent is False:
-            self._pass.box_silent = True
+        names = self.fleet_launches.sessions() if ask_box else None
         with self.coalescer.lock:
             self._box_sessions.pop(ref, None)
             if ask_box:
@@ -1268,13 +1264,9 @@ class Broker:
         if self.fleet_launches is not None:
             self.fleet_launches.tick()
         self._alert_stuck_intake()
-        self._pass.box_silent = False        # one failed question to the other box answers for every ticket below
-        try:
-            self._retry_kept_events()
-            if self._schedule() is False:    # stopped at a row whose ticket wasn't fetched: once more, with it
-                self._schedule()
-        finally:
-            self._pass.box_silent = None
+        self._retry_kept_events()
+        if self._schedule() is False:        # stopped at a row whose ticket wasn't fetched: once more, with it
+            self._schedule()
         self._cd_retry_send_owed()
 
     def _schedule(self):
@@ -2443,13 +2435,19 @@ class Broker:
                 key, f"<p><b>It is unclear whether the agent {html.escape(name)} for this ticket started on "
                      f"{html.escape(host)}:</b> <code>{html.escape(reason)}</code>. Look for it there before you assign the "
                      "ticket again.</p>",
-                f"agent launch for {key}: unclear whether {name} started on {host}, look for it there: {reason}")
+                f"agent launch for {key}: unclear whether {name} started on {host}, look for it there: "
+                f"{_one_line(reason)}")
 
     def _not_started(self, ref, why, send=None):
         (send or self._report_failure)(
             ref, f"<p><b>The agent for this ticket did not start:</b> <code>{html.escape(why)}</code>. "
                  "Nothing ran. Assign the ticket again once this is fixed.</p>",
-            f"agent launch for {ref} failed, nothing started: {why}")
+            f"agent launch for {ref} failed, nothing started: {_one_line(why)}")
+
+
+def _one_line(text):
+    """For an alert, which may end up in the log: text from another box must not forge a line there."""
+    return "".join(c if c.isprintable() else " " for c in text)
 
 
 def _is_zulip_event(evt):

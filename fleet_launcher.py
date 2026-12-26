@@ -7,8 +7,10 @@ are signed (fleetctl/fleet_api.py). app.Broker decides whether a ticket gets an 
   so after a lost answer or a broker restart the same request can be asked about, and sent again if it never arrived.
 - tick() follows each start on a thread until it is ok, refused or unclear, and then calls `finished`. That call can come
   twice when the broker stops right after it.
-- A start that waited, or that has to be sent again, first asks `unwanted` whether the ticket still wants an agent. One
-  that the box took is never called off: when the box has the agent but no record of the request, it ends as unclear.
+- A start that waited, or that has to be sent again, first asks `unwanted` whether the ticket still wants an agent. Only
+  one that was never sent is called off without a word. One that was sent may have arrived, whatever the box says later, so
+  it ends as unclear: when the ticket no longer wants it, when the box has the agent but no record of the request, and when
+  the box said `running` and then refuses it as it is sent again.
 - 24 hours of failures in a row end a start, and so do 24 hours of `running`.
 
 Nothing here runs the local launcher script: a box that doesn't answer is asked again.
@@ -31,6 +33,7 @@ OK, REFUSED, UNCLEAR = "ok", "refused", "unclear"
 POLL_S = 5
 RECHECK_S = 30              # a start not sent by then asks for its ticket and the box's sessions again
 ARRIVES_S = 2 * fleet_api.MAX_AGE_S     # after this long the box refuses a request that is still on its way
+SILENT_S = 30               # after a failed sessions() the box counts as silent for so long, and nobody waits for it
 ALERT_AFTER = 5             # failed tries, a few minutes
 RUNNING_MAX_S = 24 * 3600   # a start that is still `running` by then ends as unclear
 REASON_MAX = 1000           # characters of the box's reason. The steps for freeing a bot name by hand have to fit.
@@ -40,7 +43,7 @@ NOT_DONE = {400: "the box did not accept the request", 403: "the box does not al
             404: "the box has no such address (are /fleet/v1/sessions and /fleet/v1/requests/ forwarded?)",
             409: "the box knows the request id already",
             413: "the ticket's text is too long for the box"}
-NO_RECORD = "it answers 404 for the request (is /fleet/v1/requests/ forwarded?)"
+NO_RECORD = "answers 404 for the request (is /fleet/v1/requests/ forwarded?)"
 
 
 def settings():
@@ -66,6 +69,7 @@ class FleetLauncher:
         self.host, self.harness, self.lock, self.store = host, harness, lock, store
         self._unwanted, self._finished, self._alert = unwanted, finished, alert
         self.thread = None                  # the last pass (tests join it)
+        self._silent_at = 0                 # when sessions() last got no answer
         self.reload()
         for box in sorted({host, *(job["host"] for job in self.jobs.values())}):
             try:
@@ -78,10 +82,14 @@ class FleetLauncher:
         self.jobs = self.store.get(STATE_KEY, {}) if self.store is not None else {}
 
     def sessions(self):
-        """The names of the agents on the box, or None when it can't be asked."""
+        """The names of the agents on the box, or None when it can't be asked. One failed question answers for every
+        ticket in the next SILENT_S: each would wait for the timeout."""
+        if 0 <= time.time() - self._silent_at < SILENT_S:
+            return None
         try:
             return boxes.sessions(boxes.client(self.host))
         except (ValueError, fleet_api.FleetApiError) as e:
+            self._silent_at = time.time()
             log.warning("fleet launcher: cannot ask %s for its sessions: %s", self.host, e)
             return None
 
@@ -155,11 +163,11 @@ class FleetLauncher:
             if job["sends"] or now - job["at"] > RECHECK_S:
                 names = boxes.sessions(client)
                 if job["sends"] and request["name"] in names:
-                    return UNCLEAR, "the box lists the agent, but " + NO_RECORD, None
+                    return UNCLEAR, "the box lists the agent, but it " + NO_RECORD, None
                 why = self._unwanted(key, names)
                 if why and now - job["sent_at"] > ARRIVES_S:
-                    if job.get("running_at"):       # it did arrive, so nobody can say that nothing runs
-                        return UNCLEAR, "%s, and %s" % (why, NO_RECORD), None
+                    if job["sends"]:                # it may have arrived and only the answer got lost
+                        return UNCLEAR, "%s, and the box %s" % (why, NO_RECORD), None
                     return None, why, None
                 if why:
                     job.update(fails=0, failed_at=0, next_at=now + POLL_S)
@@ -170,9 +178,9 @@ class FleetLauncher:
             try:
                 answer = client.start(**request)
             except fleet_api.FleetApiError as e:
-                # After an earlier try a 404 or 409 says nothing about that one.
-                if e.status in NOT_DONE and (job["sends"] == 1 or e.status not in (404, 409)):
-                    return REFUSED, NOT_DONE[e.status], None
+                # After an earlier try a 404 or 409 says nothing about that one. Once the box said `running` it's over.
+                if e.status in NOT_DONE and (job["sends"] == 1 or job.get("running_at") or e.status not in (404, 409)):
+                    return self._refused(job, NOT_DONE[e.status])
                 raise
         outcome, reason, bus_name = (answer.get(k) for k in ("outcome", "reason", "bus_name"))
         if outcome in (OK, REFUSED, UNCLEAR):
@@ -180,6 +188,8 @@ class FleetLauncher:
                 log.warning("fleet launcher: %s sent an unusable bus name for %s: %.200r", job["host"], request["name"],
                             bus_name)
                 bus_name = None
+            if outcome == REFUSED:
+                return self._refused(job, str(reason)[:REASON_MAX])
             return outcome, str(reason)[:REASON_MAX], bus_name
         if outcome != "running":
             raise ValueError("the box sent no outcome")
@@ -187,6 +197,14 @@ class FleetLauncher:
         if now - job["running_at"] >= RUNNING_MAX_S:
             return UNCLEAR, "still running after %d hours" % (RUNNING_MAX_S // 3600), None
         return None
+
+    @staticmethod
+    def _refused(job, why):
+        """The end of a start that the box refused. When it was sent again and the box said `running` before, the agent
+        may run from the earlier try, and may be why this one was refused."""
+        if job["sends"] > 1 and job.get("running_at"):
+            return UNCLEAR, "the box said `running`, and refused the start after it was sent again: " + why, None
+        return REFUSED, why, None
 
     def _failed(self, key, job, why):
         now = time.time()

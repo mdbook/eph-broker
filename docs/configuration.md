@@ -371,12 +371,13 @@ apply there.
 
 - The agent is called `tfa-BACKEND-task-ID`, with `TFA_BACKEND` as the backend. No second one is started while the box has a
   live agent for that ticket. When the box can't be asked, or its last sweep is more than 3 minutes old, the event is kept and
-  tried again for up to 24 hours.
+  tried again for up to 24 hours. After a failed question the broker leaves the box alone for 30 seconds.
 - The broker follows each start, also after its own restart, and comments on the ticket: started with the agent's name, not
   started and why, or unclear. In the last two cases it also alerts ops. Set `BROKER_STATE_PATH` or `COMPLETED_PATH`: without
-  a journal a restart forgets starts that are under way. A start ends as unclear after 24 hours without an outcome, or
-  when the box lists the agent but has no record of the request. A proxy in front of the box has to forward
-  `/fleet/v1/requests/` as well as `/fleet/v1/sessions`.
+  a journal a restart forgets starts that are under way. A start ends as unclear after 24 hours without an outcome. So
+  does one that was sent and that the box has no record of, when the box lists the agent, when it refuses the start as it is
+  sent again after it said `running`, or when the ticket no longer wants an agent. A proxy in front of the box has to
+  forward `/fleet/v1/requests/` as well as `/fleet/v1/sessions`.
 - Before you change `LAUNCHER_BACKEND` or `LAUNCHER_FLEET_HOST`, let running starts and agents finish first.
 - The ticket is assigned to the bot name that the box leased, if `config/pool-vikunja-ids.json` has an id for it.
 - An agent that ended keeps its name until `fleetctl stop NAME` on its box. Until then a new start for the ticket is refused,

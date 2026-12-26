@@ -877,25 +877,22 @@ def worker_env(base, route, backend_env=None, worker=None):
     return env
 
 
+def write_state_masks(granted=False):
+    """What a sandboxed worker of any harness must not see while grants are on: the grant files and every relay's
+    queues (write_grant.state_dirs). Empty with WORKER_SANDBOX=off."""
+    if sandbox.check() is None or not (granted or write_grant.enabled()):
+        return ()
+    return write_grant.make_state_dirs()
+
+
 def _write_relay(worker, route, capability, env, writable):
     """(relay or None, masked paths) for a Claude Code turn. In the sandbox, a granted worker's wrapper calls run in
-    the broker's write relay (codex_write.py), as on Codex. With WORKER_SANDBOX=off nothing changes.
-
-    While grants are on, no sandboxed worker sees the grant files or another run's relay queue."""
+    the broker's write relay (codex_write.py), as on Codex. With WORKER_SANDBOX=off nothing changes."""
     granted = capability == "code" and bool(getattr(worker, "write_grant_path", None))
-    if sandbox.check() is None or not (granted or write_grant.enabled()):
-        return None, ()
-    grants = write_grant.grant_dir().rstrip("/")
-    root = grants + "-relay"
-    try:
-        for d in (grants, root):
-            os.makedirs(d, mode=0o700, exist_ok=True)     # a mask needs an existing path at launch
-    except OSError as e:
-        if granted:
-            raise
-        log.warning("write relay: cannot create %s (%s)", root, e)     # an ungranted worker does not need it
-    if not granted:
-        return None, (grants, root)
+    masked = write_state_masks(granted)
+    if not (granted and masked):
+        return None, masked
+    root = write_grant.relay_dir()
     from . import codex_write                             # lazy: it imports this module
     codex_write.sweep(root)
     try:
@@ -911,7 +908,7 @@ def _write_relay(worker, route, capability, env, writable):
         relay.close(0)
         raise
     env.pop("EPH_WRITE_GRANT_FILE", None)                 # the broker holds the grant; the worker never reads it
-    return relay, (grants, root)
+    return relay, masked
 
 
 # ============================================================================================

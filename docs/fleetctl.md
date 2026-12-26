@@ -755,6 +755,19 @@ a status file is set, or the [stuck-dialog page](#stuck-dialogs) or the [stalled
 is on. The dashboard shows `dialog`
 and `unsent` as **Needs you at the pane** ([configuration.md](configuration.md#the-dashboard)).
 
+With `SUPERVISOR_STATUS_PATH` set to this file, the dashboard's Fleet view shows for each `state`:
+
+| `state` | Fleet view |
+|---|---|
+| `alive` | Working or Idle from `pane_state` `busy` or `idle`, or **Needs you at the pane** |
+| `backoff`, `spawned` | "resurrecting, attempt N", once there has been an attempt |
+| `spawn_failed`, `error` | "supervisor can't start the session" |
+| `unknown` | "health probe unanswered" |
+| `stood_down`, `unchecked` | no flag |
+
+A `server` that is `down` shows as "tmux server down". A file whose `updated_at` is older than 180 seconds gives no
+flags, only its age. `last_error` is never shown, because it can quote a launcher's output: read it in this file.
+
 ### Supervise settings
 
 | Variable | Default | Meaning |
@@ -1222,6 +1235,73 @@ Hermes rows use `HermesContextSource`, which reads the gateway's state file: see
 
 A value that is not a number in range is logged and the default is used.
 
+## Plan usage
+
+`fleetctl/usage.py` works out which mode (high, normal, lean, min or zero) the current plan usage calls for. It
+changes nothing, and nothing calls it yet.
+
+A `UsageSource` returns readings. The shipped `FileUsageSource` reads one JSON file per account, with times in epoch
+seconds:
+
+```json
+{"five_hour_pct": 41, "five_hour_resets_at": 1800003600, "seven_day_pct": 90, "seven_day_resets_at": 1800086400, "wrote_at": 1800000000}
+```
+
+`assess` judges one reading. Projected use at the reset is the percentage times the window length, divided by the
+part of the window that had passed when the file was written.
+
+- 98 percent or more calls for min.
+- 90 percent or more calls for lean, but only when the projection is 110 percent or more. 90 percent with a day left
+  of a week projects to 105, so nothing changes.
+- A reading past its reset, more than an hour old or malformed gives no answer.
+
+`decide` compares all readings with the current mode. For each window the account with the highest percentage counts,
+and the strictest window wins. It tightens any mode. It loosens only a mode this tool set, back to the remembered
+one, 30 minutes or more after it was set. Every window must then be 5 points below its limit: the lean limit when
+going back to normal, the min limit when going back to lean. A window without a usable reading blocks loosening. When
+the remembered mode is high, it goes back to normal.
+
+The numbers are the `FLEETCTL_USAGE_` settings in [settings.md](settings.md#fleet-control-plane).
+
+## The fleet mode
+
+`fleetctl/mode.py` reads which operating mode the fleet is in: `high`, `normal`, `lean`, `min` or `zero`. It is off
+until `FLEETCTL_MODE_PATH` is set, and no other part of the broker uses it yet.
+
+The file can be any text file, such as a status page people also read. The mode is a line that starts with the key and
+holds nothing but the mode after it:
+
+```
+FLEET_MODE: lean
+CHATGPT_MODE: zero
+```
+
+Each key is its own axis. Every harness uses `FLEET_MODE` unless `FLEETCTL_MODE_KEYS` gives it another key, for
+example when it runs on a separate quota. A registry row without a harness counts as `claude-code`.
+
+The file is read on every call. Each read gives a mode and an error text:
+
+| The file | Mode | Error text |
+|---|---|---|
+| One line for the key | its value | none |
+| Missing or unreadable, or no line for the key | `normal` | yes |
+| Two lines for the key that disagree | `normal` | yes |
+| Two equal lines for the key | their value | yes |
+| Only a line with extra text or an unknown value, such as `FLEET_MODE: lean until Monday` | `normal` | yes |
+| Such a line next to a good one | the good line's value | yes |
+
+No last good mode is kept, so a mode never outlives the file. Each distinct problem is logged once, and again only if it
+comes back after a clean read.
+
+A mode source is a subclass of `fleetctl.mode.ModeSource` with one method, `read(axis)`, returning `(mode, error)`.
+`for_row(row)` reads the axis of a registry row's harness, and `from_env()` builds the configured source, or returns
+`None` when no path is set.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FLEETCTL_MODE_PATH` | unset (off) | The mode file. |
+| `FLEETCTL_MODE_KEYS` | unset (`FLEET_MODE` for every harness) | Comma-separated `harness=KEY` pairs, for example `codex=CHATGPT_MODE`. A bad entry, or a second one for the same harness, is logged and left out. |
+
 ## Settings
 
 These are the registry and session runtime settings; the bus settings are under [Bus settings](#bus-settings).
@@ -1272,9 +1352,12 @@ copy), the claude-hud pane source, below the floor, one nudge at the ceiling, on
 clean tree, a busy pane, a dirty tree, the idle clock restarting, a force-clear run through the real clear driver
 against a fake pane, a row's `tree_cmd` (a clean answer, each bad one, a child that cannot be killed), the settings
 and the off-by-default case.
+`tests/test_fleetctl_mode.py` covers the fleet mode: every mode, a missing file or line, equal and conflicting
+duplicates, extra text on the line, two axes, logging once and the settings.
 `tests/test_fleetctl_watchdog.py` covers the watchdog: a sweep that stalls stops the pings and they resume when
 it returns, readiness goes out once, `SdNotify` against a real datagram socket, the settings, and the refusal to
 run inside the supervised tmux server.
+`tests/test_fleetctl_usage.py` covers plan usage: the limits, unusable readings, loosening and two accounts.
 The Hermes cases sit in the registry, supervise, clear and context suites. They use a fake health server and a fake
 Unix socket, and a runtime that fails the test on any tmux call.
 

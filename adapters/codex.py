@@ -178,7 +178,7 @@ CODEX_VERIFIED_VERSION = "0.164.0"
 # with a non-empty suffix unless CODEX_ALLOW_PRERELEASE=1 is set.
 _VERSION_RE = re.compile(r"(\d+\.\d+\.\d+)(-[0-9A-Za-z.]+)?")
 CODEX_BIN = os.getenv("CODEX_BIN", "codex")
-CODEX_HOME_ROOT = os.getenv("CODEX_HOME_ROOT", os.path.expanduser("~/.cache/eph-codex-homes"))
+CODEX_HOME_ROOT = write_grant.codex_home_root()
 # Codex only emits `reasoning` items when the model returns a summary; without one the live transcript has no
 # thoughts. Off by default like CC_SHOW_THINKING_SUMMARIES: empty omits the key (Codex's own default), "none"
 # sends it off explicitly. Checked at import, since Codex rejects an unknown value and every turn would fail.
@@ -1163,9 +1163,11 @@ class CodexHarness:
         if write_grant.codex_enabled():
             # Offer masks on every turn while enabled. Only relayed turns force the boundary when mode is off.
             write_root = self.home_root + "-writes"
-            for d in (write_root, write_grant.grant_dir()):
+            for d in write_grant.state_dirs(write_root):
                 os.makedirs(d, mode=0o700, exist_ok=True)     # a mask needs an existing path at launch
             masked = codex_write.masked_paths(write_root)
+        else:                                                 # other harnesses may still have grants and relays
+            masked = _cc.write_state_masks()
         if relayed:
             try:
                 relay = codex_write.WriteRelay(

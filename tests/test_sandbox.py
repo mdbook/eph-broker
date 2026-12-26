@@ -1221,9 +1221,9 @@ print(json.dumps([[n for n in hidden if read(n)], [n for n in shown if not read(
         self.assertIn(str(relay_key), found)
         self.assertNotIn(str(known), found)
 
-    def grant(self, worker):
+    def grant(self, worker, bundle="example"):
         import write_grant
-        grant = {"ticket": 9495, "bundles": ["example"], "nonce": "nonce-a", "expires": time.time() + 600}
+        grant = {"ticket": 9495, "bundles": [bundle], "nonce": "nonce-a", "expires": time.time() + 600}
         worker.write_grant, worker.write_grant_path = grant, write_grant.write_grant_file(grant)
 
     def relay_fixture(self):
@@ -1239,7 +1239,9 @@ print(json.dumps([[n for n in hidden if read(n)], [n for n in shown if not read(
                            f'exec {sys.executable} {tools}/connect.py {self.sock}\n')
         wrapper.chmod(0o700)
         os.environ.update(EPH_WRITE_GRANT_DIR=str(self.root / "grants"), WORKER_SANDBOX_HIDE=str(self.sock.parent),
-                          EPH_WRITE_RELAY_HIDE="", PATH=str(tools) + os.pathsep + os.environ["PATH"])
+                          EPH_WRITE_RELAY_HIDE="", PATH=str(tools) + os.pathsep + os.environ["PATH"],
+                          CODEX_HOME_ROOT=str(self.root / "codex"))
+        (self.root / "codex-writes" / "run-codex").mkdir(parents=True)          # a Codex worker's relay
         self.patched(cc, "_MCP_DIR", "")
         self.patched(cc, "_WRITE_WRAPPERS", ("mcp-rw.sh",))
         return cc
@@ -1259,16 +1261,17 @@ print(json.dumps([[n for n in hidden if read(n)], [n for n in shown if not read(
                         self.assertRaisesRegex(sandbox.SandboxError, "EPH_WRITE_RELAY_" + knob):
                     codex_write.WriteRelay(str(self.root / "relay"), worker, route)
 
-    def claude_turn(self, cc, worker):
-        """One real sandboxed turn of a fake claude that calls the wrapper, tries the socket itself, and counts the
-        grants and relays it can see."""
+    def claude_turn(self, cc, worker, script=None):
+        """One real sandboxed turn of a fake claude that runs `script`. By default it calls the wrapper, tries the
+        socket itself, and counts the grants and relays it can see."""
         from envelope import EnvelopeParser
         from routing import Route
         fake = self.root / "claude"
-        fake.write_text("#!/bin/sh\ncat > /dev/null\nexec > result 2>&1\n"
+        fake.write_text("#!/bin/sh\ncat > /dev/null\nexec > result 2>&1\n" + (script or
                         f'mcp-rw.sh do it; echo "rc=$?"\n{sys.executable} {self.root}/tools/connect.py {self.sock}\n'
                         'echo "file=[$EPH_WRITE_GRANT_FILE]"\n'
-                        f'{{ ls {self.root}/grants; ls {self.root}/grants-relay; }} | wc -l\n')
+                        f'{{ ls {self.root}/grants; ls {self.root}/grants-relay; ls {self.root}/codex-writes; }}'
+                        ' | wc -l\n'))
         fake.chmod(0o700)
         parser = Mock(spec=EnvelopeParser)
         parser.try_parse_with_diagnostic.return_value = ({"status": "done"}, {})
@@ -1306,6 +1309,28 @@ print(json.dumps([[n for n in hidden if read(n)], [n for n in shown if not read(
             self.assertEqual(self.claude_turn(cc, cc.Worker("vikunja:task:9496", "run", str(self.wt))),
                              ["no grant", "rc=9", "no socket", "file=[]", "0"])
             relay.assert_not_called()
+
+    def test_bwrap_granted_claude_worker_syncs_the_docker_checkout(self):
+        """Only the exact `sync` call, with the bundle, may write the live checkout. The worker itself never can."""
+        self.require_bwrap()
+        cc = self.relay_fixture()
+        live = self.root / "live"
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.home), "GIT_CONFIG_GLOBAL": os.devnull,
+               "GIT_CONFIG_NOSYSTEM": "1"}
+        subprocess.run(["git", "init", "-q", str(live)], env=env, check=True, capture_output=True)
+        wrapper = self.root / "tools" / "docker-rw.sh"
+        wrapper.write_text(f'#!/bin/sh\necho "$1" >> {live}/.git/synced && echo "$1" >> {live}/stack && echo synced\n')
+        wrapper.chmod(0o700)
+        self.patched(cc, "_WRITE_WRAPPERS", ("mcp-rw.sh", "docker-rw.sh"))
+        os.environ.update(EPH_WRITE_DOCKER_SYNC_WRAPPER="docker-rw.sh", EPH_WRITE_DOCKER_SYNC_REPO=str(live))
+        script = (f'docker-rw.sh sync 2> /dev/null; docker-rw.sh other 2> /dev/null\n'
+                  f'( echo worker >> {live}/stack ) 2> /dev/null || echo "read-only"\n')
+        for bundle, expected in (("example", ["read-only"]), ("docker-sync", ["synced", "read-only"])):
+            with self.subTest(bundle=bundle):
+                worker = cc.Worker("vikunja:task:9495", "run", str(self.wt))
+                self.grant(worker, bundle)
+                self.assertEqual(self.claude_turn(cc, worker, script), expected)
+        self.assertEqual(((live / ".git" / "synced").read_text(), (live / "stack").read_text()), ("sync\n", "sync\n"))
 
     def test_claude_relay_hidden_from_the_worker_is_refused(self):
         cc = self.relay_fixture()

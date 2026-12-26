@@ -497,9 +497,29 @@ def _read_fleet(status_path, md_path, now):
     return out
 
 
+def _supervisor_session(st):
+    """A session row in the fields supervisor_flags() reads. A fleetctl row (fleetctl/supervise.py _entry: `state`, no
+    `alive`) is translated, any other row is returned as it is. last_error is left out on purpose: it can quote a
+    launcher's stderr, and /state is no place for that."""
+    state = st.get("state")
+    if not isinstance(state, str) or "alive" in st:
+        return st
+    pane = st.get("pane_state") if state == "alive" else None
+    return {"alive": True if state == "alive" else False if state in ("backoff", "spawned") else None,
+            "stood_down": state == "stood_down",
+            "attempts": st.get("attempts"),
+            "start_failed": state in ("spawn_failed", "error"),
+            "probe_failed": state == "unknown",
+            "pane_state": pane,
+            "busy": st["busy"] if "busy" in st else True if pane == "busy" else False if pane == "idle" else None,
+            "busy_since": st.get("busy_since")}
+
+
 def supervisor_flags(path, now):
     """Supervisor status.json -> ({agent name: [{"t": text, "sev": "bad"|"warn"}]}, meta, live)
     where live = {agent name: (busy bool|None, busy_since epoch|None)} (Tower).
+    Reads two formats: `generated_at`, `tmux_server_up` and rows with `alive`, or fleetctl's own status file
+    (`updated_at`, `server` and rows with `state`; docs/fleetctl.md "Status file").
     Fail-soft like the rest of the fleet view: a missing file is normal (not deployed / not this site) and
     yields ({}, None, {}); unreadable or garbage yields ({}, {"error": ...}, {}). Flags and live are only built
     from a fresh file, so a dead supervisor can't leave old alarms or busy dots on screen (meta says stale)."""
@@ -514,14 +534,20 @@ def supervisor_flags(path, now):
     sessions = data.get("sessions") if isinstance(data, dict) else None
     if not isinstance(sessions, dict):
         return {}, {"error": "supervisor status has no sessions"}, {}
-    gen = _ts(data.get("generated_at"))
+    gen = _ts(_first(data, "generated_at", "updated_at"))
     age = max(0.0, now - (gen if gen is not None else mtime))
-    meta = {"age": _round(age), "stale": age > SUPERVISOR_STALE_S, "tmux_server_up": data.get("tmux_server_up")}
+    server = data.get("server")
+    meta = {"age": _round(age), "stale": age > SUPERVISOR_STALE_S,
+            "tmux_server_up": data["tmux_server_up"] if "tmux_server_up" in data
+            else True if server == "up" else False if server == "down" else None}
     if meta["stale"]:
         return {}, meta, {}
     out, live = {}, {}
     for name, st in list(sessions.items())[:FLEET_MAX_AGENTS]:
-        if not isinstance(st, dict) or st.get("stood_down") is True:
+        if not isinstance(st, dict):
+            continue
+        st = _supervisor_session(st)
+        if st.get("stood_down") is True:
             continue
         b = st.get("busy")
         if isinstance(b, bool) and st.get("alive") is True:
@@ -530,6 +556,8 @@ def supervisor_flags(path, now):
         n = st.get("attempts")
         if st.get("escalated") is True:
             flags.append({"t": "supervisor gave up resurrecting", "sev": "bad"})
+        elif st.get("start_failed") is True:
+            flags.append({"t": "supervisor can't start the session", "sev": "bad"})
         elif st.get("alive") is False and isinstance(n, int) and not isinstance(n, bool) and n > 0:
             flags.append({"t": "resurrecting, attempt %d" % n, "sev": "warn"})
         # A person has to act in the pane: a harness dialog (permission prompt, menu) or text typed into the prompt

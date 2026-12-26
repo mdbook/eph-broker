@@ -78,10 +78,10 @@ sys.exit("write relay gave no answer: the write may or may not have run; check b
 
 
 def masked_paths(write_root):
-    """What a codex launch must not see while codex writes are enabled: grant files, the relay state of every run
+    """What a codex launch must not see while codex writes are enabled: the write state hidden on every harness
     and the sockets through which a local process writes the journal or asks a service manager to run something."""
     run_user = "/run/user/%d" % os.getuid()
-    return (write_grant.grant_dir(), write_root, "/run/systemd/journal", "/run/systemd/private", "/run/dbus",
+    return (*write_grant.state_dirs(write_root), "/run/systemd/journal", "/run/systemd/private", "/run/dbus",
             os.path.join(run_user, "bus"), os.path.join(run_user, "systemd"))
 
 

@@ -3155,6 +3155,8 @@ def test_codex_granted_turn_relays_the_write_when_enabled():
         launch = [kw for argv, _, kw in ws.wrapped if "exec" in argv][0]
         assert os.environ["EPH_WRITE_GRANT_DIR"] in launch["masked"] and roots in launch["masked"], launch
         assert "/run/systemd/journal" in launch["masked"], launch
+        claude_relays = os.environ["EPH_WRITE_GRANT_DIR"] + "-relay"
+        assert claude_relays in launch["masked"] and os.path.isdir(claude_relays), launch
         assert len(launch["exposed"]) == 1 and launch["exposed"][0].startswith(roots + os.sep), launch
         boundary = ws.boundaries[0]
         assert boundary[0] == "/usr/bin/bwrap" and launch["required"] is True, boundary
@@ -3183,6 +3185,22 @@ def test_codex_granted_turn_relays_the_write_when_enabled():
             except CC.sandbox.SandboxError as e:
                 assert "bubblewrap" in str(e), e
     ok("codex: granted off turns require bwrap, masks and writable git; ungranted off argv unchanged; no bwrap refuses")
+
+
+def test_codex_hides_write_state_while_only_other_harnesses_have_grants():
+    with tempfile.TemporaryDirectory() as d, _Codex(d), _Writes(d) as ws:
+        a = _adapter(d)
+        root = os.path.join(d, "codex-homes")
+        for grants_on, mode, hidden in (("1", "bwrap", True), ("0", "bwrap", False), ("1", "off", False)):
+            ws.wrapped.clear()
+            with patch.dict(os.environ, {"EPH_WRITE_GRANT_CODEX_ENABLED": "0", "EPH_WRITE_GRANTS_ENABLED": grants_on,
+                                         "WORKER_SANDBOX": mode, "CODEX_HOME_ROOT": root}):
+                w = Worker("vikunja:task:9322", "plain", d)
+                assert a._one_turn(w, _route(), "SYS", "P", resume=False)["status"] == "done"
+                launch = [kw for argv, _, kw in ws.wrapped if "exec" in argv][0]
+                grants = os.environ["EPH_WRITE_GRANT_DIR"]
+                assert launch["masked"] == ((grants, grants + "-relay", root + "-writes") if hidden else ()), launch
+    ok("codex: with codex writes off, grants and other harnesses' relays are still hidden from a sandboxed worker")
 
 
 def test_sandbox_masks_grants_and_other_runs_but_exposes_own_spool():

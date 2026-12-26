@@ -50,8 +50,8 @@ def bundles():
 
 
 def docker_sync_wrapper():
-    """The write wrapper whose exact `sync` call may update EPH_WRITE_DOCKER_SYNC_REPO on the Codex relay
-    (adapters/codex_write.py). Unset = "" = no wrapper."""
+    """The write wrapper whose exact `sync` call may update EPH_WRITE_DOCKER_SYNC_REPO through the write relay
+    (adapters/codex_write.py): on Codex, and on Claude Code in the sandbox. Unset = "" = no wrapper."""
     return os.getenv("EPH_WRITE_DOCKER_SYNC_WRAPPER", "").strip()
 
 
@@ -63,7 +63,7 @@ def log_startup():
         return
     if not docker_sync_wrapper():
         log.warning("write grants: EPH_WRITE_DOCKER_SYNC_WRAPPER is unset; no wrapper can sync the live checkout "
-                    "on Codex")
+                    "through the write relay (Codex, and Claude Code in the sandbox)")
     elif not os.getenv("EPH_WRITE_DOCKER_SYNC_REPO", ""):
         log.warning("write grants: %s; %s sync will be refused", DOCKER_SYNC_UNCONFIGURED, docker_sync_wrapper())
 
@@ -179,6 +179,35 @@ def codex_enabled():
 
 def grant_dir():
     return os.getenv("EPH_WRITE_GRANT_DIR", os.path.expanduser("~/.local/state/eph-broker/write-grants"))
+
+
+def relay_dir():
+    """Relay state of Claude Code turns (adapters/cc.py _write_relay)."""
+    return grant_dir().rstrip("/") + "-relay"
+
+
+def codex_home_root():
+    """Private homes of Codex workers (adapters/codex.py). The relay state of Codex turns lies beside them."""
+    return os.getenv("CODEX_HOME_ROOT", os.path.expanduser("~/.cache/eph-codex-homes"))
+
+
+def state_dirs(codex_writes=None):
+    """The one list of live-write state that sandboxed workers must not see, on every harness: the grant files
+    (always first), then the relay state of each harness that has a relay. A new relay's directory goes here.
+    `codex_writes`: the Codex harness's own directory, when it was built with another home root."""
+    return (grant_dir(), relay_dir(), codex_writes or os.path.abspath(codex_home_root()) + "-writes")
+
+
+def make_state_dirs():
+    """state_dirs(), created if missing: a mask needs an existing path at launch, and another worker's turn may
+    create the directory later. A failure is only logged: a turn that needs its directory fails on its own."""
+    dirs = state_dirs()
+    for d in dirs:
+        try:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+        except OSError as e:
+            log.warning("write grants: cannot create %s (%s)", d, e)
+    return dirs
 
 
 def grant_ttl_s():

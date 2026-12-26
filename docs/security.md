@@ -93,7 +93,8 @@ git directory comes from the trusted snapshot taken before the worker runs, not 
 Other runs still follow `WORKER_SANDBOX`, with unchanged launch arguments.
 
 While the setting is on and the boundary is active, Codex turns have these hidden: the grant directory,
-the relay state of all other runs, `/run/systemd/journal`, `/run/systemd/private`, `/run/dbus` and the user bus.
+the relay state of all other runs on any harness, `/run/systemd/journal`, `/run/systemd/private`, `/run/dbus`
+and the user bus.
 The journal sockets matter: with network access on, Codex's sandbox can otherwise connect to them and write
 lines under any tag. A granted worker gets the nonce but not the grant file. While `WORKER_SANDBOX=off`,
 ungranted workers still run as the same OS user without this boundary, so these masks do not cover them.
@@ -134,11 +135,15 @@ own shell, as before.
   says so, and that a call can take up to 10 minutes.
 - The relay's state is in the grant directory's name plus `-relay`, by default
   `~/.local/state/eph-broker/write-grants-relay`. If `WORKER_SANDBOX_HIDE` covers it, the launch is refused.
-- While `EPH_WRITE_GRANTS_ENABLED` is on, both directories are hidden from every sandboxed Claude Code worker, except
-  a granted worker's own request queue.
+- While `EPH_WRITE_GRANTS_ENABLED` is on, the grant directory, this relay directory and the Codex one (`CODEX_HOME_ROOT`
+  plus `-writes`) are hidden from every sandboxed worker on all three harnesses, except a granted worker's own request
+  queue.
 - Unlike on Codex, the journal and service-manager sockets are not hidden for you. Put them on the
-  [hide list](#hidden-paths-and-deny-lists).
-- A granted worker on the hermes harness has no relay. Its wrapper runs inside the worker's sandbox.
+  [hide list](#hidden-paths-and-deny-lists), and then also set `EPH_WRITE_RELAY_HIDE`
+  ([below](#separate-settings-for-write-relays)) to a list without them, or to an empty value. Unset, the relay copies
+  the worker's list, loses its system log socket, and every write is refused.
+- A granted worker on the hermes harness has no relay. Its wrapper runs inside the worker's sandbox and reads its grant
+  file there, so the grant directory stays readable for that worker. The relay directories are hidden from it.
 
 #### Separate settings for write relays
 
@@ -211,7 +216,7 @@ Only `docker-rw.sh sync` with exactly that one argument and a current `docker-sy
 additional writable mounts: the checkout's `.git` and working tree. Fetch needs to write git metadata;
 fast-forward also needs working-tree directories, including the root, to create, delete and rename entries.
 The grant file is re-read before each mount decision. Other wrappers, other commands, extra arguments and
-grants without that bundle get no additional writable mounts. These mounts are never added to Codex itself.
+grants without that bundle get no additional writable mounts. These mounts are never added to the worker itself.
 
 The relay first asks git for ignored paths using
 `git ls-files --others --ignored --exclude-standard --directory -z` with ambient git configuration disabled

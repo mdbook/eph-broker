@@ -1,0 +1,104 @@
+"""fleetctl/mode.py: which operating mode the fleet is in: high, normal, lean, min or zero.
+
+A `ModeSource` answers read(axis) with the mode and an error text. An axis is one independent mode setting: a fleet
+usually has one, and a harness on its own quota can have another. for_row(row) picks the axis from the row's harness.
+
+`FileModeSource` reads lines like `FLEET_MODE: lean` from a text file that may hold anything else too. The key before
+the colon is the axis. Only a line that starts with the key and holds nothing but one mode after it counts. A line with
+extra text is never guessed at: it is left out and named in the error text.
+
+Unlike the floors file (fleetctl/context.py) no last good copy is kept: when the mode cannot be told, it is `normal`
+with an error text, so an old `zero` cannot outlive the file that said it. The file is read again on every call.
+
+Off by default: FLEETCTL_MODE_PATH unset means from_env() returns None. Nothing in the broker acts on the mode yet.
+A new source is a `ModeSource` subclass.
+"""
+import abc, logging, os, re
+
+log = logging.getLogger("eph-broker.fleetctl.mode")
+
+MODES = ("high", "normal", "lean", "min", "zero")
+DEFAULT_MODE = "normal"
+DEFAULT_KEY = "FLEET_MODE"
+DEFAULT_HARNESS = "claude-code"         # a registry row without `harness`
+_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+class ModeSource(abc.ABC):
+    """Where the fleet's mode comes from. `keys` maps a harness to its axis; the others use DEFAULT_KEY."""
+
+    def __init__(self, keys=None):
+        self.keys = dict(keys or {})
+
+    @abc.abstractmethod
+    def read(self, axis):
+        """(mode, error) for one axis, never raises. mode is always one of MODES: DEFAULT_MODE when it cannot be told.
+        error is "" when all is well. A text next to a usable mode is a warning about the source."""
+
+    def for_row(self, row):
+        """read() for one registry row, on its harness's axis."""
+        return self.read(self.keys.get(row.get("harness", DEFAULT_HARNESS), DEFAULT_KEY))
+
+
+class FileModeSource(ModeSource):
+    """Modes from `KEY: mode` lines in a file. Logs each distinct problem once, and again only if it comes back after
+    a clean read."""
+
+    def __init__(self, path, keys=None):
+        super().__init__(keys)
+        self.path = path
+        self._logged = {}               # axis -> problems logged since its last clean read; None -> the file's own
+
+    def read(self, axis):
+        try:
+            with open(self.path, encoding="utf-8", errors="replace") as f:
+                values = [line[len(axis) + 1:].strip() for line in f if line.startswith(axis + ":")]
+        except OSError as e:
+            return self._report(None, DEFAULT_MODE, "mode file unusable: %s" % e)
+        self._report(None, None, "")
+        return self._report(axis, *self._pick(axis, values))
+
+    def _pick(self, axis, values):
+        """(mode, error) from every value the file gives this axis."""
+        good = [v for v in values if v in MODES]
+        bad = [v for v in values if v not in MODES]
+        problems = []
+        if bad:
+            problems.append("not exactly one of %s: %s" % ("/".join(MODES), ", ".join(repr(v[:80]) for v in bad[:3])))
+        if not good:
+            problems.insert(0, "no usable %s line" % axis)
+        elif len(set(good)) > 1:
+            problems.insert(0, "%s lines disagree (%s)" % (axis, ", ".join(good[:5])))
+        elif len(good) > 1:
+            problems.insert(0, "%s is listed %d times" % (axis, len(good)))
+        mode = good[0] if len(set(good)) == 1 else DEFAULT_MODE
+        return mode, "%s: %s" % (self.path, "; ".join(problems)) if problems else ""
+
+    def _report(self, scope, mode, error):
+        """Log a new problem, or the end of the old ones. Returns (mode, error) unchanged."""
+        if not error:
+            if self._logged.pop(scope, None):
+                log.info("fleetctl mode: %s reads cleanly again", scope or self.path)
+        elif error not in self._logged.setdefault(scope, set()):
+            self._logged[scope].add(error)
+            log.error("fleetctl mode: %s (using %s)", error, mode)
+        return mode, error
+
+
+def parse_keys(text):
+    """{harness: key} from `codex=CHATGPT_MODE,other=OTHER_MODE`. A bad entry, or a second one for the same harness,
+    is logged and left out."""
+    keys = {}
+    for entry in filter(None, (e.strip() for e in text.split(","))):
+        harness, _, key = (p.strip() for p in entry.partition("="))
+        if not harness or not _KEY_RE.fullmatch(key) or harness in keys:
+            log.error("fleetctl mode: FLEETCTL_MODE_KEYS entry %r ignored: want harness=KEY, each harness once", entry)
+            continue
+        keys[harness] = key
+    return keys
+
+
+def from_env():
+    """The configured ModeSource, or None when FLEETCTL_MODE_PATH is unset (the default)."""
+    path = os.getenv("FLEETCTL_MODE_PATH", "").strip()
+    return FileModeSource(path, parse_keys(os.getenv("FLEETCTL_MODE_KEYS", ""))) if path else None

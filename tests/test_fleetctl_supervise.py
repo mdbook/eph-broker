@@ -201,6 +201,69 @@ def _play(states, sink=None, step=30, **kw):
     return sink, paged
 
 
+def test_dashboard_reads_the_status_file():
+    """The file a real sweep writes gives the Fleet tab its flags and working dots (dash.supervisor_flags)."""
+    import dash
+
+    class Runtime(ScreenRuntime):
+        _SCREENS = dict(ScreenRuntime._SCREENS, **StallRuntime._END)
+
+        def session_state(self, name):
+            return None                                         # only the run_as row is asked this way
+
+    path = os.path.join(_TMP.name, "dash-status.json")
+    rt = Runtime({"idler": "idle", "worker": "busy", "asker": "dialog", "typer": "unsent", "blank": None})
+    rt.die, rt.fail = {"crasher"}, {"refused"}
+    names = ("idler", "worker", "asker", "typer", "blank", "crasher", "refused", "bad.name")
+    rows = [_row(n) for n in names] + [_row("benched", stood_down=True), _row("silent", run_as="agent-user")]
+    sup = _dialog_sup(rows, rt, FakeSink(), status_path=path)
+
+    def flags_at(now, age=0):
+        states = {n: s["state"] for n, s in sup.sweep(now=now)["sessions"].items()}
+        return states, dash.supervisor_flags(path, now + age)
+
+    pane = {"t": "Needs you at the pane", "sev": "warn"}
+    cannot = [{"t": "supervisor can't start the session", "sev": "bad"}]
+    steady = {"asker": [dict(pane, pane="dialog")], "typer": [dict(pane, pane="unsent")], "bad.name": cannot,
+              "silent": [{"t": "health probe unanswered", "sev": "warn"}]}
+    retry = lambda n: [{"t": "resurrecting, attempt %d" % n, "sev": "warn"}]
+    dots = {"idler": (False, None), "worker": (True, None)}
+
+    states, (flags, meta, live) = flags_at(1000, age=30)
+    assert states == {"idler": "alive", "worker": "alive", "asker": "alive", "typer": "alive", "blank": "alive",
+                      "crasher": "spawned", "refused": "spawn_failed", "bad.name": "error", "benched": "stood_down",
+                      "silent": "unknown"}, states
+    assert meta == {"age": 30, "stale": False, "tmux_server_up": True}, meta
+    assert flags == dict(steady, crasher=retry(1), refused=cannot), flags
+    assert live == dots, live
+    states, (flags, _, live) = flags_at(1005)
+    assert states["crasher"] == states["refused"] == "backoff", states
+    assert flags == dict(steady, crasher=retry(1), refused=retry(1)) and live == dots, flags
+    states, (flags, meta, _) = flags_at(1010)
+    assert states["crasher"] == "spawned" and flags["crasher"] == retry(2), flags
+    with open(path) as f:
+        written = f.read()
+    assert "fake: spawn of refused" in written and "fake:" not in repr((flags, meta))       # last_error stays there
+
+    assert dash.supervisor_flags(path, 1010 + 181) == ({}, {"age": 181, "stale": True, "tmux_server_up": True}, {})
+    rt.server = False
+    states, (flags, meta, live) = flags_at(1020)
+    assert states["idler"] == "unchecked" and meta["tmux_server_up"] is False, (states, meta)
+    assert set(flags) == {"silent"} and live == {}, (flags, live)
+    for broken in (written[:-20], "[]", '{"updated_at": 1020, "sessions": []}'):
+        with open(path, "w") as f:
+            f.write(broken)
+        flags, meta, live = dash.supervisor_flags(path, 1020)
+        assert flags == {} and live == {} and "error" in meta, (broken[-20:], meta)
+    with open(path, "w") as f:
+        json.dump({"updated_at": 1020, "server": "not_used", "sessions": {
+            "a": {"state": "backoff", "attempts": 0}, "b": {"state": ["alive"]}, "c": "x", "d": {"state": "new"},
+            "e": {"state": "alive", "pane_state": "idle", "busy": True}}}, f)
+    assert dash.supervisor_flags(path, 1020) == (
+        {}, {"age": 0, "stale": False, "tmux_server_up": None}, {"e": (True, None)})
+    ok("dashboard: flags and working dots from the status file for every state; none from a stale or broken one")
+
+
 def test_stuck_dialog_pages_once_per_episode():
     d, i = "dialog", "idle"
     assert _play([d] * 6 + [i] * 3)[1] == []                    # 150 s of dialog: under the limit

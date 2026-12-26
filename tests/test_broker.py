@@ -2664,6 +2664,7 @@ def test_write_grant_startup_warnings_no_bundle_and_no_sync_wrapper():
     for value in (None, "", " "):                         # the bundle and the checkout, but no wrapper named
         got = lines(EPH_WRITE_BUNDLES="docker-sync", EPH_WRITE_DOCKER_SYNC_WRAPPER=value)
         assert len(got) == 1 and "EPH_WRITE_DOCKER_SYNC_WRAPPER is unset" in got[0], (value, got)
+        assert "Codex" in got[0] and "Claude Code" in got[0], got      # the sync relay serves both
     assert lines(EPH_WRITE_BUNDLES="docker-sync", EPH_WRITE_DOCKER_SYNC_WRAPPER="docker-rw.sh") == []
     assert lines(EPH_WRITE_BUNDLES="grafana-edit", EPH_WRITE_DOCKER_SYNC_WRAPPER=None) == []
     ok("write grants: startup warns when no bundle is named, and when docker-sync has no wrapper; quiet otherwise")

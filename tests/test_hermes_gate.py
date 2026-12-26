@@ -6,7 +6,7 @@ REAL adapter path (hermes.gate_policy -> cc.capability_tool_grant), over a real 
 symlinks. The adapter half fakes hermes AND its interpreter: the fake `python` answers the pre-flight probe by
 loading the copied plugin from the private HERMES_HOME exactly as hermes does (package import + register(ctx)).
 """
-import atexit, contextlib, json, os, shlex, shutil, stat, subprocess, sys, tempfile
+import atexit, contextlib, json, os, shlex, shutil, stat, subprocess, sys, tempfile, time
 from unittest.mock import patch
 
 os.environ.setdefault("WORKER_SANDBOX", "off")   # fake CLI; kernel boundary is tested in test_sandbox.py
@@ -2086,6 +2086,37 @@ def _r(capability, **env):
 
 def _recs(p):
     return [json.loads(l) for l in open(p)] if os.path.exists(p) else []
+
+
+def test_adapter_hides_write_state():
+    """The same list as on the other harnesses. A granted worker keeps the grant directory: its wrapper reads it."""
+    with tempfile.TemporaryDirectory() as d, _Registry(d):
+        a, wt, alerts = _setup(d)
+        grants, codex = os.path.join(d, "grants"), os.path.join(d, "codex")
+        relays = (grants + "-relay", codex + "-writes")
+        launches, real_which = [], shutil.which
+
+        def wrap(argv, *args, **kw):
+            launches.append(kw)
+            return list(argv)
+        for granted, grants_on, mode, expected in ((False, "1", "bwrap", (grants, *relays)),
+                                                   (True, "1", "bwrap", relays), (False, "0", "bwrap", ()),
+                                                   (True, "1", "off", ())):
+            launches.clear()
+            with _env(CODE_NONCLAUDE_OK="1", WORKER_SANDBOX=mode, EPH_WRITE_GRANTS_ENABLED=grants_on,
+                      EPH_WRITE_GRANT_DIR=grants, CODEX_HOME_ROOT=codex), \
+                    patch.object(shutil, "which", lambda name, **kw:
+                                 "/usr/bin/bwrap" if name == "bwrap" else real_which(name, **kw)), \
+                    patch.object(CC.sandbox, "wrap", wrap):
+                w = Worker("vikunja:task:9497", "run", wt)
+                if granted:
+                    grant = {"ticket": 9497, "bundles": ["example"], "nonce": "nonce-a", "expires": time.time() + 600}
+                    w.write_grant, w.write_grant_path = grant, CC.write_grant.write_grant_file(grant)
+                env = a._one_turn(w, _r("code"), "SYS", "P", resume=False)
+            assert env and env["status"] == "done", (env, alerts)
+            assert launches[-1].get("masked", ()) == expected, (granted, grants_on, mode, launches)
+            assert all(os.path.isdir(p) for p in expected), "a mask needs an existing path"
+    ok("hermes: grants and every harness's relay state are hidden; a granted worker keeps its grant directory")
 
 
 def test_adapter_gated_write_turn():

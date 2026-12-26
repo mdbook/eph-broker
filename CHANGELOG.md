@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- fleetctl can read plan usage files and work out which mode the usage calls for (`fleetctl/usage.py`). Nothing uses
+  the answer yet. See [docs/fleetctl.md](docs/fleetctl.md#plan-usage).
+- The Fleet view reads fleetctl's own status file. With `SUPERVISOR_STATUS_PATH` set to the file at
+  `FLEETCTL_SUPERVISE_STATUS_PATH`, it now flags agents that are being restarted, can't be started or don't answer a
+  health probe, and shows Working or Idle. See [docs/fleetctl.md](docs/fleetctl.md#status-file).
+- fleetctl can read the fleet's operating mode (`high`, `normal`, `lean`, `min` or `zero`) from a text file. The new
+  `FLEETCTL_MODE_PATH` names the file and `FLEETCTL_MODE_KEYS` gives a harness its own line in it. It is off by default
+  and nothing acts on the mode yet. See [docs/fleetctl.md](docs/fleetctl.md#the-fleet-mode).
+- While live-write grants are on, sandboxed workers on Claude Code, Codex and hermes all have the same directories
+  hidden: the grant files and the relay state of every harness. A granted hermes worker still sees the grant directory,
+  because its wrapper reads the grant there. The docs now say that hiding the journal socket from workers also needs
+  `EPH_WRITE_RELAY_HIDE`, and that docker sync works for sandboxed Claude Code workers too.
 - You can hide the Docker socket, the user's systemd sockets and SSH keys from workers without breaking write wrappers.
   The new `EPH_WRITE_RELAY_HIDE`, `EPH_WRITE_RELAY_SECRET_ROOTS`, `EPH_WRITE_RELAY_SSH_CONFIG` and
   `EPH_WRITE_RELAY_SSH_FILES` replace the matching worker settings for the wrappers the broker runs; unset, nothing

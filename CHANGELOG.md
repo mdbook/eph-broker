@@ -24,6 +24,9 @@
   push with any argument stays denied, and the inbox chat and mail-event workers still can't push. The triage prompt
   changed, so `approved-prompts.json` carries its new hash.
 - The code worker's prompt says how to find a Python package without searching the whole disk.
+- fleetctl has a model table: which model and effort each agent gets in each mode, from a JSON file
+  (`FLEETCTL_MODELS_PATH`) or a site command (`FLEETCTL_MODELS_CMD`). Off by default, and nothing in the broker asks it
+  yet. See [docs/fleetctl.md](docs/fleetctl.md#the-model-table).
 - Every worker run on every route now has its own temp folder as `TMPDIR`, below `WORKTREES_ROOT` instead of `/tmp`.
   The broker removes it when the run ends, and removes leftovers of a killed broker at startup. The shared worker rules
   gained one line about it, so **every worker prompt needs a new signature** before its class starts again.
@@ -43,9 +46,18 @@
   broker's account needs no read access to the agent's files. The wrapper picks the folder, which may differ from the
   row's `cwd`. Rows without the key work as before. An example wrapper is in
   [docs/fleetctl.md](docs/fleetctl.md#checking-a-tree-as-the-agents-own-account).
+- fleetctl's liveness checks and context reading for Claude Code, Codex and Hermes sit behind one driver class per
+  harness in `fleetctl/drivers.py`. Nothing behaves differently. To add a harness, see
+  [docs/fleetctl.md](docs/fleetctl.md#harness-drivers).
+- New module `fleetctl/heartbeat.py` plans fleet heartbeats: who is due, who gets a reminder and who is escalated.
+  Nothing calls it yet and it sends nothing. See [docs/fleetctl.md](docs/fleetctl.md#the-heartbeat-plan).
 - A fleetctl clear for a Hermes or Codex agent is no longer refused because one status reply was slow. The broker asks
   again until `FLEETCTL_IDLE_WAIT_S` is over, and still sends `/new` only after an idle answer. If the time runs out
   on a slow reply, the refusal says that the agent's gateway did not answer in time.
+- A monitor can see whether fleetctl is sweeping. While a part of it runs, `GET /health` has a `fleetctl` block with the
+  age of the last sweep, the number of agents per state and whether the registry could be read. It never changes the
+  status code. The new `GET /fleetctl/status` adds one entry per agent. Neither contains an error text. See
+  [docs/fleetctl.md](docs/fleetctl.md#health-and-status).
 - The turn time limit test in `tests/test_config.py` no longer needs bubblewrap, so CI passes again.
 - `sh tools/check.sh` passes on a fresh public checkout with no site config, and CI runs that whole gate on the public
   tree.

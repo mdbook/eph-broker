@@ -1,0 +1,10 @@
+{
+  "helper": {
+    "normal": {"model": "large-model", "effort": "high"},
+    "saving": {"model": "small-model"}
+  },
+  "archivist": {
+    "normal": {"model": "small-model", "effort": "low"},
+    "saving": "stand-down"
+  }
+}

@@ -136,7 +136,8 @@ applied block. A malformed explicit broker config refuses startup; it is not sil
 `GET /health` returns counters as JSON: pending and live workers, events dropped by the echo guard, events
 rejected by routing, deduplicated events, the HMAC mode with its pass and fail counts, and the run event
 counters ([events.md](events.md)). A `zulip` block with the listener counters is there only when
-`ZULIP_WAKE_ENABLED` or `ZULIP_AUTOREPLY_ENABLED` is on.
+`ZULIP_WAKE_ENABLED` or `ZULIP_AUTOREPLY_ENABLED` is on. A `fleetctl` block is there only while a part of the fleet
+control plane runs; `GET /fleetctl/status` has the state of each agent ([fleetctl.md](fleetctl.md#health-and-status)).
 
 The dashboard is at `/dash.html` (a bare `/` redirects there). `/dash` and `/state` return the same data as
 JSON. It's read-only and has no login, so put it behind your proxy's auth.

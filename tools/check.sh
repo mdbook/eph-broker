@@ -56,11 +56,15 @@ run 2 python3 tests/test_notify.py
 run 2 python3 tests/test_fleetctl.py
 run 2 python3 tests/test_fleetctl_bus.py
 run 2 python3 tests/test_fleetctl_supervise.py
+run 2 python3 tests/test_fleetctl_drivers.py
 run 2 python3 tests/test_fleetctl_clear.py
 run 2 python3 tests/test_fleetctl_context.py
 run 2 python3 tests/test_fleetctl_mode.py
+run 2 python3 tests/test_fleetctl_models.py
 run 2 python3 tests/test_fleetctl_watchdog.py
 run 2 python3 tests/test_fleetctl_usage.py
+run 2 python3 tests/test_fleetctl_heartbeat.py
+run 2 python3 tests/test_fleetctl_status.py
 run 2 python3 tools/check-packaging.py fleetctl.zulip_bus
 run 2 python3 tests/test_events.py
 run 2 python3 tests/test_config.py

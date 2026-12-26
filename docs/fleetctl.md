@@ -76,6 +76,7 @@ A bare list of rows also works. Each row:
 | `hermes_context_window` | no | Positive integer: the model's context window in tokens. Unset means no context reading. |
 | `codex_context_window` | no | Positive integer window for the optional Codex pane-percent fallback. Unset disables the fallback. |
 | `codex_context_regex` | no | Optional fallback regex with a named `percent` group. Default: `·\s+Context\s+(?P<percent>\d+)%\s+used`. |
+| `heartbeat_interval_high`, `heartbeat_interval_normal`, `heartbeat_interval_lean` | no | Whole seconds between heartbeats in that mode, or `"off"`. No effect yet. See [The heartbeat plan](#the-heartbeat-plan). |
 
 Other keys are kept as they are. One bad row fails the whole read: the broker logs the row number and field
 and keeps using the last good copy. If the very first read fails, it has no sessions.
@@ -498,6 +499,34 @@ sender from a domain nobody chose.
 Subclass `fleetctl.bus.Bus`, give it a `from_env(sender_map, **kw)` constructor, and register it in `_IMPLS`
 in `fleetctl/bus.py`. Use `SenderMap` for identity so the spoofing rules stay the same. Tests drive a bus with
 a fake transport; see `tests/test_fleetctl_bus.py`.
+
+## Harness drivers
+
+`fleetctl/drivers.py` holds what fleetctl knows about each harness, one `RuntimeDriver` class per harness. The
+supervise loop and the context watcher look the driver up by the row's `harness` key (default `claude-code`):
+
+| Driver method | Answers |
+|---|---|
+| `alive(row, now)` | `True`, `False`, or `None` when it cannot tell. `None` never starts anything. |
+| `uses_session_server(row)` | Whether the row's session lives on a server the broker may only join. False for `run_as` rows and Hermes. |
+| `context_source(loader, pane_regex)` | The harness's [context source](#context-sources), or `None` when its context cannot be read. |
+| `kind(row)` | What `alive` asks, for log lines and pages: `session` unless overridden. Panes are read only for `session`. |
+
+A harness without a driver gets the existence check of its session and no context reading.
+
+To add a harness:
+
+1. Write its class in `fleetctl/drivers.py`, set `harness`, and add the class to `DRIVERS`. Subclass `SessionDriver`
+   when the agent runs in a terminal session the runtime can see, and override only what differs. Subclass
+   `RuntimeDriver` when it does not, as Hermes does: `launch_cmd` is then run directly instead of in a session.
+2. Return `False` from `alive` only when the agent is clearly gone. A timeout, a permission error or a reply you
+   cannot read is `None`.
+3. For context reading, write a [context source](#context-sources) and return it from `context_source`.
+4. If the harness needs its own row keys, or should be allowed with `run_as`, extend `validate` in
+   `fleetctl/registry.py`.
+5. Add it to `tests/test_fleetctl_drivers.py`.
+
+Clearing and the pane gates are not behind the driver: see [Pane classifier and gates](#pane-classifier-and-gates).
 
 ## The supervise loop
 
@@ -962,7 +991,7 @@ Codex does not infer idle from a captured pane. `ClearDriver.observe(name)` rout
 socket's `queue` operation. A missing socket, peer-uid mismatch, failed connection, or reply without `busy` is
 `unknown`, never idle. A busy driver or queued work is `busy`. The context watcher uses this same per-row
 observer, not the global Claude Code classifier. New backends can extend `ClearDriver.handlers` and
-`ClearDriver.observers`; context routing accepts a map of harness names to `ContextSource` instances.
+`ClearDriver.observers`; context sources come from the [harness drivers](#harness-drivers).
 
 ## The clear driver
 
@@ -1302,6 +1331,119 @@ A mode source is a subclass of `fleetctl.mode.ModeSource` with one method, `read
 | `FLEETCTL_MODE_PATH` | unset (off) | The mode file. |
 | `FLEETCTL_MODE_KEYS` | unset (`FLEET_MODE` for every harness) | Comma-separated `harness=KEY` pairs, for example `codex=CHATGPT_MODE`. A bad entry, or a second one for the same harness, is logged and left out. |
 
+## The heartbeat plan
+
+`fleetctl/heartbeat.py` holds the logic of a fleet heartbeat: a regular message that asks each agent to look at its
+work and answer. **Nothing calls it yet and it sends nothing.** `plan(rows, modes, store, now, settings)` returns what
+a sender should do: `fire`, `remind` or `escalate`, at most one per agent.
+
+`modes` maps an agent's name to its mode, with `*` for the rest. The mode sets the time between heartbeats:
+
+| Mode | Default | Registry row key |
+|---|---|---|
+| `high` | 1 hour | `heartbeat_interval_high` |
+| `normal` | 2 hours | `heartbeat_interval_normal` |
+| `lean` | 4 hours | `heartbeat_interval_lean` |
+| `min`, `zero` | no heartbeat | none |
+
+A row key takes whole seconds, or `"off"` for no heartbeat in that mode. A bad value is logged once and the default is
+used; it does not fail the registry read. A stood-down row gets no heartbeat.
+
+Each fire opens an episode, `hb-NAME-TIME`, with `TIME` in Unix seconds:
+
+- No answer: a reminder after 30 minutes, at most 3, then one escalation 30 minutes after the last. The next fire waits
+  until then, even when the interval is shorter.
+- Answered "complete": nothing until the next fire.
+- Answered "deferred": one reminder 30 minutes later, then nothing until the next fire.
+- Heartbeats turned off, or the row stood down: the episode ends without another message.
+
+`FileHeartbeatStore` keeps one private JSON file per agent. The new state is saved before an action is returned, and
+if it cannot be read or saved there is no action. So a full disk causes a log line and no messages, not the same
+message again and again. A saved time in the future is set to the current time and logged once. A damaged file is
+logged once and replaced, and that agent gets a new heartbeat.
+
+## The model table
+
+One place that says which model and effort each agent gets in each mode (`fleetctl/models.py`). It is off until one
+of the settings below is set. So far nothing in the broker asks it, and worker routing does not use it. A caller
+builds the policy once with `fleetctl.models.from_env()` and asks `model_for(name, mode)`, which returns a
+`ModelChoice(model, effort)` or `None`. An `effort` of `""` means that none is given.
+
+`FLEETCTL_MODELS_PATH` names a JSON file: agent, then mode, then the entry. Mode names are your own.
+
+```json
+{
+  "helper": {
+    "normal": {"model": "large-model", "effort": "high"},
+    "saving": {"model": "small-model"}
+  },
+  "archivist": {
+    "normal": {"model": "small-model"},
+    "saving": "stand-down"
+  }
+}
+```
+
+`stand-down` means the agent does not run in that mode: `model_for` returns `None` and `stands_down(name, mode)`
+returns true. The file is read on every question, so edits apply without a restart. A bad entry fails the whole read:
+the error names the agent and mode, it is logged once, and the last good copy stays in use. A starting point is in
+`config/fleet-models.example.json`.
+
+`FLEETCTL_MODELS_CMD` names a command instead, for a site that already has a script for this. It is split into
+arguments, run without a shell, and gets the agent and the mode as its last two arguments. It must exit with status 0
+and print exactly one line: `model`, `model effort` or `stand-down`. Any other output or exit status, or running past
+the time limit, is no answer. It runs on every question and no earlier answer is reused.
+
+There is no default model and no `*` row. For an unknown agent, a mode the agent has no entry for, or a command
+without a good answer, `model_for` returns `None`, `stands_down` returns false, and the reason is logged once per agent
+and mode until it changes. With both the file and the command set, an error is logged and neither is used.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FLEETCTL_MODELS_PATH` | unset (off) | The JSON models file. |
+| `FLEETCTL_MODELS_CMD` | unset (off) | The command to ask instead of a file. |
+| `FLEETCTL_MODELS_CMD_TIMEOUT_S` | `5` | Seconds the command may take. An invalid value is logged and 5 is used. |
+
+## Health and status
+
+While the supervise loop, the clear driver or the context watcher runs, `GET /health` has a `fleetctl` block:
+
+```json
+{"supervise": {"last_sweep_age_s": 12.4, "registry_error": false, "states": {"alive": 3, "backoff": 1}},
+ "context": {"last_sweep_age_s": 41.0, "registry_error": false, "states": {"below_floor": 3, "unknown": 1}},
+ "clear": true}
+```
+
+`supervise` and `context` are `null`, and `clear` is `false`, for a part that is not running: off, or refused at
+startup because of its settings. `last_sweep_age_s` is the number of seconds since the last finished sweep began, and
+`null` until the first one has finished. Alert when it is more than a few sweep periods, or stays `null` that long. The
+block is information only: it never changes `ok` or the HTTP status code. With all three parts off it is not there.
+
+`GET /fleetctl/status` returns the same fields plus `agents`, with one entry per agent, or 404 when all three parts are
+off:
+
+```sh
+curl -s 127.0.0.1:8787/fleetctl/status
+```
+
+```json
+{"helper": {"state": "alive", "pane_state": "idle", "attempts": 0, "context_state": "below_floor",
+            "tokens": 90000, "floor": 120000, "ceiling": 200000, "last_clear_ok": true}}
+```
+
+| Field | Meaning |
+|---|---|
+| `state`, `pane_state`, `attempts` | From the last supervise sweep, as in the [status file](#status-file). |
+| `context_state` | From the last context sweep: `below_floor`, `above_floor`, `above_ceiling`, `nudged`, `force_cleared`, `unknown` (the context could not be read), `unmanaged` (no row in the floors file), `stood_down` or `error`. |
+| `tokens`, `floor`, `ceiling` | The agent's context size and its two limits. |
+| `last_clear_ok` | Whether the last clear since the broker started worked. |
+
+A field is `null` when it is not known or its part is off. The agents are the ones in the last sweeps. With only the
+clear driver on, they are the ones that asked for a clear.
+
+Error texts and refusal reasons are never in either answer, because they can hold a launcher's output. Read them in
+the broker log. Like the dashboard, both endpoints have no login ([security.md](security.md)).
+
 ## Settings
 
 These are the registry and session runtime settings; the bus settings are under [Bus settings](#bus-settings).
@@ -1339,6 +1481,8 @@ message body.
 `tests/test_fleetctl_supervise.py` covers the supervise loop with a fake runtime: a dead session, a stood-down
 row, per-row backoff, a down or silent server, escalation and the status file. One case uses a real tmux on a
 throwaway socket to show that a down server is never started.
+`tests/test_fleetctl_drivers.py` covers the harness drivers: which driver each harness gets, a harness without one, and
+that a liveness answer of `None` never starts anything.
 `tests/test_fleetctl_panes.py` classifies the Claude Code fixture panes in `tests/fixtures/panes/claude-code/`
 (idle, busy, dialog, unsent text, and the look-alikes above) and drives the gate against a fake runtime: busy then
 idle, never idle, a first idle read at the deadline, a dialog, a clear that does not take, a garbled or
@@ -1354,10 +1498,16 @@ against a fake pane, a row's `tree_cmd` (a clean answer, each bad one, a child t
 and the off-by-default case.
 `tests/test_fleetctl_mode.py` covers the fleet mode: every mode, a missing file or line, equal and conflicting
 duplicates, extra text on the line, two axes, logging once and the settings.
+`tests/test_fleetctl_models.py` covers the model table: the file and its last good copy, stand-down, an unknown agent,
+the command with each bad answer and a hanging one, the settings and the off-by-default case.
 `tests/test_fleetctl_watchdog.py` covers the watchdog: a sweep that stalls stops the pings and they resume when
 it returns, readiness goes out once, `SdNotify` against a real datagram socket, the settings, and the refusal to
 run inside the supervised tmux server.
 `tests/test_fleetctl_usage.py` covers plan usage: the limits, unusable readings, loosening and two accounts.
+`tests/test_fleetctl_heartbeat.py` covers the heartbeat plan: each mode, row overrides, reminders up to the escalation,
+deferral, a stood-down row, a folder that cannot be written, a full disk, a damaged file and a time in the future.
+`tests/test_fleetctl_status.py` covers `/health` and `/fleetctl/status` over HTTP: everything off, supervise only, all
+parts on, before the first sweep, and that no error text gets out.
 The Hermes cases sit in the registry, supervise, clear and context suites. They use a fake health server and a fake
 Unix socket, and a runtime that fails the test on any tmux call.
 

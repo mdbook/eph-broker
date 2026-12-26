@@ -16,6 +16,7 @@ sweep(now=...) directly). Each sweep:
 3. For each row: a stood-down row is left alone. A row whose session exists is fine. A row whose session is
    missing is spawned through the SessionRuntime (launch_cmd, cwd, env), unless it is still in backoff.
 
+Each row's harness driver (fleetctl/drivers.py) says whether it is alive and whether the server guard covers it.
 Rows with run_as bypass the server guard: sudo starts the configured launcher in the target account, and the
 launcher owns that account's tmux server. Alive/dead/unknown comes from the Codex driver (harness codex) or from
 has-session on the row's own server (session_state, other harnesses). Unknown is escalated, never respawned.
@@ -74,7 +75,7 @@ import time
 
 from fleetctl.registry import RegistryLoader, registry_path, session_rows
 from fleetctl.runtime import ServerNotRunning, SessionError, runtime_for
-from fleetctl import codex, hermes, panes
+from fleetctl import codex, drivers, hermes, panes  # noqa: F401  (codex and hermes stay reachable here for tests)
 from transcript_redaction import _redact_secretish
 
 log = logging.getLogger("eph-broker.fleetctl.supervise")
@@ -362,11 +363,13 @@ class Supervisor:
             return "server"
         return "server:" + str(getattr(rt, "socket", "") or id(rt))
 
-    @staticmethod
-    def _off_server(row):
-        """Whether the sweep handles this row without the broker's session servers: a run_as launcher owns its
-        account's server, and a hermes gateway is a service with no tmux session at all."""
-        return bool(row.get("run_as")) or row.get("harness") == "hermes"
+    def _driver(self, row):
+        """The row's harness driver. A server too slow to answer counts as alive, so it never causes a second spawn."""
+        return drivers.driver_for(row, self.runtime, assume_alive=True)
+
+    def _off_server(self, row):
+        """Whether the sweep handles this row without the broker's session servers."""
+        return not self._driver(row).uses_session_server(row)
 
     def _sweep_row(self, row, now, rt=None):
         name = row["name"]
@@ -378,20 +381,11 @@ class Supervisor:
             return self._entry("stood_down", None)
         st = self._rows.setdefault(name, {"attempts": 0, "next_at": 0.0, "last_spawn_at": None,
                                           "last_error": ""})
-        gateway = row.get("harness") == "hermes"
-        driver = bool(row.get("run_as")) and row.get("harness") == "codex"
-        kind = "gateway" if gateway else "driver" if driver else "session"
+        driver = self._driver(row)
+        kind = driver.kind(row)
         unknown = "%s liveness unknown; not restarting" % kind
         try:
-            if gateway:
-                alive = hermes.alive(row)
-            elif driver:
-                alive = codex.alive(row, now)
-            elif row.get("run_as"):
-                # run_as rows are not in the sweep's server map: ask the row's own server, never the broker's.
-                alive = runtime_for(self.runtime, row).session_state(name)
-            else:
-                alive = rt.has_session(name)
+            alive = driver.alive(row, now)
         except SessionError as e:                         # an invalid session name for this runtime
             st["last_error"] = str(e)
             self._escalate("session:" + name, "cannot check session %s: %s" % (name, e), now)
@@ -419,7 +413,7 @@ class Supervisor:
         try:
             if row.get("run_as"):
                 self._spawn_as(row)
-            elif gateway:
+            elif not driver.uses_session_server(row):    # a service, not a session
                 self._launch(row, [], row["cwd"], "launch command")
             else:
                 rt.spawn(name, row["launch_cmd"], cwd=row["cwd"], env=row.get("env") or None,
@@ -443,10 +437,10 @@ class Supervisor:
 
     # ---- pane reads and the stuck-dialog page ----
     def _has_pane(self, row):
-        """Whether the classifier can read this row's pane: its own harness only, and never a Codex driver row."""
-        harness = row.get("harness", "claude-code")
-        return (self.classifier is not None and harness == self.classifier.harness and harness != "hermes"
-                and not (row.get("run_as") and harness == "codex"))
+        """Whether the classifier can read this row's pane: its own harness only, and never a row that is not reached
+        through its session (a gateway, a Codex driver row)."""
+        return (self.classifier is not None and drivers.harness_of(row) == self.classifier.harness
+                and self._driver(row).kind(row) == "session")
 
     def _pane_state(self, row):
         """The _Reading of an alive session's pane. Runs on a _PaneRead thread. Read through the row's own runtime

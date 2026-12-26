@@ -735,6 +735,9 @@ reads the registry until both `BROKER_HOST` and `FLEETCTL_REGISTRY_PATH` are set
 | `FLEETCTL_USAGE_LOOSEN_AFTER_S`, `FLEETCTL_USAGE_LOOSEN_MARGIN_PCT` | `1800`, `5` | Seconds a mode set by usage stays at least, and how many points below its limit every window must be before it is loosened. |
 | `FLEETCTL_MODE_PATH` | unset (off) | Text file with the fleet's operating mode on a line like `FLEET_MODE: lean` ([fleetctl.md](fleetctl.md#the-fleet-mode)). Nothing acts on the mode yet. |
 | `FLEETCTL_MODE_KEYS` | unset | Comma-separated `harness=KEY` pairs for harnesses with their own mode line, for example `codex=CHATGPT_MODE`. Every other harness uses `FLEET_MODE`. A bad entry is logged and left out. |
+| `FLEETCTL_MODELS_PATH` | unset (off) | JSON file with each agent's model and effort per mode ([format](fleetctl.md#the-model-table)), read again on every question. Setting this and `FLEETCTL_MODELS_CMD` logs an error and uses neither. |
+| `FLEETCTL_MODELS_CMD` | unset (off) | Command to ask instead of a file, run without a shell with the agent and the mode added. It must print one line: `model`, `model effort` or `stand-down`. |
+| `FLEETCTL_MODELS_CMD_TIMEOUT_S` | `5` | Seconds `FLEETCTL_MODELS_CMD` may take. Invalid, non-positive or non-finite values log an error and use 5. |
 
 ## Runtime settings and reload inventory
 

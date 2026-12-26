@@ -58,6 +58,7 @@ import zulip_wake        # Zulip DM wake and retired-agent auto-reply (ZULIP_WAK
 from fleetctl import supervise as fleet_supervise   # standing-session supervise loop (FLEETCTL_SUPERVISE, off by default)
 from fleetctl import clear as fleet_clear           # clear-request driver over the fleetctl bus (FLEETCTL_CLEAR, off by default)
 from fleetctl import context as fleet_context       # context floor nudge / idle force-clear (FLEETCTL_CONTEXT, off by default)
+from fleetctl import status as fleet_status         # what the three above report in /health and /fleetctl/status
 from broker_state import STUCK_INTAKE, BrokerState, StateError
 
 log = logging.getLogger("eph-broker.app")
@@ -2672,6 +2673,12 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/runs/"):
             # read-only status of one subject (dash.run_status); same exposure as /state
             return self._reply(*dash.run_status(BROKER, urllib.parse.unquote(path.split("?", 1)[0][len("/runs/"):])))
+        if path.split("?", 1)[0] == "/fleetctl/status":
+            # read-only state of each standing agent (fleetctl/status.py); same exposure as /state
+            fleet = fleet_status.detail(*_fleet_parts())
+            if fleet is None:
+                return self._reply(404, {"ok": False, "error": "fleetctl is off"})
+            return self._reply(200, {"ok": True, **fleet})
         if path.startswith("/stream/"):
             # live transcript SSE (default OFF; auth + key/uuid checks + cap all live in stream.py).
             return stream.serve(self, BROKER, path.split("?", 1)[0][len("/stream/"):])
@@ -2718,6 +2725,10 @@ class Handler(BaseHTTPRequestHandler):
             zh = BROKER.zulip_wake.health() if getattr(BROKER, "zulip_wake", None) else None
             if zh and (zh.get("wake_enabled") or zh.get("autoreply_enabled")):
                 health["zulip"] = zh
+            # information only: a stuck sweep shows here and never changes `ok` or the status code
+            fleet = fleet_status.summary(*_fleet_parts())
+            if fleet is not None:
+                health["fleetctl"] = fleet
             return self._reply(200 if healthy else 503, health)
         if path == "":
             # Requests to broker.example.test/ used to return this same JSON
@@ -2746,6 +2757,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, *a):
         pass
+
+
+def _fleet_parts():
+    """The running fleetctl parts in fleetctl/status.py's order, None for one that is off (main() sets them)."""
+    return [getattr(BROKER, name, None) for name in ("fleet_supervisor", "fleet_clear", "fleet_context")]
 
 
 def _tick_loop():

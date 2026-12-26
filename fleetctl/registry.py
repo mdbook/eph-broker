@@ -25,6 +25,9 @@ is one standing agent session. Schema, checked on every read (a session supervis
               one with the row's bot_env (a sudo wrapper into the agent's account); bot_env is then not needed
   tree_cmd    optional, argv string run in place of the context watcher's own git check for this row (a sudo wrapper
               into the agent's account, see fleetctl/tree_check.py)
+  heartbeat_interval_high, heartbeat_interval_normal, heartbeat_interval_lean
+              optional, whole seconds or "off". Not checked here: fleetctl/heartbeat.py reports a bad value and uses
+              its default
   other keys  allowed and passed through untouched
 
 One bad row fails the whole read. A supervisor that silently dropped a mistyped row would stop watching that

@@ -6,7 +6,7 @@ Two pieces:
   `RegistryContextSource` selects per-row sources. `PaneRegexContextSource` reads the Claude Code pane and matches a
   configurable regex against the bottom lines, by default the claude-hud status line (`Context 45% (90k/200k)`).
   Codex uses fresh status.json tokens/window, not cumulative rollout usage. Hermes uses the main session's record in
-  the gateway's state file. Another harness is a new subclass.
+  the gateway's state file. Another harness is a new subclass, named by its driver (fleetctl/drivers.py).
 - A `ContextWatcher` sweeps this host's registry rows on a timer. Each agent's limits come from a floors file
   (`load_floors`): a FLOOR, below which nothing happens, and a CEILING.
 
@@ -50,8 +50,8 @@ import time
 
 from fleetctl.panes import IDLE
 from fleetctl.registry import RegistryLoader
-from fleetctl.runtime import RowRoutedRuntime, runtime_for
-from fleetctl import codex, hermes
+from fleetctl.runtime import runtime_for
+from fleetctl import codex, drivers, hermes
 import worktree
 
 log = logging.getLogger("eph-broker.fleetctl.context")
@@ -204,7 +204,7 @@ class RegistryContextSource(ContextSource):
         row = next((r for r in self.loader.load() if r.get("name") == name), None)
         if row is None or row.get("stood_down") is True:
             return None
-        source = self.sources.get(row.get("harness", "claude-code"))
+        source = self.sources.get(drivers.harness_of(row))
         return source.read(name) if source is not None else None
 
 
@@ -523,11 +523,7 @@ class _CommandCheck:
 # ---- liveness ----
 def session_alive(runtime, row, now):
     """The supervisor's own liveness check for one row: True alive, False clearly absent, None could not tell."""
-    if row.get("harness") == "hermes":
-        return hermes.alive(row)                        # a gateway service: it has no tmux session
-    if row.get("run_as") and row.get("harness") == "codex":
-        return codex.alive(row, now)                    # this account's tmux is deliberately inaccessible
-    return runtime_for(runtime, row).session_state(row["name"])
+    return drivers.driver_for(row, runtime).alive(row, now)
 
 
 # ---- the watcher ----
@@ -797,12 +793,8 @@ def from_env(clear_driver=None, runtime=None, bus_factory=None):
     try:
         if runtime is None:
             runtime = clear_driver.runtime if clear_driver is not None else fleetctl.session_runtime_from_env()
-        # The pane source only knows a name: route it to that row's own session server.
-        pane_source = PaneRegexContextSource(RowRoutedRuntime(runtime, loader.load), os.environ.get("FLEETCTL_CONTEXT_PANE_REGEX", "").strip()
-                                             or DEFAULT_PANE_REGEX)
-        source = RegistryContextSource(loader, {"claude-code": pane_source,
-                                                "codex": CodexContextSource(loader, runtime),
-                                                "hermes": HermesContextSource(loader)})
+        pane_regex = os.environ.get("FLEETCTL_CONTEXT_PANE_REGEX", "").strip() or DEFAULT_PANE_REGEX
+        source = RegistryContextSource(loader, drivers.context_sources(loader, runtime, pane_regex))
     except (ValueError, re.error) as e:
         log.error("fleetctl config: %s, context watcher disabled", e)
         return None

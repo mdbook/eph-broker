@@ -6,6 +6,7 @@ a site sets its config (docs/fleetctl.md). Site specifics (host names, registry 
 Modules:
   registry  the standing-session registry: schema check, per-host filter, last-good cache.
   runtime   the SessionRuntime interface (tmux holds the shipped implementation).
+  drivers   the RuntimeDriver interface, one class per harness: is the agent alive, and what reads its context.
   bus       the Bus interface: DMs to and from agents by registry name, with the sender taken from the
             authenticated address, never the message body (zulip_bus holds the shipped implementation).
   supervise the supervise loop: restarts this host's missing, not stood-down sessions with per-row backoff.
@@ -14,7 +15,10 @@ Modules:
   clear     the clear driver: a `clear-request` DM from an agent gets /clear and a boot nudge behind the gates.
   context   the ContextSource interface (PaneRegexContextSource ships) and the context watcher: one nudge DM at the
             ceiling, one force-clear (through the clear driver) when idle with a clean tree above the floor.
+  status    what the running parts report in `GET /health` and `GET /fleetctl/status`, without error texts.
   tree_check  the watcher's clean-tree check as a command, for a row's `tree_cmd` to run as the agent's account.
+  heartbeat the heartbeat plan: who is due, who gets a reminder, who is escalated. It sends nothing and has no caller yet.
+  models    the ModelPolicy interface: an agent's model and effort per mode, from a JSON file or a site's command.
 
 The pieces are pluggable behind small interfaces. This file picks the session runtime from settings:
 

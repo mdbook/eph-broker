@@ -2,8 +2,9 @@
 
 driver_for(row, runtime) picks the driver by the row's `harness` key (default claude-code). The supervise loop and the
 context watcher both ask it whether an agent is alive, and the watcher gets its context sources from it. The clear
-driver (fleetctl/clear.py) asks it whether an agent is busy and has it do the clear. A harness with no class here gets
-SessionDriver: its session's existence is checked, its context is never read, and it is never cleared or typed into.
+driver (fleetctl/clear.py) asks it whether an agent is busy and has it do the clear or compact. A harness with no class
+here gets SessionDriver: its session's existence is checked, its context is never read, and it is never cleared,
+compacted or typed into.
 
 A new harness is one class listed in DRIVERS. See docs/fleetctl.md, "Harness drivers".
 """
@@ -19,15 +20,19 @@ log = logging.getLogger("eph-broker.fleetctl.clear")    # only the clear path lo
 
 DEFAULT_HARNESS = "claude-code"
 CLEAR_COMMAND = "/clear"
+COMPACT_COMMAND = "/compact"        # Claude Code and Codex; the pane gate allows it only while FLEETCTL_COMPACT is on
+RESUME_LINE = "Your context was compacted and a summary of your work was kept. Carry on with your work."
 UNSUPPORTED = "unsupported session harness"
 
-# What observe() and clear() need from the clear driver. gate is its PaneGate, nudge the fixed boot nudge, clock and
-# sleep drive every wait, confirm_s and submit_s bound the pane checks. submitted() starts the agent's cooldown: call
-# it as soon as the reset may have run. cleared() posts the compacting marker.
-ClearContext = collections.namedtuple("ClearContext", "gate nudge clock sleep confirm_s submit_s submitted cleared")
+# What observe(), clear() and compact() need from the clear driver. gate is its PaneGate, nudge the fixed boot nudge,
+# clock and sleep drive every wait, confirm_s and submit_s bound the pane checks, compact_s bounds a whole compact.
+# submitted() starts the agent's cooldown: call it as soon as the command may have run. cleared() posts the compacting
+# marker.
+ClearContext = collections.namedtuple("ClearContext",
+                                      "gate nudge clock sleep confirm_s submit_s compact_s submitted cleared")
 
-# ok only when the clear was confirmed and the nudge submitted; reason is safe to log and page (no pane or server
-# text); paged is True when the gate has already paged this refusal.
+# ok only when the command was confirmed and the line after it submitted; reason is safe to log and page (no pane or
+# server text); paged is True when the gate has already paged this refusal.
 ClearOutcome = collections.namedtuple("ClearOutcome", "ok reason paged", defaults=(False,))
 
 
@@ -71,6 +76,11 @@ class RuntimeDriver(abc.ABC):
         """Reset the agent's context, then send the boot nudge. Returns a ClearOutcome. The clear driver has already
         checked the sender, the cooldown and that no other clear runs. Send only fixed commands and ctx.nudge."""
 
+    def compact(self, row, ctx):
+        """Have the harness replace the agent's context with a summary of it. The same checks have run and the same
+        rules hold as for clear(). When it is not confirmed, send nothing more, and never clear instead."""
+        return ClearOutcome(False, UNSUPPORTED)
+
     def kind(self, row):
         """What alive() asks, for messages: `session`, or another word when it is not the row's terminal session. The
         supervise loop reads a pane only for `session`."""
@@ -104,8 +114,8 @@ def _poll_s(ctx):
     return min(ctx.gate.poll_s, 0.5)
 
 
-def _await_idle(observe, ctx):
-    """None once `observe()` reads idle, else why /new must not be sent. A self-request arrives mid-turn: give
+def _await_idle(observe, ctx, command="/new"):
+    """None once `observe()` reads idle, else why `command` must not be sent. A self-request arrives mid-turn: give
     that turn time to finish, but never reset unknown state. A gateway too busy to answer one read in time is
     asked again until the same deadline; any definite answer but busy ends the wait."""
     deadline = ctx.clock() + ctx.gate.idle_wait_s
@@ -115,9 +125,36 @@ def _await_idle(observe, ctx):
             break
         left = deadline - ctx.clock()
         if left <= 0:
-            return "/new refused: timed out waiting for idle (%s)" % cur.detail
+            return "%s refused: timed out waiting for idle (%s)" % (command, cur.detail)
         ctx.sleep(min(_poll_s(ctx), left))
-    return None if cur.state == IDLE else "/new refused: %s (%s)" % (cur.state, cur.detail)
+    return None if cur.state == IDLE else "%s refused: %s (%s)" % (command, cur.state, cur.detail)
+
+
+def _not_confirmed(command, err, reason):
+    # The reason and the error are the server's text. Page only words from here.
+    known = reason if reason in ("finished", "held", "timeout", "closed", "oversize") else "other"
+    return ClearOutcome(False, "%s not confirmed (%s, done=%s)" % (command, "error" if err else "no error", known))
+
+
+def _compact_over_socket(source, row, command, ctx, **fields):
+    """compact() for a harness with a command socket. `source` is its module (codex or hermes). Listening stops when
+    the server has accepted or queued the command: the summary takes minutes, and the server sees to it alone."""
+    why = _await_idle(lambda: source.observe(row), ctx, command)
+    if why:
+        return ClearOutcome(False, why)
+    lines, why = source.call(row, dict({"op": "say", "text": command, "when": "idle"}, **fields),
+                             stop_on=("accepted", "held"))
+    if lines is None:
+        return ClearOutcome(False, "%s refused: %s" % (command, why))
+    _, err, reason = control_socket.verdict(lines)
+    if err and err.startswith("busy:"):
+        return ClearOutcome(False, command + " busy refusal; the session was not compacted")
+    # The server took the request, so whatever it answered the compact may run: cool down.
+    ctx.submitted()
+    if err or reason not in ("accepted", "held", "finished"):
+        return _not_confirmed(command, err, reason)
+    ctx.cleared()
+    return ClearOutcome(True, command + " accepted")
 
 
 class ClaudeCodeDriver(SessionDriver):
@@ -163,20 +200,66 @@ class ClaudeCodeDriver(SessionDriver):
                                        "(%s: %s)" % (cur.state, cur.detail))
         log.info("fleetctl clear: %s: /clear confirmed", name)
         ctx.cleared()
-        nudged = ctx.gate.deliver(name, ctx.nudge)
-        if not nudged.ok:
-            return ClearOutcome(False, "boot nudge: " + nudged.reason, paged=True)
-        cur = self._submitted(name, ctx)
-        if cur is not None and self._may_retry_enter(cur, ctx):
-            # Enter did not take. Pressing it again is only safe on an idle prompt holding exactly the nudge.
-            log.warning("fleetctl clear: %s: boot nudge still in the prompt, pressing Enter once more", name)
-            cur = self._submitted(name, ctx) if ctx.gate.runtime.send_keys(name, "Enter") else cur
-        if cur is not None:
-            what = "it is still in the prompt" if self._holds_nudge(cur, ctx) else "the pane is %s (%s)" % (
-                cur.state, cur.detail)
-            return ClearOutcome(False, "the boot nudge was typed but not seen submitted: " + what)
+        failed = self._send_line(name, ctx.nudge, "boot nudge", ctx)
+        if failed:
+            return failed
         log.info("fleetctl clear: %s: cleared and nudged", name)
         return ClearOutcome(True, "cleared and nudged")
+
+    def compact(self, row, ctx):
+        name = row["name"]
+        sent = ctx.gate.deliver(name, COMPACT_COMMAND)
+        if not sent.ok:
+            return ClearOutcome(False, sent.reason, paged=True)
+        ctx.submitted()
+        deadline = ctx.clock() + ctx.compact_s
+        cur = self._await_busy(name, ctx)
+        if cur.state != BUSY:
+            return ClearOutcome(False, "/compact was submitted but the pane was not seen working on it (%s: %s)"
+                                % (cur.state, cur.detail))
+        # Text typed in the meantime does not matter: the gate clears it before it types the next line.
+        cur = ctx.gate.wait_idle(name, max(deadline - ctx.clock(), 0))
+        if cur.state not in (IDLE, UNSENT):
+            return ClearOutcome(False, "/compact was submitted but the pane did not go idle again (%s: %s)"
+                                % (cur.state, cur.detail))
+        log.info("fleetctl clear: %s: /compact confirmed", name)
+        ctx.cleared()
+        failed = self._send_line(name, RESUME_LINE, "resume line", ctx)
+        if failed:
+            return failed
+        log.info("fleetctl clear: %s: compacted and resumed", name)
+        return ClearOutcome(True, "compacted and resumed")
+
+    def _await_busy(self, name, ctx):
+        """Wait up to confirm_s for the pane to work on /compact and return the last read, BUSY only then. A busy pane
+        with the command still in its prompt works on something else. A dialog seen twice ends the wait early."""
+        deadline = ctx.clock() + min(ctx.confirm_s, ctx.compact_s)
+        prev = None
+        while True:
+            cur = ctx.gate.observe(name)
+            if cur.state == BUSY:
+                if cur.composer != COMPACT_COMMAND:
+                    return cur
+                cur = cur._replace(state=UNSENT, detail="the command is still in the prompt")
+            if (prev is not None and cur.state == prev.state == DIALOG) or ctx.clock() >= deadline:
+                return cur
+            prev = cur
+            ctx.sleep(_poll_s(ctx))
+
+    def _send_line(self, name, text, what, ctx):
+        """Type one fixed line and see it submitted. None when it was, else the ClearOutcome."""
+        sent = ctx.gate.deliver(name, text)
+        if not sent.ok:
+            return ClearOutcome(False, what + ": " + sent.reason, paged=True)
+        cur = self._submitted(name, ctx)
+        if cur is not None and self._may_retry_enter(cur, text):
+            # Enter did not take. Pressing it again is only safe on an idle prompt holding exactly the line.
+            log.warning("fleetctl clear: %s: %s still in the prompt, pressing Enter once more", name, what)
+            cur = self._submitted(name, ctx) if ctx.gate.runtime.send_keys(name, "Enter") else cur
+        if cur is None:
+            return None
+        why = "it is still in the prompt" if self._holds(cur, text) else "the pane is %s (%s)" % (cur.state, cur.detail)
+        return ClearOutcome(False, "the %s was typed but not seen submitted: %s" % (what, why))
 
     def _confirm_cleared(self, name, ctx):
         """Wait up to confirm_s for two IDLE reads in a row and return the last read. A prompt still showing the
@@ -195,20 +278,20 @@ class ClaudeCodeDriver(SessionDriver):
             prev = cur
             ctx.sleep(_poll_s(ctx))
 
-    def _holds_nudge(self, cur, ctx):
+    def _holds(self, cur, text):
         # BUSY counts too: the classifier reports BUSY with text still queued in the prompt, which is not sent.
-        return cur.state in (UNSENT, BUSY) and cur.exact and cur.composer == ctx.nudge
+        return cur.state in (UNSENT, BUSY) and cur.exact and cur.composer == text
 
-    def _may_retry_enter(self, cur, ctx):
-        # Narrower than _holds_nudge: a BUSY pane with the nudge queued is still not submitted, but an Enter
+    def _may_retry_enter(self, cur, text):
+        # Narrower than _holds: a BUSY pane with the line queued is still not submitted, but an Enter
         # there would land while the agent works, so it is refused and paged instead of retried. A dim part was
         # drawn by the harness, not typed, so Enter would submit something else.
-        return cur.state == UNSENT and cur.exact and not cur.dim and cur.composer == ctx.nudge
+        return cur.state == UNSENT and cur.exact and not cur.dim and cur.composer == text
 
     def _submitted(self, name, ctx):
-        """None once the nudge has left the prompt: an empty prompt, idle or busy. A busy pane is not proof on its
+        """None once the typed line has left the prompt: an empty prompt, idle or busy. A busy pane is not proof on its
         own, since text typed while the agent works stays queued in the prompt. Otherwise the last read at the
-        deadline (still holding the nudge, or anything unclear)."""
+        deadline (still holding the line, or anything unclear)."""
         deadline = ctx.clock() + ctx.submit_s
         while True:
             cur = ctx.gate.observe(name)
@@ -270,6 +353,9 @@ class CodexDriver(SessionDriver):
         ctx.cleared()
         return ClearOutcome(True, "reset confirmed and boot nudge queued by codex-driver")
 
+    def compact(self, row, ctx):
+        return _compact_over_socket(codex, row, COMPACT_COMMAND, ctx)
+
     def kind(self, row):
         return "driver" if row.get("run_as") else "session"
 
@@ -306,15 +392,16 @@ class HermesDriver(RuntimeDriver):
         ctx.submitted()
         # held: a turn started after the idle read, and /new runs when it ends.
         if err or reason not in ("finished", "held"):
-            # The reason and the error are the server's text. Page only words from here.
-            known = reason if reason in ("finished", "held", "timeout", "closed", "oversize") else "other"
-            return ClearOutcome(False, "/new not confirmed (%s, done=%s)" % ("error" if err else "no error", known))
+            return _not_confirmed("/new", err, reason)
         nudged, _ = hermes.call(row, {"op": "say", "text": ctx.nudge}, stop_on="accepted")
         accepted, err, _ = control_socket.verdict(nudged)
         if not accepted or err:
             return ClearOutcome(False, "reset accepted but boot nudge was not accepted")
         ctx.cleared()
         return ClearOutcome(True, "reset accepted and boot nudge queued by the gateway")
+
+    def compact(self, row, ctx):
+        return _compact_over_socket(hermes, row, "/compress", ctx, silent=True)
 
     def kind(self, row):
         return "gateway"

@@ -735,6 +735,8 @@ reads the registry until both `BROKER_HOST` and `FLEETCTL_REGISTRY_PATH` are set
 | `FLEETCTL_CLEAR_PAGE_TO` | unset | Name to DM every clear refusal to over the fleetctl bus. Unset, or no bus: refusals go to the broker log only. |
 | `FLEETCTL_CLEAR_MARKER_TO` | unset | Name to DM the compacting marker to once a clear is confirmed. Unset: no marker. |
 | `FLEETCTL_CLEAR_MARKER_TEXT` | `{name} is clearing its context (clear-request)` | The marker text. `{name}` becomes the agent's registry name. |
+| `FLEETCTL_COMPACT` | unset (off) | `1`, `true`, `yes` or `on` lets an agent DM `compact-request` to have its context summarized instead of cleared ([fleetctl.md](fleetctl.md#compacting-instead-of-clearing)). Shares the clear driver's cooldown, pages and marker. Needs `FLEETCTL_CLEAR`; without it it logs an error. |
+| `FLEETCTL_COMPACT_WAIT_S` | `600` | Seconds a Claude Code compact may take before it is paged as not confirmed (at least 1). |
 | `FLEETCTL_CONTEXT` | unset (off) | `1`, `true`, `yes` or `on` starts the context watcher: one nudge DM when an agent's context reaches its ceiling, and one force-clear through the clear driver when it sits idle above its floor with a clean working tree ([fleetctl.md](fleetctl.md#the-context-watcher)). Nudges need `FLEETCTL_BUS`, force-clears need `FLEETCTL_CLEAR`. |
 | `FLEETCTL_CONTEXT_FLOORS_PATH` | `context-floors.conf` in the config directory | The floors file: `name floor ceiling` per line, a `*` row as the default ([format](fleetctl.md#the-floors-file)). Missing: no agent is watched. |
 | `FLEETCTL_CONTEXT_PERIOD_S` | `60` | Seconds between context sweeps (at least 1). |

@@ -26,7 +26,14 @@ reason to the agent that asked, and stops:
 The context watcher starts its force-clears with force(), which runs the same steps and says how they ended. When it
 tries again after a refusal, a page with the same reason as the last one is held back for RETRY_PAGE_S.
 
-Nothing from a message, a pane or the registry is ever typed: only `/clear` and the configured nudge.
+With FLEETCTL_COMPACT on, `compact-request` has the harness summarize the context instead. It goes through steps 1 to 3
+too, with the same running set and cooldown, so a compact and a clear for one agent never overlap. For Claude Code,
+`/compact` must then be seen to make the pane busy and idle again within compact_s, before the marker and a fixed resume
+line. Codex gets `/compact` and Hermes `/compress` over the socket, and once that is accepted only the marker follows.
+A compact that is not confirmed is paged, nothing more is sent, and it never turns into a clear.
+
+Nothing from a message, a pane or the registry is ever typed: only `/clear`, the configured nudge and, with
+FLEETCTL_COMPACT on, `/compact` and the resume line.
 
 Requests run on their own thread (one per request, at most one per agent), so a slow pane never holds up the bus
 listener. Tests pass a synchronous `run`.
@@ -43,7 +50,7 @@ import threading
 import time
 
 from fleetctl import drivers
-from fleetctl.drivers import CLEAR_COMMAND
+from fleetctl.drivers import CLEAR_COMMAND, COMPACT_COMMAND, RESUME_LINE
 from fleetctl.panes import UNKNOWN, Classification, PaneGate
 from fleetctl.registry import RegistryLoader
 from fleetctl.runtime import RowRoutedRuntime
@@ -52,16 +59,20 @@ from fleetctl.verbs import VerbRouter
 
 log = logging.getLogger("eph-broker.fleetctl.clear")
 
+CLEAR, COMPACT = "clear", "compact"     # what one request does, as pages and the driver's method spell it
 CLEAR_VERB = "clear-request"
+COMPACT_VERB = "compact-request"
 DEFAULT_NUDGE = "Your context was cleared. Run your startup steps, then carry on with your work."
 DEFAULT_MARKER_TEXT = "{name} is clearing its context (clear-request)"
+DEFAULT_COMPACT_MARKER_TEXT = "{name} is compacting its context (compact-request)"
+DEFAULT_COMPACT_S = 600.0
 DEFAULT_COOLDOWN_S = 600.0
 DEFAULT_CONFIRM_S = 30.0
 DEFAULT_SUBMIT_S = 10.0
 RETRY_PAGE_S = 4 * 3600.0       # a watcher retry refused for the same reason pages again after this long
 _TRUE = ("1", "true", "yes", "on")
 
-# ok is True only when the clear was confirmed and the nudge submitted; reason is safe to log (no pane text).
+# ok is True only when the command was confirmed and the line after it submitted; reason is safe to log (no pane text).
 ClearResult = collections.namedtuple("ClearResult", "ok reason")
 
 
@@ -73,16 +84,18 @@ class Attempt:
 
 
 class ClearDriver:
-    """Handles `clear-request` DMs for this host's sessions.
+    """Handles `clear-request` DMs for this host's sessions and, with `compact`, `compact-request` DMs.
 
     `loader` has load() (RegistryLoader), `runtime` is a SessionRuntime, `classifier` a PaneClassifier, `bus` a
     fleetctl Bus. `page` is an Escalation sink (LogEscalation by default), called once per refusal. `marker`, when
-    given, is a callable(name) that posts the compacting marker. `run(fn)` runs one request (a new thread by
-    default). `clock` and `sleep` drive every wait, the gate's included."""
+    given, is a callable(name) that posts the compacting marker; `compact_marker` is the one for a compact (default
+    `marker`). `run(fn)` runs one request (a new thread by default). `clock` and `sleep` drive every wait, the gate's
+    included."""
 
     def __init__(self, loader, runtime, classifier, bus, page=None, marker=None, nudge=DEFAULT_NUDGE,
                  cooldown_s=DEFAULT_COOLDOWN_S, confirm_s=DEFAULT_CONFIRM_S, submit_s=DEFAULT_SUBMIT_S,
-                 idle_wait_s=None, poll_s=None, host="", run=None, clock=time.monotonic, sleep=time.sleep):
+                 idle_wait_s=None, poll_s=None, host="", run=None, clock=time.monotonic, sleep=time.sleep,
+                 compact=False, compact_s=DEFAULT_COMPACT_S, compact_marker=None):
         self.loader = loader
         self.runtime = runtime
         # Every pane call for a name goes to that row's own session server (tmux_socket / tmux_cmd), never another.
@@ -90,6 +103,8 @@ class ClearDriver:
         self.bus = bus
         self.page_sink = page or LogEscalation()
         self.marker = marker
+        self.compact_marker = compact_marker or marker
+        self.compact_s = float(compact_s)
         self.nudge = nudge
         self.cooldown_s = float(cooldown_s)
         self.confirm_s = float(confirm_s)
@@ -100,19 +115,25 @@ class ClearDriver:
         self.run = run or self._thread
         self.verbs = VerbRouter(run=self.run, clock=clock)      # every request word, this driver's own first
         self.verbs.register(CLEAR_VERB, self._handle_request)
+        allowed = (CLEAR_COMMAND, nudge)
+        if compact:
+            self.verbs.register(COMPACT_VERB, lambda name: self._handle_request(name, COMPACT))
+            allowed += (COMPACT_COMMAND, RESUME_LINE)
         gate_kw = {"clock": clock, "sleep": sleep}
         if idle_wait_s is not None:
             gate_kw["idle_wait_s"] = idle_wait_s
         if poll_s is not None:
             gate_kw["poll_s"] = poll_s
         # Raises ValueError when the nudge is not a single printable line: it must be typeable as one command.
-        self.gate = PaneGate(self.panes, classifier, page=self._gate_page, allowed=(CLEAR_COMMAND, nudge), **gate_kw)
+        self.gate = PaneGate(self.panes, classifier, page=self._gate_page, allowed=allowed, **gate_kw)
         self._lock = threading.Lock()
-        self._running = set()       # names with a clear in progress
+        self._running = set()       # names with a clear or compact in progress
         self._retrying = set()      # those of them that are a watcher retry
-        self._last = {}             # name -> clock() when /clear was last submitted
-        self._paged = {}            # name -> (reason key, clock()) of its last delivered page
-        self.results = {}           # name -> the last ClearResult, for status pages and tests
+        self._compacting = set()    # those of them that are a compact
+        self._last = {}             # name -> clock() when /clear or a compact command was last submitted
+        self._paged = {}            # name -> (reason key, clock()) of its last delivered page about a clear
+        self.results = {}           # name -> the last ClearResult of a clear, for status pages and tests
+        self.compact_results = {}   # name -> the last ClearResult of a compact
 
     # ---- lifecycle ----
     def start(self):
@@ -122,11 +143,11 @@ class ClearDriver:
         self.bus.stop()
 
     def take_over(self, old):
-        """Replace a stopped driver, before start(). stop() does not end a clear that is under way, so both share what
-        keeps a second one off that agent: the running set and the cooldowns, with their lock. The last pages come
-        along too, so watcher retries after a reload stay quiet. The first try of a new watcher still pages."""
+        """Replace a stopped driver, before start(). stop() does not end a clear or compact that is under way, so both
+        share what keeps a second one off that agent: the running set and the cooldowns, with their lock. The last pages
+        come along too, so watcher retries after a reload stay quiet. The first try of a new watcher still pages."""
         self._lock, self._running, self._last, self.results = old._lock, old._running, old._last, old.results
-        self._paged = old._paged
+        self._paged, self.compact_results = old._paged, old.compact_results
 
     @staticmethod
     def _thread(fn):
@@ -134,48 +155,56 @@ class ClearDriver:
 
     # ---- paging ----
     def _gate_page(self, name, reason):
-        # Only the clear that is running for `name` types into its pane, so the gate's refusal belongs to that one.
-        # A timeout quotes the last read as "state, detail". The detail can differ on every retry, so only the state
-        # is part of the key.
+        # Only the clear or compact that is running for `name` types into its pane, so the gate's refusal belongs to
+        # that one. A timeout quotes the last read as "state, detail". The detail can differ on every retry, so only
+        # the state is part of the key.
         self._page(name, reason, retry=name in self._retrying,
-                   key=re.sub(r"(\(last read: \w+), .*", r"\1", reason, flags=re.S))
+                   key=re.sub(r"(\(last read: \w+), .*", r"\1", reason, flags=re.S),
+                   what=COMPACT if name in self._compacting else CLEAR)
 
-    def _page(self, name, reason, retry=False, key=None):
+    def _page(self, name, reason, retry=False, key=None, what=CLEAR):
         """One refusal -> one page, except that a watcher retry pages only when the reason is not the one last paged
         for this agent, or RETRY_PAGE_S after that page. `key` stands for a reason whose text differs every time.
         Never raises."""
-        text = "fleetctl clear%s: %s: refused: %s" % (" on " + self.host if self.host else "", name, reason)
+        text = "fleetctl %s%s: %s: refused: %s" % (what, " on " + self.host if self.host else "", name, reason)
+        if what == COMPACT:                         # never a retry, and no reason to hold back a page about a clear
+            self._send_page(name, text, what)
+            return
         key, now = key or reason, self.clock()
         last = self._paged.get(name)
         if retry and last is not None and last[0] == key and now - last[1] < RETRY_PAGE_S:
             log.info("%s (paged before)", text)
             return
         self._paged.pop(name, None)                 # an undelivered page must not hold back the next one
+        if self._send_page(name, text, what):
+            self._paged[name] = (key, now)
+
+    def _send_page(self, name, text, what):
         try:
-            if self.page_sink.escalate(text, "clear:" + name) is True:
-                self._paged[name] = (key, now)
-            else:
-                log.warning("fleetctl clear: page for %s was not delivered: %s", name, text)
+            if self.page_sink.escalate(text, what + ":" + name) is True:
+                return True
+            log.warning("fleetctl clear: page for %s was not delivered: %s", name, text)
         except Exception as e:
             log.warning("fleetctl clear: page for %s raised (%s): %s", name, e, text)
+        return False
 
-    def _refuse(self, name, reason, retry=False, key=None):
-        self._page(name, reason, retry, key)
-        return self._done(name, ClearResult(False, reason))
+    def _refuse(self, name, reason, retry=False, key=None, what=CLEAR):
+        self._page(name, reason, retry, key, what)
+        return self._done(name, ClearResult(False, reason), what)
 
-    def _done(self, name, result):
-        self.results[name] = result
+    def _done(self, name, result, what):
+        (self.compact_results if what == COMPACT else self.results)[name] = result
         return result
 
-    # ---- the request word's handler ----
-    def _handle_request(self, name):
+    # ---- the request words' handler ----
+    def _handle_request(self, name, what=CLEAR):
         """One DMed request: run it and, when it did not complete, tell the agent that asked why. A forced clear
         (the context watcher calling force()) has no requester, so it only pages."""
-        result = self.handle(name)
+        result = self.handle(name, what=what)
         if result.ok:
             return
         try:
-            if self.bus.send_dm(name, "Your clear-request did not complete: " + result.reason) is not True:
+            if self.bus.send_dm(name, "Your %s-request did not complete: %s" % (what, result.reason)) is not True:
                 log.warning("fleetctl clear: the refusal DM to %s was not delivered", name)
         except Exception as e:
             log.warning("fleetctl clear: the refusal DM to %s raised: %s", name, e)
@@ -192,19 +221,22 @@ class ClearDriver:
         return attempt
 
     # ---- one request ----
-    def handle(self, name, retry=False):
-        """Run one clear for `name` behind every check. Returns a ClearResult. Never raises. `retry` limits the
-        pages (_page), nothing else."""
+    def handle(self, name, retry=False, what=CLEAR):
+        """Run one clear or compact (`what`) for `name` behind every check. Returns a ClearResult. Never raises.
+        `retry` limits the pages (_page), nothing else."""
+        def refuse(reason, key=None):
+            return self._refuse(name, reason, retry, key, what)
+
         try:
             row = next((r for r in self.loader.load() if r.get("name") == name), None)
         except Exception as e:
-            return self._refuse(name, "the registry could not be read (%s)" % type(e).__name__, retry)
+            return refuse("the registry could not be read (%s)" % type(e).__name__)
         if row is None:
-            return self._refuse(name, "not a session on this host", retry)
+            return refuse("not a session on this host")
         if row.get("stood_down") is True:
-            return self._refuse(name, "the session is stood down", retry)
+            return refuse("the session is stood down")
         if drivers.harness_of(row) not in drivers.DRIVERS:
-            return self._refuse(name, drivers.UNSUPPORTED, retry)
+            return refuse(drivers.UNSUPPORTED)
         with self._lock:
             if name in self._running:
                 busy = True
@@ -219,27 +251,31 @@ class ClearDriver:
                     self._running.add(name)
                     if retry:
                         self._retrying.add(name)
+                    if what == COMPACT:
+                        self._compacting.add(name)
         if busy:
-            return self._refuse(name, "a clear for this session is already running, or it is being restarted", retry)
+            return refuse("a clear or compact for this session is already running, or it is being restarted")
         if wait is not None:
-            return self._refuse(name, "cooling down, the last clear was under %.0fs ago (%.0fs left)"
-                                % (self.cooldown_s, wait), retry, key="cooling down")
+            return refuse("cooling down, the last clear or compact was under %.0fs ago (%.0fs left)"
+                          % (self.cooldown_s, wait), key="cooling down")
         try:
-            out = drivers.driver_for(row, self.runtime).clear(row, self._context(name))
+            driver, ctx = drivers.driver_for(row, self.runtime), self._context(name, what)
+            out = driver.compact(row, ctx) if what == COMPACT else driver.clear(row, ctx)
             if out.ok or out.paged:
-                return self._done(name, ClearResult(out.ok, out.reason))
-            return self._refuse(name, out.reason, retry)
+                return self._done(name, ClearResult(out.ok, out.reason), what)
+            return refuse(out.reason)
         except Exception as e:                      # a bug must refuse and page, never kill the listener
             log.exception("fleetctl clear: %s failed", name)
-            return self._refuse(name, "internal error (%s)" % type(e).__name__, retry)
+            return refuse("internal error (%s)" % type(e).__name__)
         finally:
             with self._lock:
                 self._retrying.discard(name)
+                self._compacting.discard(name)
                 self._running.discard(name)
 
     # ---- keeping clears and restarts apart ----
     def hold(self, name):
-        """Keep clears off an agent while it is restarted, until release(). False when a clear is running."""
+        """Keep clears and compacts off an agent while it is restarted, until release(). False when one is running."""
         with self._lock:
             if name in self._running:
                 return False
@@ -257,20 +293,21 @@ class ClearDriver:
             return Classification(UNKNOWN, None, "no active session on this host")
         return drivers.driver_for(row, self.runtime).observe(row, self._context(name))
 
-    def _context(self, name):
+    def _context(self, name, what=CLEAR):
+        marker = self.compact_marker if what == COMPACT else self.marker
         return drivers.ClearContext(self.gate, self.nudge, self.clock, self.sleep, self.confirm_s, self.submit_s,
-                                    submitted=lambda: self._start_cooldown(name),
-                                    cleared=lambda: self._post_marker(name))
+                                    self.compact_s, submitted=lambda: self._start_cooldown(name),
+                                    cleared=lambda: self._post_marker(name, marker))
 
     def _start_cooldown(self, name):
         with self._lock:
             self._last[name] = self.clock()
 
-    def _post_marker(self, name):
-        if self.marker is None:
+    def _post_marker(self, name, marker):
+        if marker is None:
             return
         try:
-            if self.marker(name) is not True:
+            if marker(name) is not True:
                 log.warning("fleetctl clear: compacting marker for %s was not delivered", name)
         except Exception as e:
             log.warning("fleetctl clear: compacting marker for %s raised: %s", name, e)
@@ -279,6 +316,10 @@ class ClearDriver:
 # ---- config ----
 def enabled():
     return os.environ.get("FLEETCTL_CLEAR", "").strip().lower() in _TRUE
+
+
+def compact_enabled():
+    return os.environ.get("FLEETCTL_COMPACT", "").strip().lower() in _TRUE
 
 
 def _num(key, default, minimum):
@@ -295,9 +336,9 @@ def _num(key, default, minimum):
     return value
 
 
-def marker_from_env(bus_factory=None):
+def marker_from_env(bus_factory=None, default=DEFAULT_MARKER_TEXT):
     """A callable(name) posting the compacting marker to FLEETCTL_CLEAR_MARKER_TO, or None when it is unset or
-    no bus is configured. The text is FLEETCTL_CLEAR_MARKER_TEXT with `{name}` replaced."""
+    no bus is configured. The text is FLEETCTL_CLEAR_MARKER_TEXT, or `default`, with `{name}` replaced."""
     to = os.environ.get("FLEETCTL_CLEAR_MARKER_TO", "").strip().lower()
     if not to:
         return None
@@ -307,7 +348,7 @@ def marker_from_env(bus_factory=None):
         log.error("fleetctl config: FLEETCTL_CLEAR_MARKER_TO is set but no bus is configured (FLEETCTL_BUS), "
                   "no compacting marker will be posted")
         return None
-    template = os.environ.get("FLEETCTL_CLEAR_MARKER_TEXT", "").strip() or DEFAULT_MARKER_TEXT
+    template = os.environ.get("FLEETCTL_CLEAR_MARKER_TEXT", "").strip() or default
     return lambda name: bus.send_dm(to, template.replace("{name}", name)) is True
 
 
@@ -316,7 +357,10 @@ def from_env(runtime=None, bus=None, bus_factory=None):
     bus, an unknown runtime or classifier, a nudge that is not one printable line). Not started: call start().
     `bus` is the receiving bus (default fleetctl.bus.from_env over every registry name); `bus_factory` builds the
     send-only buses for pages and the marker (tests pass fakes)."""
+    compact = compact_enabled()
     if not enabled():
+        if compact:
+            log.error("fleetctl config: FLEETCTL_COMPACT is on but needs FLEETCTL_CLEAR, no %s", COMPACT_VERB)
         return None
     import fleetctl
     from fleetctl import panes, supervise
@@ -339,7 +383,10 @@ def from_env(runtime=None, bus=None, bus_factory=None):
                            confirm_s=_num("FLEETCTL_CLEAR_CONFIRM_S", DEFAULT_CONFIRM_S, 1),
                            submit_s=_num("FLEETCTL_CLEAR_SUBMIT_S", DEFAULT_SUBMIT_S, 1),
                            idle_wait_s=panes._idle_wait_s(),
-                           host=os.environ.get("BROKER_HOST", "").strip())
+                           host=os.environ.get("BROKER_HOST", "").strip(),
+                           compact=compact, compact_s=_num("FLEETCTL_COMPACT_WAIT_S", DEFAULT_COMPACT_S, 1),
+                           compact_marker=(marker_from_env(bus_factory, DEFAULT_COMPACT_MARKER_TEXT)
+                                           if compact else None))
     except ValueError as e:
         log.error("%s, clear driver disabled", e)
         return None
@@ -350,5 +397,5 @@ def start_from_env():
     drv = from_env()
     if drv is not None:
         drv.start()
-        log.info("fleetctl clear driver listening for %r", CLEAR_VERB)
+        log.info("fleetctl clear driver listening for %s", " and ".join([CLEAR_VERB] + [COMPACT_VERB] * compact_enabled()))
     return drv

@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT / "tests" / "fixtures"))
 from fleetctl import PaneFacts, SessionRuntime
 from fleetctl import clear as C
 from fleetctl.bus import Bus, BusMessage
+from fleetctl.drivers import RESUME_LINE
 from fleetctl.panes import ClaudeCodeClassifier
 from fleetctl.supervise import LogEscalation
 from fleetctl import codex, hermes
@@ -824,7 +825,200 @@ class RefusalTests(unittest.TestCase):
             self.assertNotIn("secret draft", text)
 
 
-_ENV = ("FLEETCTL_CLEAR", "FLEETCTL_CLEAR_COOLDOWN_S", "FLEETCTL_CLEAR_CONFIRM_S", "FLEETCTL_CLEAR_SUBMIT_S",
+class CompactPane(FakePane):
+    """A pane that also acts on /compact: busy until `compact_takes_s` have passed on `clock`, then an empty prompt.
+    With None it does nothing, with "dialog" it opens a dialog, with "lost" the Enter is lost and the agent starts on
+    something else."""
+    clock, compact_takes_s, until = None, 60, None
+
+    def capture_pane(self, name, lines=None):
+        if self.until is not None:
+            self.busy = 1 if self.clock() < self.until else 0
+        return super().capture_pane(name, lines)
+
+    def _enter(self):
+        if self.composer != "/compact":
+            self.until = None
+            return super()._enter()
+        if self.compact_takes_s == "lost":
+            self.busy_forever = True
+            return
+        self.submitted.append(self.composer)
+        self.composer = ""
+        if self.compact_takes_s == "dialog":
+            self.dialog = True
+        elif self.compact_takes_s is not None:
+            self.until = self.clock() + self.compact_takes_s
+
+
+class CompactTests(unittest.TestCase):
+    done = ["/compact", RESUME_LINE]
+
+    def ask(self, takes=60, pane=None, word="compact-request", **kw):
+        pane = pane or CompactPane()
+        pane.compact_takes_s = takes
+        drv, bus, pager, pane.clock = driver(pane, compact=True, **kw)
+        if word:
+            bus.dm_from("agent-a", word)
+        return drv, bus, pager, pane
+
+    def refused(self, drv, bus, pager, text):
+        result = drv.compact_results["agent-a"]
+        self.assertFalse(result.ok)
+        self.assertIn(text, result.reason)
+        self.assertEqual([subject for subject, _ in pager.pages], ["compact:agent-a"])
+        self.assertIn("fleetctl compact on box-a: agent-a: refused: ", pager.pages[0][1])
+        self.assertEqual(bus.dms, [("agent-a", "Your compact-request did not complete: " + result.reason)])
+
+    def test_compact_goes_busy_then_idle_then_resumes(self):
+        for takes in (3, 60, 590):
+            with self.subTest(takes=takes):
+                posted = []
+                drv, bus, pager, pane = self.ask(takes, CompactPane(composer="half a thought"),
+                                                 marker=lambda n: posted.append(n) or True)
+                self.assertEqual(drv.compact_results["agent-a"], C.ClearResult(True, "compacted and resumed"))
+                self.assertEqual((pane.typed, pane.submitted), (self.done, self.done))
+                self.assertGreaterEqual(drv.clock(), 1000 + takes)
+                self.assertEqual((posted, pager.pages, bus.dms, drv.results), (["agent-a"], [], [], {}))
+
+    def test_a_lost_enter_on_the_resume_line_is_retried_once(self):
+        class Lossy(CompactPane):
+            lost = 1
+
+            def _enter(self):
+                if self.composer == RESUME_LINE and self.lost:
+                    self.lost -= 1
+                else:
+                    super()._enter()
+
+        drv, _, pager, pane = self.ask(pane=Lossy())
+        self.assertTrue(drv.compact_results["agent-a"].ok, drv.compact_results)
+        self.assertEqual((pane.submitted, pager.pages), (self.done, []))
+
+    def test_not_confirmed_pages_and_types_nothing_more(self):
+        for takes, text in ((None, "not seen working on it (idle"), ("dialog", "not seen working on it (dialog"),
+                            ("lost", "the command is still in the prompt"), (601, "did not go idle again (timeout")):
+            with self.subTest(takes=takes):
+                drv, bus, pager, pane = self.ask(takes)
+                self.refused(drv, bus, pager, text)
+                self.assertEqual((pane.typed, pane.keys.count("Enter")), (["/compact"], 1))
+                self.assertIn("agent-a", drv._last)
+                pane.clock.t += 60                      # it finishes late: still nothing is typed
+                self.assertEqual((pane.typed, drv._running, drv._compacting), (["/compact"], set(), set()))
+
+    def test_the_wait_is_a_setting(self):
+        drv, bus, pager, _ = self.ask(60, compact_s=30)
+        self.refused(drv, bus, pager, "did not go idle again")
+        self.assertLess(drv.clock(), 1040)
+
+    def test_busy_dialog_and_other_refusals_type_nothing_and_start_no_cooldown(self):
+        dialog = CompactPane()
+        dialog.dialog = True
+        for pane, rows, text in ((CompactPane(busy_forever=True), None, "pane is not idle"),
+                                 (dialog, None, "pane is not idle: dialog"),
+                                 (CompactPane(command="bash"), None, "pane is not idle"),
+                                 (CompactPane(), [], "not a session on this host"),
+                                 (CompactPane(), [row("agent-a", stood_down=True)], "stood down"),
+                                 (CompactPane(), [row("agent-a", harness="other")], "unsupported")):
+            with self.subTest(text=text):
+                drv, bus, pager, _ = self.ask(pane=pane, rows=rows)
+                self.refused(drv, bus, pager, text)
+                self.assertEqual((pane.typed, pane.keys, drv._last), ([], [], {}))
+
+    def test_a_clear_and_a_compact_never_overlap(self):
+        for first, second in (("compact", "clear"), ("clear", "compact")):
+            with self.subTest(first=first):
+                drv, bus, pager, pane = self.ask(word=None)
+                observe, asked = drv.gate.observe, []
+
+                def during(name):
+                    if pane.submitted and not asked:
+                        asked.append(True)
+                        bus.dm_from("agent-a", second + "-request")
+                    return observe(name)
+                drv.gate.observe = during
+                bus.dm_from("agent-a", first + "-request")
+                results = {"clear": drv.results, "compact": drv.compact_results}
+                self.assertTrue(results[first]["agent-a"].ok, results)
+                self.assertIn("already running", results[second]["agent-a"].reason)
+                self.assertEqual([subject for subject, _ in pager.pages], [second + ":agent-a"])
+                self.assertNotIn("/" + second, pane.typed)
+
+    def test_both_share_the_cooldown(self):
+        for first, second in (("compact", "clear"), ("clear", "compact")):
+            with self.subTest(first=first):
+                drv, bus, pager, pane = self.ask(word=first + "-request")
+                bus.dm_from("agent-a", second + "-request")
+                results = {"clear": drv.results, "compact": drv.compact_results}
+                self.assertIn("cooling down", results[second]["agent-a"].reason)
+                self.assertNotIn("/" + second, pane.typed)
+                pane.clock.t += 600
+                bus.dm_from("agent-a", second + "-request")
+                self.assertTrue(results[second]["agent-a"].ok, results)
+                self.assertEqual(len(pager.pages), 1)
+
+    def test_a_compact_page_does_not_hold_back_a_clear_page(self):
+        drv, _, pager, _ = self.ask()
+        self.assertFalse(drv.handle("agent-a", what=C.COMPACT).ok)
+        self.assertFalse(drv.handle("agent-a", retry=True).ok)      # the same reason, but about a clear
+        self.assertEqual([subject for subject, _ in pager.pages], ["compact:agent-a", "clear:agent-a"])
+
+    def test_off_ignores_the_word_and_the_gate_refuses_the_command(self):
+        pane = CompactPane()
+        drv, bus, pager, _ = driver(pane)
+        bus.dm_from("agent-a", "compact-request")
+        self.assertEqual((drv.compact_results, pager.pages, pane.typed), ({}, [], []))
+        for text in ("/compact", RESUME_LINE):
+            self.assertFalse(drv.gate.deliver("agent-a", text).ok)
+        self.assertFalse(drv.handle("agent-a", what=C.COMPACT).ok)
+        self.assertEqual((pane.typed, pane.keys), ([], []))
+
+    # ---- Codex and Hermes ----
+    sockets = (("codex", "codex_socket", {"op": "say", "text": "/compact", "when": "idle"}),
+               ("hermes", "hermes_socket", {"op": "say", "text": "/compress", "when": "idle", "silent": True}))
+
+    def over_socket(self, harness, key, replies):
+        with CodexSocket(replies) as server:
+            drv, bus, pager, pane = self.ask(rows=[row("agent-a", **{"harness": harness, key: server.path})],
+                                             marker=lambda n: self.posted.append(n) or True)
+        self.assertEqual((pane.typed, pane.keys), ([], []))
+        return drv, bus, pager, server.requests
+
+    def test_socket_harnesses_stop_listening_once_accepted(self):
+        idle, busy = HermesTests.idle, HermesTests.busy
+        late = [{"type": "accepted", "id": 1}, {"type": "error", "error": "late"}]
+        for harness, key, request in self.sockets:
+            for reply in (late, [{"type": "held", "id": 1}]):
+                with self.subTest(harness=harness, reply=reply):
+                    self.posted = []
+                    drv, bus, pager, sent = self.over_socket(harness, key, [busy, idle, reply])
+                    self.assertTrue(drv.compact_results["agent-a"].ok, drv.compact_results)
+                    self.assertEqual(sent, [{"op": "queue"}] * 2 + [request])
+                    self.assertEqual((self.posted, pager.pages, bus.dms), (["agent-a"], [], []))
+                    self.assertIn("cooling down", drv.handle("agent-a").reason)
+
+    def test_socket_harness_refusals_send_nothing_more(self):
+        idle, busy = HermesTests.idle, HermesTests.busy
+        for harness, key, request in self.sockets:
+            for replies, text, cooldown in (
+                    ([busy] * 11, request["text"] + " refused: timed out waiting for idle", False),
+                    ([[{"type": "queue"}]], "no busy flag", False),
+                    ([idle, [{"type": "error", "error": "busy: SECRET dialog"}]], "busy refusal", False),
+                    ([idle, [{"type": "error", "error": "SECRET"}]], "not confirmed (error", True),
+                    ([idle, [{"type": "done", "reason": "SECRET"}]], "done=other", True),
+                    ([idle, TIMED_OUT], "done=timeout", True), ([idle, []], "done=closed", True)):
+                with self.subTest(harness=harness, text=text):
+                    self.posted = []
+                    drv, bus, pager, sent = self.over_socket(harness, key, replies)
+                    self.refused(drv, bus, pager, text)
+                    self.assertEqual(len(sent), len(replies))
+                    self.assertTrue(all(r in ({"op": "queue"}, request) for r in sent), sent)
+                    self.assertEqual(("agent-a" in drv._last, self.posted), (cooldown, []))
+                    self.assertNotIn("SECRET", pager.pages[0][1])
+
+
+_ENV = ("FLEETCTL_COMPACT", "FLEETCTL_COMPACT_WAIT_S",
+        "FLEETCTL_CLEAR", "FLEETCTL_CLEAR_COOLDOWN_S", "FLEETCTL_CLEAR_CONFIRM_S", "FLEETCTL_CLEAR_SUBMIT_S",
         "FLEETCTL_CLEAR_NUDGE", "FLEETCTL_CLEAR_PAGE_TO", "FLEETCTL_CLEAR_MARKER_TO", "FLEETCTL_CLEAR_MARKER_TEXT",
         "FLEETCTL_BUS", "FLEETCTL_REGISTRY_PATH", "BROKER_HOST", "FLEETCTL_SESSION_RUNTIME",
         "FLEETCTL_PANE_CLASSIFIER", "FLEETCTL_IDLE_WAIT_S")
@@ -864,6 +1058,22 @@ class ConfigTests(unittest.TestCase):
         self.assertIsInstance(drv.page_sink, LogEscalation)
         self.assertIsNone(drv.marker)
         self.assertEqual(drv.gate.allowed, frozenset({"/clear", C.DEFAULT_NUDGE}))
+
+    def test_compact_settings(self):
+        with env(FLEETCTL_COMPACT="1"), patch.object(C.log, "error") as error:
+            self.assertIsNone(C.from_env(runtime=FakePane(), bus=FakeBus()))
+            self.assertEqual(error.call_count, 1)
+        for wait, want in (("", 600), ("90", 90), ("0", 600)):
+            with env(FLEETCTL_CLEAR="1", FLEETCTL_COMPACT="1", FLEETCTL_COMPACT_WAIT_S=wait,
+                     FLEETCTL_CLEAR_MARKER_TO="fleet-log", FLEETCTL_REGISTRY_PATH="/nonexistent/registry.json"):
+                bus = SendBus(lambda: ["fleet-log"])
+                drv = C.from_env(runtime=FakePane(), bus=FakeBus(), bus_factory=lambda known: bus)
+                self.assertEqual(drv.compact_s, want)
+                self.assertEqual(drv.gate.allowed, {"/clear", C.DEFAULT_NUDGE, "/compact", RESUME_LINE})
+                drv.marker("agent-a")
+                drv.compact_marker("agent-a")
+                self.assertEqual([text for _, text in bus.dms], ["agent-a is clearing its context (clear-request)",
+                                                                 "agent-a is compacting its context (compact-request)"])
 
     def test_bad_numbers_fall_back(self):
         with env(FLEETCTL_CLEAR="1", FLEETCTL_CLEAR_COOLDOWN_S="nan", FLEETCTL_CLEAR_CONFIRM_S="0",

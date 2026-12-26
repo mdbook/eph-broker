@@ -7,7 +7,7 @@ Modules:
   registry  the standing-session registry: schema check, per-host filter, last-good cache.
   runtime   the SessionRuntime interface (tmux holds the shipped implementation).
   drivers   the RuntimeDriver interface, one class per harness: is the agent alive or busy, what reads its context,
-            and how it is cleared.
+            and how it is cleared or compacted.
   bus       the Bus interface: DMs to and from agents by registry name, with the sender taken from the
             authenticated address, never the message body (zulip_bus holds the shipped implementation).
   supervise the supervise loop: restarts this host's missing, not stood-down sessions with per-row backoff.
@@ -15,6 +15,7 @@ Modules:
   watchdog  the Notifier interface: systemd READY/WATCHDOG pings (SdNotify).
   panes     the pane classifier (idle, busy, dialog, unsent text) and the gates that type only fixed commands.
   clear     the clear driver: a `clear-request` DM from an agent gets /clear and a boot nudge behind the gates.
+            With FLEETCTL_COMPACT on, `compact-request` gets it a compact that keeps a summary instead.
   verbs     the VerbRouter: maps the exact word an agent DMs to its handler, which never sees the message text.
   context   the ContextSource interface (PaneRegexContextSource ships) and the context watcher: one nudge DM at the
             ceiling, one force-clear (through the clear driver) when idle with a clean tree above the floor.

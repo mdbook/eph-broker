@@ -925,7 +925,7 @@ class Supervisor:
         if state not in ("alive", "starting") and not (state == "unknown" and "restart_cmd" in row):
             return _Outcome(REFUSED, "it can't be restarted while its state is " + state)
         if self.clears is not None and not self.clears.hold(name):
-            return _Outcome(REFUSED, "a clear for this session is running")
+            return _Outcome(REFUSED, "a clear or compact for this session is running")
 
         def go():
             if not self.restarts.add(name, clock()):

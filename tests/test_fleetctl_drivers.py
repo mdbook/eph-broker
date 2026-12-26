@@ -206,8 +206,8 @@ class UnknownHarnessTests(unittest.TestCase):
             self.assertEqual(page.escalate.call_count, 1)
             self.assertEqual(drv.observe("agent-a").state, UNKNOWN)
             # The driver refuses on its own too, without the check in handle().
-            self.assertEqual(D.driver_for(r, Untouchable()).clear(r, Untouchable()),
-                             D.ClearOutcome(False, "unsupported session harness"))
+            for act in (D.driver_for(r, Untouchable()).clear, D.driver_for(r, Untouchable()).compact):
+                self.assertEqual(act(r, Untouchable()), D.ClearOutcome(False, "unsupported session harness"))
         self.assertEqual((used, drv._last), ([], {}))
 
 

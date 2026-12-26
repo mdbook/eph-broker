@@ -208,7 +208,7 @@ def test_a_running_clear_refuses_and_a_restart_holds_clears_back():
     rig = Rig()
     rig.sup.clears = drv
     drv._running.add("agent-a")
-    assert rig.restart() == "a clear for this session is running" and rig.rt.kills == []
+    assert rig.restart() == "a clear or compact for this session is running" and rig.rt.kills == []
     assert drv._running == {"agent-a"}, "the clear's own mark stays"
     drv._running.clear()
     seen, kill = [], rig.rt.kill

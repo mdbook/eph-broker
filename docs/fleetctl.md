@@ -522,6 +522,7 @@ supervise loop, the context watcher and the clear driver look it up by the row's
 | `kind(row)` | What `alive` asks, for log lines and pages: `session` unless overridden. Panes are read only for `session`. |
 | `observe(row, ctx)` | Whether the agent is idle or busy, as a `Classification`. Anything unclear is `unknown`, never idle. |
 | `clear(row, ctx)` | Resets the agent's context and sends the boot nudge. Returns a `ClearOutcome`. |
+| `compact(row, ctx)` | Has the harness [summarize the context](#compacting-instead-of-clearing). Returns a `ClearOutcome`; refuses unless overridden. |
 
 `ctx` is a `ClearContext`: the pane gate, the nudge, the clock and the waits, plus `submitted()`, which starts the
 cooldown, and `cleared()`, which posts the compacting marker. The checks that are the same for every harness stay in
@@ -886,7 +887,7 @@ line. It must return only after the old process has ended, or the old one can pa
 A request is refused, and the agent gets a DM with the reason, when:
 
 - the agent is stood down, is not on this host, or its state is not clear,
-- a clear for it is running (and no clear starts while it is restarted),
+- a clear or compact for it is running (and none starts while it is restarted),
 - its session may be the only one on a server that the broker must not start, or its row leads to the broker's own server,
 - it is still in [backoff](#backoff),
 - it was restarted on request in the last 30 minutes, or this box had three such restarts in the last hour.
@@ -1190,8 +1191,9 @@ The agent that sent the `clear-request` also gets a DM with the reason, for both
 is logged. A force-clear from the context watcher has no requester, so it only pages. Its
 [retries](#retries-and-agents-that-never-sit-still) page less often.
 
-Only two strings are ever typed: `/clear` and the configured nudge. Nothing from a message, a pane or the registry
-is. Each request runs on its own thread, so a slow pane does not hold up the bus listener.
+Only two strings are ever typed: `/clear` and the configured nudge, plus `/compact` and its fixed resume line while
+[compacting](#compacting-instead-of-clearing) is on. Nothing from a message, a pane or the registry is. Each request runs
+on its own thread, so a slow pane does not hold up the bus listener.
 
 A different page sink is a subclass of `fleetctl.supervise.Escalation`; a different marker is any callable that
 takes the agent name, passed as `marker=` to `ClearDriver`.
@@ -1203,6 +1205,7 @@ An agent asks the control plane for something by sending the control-plane bot a
 | Word | Available when | What the agent gets |
 |---|---|---|
 | `clear-request` | `FLEETCTL_CLEAR` is on | Its context cleared, as described above. |
+| `compact-request` | `FLEETCTL_COMPACT` and `FLEETCTL_CLEAR` are on | Its context replaced by a summary of it. See [Compacting instead of clearing](#compacting-instead-of-clearing). |
 | `context-check` | `FLEETCTL_CLEAR` is on and the [context watcher](#the-context-watcher) runs | A DM with its context size in tokens, its floor and its ceiling, or one saying that the size can't be read. At most one answer per agent every 30 seconds; a request before that is logged and ignored. |
 | `respawn-request` | `FLEETCTL_RESPAWN`, `FLEETCTL_CLEAR` and `FLEETCTL_SUPERVISE` are on | A fresh process, after a DM that warns about unsaved work. See [Restarts on request](#restarts-on-request). |
 
@@ -1241,6 +1244,36 @@ the cooldown even if subsequent confirmation fails. Every refusal pages once, wi
 that could contain composer text. The marker is posted after reset and boot confirmation.
 
 Hermes rows follow the same guards with their own socket requests: see [Hermes](#hermes).
+
+### Compacting instead of clearing
+
+With `FLEETCTL_COMPACT=1` next to `FLEETCTL_CLEAR=1`, an agent can send `compact-request` to keep a summary of its work
+instead of losing its whole context. Without the setting the word is ignored and the pane gate refuses `/compact`.
+
+A compact has the same sender check, paging, refusal DM and marker as a clear. Only one of the two runs for an agent at a
+time, and they share the cooldown: after either one was submitted, both are refused for `FLEETCTL_CLEAR_COOLDOWN_S`. A
+[restart on request](#restarts-on-request) is refused while a compact runs too. For Codex and Hermes a compact counts as
+running only until the command is accepted, so a restart asked for while the summary is being written is not refused.
+
+| Harness | What is sent | Confirmed when |
+|---|---|---|
+| Claude Code | `/compact` through the pane gate, then a fixed resume line through the same gate | The pane goes busy within `FLEETCTL_CLEAR_CONFIRM_S` and is idle again, on two reads in a row, within `FLEETCTL_COMPACT_WAIT_S` of the command. The resume line is checked like the boot nudge. |
+| Codex | `{"op":"say","text":"/compact","when":"idle"}` once the queue is idle | The driver answers `accepted`, `held` or `finished`. fleetctl then stops listening and does not see how the compact ends. |
+| Hermes | `{"op":"say","text":"/compress","when":"idle","silent":true}` once the queue is idle | The same answers from the gateway. |
+
+Codex and Hermes get no resume line. Claude Code's screen only shows that the agent worked and stopped, so a `/compact`
+that ends in an error of its own also counts as confirmed.
+
+A compact that is not confirmed is paged and nothing more is sent, not even when it finishes later. It never turns into
+a clear. A Claude Code agent then sits idle until someone writes to it.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FLEETCTL_COMPACT` | unset (off) | `1`, `true`, `yes` or `on` turns the word `compact-request` on. |
+| `FLEETCTL_COMPACT_WAIT_S` | `600` | Seconds a Claude Code compact may take before it counts as not confirmed (at least 1). The cooldown starts when `/compact` is sent, so raise `FLEETCTL_CLEAR_COOLDOWN_S` along with it. |
+
+The other settings are the ones for a clear, below. With no `FLEETCTL_CLEAR_MARKER_TEXT` the marker for a compact reads
+`{name} is compacting its context (compact-request)`.
 
 ### Clear settings (all harnesses)
 
@@ -1885,6 +1918,8 @@ whitespace-altered echo, a multiline clear from every cursor position, and text 
 clear with its nudge, unsent text cleared first, a lost Enter on the nudge, the marker, and every refusal (another
 host, stood down, cooldown, a clear already running, busy, dialog, wrong process, dead pane, garbled echo, a clear
 not confirmed, a nudge never submitted), each paging exactly once, plus the settings and the off-by-default case.
+It also covers compacts: success and refusal for each harness, busy, a dialog, no reaction, a late finish, a clear asked
+for during a compact, the shared cooldown, and the gate refusing `/compact` while the setting is off.
 `tests/test_fleetctl_verbs.py` covers the request words: exact words, prose, an unknown sender, an argument, a handler
 that raises, the rate limit, and `context-check` with the watcher on, off and stopped.
 `tests/test_fleetctl_context.py` covers the context watcher: the floors file (default row, bad lines, last good

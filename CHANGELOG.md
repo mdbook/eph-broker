@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Smaller fixes for `LAUNCHER_BACKEND=fleet`: a start that the box first turned down with a 503 and later refuses reads as not
+  started, and one whose first answer was lost, also in a broker crash, reads `unclear`. Several webhooks at once ask a
+  hanging box once, and a silent box gets one alert, not one per ticket.
 - More fixes for `LAUNCHER_BACKEND=fleet`: a start that may have reached the other box never ends without a comment, and
   none that the box said was `running` ends as "nothing ran" after a repeat. A box that is down is asked once in 30 seconds.
 - fleetctl's pages and graphs stay true after a disk error, a reload or a removed agent. A state folder that works again is

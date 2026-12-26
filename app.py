@@ -854,9 +854,14 @@ class Broker:
         log.warning("intake: %s could not be read (failed reads: %d) -> event kept, tried again in %ds",
                     f"ticket {ref}" if ticket is None else what, fails, C.unread_delay(fails))
         if ref not in self._unread_told:
-            self._unread_told.add(ref)
-            threading.Thread(target=self._alert_unread, args=(ref, what), name="unread-ticket-alert",
-                             daemon=True).start()
+            # A silent box gets one alert, not one per ticket. None: it was only busy with another ticket's question.
+            alert = True if ticket is None else self.fleet_launches.outage_alert()
+            if alert is not None:
+                self._unread_told.add(ref)
+            if alert:
+                more = "" if ticket is None else " Other tickets for that box wait too, without an alert of their own."
+                threading.Thread(target=self._alert_unread, args=(ref, what, more), name="unread-ticket-alert",
+                                 daemon=True).start()
         return True
 
     def _box_silent(self, ref, ticket):
@@ -895,10 +900,10 @@ class Broker:
         self._forget_unread(key)
         return dropped
 
-    def _alert_unread(self, ref, what):
+    def _alert_unread(self, ref, what, more=""):
         try:
             self.adapter._alert_ops(f"{what} could not be read, so nothing was started for it. Its event is kept and "
-                                    "tried again.", subject=f"abort:{ref}")
+                                    f"tried again.{more}", subject=f"abort:{ref}")
         except Exception as e:
             log.warning("unread ticket alert for %s failed: %s", ref, e)
 

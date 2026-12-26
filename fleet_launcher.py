@@ -10,7 +10,7 @@ are signed (fleetctl/fleet_api.py). app.Broker decides whether a ticket gets an 
 - A start that waited, or that has to be sent again, first asks `unwanted` whether the ticket still wants an agent. Only
   one that was never sent is called off without a word. One that was sent may have arrived, whatever the box says later, so
   it ends as unclear: when the ticket no longer wants it, when the box has the agent but no record of the request, and when
-  the box said `running` and then refuses it as it is sent again.
+  the box refuses it as it is sent again. That last one is only a refusal when every earlier try was turned down (503).
 - 24 hours of failures in a row end a start, and so do 24 hours of `running`.
 
 Nothing here runs the local launcher script: a box that doesn't answer is asked again.
@@ -43,6 +43,7 @@ NOT_DONE = {400: "the box did not accept the request", 403: "the box does not al
             404: "the box has no such address (are /fleet/v1/sessions and /fleet/v1/requests/ forwarded?)",
             409: "the box knows the request id already",
             413: "the ticket's text is too long for the box"}
+TURNED_DOWN = (404, 503)    # a try that got one of these, and was not the end of the start, did nothing on the box
 NO_RECORD = "answers 404 for the request (is /fleet/v1/requests/ forwarded?)"
 
 
@@ -70,6 +71,8 @@ class FleetLauncher:
         self._unwanted, self._finished, self._alert = unwanted, finished, alert
         self.thread = None                  # the last pass (tests join it)
         self._silent_at = 0                 # when sessions() last got no answer
+        self._asking = threading.Lock()   # held by the one caller of sessions() that asks the box
+        self._outage = None                 # None: the last sessions() was answered. Else is ops told: "due" or "told"
         self.reload()
         for box in sorted({host, *(job["host"] for job in self.jobs.values())}):
             try:
@@ -83,15 +86,30 @@ class FleetLauncher:
 
     def sessions(self):
         """The names of the agents on the box, or None when it can't be asked. One failed question answers for every
-        ticket in the next SILENT_S: each would wait for the timeout."""
-        if 0 <= time.time() - self._silent_at < SILENT_S:
+        ticket in the next SILENT_S: each would wait for the timeout. While one caller asks, the box counts as silent for
+        the others."""
+        if not self._asking.acquire(blocking=False):
             return None
         try:
-            return boxes.sessions(boxes.client(self.host))
+            if 0 <= time.time() - self._silent_at < SILENT_S:
+                return None
+            names = boxes.sessions(boxes.client(self.host))
+            self._outage = None
+            return names
         except (ValueError, fleet_api.FleetApiError) as e:
-            self._silent_at = time.time()
+            self._silent_at, self._outage = time.time(), "due"
             log.warning("fleet launcher: cannot ask %s for its sessions: %s", self.host, e)
             return None
+        finally:
+            self._asking.release()
+
+    def outage_alert(self):
+        """For a ticket that sessions() gave None: True when its alert is the one for this silent period, False when
+        that one is out already, None when no question failed and the box was only being asked. Hold the lock."""
+        if self._outage is None:
+            return None
+        due, self._outage = self._outage == "due", "told"
+        return due
 
     def add(self, key, evt, name, folder, prompt):
         """Journal a start. The caller holds the lock, and its transaction ends before a tick can send anything."""
@@ -172,7 +190,10 @@ class FleetLauncher:
                 if why:
                     job.update(fails=0, failed_at=0, next_at=now + POLL_S)
                     return None
-            job.update(sends=job["sends"] + 1, sent_at=now)
+            # `turned_down` is about the last try and is saved as False before it goes out. So a try whose answer was lost,
+            # also with a broker that stopped, counts as one that may have started the agent.
+            job.update(sends=job["sends"] + 1, sent_at=now, turned_down=False,
+                       may_run=bool(job.get("may_run") or (job["sends"] and not job.get("turned_down"))))
             with self.lock:
                 self._put(key, dict(job))
             try:
@@ -181,6 +202,7 @@ class FleetLauncher:
                 # After an earlier try a 404 or 409 says nothing about that one. Once the box said `running` it's over.
                 if e.status in NOT_DONE and (job["sends"] == 1 or job.get("running_at") or e.status not in (404, 409)):
                     return self._refused(job, NOT_DONE[e.status])
+                job["turned_down"] = e.status in TURNED_DOWN
                 raise
         outcome, reason, bus_name = (answer.get(k) for k in ("outcome", "reason", "bus_name"))
         if outcome in (OK, REFUSED, UNCLEAR):
@@ -200,10 +222,11 @@ class FleetLauncher:
 
     @staticmethod
     def _refused(job, why):
-        """The end of a start that the box refused. When it was sent again and the box said `running` before, the agent
-        may run from the earlier try, and may be why this one was refused."""
-        if job["sends"] > 1 and job.get("running_at"):
-            return UNCLEAR, "the box said `running`, and refused the start after it was sent again: " + why, None
+        """The end of a start that the box refused. When a try before the last one said `running` or got no answer, the
+        agent may run from that one, and may be why this one was refused."""
+        if job.get("may_run"):
+            return UNCLEAR, ("an earlier try may have started it, and the box refused the start as it was sent again: "
+                             + why), None
         return REFUSED, why, None
 
     def _failed(self, key, job, why):

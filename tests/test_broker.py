@@ -1570,6 +1570,72 @@ def test_fleet_launch_refused_when_sent_again():
     ok("fleet launch: once the box said `running`, no refusal of the repeated start says that nothing ran")
 
 
+def test_fleet_launch_refused_after_an_earlier_try():
+    from fleetctl.fleet_api import FleetApiError
+    no_answer, busy = FleetApiError("no answer"), FleetApiError("the server answered 503", 503)
+    # The answers to the tries before the last one, which gets `running` and then `refused`.
+    for earlier, unclear in (((busy,), False), ((busy, busy), False), ((no_answer,), True), ((busy, no_answer), True),
+                             ((no_answer, busy), True), ((FleetApiError("the server answered 502", 502),), True)):
+        for restart in (False, True):
+            with _fleet_launch_rig() as rig:
+                rig.box.says = ("refused", "no bot name is free")
+                rig.b.ingest(dict(FLEET_EVT))
+                with patch.object(rig.box, "start", side_effect=earlier) as tried:
+                    for _ in earlier:
+                        rig.tick(31)
+                assert tried.call_count == len(earlier) and rig.comments == []
+                if restart and len(earlier) == 1:
+                    rig.restart()
+                rig.tick(31)
+                assert len(rig.box.starts) == 1 and rig.comments == [], "the box says `running`"
+                rig.tick(6)
+                (_tid, body), = rig.comments
+                assert ("It is unclear whether" in body) is unclear and ("Nothing ran" in body) is not unclear, (earlier, body)
+                assert "no bot name is free" in body, body
+                rig.b.ingest(dict(FLEET_EVT))              # assigned again within 300 seconds
+                rig.tick(1)
+                assert len(rig.box.starts) == (1 if unclear else 2), earlier
+    with _fleet_launch_rig() as rig:                       # turned down, then `running`, then the box loses its record
+        rig.box.says = ("refused", "no bot name is free")
+        rig.b.ingest(dict(FLEET_EVT))
+        with patch.object(rig.box, "start", side_effect=busy):
+            rig.tick()
+        rig.tick(6)
+        rig.box.records = {}
+        rig.tick(6)
+        rig.tick(6)
+        assert len(rig.box.starts) == 2 and "It is unclear whether" in rig.comments[0][1], rig.comments
+    ok("fleet launch: a refusal is only unclear when an earlier try may have arrived, not when the box turned it down")
+
+
+def test_fleet_launch_broker_dies_before_running_is_saved():
+    from fleetctl.fleet_api import FleetApiError
+    for status in (None, 403):
+        with _fleet_launch_rig() as rig:
+            rig.b.ingest(dict(FLEET_EVT))
+            real = rig.box.start
+
+            def start(*a, **k):
+                answer = real(*a, **k)
+                rig.b.fleet_launches.store = None          # the broker dies here: nothing after this is saved
+                return answer
+            with patch.object(rig.box, "start", start):
+                rig.tick()
+            assert rig.b.fleet_launches.jobs[FLEET_KEY]["running_at"]
+            rig.restart()
+            job = rig.b.fleet_launches.jobs[FLEET_KEY]
+            assert job["sends"] == 1 and not job.get("running_at"), job
+            rig.box.records = {}
+            refusal = ({"return_value": {"outcome": "refused", "reason": "the name is taken"}} if status is None else
+                       {"side_effect": FleetApiError("refused", status)})
+            with patch.object(rig.box, "start", **refusal) as again:
+                rig.tick(6)
+            assert again.call_count == 1
+            (_tid, body), = rig.comments
+            assert "It is unclear whether" in body and "Nothing ran" not in body, body
+    ok("fleet launch: a repeat that is refused after a broker crash never says that nothing ran")
+
+
 def test_fleet_launch_answers_without_an_outcome():
     from fleetctl.fleet_api import FleetApiError
     with _fleet_launch_rig() as rig:
@@ -1664,6 +1730,85 @@ def test_fleet_launch_dead_box_is_asked_every_30_seconds():
                     tick(0)
                 assert len(b.fleet_launches.jobs) == 3, (reviews_first, b.fleet_launches.jobs)
     ok("fleet launch: a dead box is asked once in 30 seconds, whatever the number of waiting tickets, also with fifo")
+
+
+def test_fleet_launch_webhooks_at_once_ask_a_hanging_box_once():
+    from fleetctl.fleet_api import FleetApiError
+    for answers in (False, True):
+        with _fleet_launch_rig() as rig:
+            asked, asking, go_on, real = [], threading.Event(), threading.Event(), rig.box.status
+
+            def status():
+                asked.append(1)
+                asking.set()
+                assert go_on.wait(10)
+                if not answers:
+                    raise FleetApiError("no answer")
+                return real()
+            fleet = rig.b.fleet_launches
+            with patch.object(rig.box, "status", status):
+                first = threading.Thread(target=rig.b._fetch_ticket, args=(FLEET_KEY,), daemon=True)
+                first.start()
+                try:
+                    assert asking.wait(10)
+                    others = [threading.Thread(target=rig.b.ingest, args=(dict(FLEET_EVT, task_id=tid),), daemon=True)
+                              for tid in (9411, 9412, 9413)]
+                    for t in others:
+                        t.start()
+                    for t in others:
+                        t.join(5)
+                    assert not any(t.is_alive() for t in others), "nobody waits for the question of another"
+                    assert len(asked) == 1, asked
+                    assert fleet.lock.acquire(timeout=5), "the scheduler lock is free during the question"
+                    fleet.lock.release()
+                finally:
+                    go_on.set()
+                    first.join(10)
+            _join_unread_alerts()
+            assert rig.alerts == [], "no question had failed when they came"
+            assert rig.b.state.status()["queued"] == 3 and fleet.jobs == {}, "they start later"
+            _fleet_due(rig.b)
+            rig.tick(31)
+            rig.tick(6)
+            assert len(rig.box.starts) == 3, (answers, rig.box.starts)
+    ok("fleet launch: webhooks that arrive at once ask a hanging box once, and none of them waits or is lost")
+
+
+def _join_unread_alerts():
+    for t in threading.enumerate():
+        if t.name == "unread-ticket-alert":
+            t.join(10)
+
+
+def test_fleet_launch_one_alert_per_silent_period():
+    from fleetctl.fleet_api import FleetApiError
+    with _fleet_launch_rig() as rig:
+        def arrive(*tids):
+            for tid in tids:
+                rig.b.ingest(dict(FLEET_EVT, task_id=tid))
+            rig.tick(1)                                    # events behind a kept one are handled by the next tick
+            _join_unread_alerts()
+        rig.box.down = FleetApiError("no answer")
+        arrive(9410, 9411, 9412)
+        assert len(rig.alerts) == 1 and "9410" in rig.alerts[0] and "Other tickets" in rig.alerts[0], rig.alerts
+        for _ in range(3):                                 # the same tickets again, in later silent periods
+            _fleet_due(rig.b)
+            rig.tick(31)
+            _join_unread_alerts()
+        assert len(rig.alerts) == 1, rig.alerts
+        rig.now += 31
+        arrive(9413, 9414)
+        assert len(rig.alerts) == 2 and "9413" in rig.alerts[1], rig.alerts
+        assert rig.b.state.status()["queued"] == 5
+        rig.box.down = None
+        for seconds in (31, 6, 6):
+            _fleet_due(rig.b)
+            rig.tick(seconds)
+        assert len(rig.box.starts) == 5 and rig.b.state.status()["queued"] == 0, "all of them start later"
+        rig.box.down = FleetApiError("no answer")
+        arrive(9415, 9416)
+        assert len(rig.alerts) == 3 and "9415" in rig.alerts[2], "a new outage is a new alert"
+    ok("fleet launch: a silent box gets one alert per silent period, not one per ticket")
 
 
 def test_fleet_launch_text_from_the_box():

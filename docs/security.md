@@ -57,6 +57,26 @@ Codex's per-exec sandbox cannot access the syslog socket required by the `mcp-rw
 By default, workers with a live-write grant (`worker.write_grant_path` set) are refused on Codex before
 harness dispatch, with a blocked ticket comment that says why.
 
+### Status requests from another box
+
+`python3 -m fleetctl serve` can answer `GET /fleet/v1/status`, the same fields as `/fleetctl/status`, to a broker on
+another box. It only reads. It is off (404) until `BROKER_HOST` is set and `FLEETCTL_API_KEY_ENV` names a variable that
+holds a key of at least 32 bytes. Use the same key on both boxes, and not the `/event` key: `serve` refuses that one when
+it can see it in its own environment.
+
+- **What is signed.** An HMAC-SHA256 covers the method, the path, the target's `BROKER_HOST`, the time, a random value
+  and the hash of the body. The answer is 401 when any of them was changed, when the request is more than 60 seconds old
+  or ahead, or when it was sent before. Keep both clocks in sync.
+- **What is not.** The answer is not signed, and a restart of `serve` forgets which requests it has seen, so one caught
+  in the last 60 seconds could be sent again. Put HTTPS between the boxes.
+- **The proxy.** Leave `serve` on loopback and let the proxy forward only `/fleet/v1/status`, with the path unchanged.
+  `/health` and `/fleetctl/status` on the same port have no login.
+- **The client** (`fleetctl/fleet_api.py`) stops after 5 seconds in all or 1 MiB, follows no redirect, uses no proxy
+  from the environment, and refuses plain http to anything but loopback unless `FLEETCTL_API_ALLOW_HTTP` is on.
+
+Neither side logs the key or a signature. `serve` takes the key out of its environment at startup, so the agents and
+commands it starts don't inherit it. Anyone with the key can read the status of every box that uses it.
+
 ### Granted writes on Codex
 
 `EPH_WRITE_GRANT_CODEX_ENABLED=1` (default off) lets a granted ticket run on the Codex row it is configured for.

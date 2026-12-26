@@ -99,6 +99,9 @@ sudo systemctl enable --now eph-broker
 curl -s 127.0.0.1:8787/health
 ```
 
+The package also installs `eph-fleetctl.service`, disabled. You only need it to run the fleet control plane apart from the
+broker ([fleetctl.md](fleetctl.md#the-packaged-unit)). An upgrade restarts the broker, never that unit.
+
 The broker listens on 127.0.0.1 unless you set [`BIND_HOST`](settings.md#process-and-files). Put a reverse proxy in front of it for webhooks
 and the dashboard.
 

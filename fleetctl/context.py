@@ -31,6 +31,15 @@ Each of the two actions happens at most once per climb above the floor; a force-
 refuses is paged by the driver and not retried. An agent with no floors row, or a reading that cannot be had, is
 left alone, and a sweep that cannot read or observe an agent restarts its idle clock (it may have worked unseen). Nothing read from a pane is typed anywhere: the force-clear types only the clear driver's fixed text.
 
+Settings that are off by default add to that:
+
+- FLEETCTL_CONTEXT_RETRY_S: a refused force-clear may be tried again this long after the refusal was seen.
+- FLEETCTL_CONTEXT_URGENT_TOKENS and FLEETCTL_CONTEXT_CHURN_S: an agent this far above its ceiling, or above it for this
+  long without a break, is force-cleared at the first idle sweep, without the idle_s wait of rule 2. Everything else
+  rule 2 asks for still holds. A sweep that cannot read or observe the agent is a break.
+- FLEETCTL_CONTEXT_RENUDGE_TOKENS: the nudge is repeated each time the context grew by this much.
+- FLEETCTL_CONTEXT_DRY_RUN: the sweep only logs which rule would clear or nudge whom. No clear, DM or page.
+
 An agent that stays unreadable for UNREADABLE_LOG_S while its session is alive is logged once, and once more when it
 reads again: its name and how long, never pane text.
 
@@ -588,17 +597,18 @@ class ContextWatcher:
 
     `bus` (a fleetctl Bus, send only) carries the ceiling nudge; None means no nudges. `clear(name)` starts one
     force-clear (the clear driver's path) and `observe(name)` returns the pane's Classification; with either None
-    there are no force-clears. `tree_clean(row)` says whether the agent's work is all saved, as a TreeCheck or a
-    plain bool; the default is git_tree_clean on the row's cwd with `untracked_s` and `ignore_files`. A row with
-    `tree_cmd` is asked through that command instead. With `inflight` on, a force-clear also needs the answer that
-    nothing is in flight, and `page(text, subject)` reports a long hold (True when delivered; None: only logged).
+    there are no force-clears. A force-clear is only retried when `clear` returned a fleetctl.clear.Attempt that ended
+    in a refusal; the retry is `clear(name, retry=True)`. `tree_clean(row)` says whether the agent's work is all
+    saved, as a TreeCheck or a plain bool; the default is git_tree_clean on the row's cwd with `untracked_s` and
+    `ignore_files`. A row with `tree_cmd` is asked through that command instead. With `inflight` on, a force-clear also
+    needs the answer that nothing is in flight, and `page(text, subject)` reports a long hold (True when delivered; None: only logged).
     `alive(row, now)` is True, False or None (cannot tell) for the agent's session; without it an unreadable agent
     is never logged. `verbs` (the clear driver's VerbRouter) gets the `context-check` word while the watcher runs."""
 
     def __init__(self, loader, source, floors, bus=None, clear=None, observe=None, tree_clean=None,
                  nudge=DEFAULT_NUDGE, idle_s=DEFAULT_IDLE_S, period=DEFAULT_PERIOD_S, host="", clock=time.time,
                  untracked_s=DEFAULT_UNTRACKED_S, alive=None, ignore_files=(), inflight=False, page=None,
-                 verbs=None):
+                 verbs=None, retry_s=0, urgent_tokens=0, churn_s=0, renudge_tokens=0, dry_run=False):
         self.loader = loader
         self.source = source
         self.floors = floors
@@ -611,14 +621,19 @@ class ContextWatcher:
                                                                     ignore=self.ignore_files))
         self.alive = alive
         self.inflight = inflight
-        self.page = page
+        self.page = None if dry_run else page
         self.verbs = verbs
+        self.retry_s = float(retry_s)                   # this and the next three: 0 is off
+        self.urgent_tokens = urgent_tokens
+        self.churn_s = float(churn_s)
+        self.renudge_tokens = renudge_tokens
+        self.dry_run = dry_run
         self.nudge = nudge
         self.idle_s = float(idle_s)
         self.period = float(period)
         self.host = host
         self.clock = clock
-        self._state = {}            # name -> {"nudged", "cleared", "idle_since", "tokens", "held", "held_at", "paged"}
+        self._state = {}            # name -> what is remembered about the agent (the keys are in _sweep_row)
         self._unread = {}           # name -> {"since", "logged"} while the agent cannot be read
         self._tree_checks = {}      # name -> its last _CommandCheck
         self._inflight_checks = {}  # the same, for inflight_cmd
@@ -707,18 +722,27 @@ class ContextWatcher:
         self._note_readable(name, now)
         out = {"tokens": reading.tokens, "floor": limits.floor, "ceiling": limits.ceiling}
         st = self._state.setdefault(name, {"nudged": False, "cleared": False, "idle_since": None, "tokens": None,
-                                           "held": None, "held_at": None, "paged": False})
+                                           "held": None, "held_at": None, "paged": False,
+                                           "nudged_at": 0,          # the token count the next nudge counts from
+                                           "ceiling_since": None,   # above the ceiling without a break since then
+                                           "attempt": None, "refused_at": None})        # the last force-clear
         changed = st["tokens"] != reading.tokens
         st["tokens"] = reading.tokens
+        if reading.tokens < limits.ceiling:
+            st["ceiling_since"] = None
+        elif st["ceiling_since"] is None:
+            st["ceiling_since"] = now
         if reading.tokens < limits.floor:
-            st.update(nudged=False, cleared=False, idle_since=None, held=None)
+            st.update(nudged=False, cleared=False, idle_since=None, held=None, attempt=None, refused_at=None)
             return dict(out, state="below_floor")
-        if self._force_clear(name, row, st, changed, now):
-            return dict(out, state="force_cleared")
-        if reading.tokens >= limits.ceiling and not st["nudged"] and self.bus is not None:
-            st["nudged"] = self._send_nudge(name, reading.tokens, limits)
-            if st["nudged"]:
-                return dict(out, state="nudged")
+        if self._force_clear(name, row, st, changed, limits, now):
+            return dict(out, state="would_force_clear" if self.dry_run else "force_cleared")
+        st["nudged_at"] = min(st["nudged_at"], reading.tokens)      # it shrank: growth counts from here
+        due = not st["nudged"] or 0 < self.renudge_tokens <= reading.tokens - st["nudged_at"]
+        if reading.tokens >= limits.ceiling and due and self.bus is not None:
+            if self._send_nudge(name, reading.tokens, limits):
+                st.update(nudged=True, nudged_at=reading.tokens)
+                return dict(out, state="would_nudge" if self.dry_run else "nudged")
         return dict(out, state="above_ceiling" if reading.tokens >= limits.ceiling else "above_floor")
 
     def _note_unreadable(self, name, row, now):
@@ -746,15 +770,34 @@ class ContextWatcher:
             log.info("fleetctl context: %s is readable again after %d min", name, (now - entry["since"]) // 60)
 
     def _forget_idle(self, name):
-        """Restart the agent's idle clock after a sweep that could not see it. The one-shot nudged/cleared flags
-        stay as they are: only a reading below the floor re-arms them."""
+        """Restart the agent's idle clock, and its time above the ceiling, after a sweep that could not see it. The
+        one-shot nudged/cleared flags stay as they are: only a reading below the floor re-arms them."""
         st = self._state.get(name)
         if st is not None:
-            st["idle_since"] = None
+            st["idle_since"] = st["ceiling_since"] = None
 
-    def _force_clear(self, name, row, st, changed, now):
-        """True when this sweep started the agent's one force-clear."""
-        if st["cleared"] or self.clear is None or self.observe is None:
+    def _refused(self, st, now):
+        """True when the last force-clear is known to have been refused and may be tried again some time."""
+        result = getattr(st["attempt"], "result", None)
+        if self.retry_s <= 0 or result is None or result.ok:
+            return False
+        if st["refused_at"] is None:
+            st["refused_at"] = now
+        return True
+
+    def _rule(self, st, limits, now):
+        """The rule that allows a force-clear of an agent that is idle now, or None: it has to sit idle longer."""
+        if now - st["idle_since"] >= self.idle_s:
+            return "idle"
+        if self.urgent_tokens > 0 and st["tokens"] >= limits.ceiling + self.urgent_tokens:
+            return "urgent"
+        if self.churn_s > 0 and st["ceiling_since"] is not None and now - st["ceiling_since"] >= self.churn_s:
+            return "churn"
+        return None
+
+    def _force_clear(self, name, row, st, changed, limits, now):
+        """True when this sweep started a force-clear: one per climb, and one more after each refusal with retry_s."""
+        if self.clear is None or self.observe is None or (st["cleared"] and not self._refused(st, now)):
             return False
         pane = self.observe(name)
         if pane.state != IDLE:
@@ -762,7 +805,10 @@ class ContextWatcher:
             return False
         if st["idle_since"] is None or changed:
             st["idle_since"] = now                      # idle now, or it did something since the last sweep
-        if now - st["idle_since"] < self.idle_s:
+        if st["cleared"] and now - st["refused_at"] < self.retry_s:
+            return False
+        rule = self._rule(st, limits, now)
+        if rule is None:
             return False
         tree = self._command_tree(row) if "tree_cmd" in row else self.tree_clean(row)
         if tree is None:
@@ -778,9 +824,17 @@ class ContextWatcher:
                 self._note_held(name, st, flight.reason, now)
                 self._page_held(name, st, now)
                 return False
-        st["cleared"] = True                            # one attempt: a refusal is paged by the driver, not retried
-        log.info("fleetctl context: %s is idle above its floor with a clean tree, force-clearing", name)
-        self.clear(name)
+        retry = st["cleared"]
+        # One attempt: a refusal is paged by the driver and only retried with retry_s. The agent is not watched while
+        # the attempt runs, so a retry needs a fresh idle clock.
+        st.update(cleared=True, idle_since=None, attempt=None, refused_at=None)
+        if self.dry_run:
+            log.info("fleetctl context: dry run: the %s rule would force-clear %s at %d tokens", rule, name,
+                     st["tokens"])
+            return True
+        log.info("fleetctl context: %s is idle above its floor with a clean tree, force-clearing (%s rule%s)", name,
+                 rule, ", again after a refusal" if retry else "")
+        st["attempt"] = self.clear(name, retry=True) if retry else self.clear(name)
         return True
 
     def _note_held(self, name, st, reason, now):
@@ -840,6 +894,11 @@ class ContextWatcher:
         return check.answer
 
     def _send_nudge(self, name, tokens, limits):
+        """True when the nudge was delivered (or, in a dry run, logged)."""
+        if self.dry_run:
+            log.info("fleetctl context: dry run: %s is at %d tokens (ceiling %d) and would be nudged", name, tokens,
+                     limits.ceiling)
+            return True
         text = (self.nudge.replace("{name}", name).replace("{tokens}", str(tokens))
                 .replace("{floor}", str(limits.floor)).replace("{ceiling}", str(limits.ceiling)))
         try:
@@ -922,7 +981,7 @@ def from_env(clear_driver=None, runtime=None, bus_factory=None):
     clear = observe = page = verbs = None
     if clear_driver is not None:
         page = clear_driver.page_sink.escalate
-        clear = lambda name: clear_driver.run(lambda: clear_driver.handle(name))   # noqa: E731
+        clear = clear_driver.force
         observe = clear_driver.observe
         verbs = clear_driver.verbs
     else:
@@ -936,7 +995,12 @@ def from_env(clear_driver=None, runtime=None, bus_factory=None):
                           host=os.environ.get("BROKER_HOST", "").strip(),
                           untracked_s=_num("FLEETCTL_CONTEXT_UNTRACKED_S", DEFAULT_UNTRACKED_S, 0),
                           alive=lambda row, now: session_alive(runtime, row, now), ignore_files=_ignore_files(),
-                          inflight=enabled("FLEETCTL_CONTEXT_INFLIGHT"), page=page, verbs=verbs)
+                          inflight=enabled("FLEETCTL_CONTEXT_INFLIGHT"), page=page, verbs=verbs,
+                          retry_s=_num("FLEETCTL_CONTEXT_RETRY_S", 0, 0),
+                          urgent_tokens=_num("FLEETCTL_CONTEXT_URGENT_TOKENS", 0, 0),
+                          churn_s=_num("FLEETCTL_CONTEXT_CHURN_S", 0, 0),
+                          renudge_tokens=_num("FLEETCTL_CONTEXT_RENUDGE_TOKENS", 0, 0),
+                          dry_run=enabled("FLEETCTL_CONTEXT_DRY_RUN"))
 
 
 def start_from_env(clear_driver=None):

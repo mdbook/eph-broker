@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The fleetctl context watcher can retry a refused force-clear (`FLEETCTL_CONTEXT_RETRY_S`), clear an agent far above
+  its ceiling or above it for long without the idle wait (`FLEETCTL_CONTEXT_URGENT_TOKENS`, `FLEETCTL_CONTEXT_CHURN_S`),
+  repeat its nudge (`FLEETCTL_CONTEXT_RENUDGE_TOKENS`) and only log what it would do (`FLEETCTL_CONTEXT_DRY_RUN`). All
+  are off by default. See [docs/fleetctl.md](docs/fleetctl.md#retries-and-agents-that-never-sit-still).
 - An agent can ask fleetctl how full its context is: it DMs `context-check` to the control-plane bot and gets its size,
   floor and ceiling back, at most once every 30 seconds. This needs `FLEETCTL_CLEAR` and `FLEETCTL_CONTEXT`. See
   [docs/fleetctl.md](docs/fleetctl.md#request-words).
@@ -9,6 +13,12 @@
   `starting` until it is ready and is paged once if it isn't in time. With `FLEETCTL_SUPERVISE_REAP_DEAD` a session
   whose panes are all dead is ended and started again. Both are off by default, and the second needs two more tmux
   commands in a `tmux_cmd` wrapper. See [docs/fleetctl.md](docs/fleetctl.md#agents-that-start-but-do-not-come-up).
+- The RPM ships `eph-fleetctl.service` for `python3 -m fleetctl serve`. It is installed disabled, and an upgrade never
+  restarts it. `serve` now reports to systemd by itself while the supervise loop is off. See
+  [docs/fleetctl.md](docs/fleetctl.md#the-packaged-unit).
+- `python3 -m fleetctl serve` can answer signed status requests from a broker on another box, at `GET /fleet/v1/status`.
+  Off by default: `FLEETCTL_API_KEY_ENV` names the variable with the shared key. `serve` now also drops a client that
+  sends nothing for 30 seconds. See [docs/security.md](docs/security.md#status-requests-from-another-box).
 - A fleetctl registry row can list the fleet modes in which its agent must not run (`stand_down_modes`). In those modes
   the agent is not restarted, but a running session is not ended. Without the key or `FLEETCTL_MODE_PATH` nothing
   changes. See [docs/fleetctl.md](docs/fleetctl.md#standing-an-agent-down-by-mode).

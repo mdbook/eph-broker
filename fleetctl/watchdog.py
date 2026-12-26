@@ -1,6 +1,7 @@
 """fleetctl/watchdog.py: tell a service manager the control plane is up and still sweeping.
 
-A Notifier gets two calls, both from the supervise sweep thread and nowhere else:
+A Notifier gets two calls, both from the supervise sweep thread and nowhere else (only a `python3 -m fleetctl serve`
+that runs no supervise loop makes them itself, from its main thread, see fleetctl/service.py):
 
 - ready() once, after the first sweep finishes, so a unit that waits for readiness only counts the broker as
   started when the control plane has actually swept once.
@@ -12,7 +13,7 @@ The shipped implementation, SdNotify, speaks the systemd notify protocol (sd_not
 to the unix socket in NOTIFY_SOCKET, `READY=1` or `WATCHDOG=1`. It is plain socket code, no libsystemd. Another
 service manager is a subclass of Notifier.
 
-Off by default: from_env() returns None unless FLEETCTL_WATCHDOG is on, and the supervise loop only asks for it
+Off by default: from_env() returns None unless FLEETCTL_WATCHDOG is on, and the broker only asks for it
 when FLEETCTL_SUPERVISE is on. With it on but no NOTIFY_SOCKET (not started by systemd, or a unit without
 Type=notify / WatchdogSec) it logs once and returns None. Settings and an example unit are in docs/fleetctl.md.
 """

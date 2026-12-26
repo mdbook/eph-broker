@@ -23,6 +23,9 @@ reason to the agent that asked, and stops:
    more; if that does not take either, it pages. The nudge is left in the
    prompt then, since pressing Enter on it is the fix and the next clear force-clears it anyway.
 
+The context watcher starts its force-clears with force(), which runs the same steps and says how they ended. When it
+tries again after a refusal, a page with the same reason as the last one is held back for RETRY_PAGE_S.
+
 Nothing from a message, a pane or the registry is ever typed: only `/clear` and the configured nudge.
 
 Requests run on their own thread (one per request, at most one per agent), so a slow pane never holds up the bus
@@ -35,6 +38,7 @@ import collections
 import logging
 import math
 import os
+import re
 import threading
 import time
 
@@ -54,10 +58,18 @@ DEFAULT_MARKER_TEXT = "{name} is clearing its context (clear-request)"
 DEFAULT_COOLDOWN_S = 600.0
 DEFAULT_CONFIRM_S = 30.0
 DEFAULT_SUBMIT_S = 10.0
+RETRY_PAGE_S = 4 * 3600.0       # a watcher retry refused for the same reason pages again after this long
 _TRUE = ("1", "true", "yes", "on")
 
 # ok is True only when the clear was confirmed and the nudge submitted; reason is safe to log (no pane text).
 ClearResult = collections.namedtuple("ClearResult", "ok reason")
+
+
+class Attempt:
+    """One force-clear the context watcher started. `result` is its ClearResult, None while it runs."""
+
+    def __init__(self):
+        self.result = None
 
 
 class ClearDriver:
@@ -94,10 +106,12 @@ class ClearDriver:
         if poll_s is not None:
             gate_kw["poll_s"] = poll_s
         # Raises ValueError when the nudge is not a single printable line: it must be typeable as one command.
-        self.gate = PaneGate(self.panes, classifier, page=self._page, allowed=(CLEAR_COMMAND, nudge), **gate_kw)
+        self.gate = PaneGate(self.panes, classifier, page=self._gate_page, allowed=(CLEAR_COMMAND, nudge), **gate_kw)
         self._lock = threading.Lock()
         self._running = set()       # names with a clear in progress
+        self._retrying = set()      # those of them that are a watcher retry
         self._last = {}             # name -> clock() when /clear was last submitted
+        self._paged = {}            # name -> (reason key, clock()) of its last delivered page
         self.results = {}           # name -> the last ClearResult, for status pages and tests
 
     # ---- lifecycle ----
@@ -109,25 +123,44 @@ class ClearDriver:
 
     def take_over(self, old):
         """Replace a stopped driver, before start(). stop() does not end a clear that is under way, so both share what
-        keeps a second one off that agent: the running set and the cooldowns, with their lock."""
+        keeps a second one off that agent: the running set and the cooldowns, with their lock. The last pages come
+        along too, so watcher retries after a reload stay quiet. The first try of a new watcher still pages."""
         self._lock, self._running, self._last, self.results = old._lock, old._running, old._last, old.results
+        self._paged = old._paged
 
     @staticmethod
     def _thread(fn):
         threading.Thread(target=fn, name="fleetctl-clear", daemon=True).start()
 
     # ---- paging ----
-    def _page(self, name, reason):
-        """One refusal -> one page. Never raises."""
+    def _gate_page(self, name, reason):
+        # Only the clear that is running for `name` types into its pane, so the gate's refusal belongs to that one.
+        # A timeout quotes the last read as "state, detail". The detail can differ on every retry, so only the state
+        # is part of the key.
+        self._page(name, reason, retry=name in self._retrying,
+                   key=re.sub(r"(\(last read: \w+), .*", r"\1", reason, flags=re.S))
+
+    def _page(self, name, reason, retry=False, key=None):
+        """One refusal -> one page, except that a watcher retry pages only when the reason is not the one last paged
+        for this agent, or RETRY_PAGE_S after that page. `key` stands for a reason whose text differs every time.
+        Never raises."""
         text = "fleetctl clear%s: %s: refused: %s" % (" on " + self.host if self.host else "", name, reason)
+        key, now = key or reason, self.clock()
+        last = self._paged.get(name)
+        if retry and last is not None and last[0] == key and now - last[1] < RETRY_PAGE_S:
+            log.info("%s (paged before)", text)
+            return
+        self._paged.pop(name, None)                 # an undelivered page must not hold back the next one
         try:
-            if self.page_sink.escalate(text, "clear:" + name) is not True:
+            if self.page_sink.escalate(text, "clear:" + name) is True:
+                self._paged[name] = (key, now)
+            else:
                 log.warning("fleetctl clear: page for %s was not delivered: %s", name, text)
         except Exception as e:
             log.warning("fleetctl clear: page for %s raised (%s): %s", name, e, text)
 
-    def _refuse(self, name, reason):
-        self._page(name, reason)
+    def _refuse(self, name, reason, retry=False, key=None):
+        self._page(name, reason, retry, key)
         return self._done(name, ClearResult(False, reason))
 
     def _done(self, name, result):
@@ -137,7 +170,7 @@ class ClearDriver:
     # ---- the request word's handler ----
     def _handle_request(self, name):
         """One DMed request: run it and, when it did not complete, tell the agent that asked why. A forced clear
-        (the context watcher calling handle()) has no requester, so it only pages."""
+        (the context watcher calling force()) has no requester, so it only pages."""
         result = self.handle(name)
         if result.ok:
             return
@@ -147,19 +180,31 @@ class ClearDriver:
         except Exception as e:
             log.warning("fleetctl clear: the refusal DM to %s raised: %s", name, e)
 
+    # ---- the context watcher's clears ----
+    def force(self, name, retry=False):
+        """Start one clear for the context watcher and return its Attempt. `retry` is true when an earlier one since
+        the agent was last below its floor was refused."""
+        attempt = Attempt()
+
+        def one():
+            attempt.result = self.handle(name, retry)
+        self.run(one)
+        return attempt
+
     # ---- one request ----
-    def handle(self, name):
-        """Run one clear for `name` behind every check. Returns a ClearResult. Never raises."""
+    def handle(self, name, retry=False):
+        """Run one clear for `name` behind every check. Returns a ClearResult. Never raises. `retry` limits the
+        pages (_page), nothing else."""
         try:
             row = next((r for r in self.loader.load() if r.get("name") == name), None)
         except Exception as e:
-            return self._refuse(name, "the registry could not be read (%s)" % type(e).__name__)
+            return self._refuse(name, "the registry could not be read (%s)" % type(e).__name__, retry)
         if row is None:
-            return self._refuse(name, "not a session on this host")
+            return self._refuse(name, "not a session on this host", retry)
         if row.get("stood_down") is True:
-            return self._refuse(name, "the session is stood down")
+            return self._refuse(name, "the session is stood down", retry)
         if drivers.harness_of(row) not in drivers.DRIVERS:
-            return self._refuse(name, drivers.UNSUPPORTED)
+            return self._refuse(name, drivers.UNSUPPORTED, retry)
         with self._lock:
             if name in self._running:
                 busy = True
@@ -172,21 +217,24 @@ class ClearDriver:
                 else:
                     wait = None
                     self._running.add(name)
+                    if retry:
+                        self._retrying.add(name)
         if busy:
-            return self._refuse(name, "a clear for this session is already running")
+            return self._refuse(name, "a clear for this session is already running", retry)
         if wait is not None:
             return self._refuse(name, "cooling down, the last clear was under %.0fs ago (%.0fs left)"
-                                % (self.cooldown_s, wait))
+                                % (self.cooldown_s, wait), retry, key="cooling down")
         try:
             out = drivers.driver_for(row, self.runtime).clear(row, self._context(name))
             if out.ok or out.paged:
                 return self._done(name, ClearResult(out.ok, out.reason))
-            return self._refuse(name, out.reason)
+            return self._refuse(name, out.reason, retry)
         except Exception as e:                      # a bug must refuse and page, never kill the listener
             log.exception("fleetctl clear: %s failed", name)
-            return self._refuse(name, "internal error (%s)" % type(e).__name__)
+            return self._refuse(name, "internal error (%s)" % type(e).__name__, retry)
         finally:
             with self._lock:
+                self._retrying.discard(name)
                 self._running.discard(name)
 
     def observe(self, name):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fleetctl service (fleetctl/service.py): both roles, the lock, reloads and `python3 -m fleetctl serve`.
+"""fleetctl service (fleetctl/service.py): both roles, the lock, reloads, `python3 -m fleetctl serve` and its unit.
 
 The serve cases run the real command with an environment of their own: a throwaway home, config directory and tmux
 socket path, and no ticket setting at all. Their registry has no session for this host, so nothing is ever started."""
@@ -7,7 +7,10 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -295,12 +298,81 @@ class Serve(Tmp):
         p.send_signal(signal.SIGTERM)
         self.assertEqual(p.wait(30), 0)
 
+    def test_reports_to_systemd_without_a_supervisor(self):
+        path = str(self.dir / "notify")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+            notify.bind(path)
+            notify.settimeout(30)
+            p = self.up(FLEETCTL_WATCHDOG="1", NOTIFY_SOCKET=path, WATCHDOG_USEC="600000")
+            self.assertEqual([notify.recv(64) for _ in range(4)], [b"READY=1"] + [b"WATCHDOG=1"] * 3)
+            self.assertEqual(self.health()["parts"]["supervise"], "off")
+            p.send_signal(signal.SIGTERM)
+            self.assertEqual(p.wait(30), 0)
+
+    def test_next_to_a_supervisor_only_its_sweeps_report(self):
+        with self.env(FLEETCTL_ROLE="separate", FLEETCTL_WATCHDOG="1", NOTIFY_SOCKET=str(self.dir / "notify"),
+                      WATCHDOG_USEC="180000000"):
+            service = V.Service(os.environ)
+            service._show(V.Parts(object(), None, None))
+            self.assertIsNone(service._report(), "a hung sweep must stop the pings")
+            service._show(V.OFF)
+            sent = []
+            service.notifier.notify = lambda state: sent.append(state) or True
+            self.assertEqual((service._report(), service._report()), (30, 30))
+            self.assertEqual(sent, ["READY=1", "WATCHDOG=1", "WATCHDOG=1"])
+
     def test_what_gets_imported(self):
         code = ("import sys, fleetctl.__main__\nassert 'site_env' not in sys.modules, 'attach loads broker config'\n"
                 "import site_env, fleetctl.service\nassert not {'app', 'coalescer', 'routing'} & set(sys.modules)\n")
         p = subprocess.run([sys.executable, "-c", code], cwd=str(ROOT), capture_output=True, text=True,
                            env=dict(PATH=os.environ["PATH"], HOME=str(self.dir), BROKER_CONFIG_DIR=str(self.config)))
         self.assertEqual(p.returncode, 0, p.stderr)
+
+
+class Packaging(unittest.TestCase):
+    """The RPM's unit for `serve`: shipped, left disabled, and never restarted by an upgrade."""
+    UNIT = ROOT / "packaging/eph-fleetctl.service"
+
+    def spec_section(self, name):
+        lines = (ROOT / "packaging/eph-broker.spec").read_text().splitlines()
+        start = lines.index("%" + name) + 1
+        end = next((i for i in range(start, len(lines))
+                    if re.match(r"%(package|description|prep|build|install|files|pre|post|preun|postun|changelog)\b",
+                                lines[i])), len(lines))
+        return [line for line in lines[start:end] if line and not line.startswith("#")]
+
+    def test_spec_installs_the_unit_and_never_restarts_it(self):
+        self.assertIn("install -m 0644 packaging/eph-fleetctl.service %{buildroot}%{_unitdir}/eph-fleetctl.service",
+                      self.spec_section("install"))
+        self.assertIn("%{_unitdir}/eph-fleetctl.service", self.spec_section("files"))
+        self.assertEqual(self.spec_section("preun"), ["%systemd_preun eph-broker.service",
+                                                      "%systemd_preun eph-fleetctl.service"])
+        self.assertEqual(self.spec_section("postun"), ["%systemd_postun_with_restart eph-broker.service",
+                                                       "%systemd_postun eph-fleetctl.service"])
+        self.assertIn("%systemd_post eph-broker.service", self.spec_section("post"))
+        for scriptlet in ("pre", "post"):               # nothing enables, starts or restarts it there either
+            self.assertNotIn("fleetctl", "\n".join(self.spec_section(scriptlet)))
+
+    def test_unit_settings(self):
+        lines = self.UNIT.read_text().splitlines()
+        broker = (ROOT / "packaging/eph-broker.service").read_text().splitlines()
+        for line in ("Type=notify", "NotifyAccess=main", "WatchdogSec=180", "Environment=FLEETCTL_WATCHDOG=1",
+                     "ExecStart=/usr/bin/python3 -m fleetctl serve", "StateDirectory=eph-fleetctl",
+                     "Environment=FLEETCTL_STATE_DIR=/var/lib/eph-fleetctl"):
+            self.assertIn(line, lines)
+        for key in ("User=", "Group=", "WorkingDirectory=", "Environment=BROKER_CONFIG_DIR="):
+            self.assertEqual([x for x in lines if x.startswith(key)], [x for x in broker if x.startswith(key)])
+        self.assertNotIn("FLEETCTL_ROLE=", "\n".join(x for x in lines if not x.startswith("#")),
+                         "it would override the site config's role, which keeps two control planes apart")
+
+    def test_systemd_accepts_the_unit(self):
+        if not shutil.which("systemd-analyze"):
+            print("  SKIP  systemd-analyze verify: systemd-analyze unavailable")
+            return
+        p = subprocess.run(["systemd-analyze", "verify", str(self.UNIT)], capture_output=True, text=True, timeout=60)
+        # other units of this host may have warnings of their own
+        ours = [line for line in (p.stdout + p.stderr).splitlines() if "eph-fleetctl" in line]
+        self.assertEqual((p.returncode, ours), (0, []), p.stderr)
 
 
 if __name__ == "__main__":

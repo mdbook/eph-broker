@@ -904,7 +904,7 @@ flags, only its age. `last_error` is never shown, because it can quote a launche
 | `FLEETCTL_SUPERVISE_READY_S` | `0` (off) | Seconds a started agent may take to come up before one page goes out ([Agents that start but do not come up](#agents-that-start-but-do-not-come-up)). |
 | `FLEETCTL_SUPERVISE_REAP_DEAD` | unset (off) | `1`, `true`, `yes` or `on` ends and restarts a session of ours in which every pane is dead ([Dead panes](#dead-panes)). |
 | `FLEETCTL_SUPERVISE_STATUS_PATH` | unset (no file) | JSON status file, replaced every sweep. |
-| `FLEETCTL_WATCHDOG` | unset (off) | `1`, `true`, `yes` or `on` sends systemd `READY=1` after the first sweep and `WATCHDOG=1` after every sweep, from the sweep thread only ([Watchdog](#watchdog-systemd)). Needs `FLEETCTL_SUPERVISE` and a `Type=notify` unit. |
+| `FLEETCTL_WATCHDOG` | unset (off) | `1`, `true`, `yes` or `on` sends systemd `READY=1` after the first sweep and `WATCHDOG=1` after every sweep, from the sweep thread only ([Watchdog](#watchdog-systemd)). Needs a `Type=notify` unit and, in the broker, `FLEETCTL_SUPERVISE`; `serve` without the loop [reports by itself](#the-packaged-unit). |
 
 A value that is not a number in range is logged and the default is used.
 
@@ -985,12 +985,13 @@ Type=oneshot
 ExecStart=/usr/local/bin/page-operator "%i failed on %H, see journalctl -u %i"
 ```
 
-`Type=notify` needs both `FLEETCTL_SUPERVISE=1` and `FLEETCTL_WATCHDOG=1`. Without them `READY=1` never comes and
-systemd gives up on the start after `TimeoutStartSec`. A broker without the control plane keeps the packaged
-`Type=simple` unit. `OnFailure=` runs when the unit ends up in the failed state, which with `Restart=always`
-means the start limit was hit after repeated watchdog kills or crashes; check your systemd version's
-`systemd.unit(5)` for whether it also fires on each automatic restart. A unit that hosts the agents' tmux server
-is a separate unit; the broker's unit must not start it.
+For the broker, `Type=notify` needs both `FLEETCTL_SUPERVISE=1` and `FLEETCTL_WATCHDOG=1`. Without them `READY=1` never
+comes and systemd gives up on the start after `TimeoutStartSec`. The same happens with `FLEETCTL_ROLE=separate` and when
+another process holds the [control plane's lock](#its-own-process), because the broker then runs no supervise loop.
+A broker without the control plane keeps the packaged `Type=simple` unit. `OnFailure=` runs when the unit ends up in the
+failed state, which with `Restart=always` means the start limit was hit after repeated watchdog kills or crashes; check
+your systemd version's `systemd.unit(5)` for whether it also fires on each automatic restart. A unit that hosts the
+agents' tmux server is a separate unit; the broker's unit must not start it.
 
 ## Pane classifier and gates
 
@@ -1120,7 +1121,8 @@ not confirmed, and a nudge that is not submitted. Pages go to `FLEETCTL_CLEAR_PA
 broker log when that is unset. They name the agent and the reason and never carry pane text.
 
 The agent that sent the `clear-request` also gets a DM with the reason, for both harnesses. A DM that fails to send
-is logged. A force-clear from the context watcher has no requester, so it only pages.
+is logged. A force-clear from the context watcher has no requester, so it only pages. Its
+[retries](#retries-and-agents-that-never-sit-still) page less often.
 
 Only two strings are ever typed: `/clear` and the configured nudge. Nothing from a message, a pane or the registry
 is. Each request runs on its own thread, so a slow pane does not hold up the bus listener.
@@ -1225,7 +1227,8 @@ Every `FLEETCTL_CONTEXT_PERIOD_S`, for each of this host's agents that is not st
    the same sweep, the nudge is skipped.
 
 Each action happens at most once per climb above the floor. A force-clear the clear driver refuses is paged by the
-driver and not retried until the agent's context has gone below its floor again.
+driver and not retried until the agent's context has gone below its floor again. The settings
+[below](#retries-and-agents-that-never-sit-still) can change both.
 
 A clean tree means `git status` in the row's `cwd` lists nothing, untracked files included. A `cwd` that is not a
 git work tree, or a check that fails or takes longer than 10 seconds in all, counts as not clean, so that agent is
@@ -1362,6 +1365,28 @@ differ. The folder must be the row's `cwd`, because Claude Code names the sessio
 `--idle-s=` and `--harness=`. The answer is `{"state": "inflight", "reason": "..."}` with `clear`, `inflight` or
 `unknown`. If the agent sets `CLAUDE_CONFIG_DIR`, export it in the wrapper.
 
+#### Retries and agents that never sit still
+
+These settings are all off by default. Each works on its own.
+
+- `FLEETCTL_CONTEXT_RETRY_S`: after a refused force-clear the watcher tries again. The time counts from the first sweep
+  that sees the refusal, and the agent must sit idle again as for the first try. A retry that is refused pages only when
+  the reason is not the one last paged for that agent, or 4 hours after that page. The log has every refusal.
+- `FLEETCTL_CONTEXT_URGENT_TOKENS`: an agent at its ceiling plus this many tokens is force-cleared at the first sweep
+  that finds it idle, without waiting `FLEETCTL_CONTEXT_IDLE_S`.
+- `FLEETCTL_CONTEXT_CHURN_S`: the same for an agent that has been at or above its ceiling for this long without a break.
+  A lower reading is a break, and so is a sweep that could not read or observe the agent.
+- `FLEETCTL_CONTEXT_RENUDGE_TOKENS`: the ceiling DM is sent again each time the context has grown by this much since
+  the last one.
+- `FLEETCTL_CONTEXT_DRY_RUN`: the sweep logs which rule (`idle`, `urgent` or `churn`) would force-clear whom, and who
+  would be nudged, once per climb. It sends no clear, DM or page. An agent's own `context-check` and `clear-request` are
+  still answered.
+
+The urgent and churn rules skip only the idle wait. The pane must be idle, the tree clean and, with
+`FLEETCTL_CONTEXT_INFLIGHT` on, nothing in flight. That check also counts a Claude Code session file written within
+`FLEETCTL_CONTEXT_IDLE_S`, so with it on these rules still wait that long after the agent's last turn. If your agents are
+woken more often than that, lower `FLEETCTL_CONTEXT_IDLE_S`.
+
 ### The floors file
 
 One agent per line: its registry name, its floor and its ceiling, separated by spaces. Counts are tokens, written
@@ -1416,6 +1441,11 @@ Hermes rows use `HermesContextSource`, which reads the gateway's state file: see
 | `FLEETCTL_CONTEXT_UNTRACKED_S` | `0` | An untracked file blocks the force-clear only if it changed within this many seconds. `0`: any untracked file blocks. |
 | `FLEETCTL_CONTEXT_IGNORE_FILES` | empty | Comma-separated file names, relative to the repo's top folder, whose changed content does not count as unsaved work. A deleted or renamed one still counts. An absolute name or one outside the repo is logged and left out. |
 | `FLEETCTL_CONTEXT_INFLIGHT` | unset (off) | `1`, `true`, `yes` or `on` holds back a force-clear while the agent [still has something running](#holding-back-while-something-is-running), or when that cannot be told. |
+| `FLEETCTL_CONTEXT_RETRY_S` | `0` (never) | Seconds after a refused force-clear before [another try](#retries-and-agents-that-never-sit-still). |
+| `FLEETCTL_CONTEXT_URGENT_TOKENS` | `0` (off) | At the ceiling plus this many tokens, force-clear at the first idle sweep without the idle wait. |
+| `FLEETCTL_CONTEXT_CHURN_S` | `0` (off) | The same after this many seconds at or above the ceiling without a break. |
+| `FLEETCTL_CONTEXT_RENUDGE_TOKENS` | `0` (off) | Repeat the ceiling DM each time the context grew by this many tokens. |
+| `FLEETCTL_CONTEXT_DRY_RUN` | unset (off) | `1`, `true`, `yes` or `on`: only log which rule would clear or nudge whom, and send nothing. |
 | `FLEETCTL_CONTEXT_NUDGE` | `Your context is at {tokens} tokens, past your ceiling of {ceiling}. Reach a clean stopping point, save your state, then send clear-request.` | The ceiling DM. `{name}`, `{tokens}`, `{floor}` and `{ceiling}` are filled in. |
 | `FLEETCTL_CONTEXT_PANE_REGEX` | the claude-hud status line | The pane source's regex. One that does not compile or has no `used` group keeps the watcher off and logs an error. |
 
@@ -1640,7 +1670,7 @@ curl -s 127.0.0.1:8787/fleetctl/status
 | Field | Meaning |
 |---|---|
 | `state`, `pane_state`, `attempts` | From the last supervise sweep, as in the [status file](#status-file). |
-| `context_state` | From the last context sweep: `below_floor`, `above_floor`, `above_ceiling`, `nudged`, `force_cleared`, `unknown` (the context could not be read), `unmanaged` (no row in the floors file), `stood_down` or `error`. |
+| `context_state` | From the last context sweep: `below_floor`, `above_floor`, `above_ceiling`, `nudged`, `force_cleared`, `would_nudge` and `would_force_clear` (a dry run held that action back), `unknown` (the context could not be read), `unmanaged` (no row in the floors file), `stood_down` or `error`. |
 | `tokens`, `floor`, `ceiling` | The agent's context size and its two limits. |
 | `last_clear_ok` | Whether the last clear since the broker started worked. |
 
@@ -1655,10 +1685,14 @@ the broker log. Like the dashboard, both endpoints have no login ([security.md](
 By default the supervise loop, the clear driver and the context watcher run inside the broker, so restarting the broker
 restarts them too. To keep them apart:
 
-1. Set `FLEETCTL_ROLE=separate` in the site config and restart the broker. It then starts none of the three.
+1. If the broker's unit is `Type=notify` ([Watchdog](#watchdog-systemd)), set it back to `Type=simple` and take out
+   `WatchdogSec` first (after editing a unit file by hand, run `systemctl daemon-reload`). A broker that does not run the supervise loop never reports ready and never pings, so systemd
+   would stop it. Then set `FLEETCTL_ROLE=separate` in the site config and restart the broker. It then starts none of the
+   three, and its `/health` has no `fleetctl` block any more. Check that before you go on.
 2. Run `python3 -m fleetctl serve` from the installation directory, as the same account and with the same environment
    as the broker (`BROKER_CONFIG_DIR` in particular). It reads the same site config and starts nothing of the ticket
-   side. It must not run inside a tmux server it supervises.
+   side. It must not run inside a tmux server it supervises. The RPM has a unit for it, see
+   [The packaged unit](#the-packaged-unit).
 
 ```sh
 curl -s 127.0.0.1:8788/health
@@ -1674,6 +1708,9 @@ on, `serve` stays up and `idle` is `true`. `GET /fleetctl/status` answers as it 
 and `/fleetctl/status` no longer show the control plane. Both listen on `FLEETCTL_BIND_HOST` and `FLEETCTL_PORT` and
 have no login. The dashboard's Fleet view keeps working through the [status file](#status-file).
 
+For a broker on another box, `serve` can also answer `GET /fleet/v1/status`, to signed requests only
+([security.md](security.md#status-requests-from-another-box)). It is off until `FLEETCTL_API_KEY_ENV` is set.
+
 **One control plane per box.** Whichever process runs the parts holds a lock on `control-plane.lock` in
 `FLEETCTL_STATE_DIR` until it exits. If the lock is taken, `serve` exits with an error, and a broker logs an error and
 serves tickets without the control plane. The default folder is in the account's home, so two accounts need the setting
@@ -1681,12 +1718,53 @@ to share a lock. A broker with no usable folder and no `FLEETCTL_STATE_DIR` logs
 
 **Reload.** On `SIGHUP`, `serve` reads the site config again, `site.conf` included, and builds new parts. Only if every
 part that is turned on is valid, and the registry and floors file can be read, does it stop the old ones, wait for their
-last sweep and start the new ones. Otherwise the old ones keep running, the log says why and `last_reload_ok` is
+last sweep and start the new ones. Without a supervise loop no watchdog ping goes out during that wait, so a sweep that
+hangs past `WatchdogSec` makes systemd restart `serve`, which then reads the new config. Otherwise the old ones keep running, the log says why and `last_reload_ok` is
 `false`. The new parts start as after a restart, without the old backoff and nudge history, but clears that are running
 and their cooldowns carry over. The role, the lock folder, the listening address and settings without the `FLEETCTL_`
-prefix, except `BROKER_HOST`, need a restart. The broker's own `SIGHUP` still does not rebuild its embedded parts.
+prefix, except `BROKER_HOST`, need a restart, and so does the key for signed requests. The broker's own
+`SIGHUP` still does not rebuild its embedded parts.
 
 `SIGTERM` stops the parts and exits with 0. The agents' sessions are not touched.
+
+### The packaged unit
+
+The RPM installs `eph-fleetctl.service`, disabled. It is `Type=notify` with `FLEETCTL_WATCHDOG=1` and `WatchdogSec=180`.
+With the supervise loop on, readiness and pings come from its sweeps, as in the broker. With it off or refused,
+`serve` sends them itself, so the unit also works with only the clear driver or the context watcher, or with nothing on.
+
+**From embedded to separate.** Before step 2 above, copy what the control plane needs from the broker's drop-ins into a
+drop-in of its own (`systemctl edit eph-fleetctl`): `User=` and `Group=`, `BROKER_CONFIG_DIR`, `EnvironmentFile=`,
+`RequiresMountsFor=`, and every `Environment=` line with a `FLEETCTL_` setting or `BROKER_HOST` (or move those to the
+site config). The new unit does not read `eph-broker.service.d/`, and without them it runs but supervises nobody. Then
+start it, and check that `idle` is `false` and the parts you use are `on`:
+
+```sh
+sudo systemctl enable --now eph-fleetctl
+curl -s 127.0.0.1:8788/health
+```
+
+**Back to embedded.** Stop the unit before the broker takes over. The other way round, two control planes could run at
+once, or the broker would find the lock taken and run without one.
+
+1. `sudo systemctl disable --now eph-fleetctl`
+2. Remove `FLEETCTL_ROLE` from the site config. If the broker's unit was `Type=notify` with `WatchdogSec`, put both back.
+3. Restart the broker. Its `/health` has the `fleetctl` block again.
+
+**The lock folder.** The unit keeps its lock in `/var/lib/eph-fleetctl`, on the box itself, because a home folder shared
+between boxes would share the lock between them. The broker uses `FLEETCTL_STATE_DIR` from its own settings, so by
+default the two do not see each other's lock, and only the role and the order of the steps keep them apart. To have the
+lock cover both, give the broker the same folder in its drop-in:
+
+```ini
+[Service]
+StateDirectory=eph-fleetctl
+Environment=FLEETCTL_STATE_DIR=/var/lib/eph-fleetctl
+```
+
+**Upgrades.** An RPM upgrade restarts the broker, never `eph-fleetctl`. The old code keeps running until you restart it
+with `sudo systemctl restart eph-fleetctl`. Do that before the next reload (`systemctl reload eph-fleetctl` sends
+`SIGHUP`), because a reload can load changed files into the old process. Removing the package stops and disables the unit.
 
 ## Settings
 
@@ -1757,7 +1835,10 @@ expiry with the owner gone, alive and unknown, broken and lost state, and that n
 `tests/test_fleetctl_heartbeat.py` covers the heartbeat plan: each mode, row overrides, reminders up to the escalation,
 deferral, a stood-down row, a folder that cannot be written, a full disk, a damaged file and a time in the future.
 `tests/test_fleetctl_service.py` covers both roles, the lock, and the real `serve` command: idle, good and bad reloads,
-SIGTERM and a start with no ticket settings.
+SIGTERM, a start with no ticket settings and systemd pings without a supervise loop. It also checks the packaged unit and
+the spec's lines for it, with `systemd-analyze verify` where that exists.
+`tests/test_fleetctl_api.py` covers the signed requests: what makes one invalid, the key, the client against bad servers
+and the endpoint on the real `serve` command.
 `tests/test_fleetctl_status.py` covers `/health` and `/fleetctl/status` over HTTP: everything off, supervise only, all
 parts on, before the first sweep, and that no error text gets out.
 The Hermes cases sit in the registry, supervise, clear and context suites. They use a fake health server and a fake

@@ -1,0 +1,35 @@
+# The fleetctl control plane as its own process. Installed disabled, and an RPM upgrade never restarts it. Before the
+# first start, follow "Its own process" in docs/fleetctl.md: without FLEETCTL_ROLE=separate in the site config it
+# refuses to run.
+[Unit]
+Description=eph-fleetctl (eph-broker's fleet control plane, 127.0.0.1:8788)
+After=network-online.target remote-fs.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=notify
+# Only the control plane's own pid may notify, not the commands it starts (they inherit NOTIFY_SOCKET).
+NotifyAccess=main
+# The same user as eph-broker.service. A drop-in that changes it there has to change it here too.
+User=eph-broker
+Group=eph-broker
+WorkingDirectory=/opt/eph-broker
+ExecStart=/usr/bin/python3 -m fleetctl serve
+ExecReload=/bin/kill -HUP $MAINPID
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=BROKER_CONFIG_DIR=/etc/eph-broker
+# The lock file's folder. It is on the box itself: a shared home folder would share the lock between boxes.
+StateDirectory=eph-fleetctl
+Environment=FLEETCTL_STATE_DIR=/var/lib/eph-fleetctl
+Environment=FLEETCTL_WATCHDOG=1
+WatchdogSec=180
+# With supervise on, READY=1 comes after the first sweep.
+TimeoutStartSec=180
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=120
+
+[Install]
+WantedBy=multi-user.target

@@ -64,6 +64,7 @@ cp -a approved-prompts.json %{buildroot}/opt/eph-broker/
 install -d -m 0755 %{buildroot}%{_unitdir}
 install -m 0644 packaging/eph-broker.service %{buildroot}%{_unitdir}/eph-broker.service
 install -d -m 0755 %{buildroot}%{_unitdir}/eph-broker.service.d
+install -m 0644 packaging/eph-fleetctl.service %{buildroot}%{_unitdir}/eph-fleetctl.service
 
 %files
 %license LICENSE
@@ -71,6 +72,7 @@ install -d -m 0755 %{buildroot}%{_unitdir}/eph-broker.service.d
 /opt/eph-broker/*
 %exclude /opt/eph-broker/viewer
 %{_unitdir}/eph-broker.service
+%{_unitdir}/eph-fleetctl.service
 %dir %{_unitdir}/eph-broker.service.d
 
 %files viewer
@@ -108,12 +110,16 @@ exit 0
 # A new install starts with defaults. A completed migration is never filled in again.
 /usr/bin/python3 /opt/eph-broker/config_paths.py /etc/eph-broker || exit 1
 %systemd_post eph-broker.service
+# eph-fleetctl.service has no post line: that would apply the host's presets, which may enable it.
 
 %preun
 %systemd_preun eph-broker.service
+%systemd_preun eph-fleetctl.service
 
 %postun
 %systemd_postun_with_restart eph-broker.service
+# An upgrade never restarts the control plane. A person does that on purpose.
+%systemd_postun eph-fleetctl.service
 
 %changelog
 * Fri Sep 25 2026 eph-broker CI <ci@eph-broker.invalid> - %{pkg_version}-%{pkg_release}

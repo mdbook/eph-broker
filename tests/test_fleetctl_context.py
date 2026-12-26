@@ -595,6 +595,182 @@ class ThroughTheClearDriverTests(unittest.TestCase):
         self.assertEqual(pager.pages, [])
 
 
+class RetryTests(unittest.TestCase):
+    """A refused force-clear, tried again with retry_s, through the real clear driver."""
+
+    def setUp(self):
+        self.pane = StatusPane(130000)
+        self.drv, _, self.pager, self.clock = TC.driver(self.pane)
+        self.w = self.watcher(retry_s=300)
+
+    def watcher(self, **kw):
+        return X.ContextWatcher(TC.FakeLoader([row("agent-a")]), X.PaneRegexContextSource(self.pane),
+                                FakeFloors({"agent-a": X.Floors(100000, 160000)}), clear=self.drv.force,
+                                observe=lambda n: Classification(self.seen, "", "test"), tree_clean=lambda r: True,
+                                idle_s=60, **kw)
+
+    seen = IDLE
+
+    def states(self, *times):
+        return [self.w.sweep(now=t)["agents"]["agent-a"]["state"] for t in times]
+
+    def test_a_refusal_then_a_successful_retry(self):
+        self.pane.busy_forever = True                       # goes busy between the watcher's look and the gate's
+        self.assertEqual(self.states(0, 60), ["above_floor", "force_cleared"])
+        self.assertEqual(len(self.pager.pages), 1)
+        self.pane.busy_forever = False
+        self.assertEqual(self.states(120, 419), ["above_floor"] * 2)        # the refusal was seen at 120
+        self.assertEqual(self.states(420, 480), ["force_cleared", "below_floor"])
+        self.assertEqual(self.pane.submitted, ["/clear", TC.NUDGE])
+        self.assertEqual(len(self.pager.pages), 1)
+
+    def test_work_after_the_refusal_restarts_the_idle_clock(self):
+        self.pane.busy_forever = True
+        self.states(0, 60, 120)
+        self.seen = BUSY
+        self.states(400)
+        self.seen = IDLE
+        self.assertEqual(self.states(420, 479, 480), ["above_floor", "above_floor", "force_cleared"])
+
+    def test_no_retry_by_default_while_one_runs_or_after_a_success(self):
+        self.pane.busy_forever = True
+        self.w = self.watcher()
+        self.assertEqual(self.states(0, 60, 9000, 99000).count("force_cleared"), 1)
+        for result in (None, TC.C.ClearResult(True, "")):
+            self.w = self.watcher(retry_s=300)
+            attempt = TC.C.Attempt()
+            attempt.result = result
+            self.w.clear = lambda name: attempt
+            self.assertEqual(self.states(0, 60, 9000, 99000).count("force_cleared"), 1)
+
+    def test_same_reason_pages_again_only_after_four_hours(self):
+        self.pane.busy_forever = True
+        self.assertFalse(self.drv.force("agent-a").result.ok)
+        paged_at = self.clock.t
+        self.drv.force("agent-a", retry=True)
+        self.assertEqual(len(self.pager.pages), 1)
+        self.pane.busy_forever, self.pane.dead = False, True                # another reason
+        self.drv.force("agent-a", retry=True)
+        self.drv.force("agent-a", retry=True)
+        self.assertEqual(len(self.pager.pages), 2)
+        self.clock.t = paged_at + TC.C.RETRY_PAGE_S + 60
+        self.drv.force("agent-a", retry=True)
+        self.drv.force("agent-a", retry=True)
+        self.assertEqual(len(self.pager.pages), 3)
+        self.drv.force("agent-a")                           # a new climb, or the agent's own request: always
+        self.drv.handle("agent-a")
+        self.assertEqual(len(self.pager.pages), 5)
+
+    def test_undelivered_page_is_sent_again_and_the_cooldown_is_one_reason(self):
+        self.assertTrue(self.drv.force("agent-a").result.ok)
+        self.pager.deliver = False
+        self.drv.force("agent-a")
+        self.pager.deliver = True
+        for _ in range(3):
+            self.clock.t += 60                              # the reason text counts the seconds left
+            self.assertIn("cooling down", self.drv.force("agent-a", retry=True).result.reason)
+        self.assertEqual(len(self.pager.pages), 2)
+
+    def test_a_timeout_is_one_reason_whatever_was_read_last(self):
+        self.drv._retrying.add("agent-a")
+        for last in ("busy, spinner above", "busy, spinner below"):
+            self.drv._gate_page("agent-a", "pane is not idle: timeout (no two matching reads before the deadline"
+                                           " (last read: %s))" % last)
+        self.assertEqual(len(self.pager.pages), 1)
+
+    def test_a_reload_keeps_the_page_limit(self):
+        self.pane.dead = True
+        self.drv.force("agent-a")
+        new, _, pager, _ = TC.driver(self.pane)
+        new.take_over(self.drv)
+        new.force("agent-a", retry=True)
+        self.assertEqual(pager.pages, [])
+
+
+class EarlyRuleTests(unittest.TestCase):
+    """The urgent and churn rules skip the idle wait and nothing else."""
+    URGENT, CHURN = {"urgent_tokens": 20000}, {"churn_s": 1800}
+
+    def state(self, w, now):
+        return w.sweep(now=now)["agents"]["agent-a"]["state"]
+
+    def test_urgent_clears_at_the_first_idle_sweep(self):
+        w, _, clear = watcher({"agent-a": 179999}, **self.URGENT)
+        self.state(w, 0)
+        self.assertEqual(clear.calls, [])
+        w.source.tokens["agent-a"] = 180000
+        self.assertEqual(self.state(w, 60), "force_cleared")
+        self.assertEqual(self.state(w, 120), "above_ceiling")               # still one per climb
+
+    def test_churn_clears_an_agent_that_never_sits_still(self):
+        panes = {"agent-a": BUSY}
+        w, _, clear = watcher({"agent-a": 170000}, pane_state=panes, **self.CHURN)
+        for t in range(0, 1800, 60):
+            panes["agent-a"] = IDLE if t % 120 else BUSY
+            w.source.tokens["agent-a"] += 10
+            self.state(w, t)
+        self.assertEqual(clear.calls, [])
+        panes["agent-a"] = IDLE
+        self.assertEqual(self.state(w, 1800), "force_cleared")
+
+    def test_churn_time_restarts_below_the_ceiling_and_when_unreadable(self):
+        for gap in (150000, None):
+            w, _, clear = watcher({"agent-a": 170000}, idle_s=99999, **self.CHURN)
+            self.state(w, 0)
+            w.source.tokens["agent-a"] = gap
+            self.state(w, 900)
+            w.source.tokens["agent-a"] = 170000
+            for t in (960, 1800, 2759):
+                self.state(w, t)
+            self.assertEqual(clear.calls, [])
+            self.assertEqual(self.state(w, 2760), "force_cleared")
+
+    def test_neither_rule_fires_on_a_busy_pane_a_dirty_tree_or_something_in_flight(self):
+        for rule in (self.URGENT, self.CHURN):
+            for state in (BUSY, DIALOG, UNSENT):
+                w, _, clear = watcher({"agent-a": 190000}, pane_state=state, **rule)
+                for t in (0, 1800, 9000):
+                    self.state(w, t)
+                self.assertEqual(clear.calls, [], (rule, state))
+            for answer, clean, cleared in ((I.CLEAR, False, 0), (I.INFLIGHT, True, 0), (I.UNKNOWN, True, 0),
+                                           (I.CLEAR, True, 1)):
+                w, _, clear = watcher({"agent-a": 190000}, clean=clean, idle_s=99999, inflight=True, **rule)
+                with patch.object(I, "check", return_value={"state": answer, "reason": "x"}):
+                    for t in (0, 1800, 9000):
+                        self.state(w, t)
+                self.assertEqual(len(clear.calls), cleared, (rule, answer, clean))
+
+    def test_nudge_repeats_after_growth(self):
+        w, bus, _ = watcher({"agent-a": 170000}, pane_state=BUSY, renudge_tokens=20000)
+        for t, (tokens, sent) in enumerate(((170000, 1), (189999, 1), (190000, 2), (200000, 2), (165000, 2),
+                                            (184999, 2), (185000, 3))):
+            w.source.tokens["agent-a"] = tokens
+            self.state(w, t)
+            self.assertEqual(len(bus.dms), sent, tokens)
+
+    def test_dry_run_names_the_rule_and_sends_nothing(self):
+        for tokens, rule, kw in ((120000, "idle", {}), (190000, "urgent", self.URGENT), (170000, "churn", self.CHURN)):
+            pager = TC.Pager()
+            w, bus, clear = watcher({"agent-a": tokens}, dry_run=True, retry_s=60, page=pager.escalate,
+                                    idle_s=600 if rule == "idle" else 99999, **kw)
+            with self.assertLogs("eph-broker.fleetctl.context", "INFO") as cm:
+                states = [self.state(w, t) for t in (0, 1800, 9000)]
+            self.assertEqual(states.count("would_force_clear"), 1)
+            lines = [line for line in cm.output if "would force-clear" in line]
+            self.assertEqual(len(lines), 1)
+            self.assertIn("the %s rule would force-clear agent-a" % rule, lines[0])
+            self.assertEqual((bus.dms, clear.calls, pager.pages), ([], [], []))
+            self.assertEqual(sum("would be nudged" in line for line in cm.output), int(tokens >= 160000))
+
+    def test_dry_run_does_not_page_a_long_hold(self):
+        pager = TC.Pager()
+        w, _, clear = watcher({"agent-a": 120000}, idle_s=0, inflight=True, dry_run=True, page=pager.escalate)
+        with patch.object(I, "check", return_value={"state": I.INFLIGHT, "reason": "x"}):
+            self.state(w, 0)
+            self.state(w, 5 * 3600)
+        self.assertEqual((pager.pages, clear.calls), ([], []))
+
+
 @unittest.skipUnless(shutil.which("git"), "git not installed")
 class GitTreeCleanTests(unittest.TestCase):
     def test_clean_dirty_and_not_a_repo(self):
@@ -1540,6 +1716,18 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(w.page, drv.page_sink.escalate)
         with self.env(FLEETCTL_CONTEXT="1", FLEETCTL_CONTEXT_INFLIGHT="on"):
             self.assertIs(X.from_env(clear_driver=drv, bus_factory=lambda names: FakeBus()).inflight, True)
+
+    def test_retry_early_rules_renudge_and_dry_run_are_off_by_default(self):
+        names = ("RETRY_S", "URGENT_TOKENS", "CHURN_S", "RENUDGE_TOKENS")
+        for raw, want in ((None, 0), ("-1", 0), ("900", 900)):
+            extra = {} if raw is None else {"FLEETCTL_CONTEXT_" + n: raw for n in names}
+            with self.env(FLEETCTL_CONTEXT="1", **extra):
+                w = X.from_env(runtime=StatusRuntime({}), bus_factory=lambda names: FakeBus())
+            self.assertEqual((w.retry_s, w.urgent_tokens, w.churn_s, w.renudge_tokens), (want,) * 4)
+            self.assertIs(w.dry_run, False)
+        with self.env(FLEETCTL_CONTEXT="1", FLEETCTL_CONTEXT_DRY_RUN="1"):
+            w = X.from_env(runtime=StatusRuntime({}), bus_factory=lambda names: FakeBus())
+        self.assertIs(w.dry_run, True)
 
     def test_default_floors_path_is_in_the_config_dir(self):
         with self.env(CONFIG_DIR="/etc/eph-broker"):

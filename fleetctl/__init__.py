@@ -12,6 +12,7 @@ Modules:
             authenticated address, never the message body (zulip_bus holds the shipped implementation).
   supervise the supervise loop: restarts this host's missing, not stood-down sessions with per-row backoff.
   restarts  the limits on restarts on request, and the word `respawn-request` with which an agent asks for its own.
+  report    a file with facts about an agent the supervise loop pages about, saved on threads of its own.
   watchdog  the Notifier interface: systemd READY/WATCHDOG pings (SdNotify).
   panes     the pane classifier (idle, busy, dialog, unsent text) and the gates that type only fixed commands.
   clear     the clear driver: a `clear-request` DM from an agent gets /clear and a boot nudge behind the gates.

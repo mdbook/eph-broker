@@ -55,11 +55,13 @@ run 2 python3 tests/test_github_tracker.py
 run 2 python3 tests/test_vikunja_bridge.py
 run 2 python3 tests/test_notify.py
 run 2 python3 tests/test_fleetctl.py
+run 2 python3 tests/test_fleetctl_temporary.py
 run 2 python3 tests/test_fleetctl_bus.py
 run 2 python3 tests/test_fleetctl_supervise.py
 run 2 python3 tests/test_fleetctl_drivers.py
 run 2 python3 tests/test_fleetctl_restarts.py
 run 2 python3 tests/test_fleetctl_mode_restarts.py
+run 2 python3 tests/test_fleetctl_report.py
 run 2 python3 tests/test_fleetctl_clear.py
 run 2 python3 tests/test_fleetctl_verbs.py
 run 2 python3 tests/test_fleetctl_context.py

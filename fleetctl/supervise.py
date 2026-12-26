@@ -73,6 +73,14 @@ check uses too. Refused for a stood-down row, while a clear runs, and past the l
 restart_wait_s (FLEETCTL_RESTART_WAIT_S) is paged once. fleetctl/mode_restarts.py asks for one when the fleet's mode gives
 an agent another model.
 
+REPORTS: with a Reporter (fleetctl/report.py, FLEETCTL_REPORT_DIR, off by default) every page about one agent names a file
+with facts about it, one file per episode. A stalled agent's facts are asked for before it is restarted.
+
+TEMPORARY AGENTS (rows from FLEETCTL_SESSIONS_DIR, fleetctl/registry.py) are never started or restarted. When the session
+of one is clearly gone (for a gateway or a Codex driver: in two sweeps in a row), its row is marked as ended and does not
+count any more. One that has not been seen yet has TEMPORARY_START_S to come up, so that its row can be written before its
+session is started.
+
 Off by default: from_env() returns None unless FLEETCTL_SUPERVISE is on, and even then a broker without
 BROKER_HOST and FLEETCTL_REGISTRY_PATH owns no rows, so it spawns nothing. Settings are in docs/fleetctl.md.
 """
@@ -90,9 +98,9 @@ import tempfile
 import threading
 import time
 
-from fleetctl.registry import RegistryLoader, registry_path, session_rows
+from fleetctl.registry import RegistryLoader, bus_names
 from fleetctl.runtime import FOREIGN, REAPED, ServerNotRunning, SessionError, runtime_for
-from fleetctl import codex, drivers, hermes, panes  # noqa: F401  (codex and hermes stay reachable here for tests)
+from fleetctl import codex, drivers, hermes, panes, report  # noqa: F401  (codex and hermes stay reachable here for tests)
 from transcript_redaction import _redact_secretish
 
 log = logging.getLogger("eph-broker.fleetctl.supervise")
@@ -114,6 +122,7 @@ WAKE_TEXT = ("Automatic wake: your last turn was cut short because the auto-mode
 PANE_WAIT_S = 2.0           # how long one sweep waits for all of its pane reads together
 LAUNCH_TIMEOUT_S = 60       # a run_as launcher must have returned by then
 ESCALATE_RETRY_S = 300.0
+TEMPORARY_START_S = 300.0   # a temporary agent that was never seen alive counts as ended after this long
 LAUNCHER_STDERR_LIMIT = 65536
 LAUNCHER_STDERR_TAIL = 400
 _TRUE = ("1", "true", "yes", "on")
@@ -148,6 +157,10 @@ def _launcher_stderr(raw, overflow):
     text = _redact_secretish(raw.decode("utf-8", "replace"))
     text = " ".join(text.split())
     return text.encode("utf-8")[-LAUNCHER_STDERR_TAIL:].decode("utf-8", "ignore")
+
+
+def _is_temporary(row):
+    return row.get("temporary") is True
 
 
 class Escalation(abc.ABC):
@@ -201,8 +214,11 @@ class Supervisor:
                  escalate_after=DEFAULT_ESCALATE_AFTER, host="", notifier=None, classifier=None,
                  dialog_page_s=DEFAULT_DIALOG_PAGE_S, stall_s=DEFAULT_STALL_S, stall_restart=False, bus=None,
                  automode_s=DEFAULT_AUTOMODE_S, ready_s=DEFAULT_READY_S, reap_dead=False,
-                 restart_wait_s=DEFAULT_RESTART_WAIT_S):
+                 restart_wait_s=DEFAULT_RESTART_WAIT_S, reports=None):
         self.loader = loader
+        self.reports = reports      # fleetctl.report.Reporter, or None: pages name no file
+        self._reports = {}          # escalation subject -> the report.Report of its episode
+        self._now_rows, self._now_sessions = {}, {}     # name -> row and name -> entry, of the sweep that runs
         self.restart_wait_s = float(restart_wait_s)
         self.restarts = None        # fleetctl.restarts.RestartLog; without one every requested restart is refused
         self.clears = None          # the ClearDriver whose clears a requested restart must not cross, or None
@@ -319,15 +335,18 @@ class Supervisor:
                     servers[id(rt)] = [rt, _HOSTS_BROKER]
                 else:
                     servers[id(rt)] = [rt, rt.server_running()]
-            counts[id(rt)] = counts.get(id(rt), 0) + (row is not None)
+            # Only the rows that need the server: with its last temporary agent gone, a server may exit.
+            counts[id(rt)] = counts.get(id(rt), 0) + (row is not None and not _is_temporary(row))
         names = set()
         sessions = {}
+        self._now_rows, self._now_sessions = {row["name"]: row for row in rows}, sessions
         for row in rows:
             name = row["name"]
             names.add(name)
             rt = runtimes.get(name)
             server = servers[id(rt)] if rt is not None else None
-            if self._off_server(row) or (server is not None and server[1] is True):
+            if self._off_server(row) or (server is not None and (
+                    server[1] is True or (server[1] is False and _is_temporary(row)))):     # never spawned, only checked
                 try:
                     sessions[name] = self._sweep_row(row, now, rt)
                 except ServerNotRunning as e:            # died after the probe: nothing was started
@@ -424,6 +443,8 @@ class Supervisor:
         if set(states) - {"default"}:                    # rows on their own servers: report each one
             self._status["servers"] = states
         self._write_status()
+        if self.reports is not None:
+            self.reports.tidy(now)
         return self._status
 
     def _server_subject(self, rt):
@@ -453,6 +474,8 @@ class Supervisor:
             return self._entry("stood_down", None)
         st = self._rows.setdefault(name, {"attempts": 0, "next_at": 0.0, "last_spawn_at": None,
                                           "last_error": "", "starting": False})
+        if _is_temporary(row):
+            return self._sweep_temporary(row, st, now)
         driver = self._driver(row)
         kind = driver.kind(row)
         unknown = "%s liveness unknown; not restarting" % kind
@@ -460,13 +483,13 @@ class Supervisor:
             alive = False if ended else driver.alive(row, now)
         except SessionError as e:                         # an invalid session name for this runtime
             st["last_error"] = str(e)
-            self._escalate("session:" + name, "cannot check session %s: %s" % (name, e), now)
+            self._escalate("session:" + name, "cannot check session %s: %s" % (name, e), now, state="error")
             return self._entry("error", st)
         if alive is None:
             st["last_error"] = unknown
             if name not in self._awaited:                # that one has a page of its own
                 self._escalate("liveness:" + name, "cannot determine %s liveness for %s; not restarting"
-                               % (kind, name), now)
+                               % (kind, name), now, state="unknown")
             return self._entry("unknown", st)
         self._clear("liveness:" + name)
         if st["last_error"] == unknown:
@@ -500,7 +523,7 @@ class Supervisor:
             st["last_error"] = str(e)
             log.warning("fleetctl supervise: spawn of %s failed (attempt %d): %s", name, st["attempts"], e)
             self._escalate("session:" + name, "could not restart session %s (attempt %d): %s"
-                           % (name, st["attempts"], getattr(e, "page_text", str(e))), now)
+                           % (name, st["attempts"], getattr(e, "page_text", str(e))), now, state="spawn_failed")
             return self._entry("spawn_failed", st)
         st["last_error"] = ""
         st["starting"] = self.ready_s > 0
@@ -508,8 +531,36 @@ class Supervisor:
         log.info("fleetctl supervise: %s was missing, spawned it (attempt %d)", name, st["attempts"])
         if st["attempts"] >= self.escalate_after:
             self._escalate("session:" + name, "session %s keeps dying: restarted %d times without staying up "
-                           "for %.0fs" % (name, st["attempts"], self.backoff_max_s), now)
+                           "for %.0fs" % (name, st["attempts"], self.backoff_max_s), now, state="spawned")
         return self._entry("spawned", st)
+
+    def _sweep_temporary(self, row, st, now):
+        """Check a temporary agent, and mark it as ended when it is gone. It is never started from here."""
+        name = row["name"]
+        if st.get("row") != row:                         # new, or another agent under the same name
+            st.update(row=row, seen=False, since=now, misses=0)
+        misses, st["misses"] = st["misses"], 0           # clear "not there" answers in a row
+        driver = drivers.driver_for(row, self.runtime)
+        try:
+            # Without assume_alive: a mark is final, so it takes a clear answer.
+            alive = driver.alive(row, now)
+        except SessionError as e:                        # an invalid session name for this runtime
+            st["last_error"] = str(e)
+            return self._entry("error", st)
+        if alive is None:
+            return self._entry("unknown", st)
+        if alive:
+            st["seen"] = True
+            return self._entry("alive", st)
+        st["misses"] = misses + 1
+        if not st["seen"] and now - st["since"] < TEMPORARY_START_S:
+            return self._entry("starting", st)
+        if st["misses"] < 2 and driver.kind(row) != "session":
+            return self._entry("unknown", st)            # one refused connection may be a gateway that restarts
+        if self.loader.end(row, now):
+            log.info("fleetctl supervise: the temporary agent %s %s, marked it as ended", name,
+                     "is gone" if st["seen"] else "never came up")
+        return self._entry("ended", st)
 
     # ---- pane reads and the stuck-dialog page ----
     def _has_pane(self, row):
@@ -771,7 +822,7 @@ class Supervisor:
         waiting = "%s (%d min)" % (name, max(1, (at - waited) // 60))
         if st["restarted"]:
             self._escalate("stall-again:" + name, "STALLED again after a restart: %s, not restarting it again"
-                           % waiting, at, prefix="")
+                           % waiting, at, prefix="", episode="stall:" + name)
         elif self.stall_restart:
             self._restart_stalled(row, st, sessions, waiting, clock)
         else:
@@ -780,7 +831,8 @@ class Supervisor:
     def _restart_stalled(self, row, st, sessions, waiting, clock):
         """Restart a stalled agent (_restart), at most once per episode. A refusal is paged. The rule is checked again on
         a fresh pane read right before; if it no longer holds, or cannot be told, nothing happens this sweep."""
-        name = row["name"]
+        name, subject = row["name"], "stall:" + row["name"]
+        facts = self._report(subject, clock())           # first, to be ahead of the restart, which does not wait for it
 
         def still_stalled():
             # On its own thread and kept in _reads until it returns, like every other pane read.
@@ -799,20 +851,26 @@ class Supervisor:
         else:
             outcome = self._restart(row, sessions, clock, still_stalled)
         if outcome.step == CALLED_OFF:
+            if facts is not None and not facts.kept:     # no page, so no file
+                facts.drop()
+                del self._reports[subject]
             return
+        if facts is not None:
+            facts.keep()
         if outcome.step == REFUSED:
-            self._escalate("stall:" + name, "STALLED: %s, not restarted: %s" % (waiting, outcome.text), clock(),
-                           prefix="")
+            self._escalate(subject, "STALLED: %s, not restarted: %s" % (waiting, outcome.text), clock(), prefix="")
             return
         st.update(digest=None, active_at=clock())
-        self._clear("stall:" + name)
-        self._restart_reports["stall-restart:" + name] = "STALLED: %s, %s" % (waiting, outcome.text)
+        self._clear(subject, over=False)
+        self._restart_reports["stall-restart:" + name] = "STALLED: %s, %s%s" % (
+            waiting, outcome.text, self._facts_note(subject, clock()))
         self._send_restart_reports(clock())
 
     def _send_restart_reports(self, now):
-        """A restart's report is kept until it is delivered, whatever the agent does next."""
+        """A restart's report is kept until it is delivered, whatever the agent does next. Its text already names the file
+        with the facts."""
         for subject, text in list(self._restart_reports.items()):
-            self._escalate(subject, text, now, prefix="")
+            self._escalate(subject, text, now, prefix="", episode="")
             if subject in self._sent:
                 del self._restart_reports[subject]
                 self._clear(subject)
@@ -824,6 +882,8 @@ class Supervisor:
         touched: False calls it off. Then the session is ended and started through _sweep_row, or the row's restart_cmd
         is run. Returns an _Outcome."""
         name, rt = row["name"], None
+        if _is_temporary(row):
+            return _Outcome(REFUSED, "a temporary agent is never restarted")
         if "restart_cmd" not in row:
             rt = runtime_for(self.runtime, row)
             refused = self._cannot_end(row, rt)
@@ -930,7 +990,8 @@ class Supervisor:
             if outcome.step == STARTED:
                 self._awaited[name] = {"until": clock() + self.restart_wait_s, "reason": reason, "paged": False}
             else:
-                self._restart_reports["restart:" + name] = "RESTART: %s (%s), %s" % (name, reason, outcome.text)
+                self._restart_reports["restart:" + name] = "RESTART: %s (%s), %s%s" % (
+                    name, reason, outcome.text, self._facts_note("restart:" + name, clock()))
             break
         self._send_restart_reports(clock())
 
@@ -980,8 +1041,9 @@ class Supervisor:
             elif late and not wait["paged"]:
                 wait["paged"] = True
                 if "session:" + name not in self._sent:  # a start that failed, or kept failing, has been paged
-                    self._restart_reports["restart:" + name] = "RESTART: %s (%s), not up again after %d min" % (
-                        name, wait["reason"], max(1, self.restart_wait_s // 60))
+                    self._restart_reports["restart:" + name] = "RESTART: %s (%s), not up again after %d min%s" % (
+                        name, wait["reason"], max(1, self.restart_wait_s // 60),
+                        self._facts_note("restart:" + name, now))
 
     def _end_stall(self, name):
         self._stalls.pop(name, None)
@@ -1054,11 +1116,14 @@ class Supervisor:
                 "last_spawn_at": st.get("last_spawn_at"), "last_error": st.get("last_error", "")}
 
     # ---- escalation: once per subject until it clears ----
-    def _escalate(self, subject, text, now, prefix=None):
+    def _escalate(self, subject, text, now, prefix=None, episode=None, state=None):
+        """`episode` is the subject whose report the page names, by default its own ("": none). `state` is the agent's, when
+        the sweep has not noted it yet."""
         if subject in self._sent or now < self._retry_at.get(subject, 0):
             return
         if prefix is None:
             prefix = "fleetctl supervise%s: " % (" on " + self.host if self.host else "")
+        text += self._facts_note(subject if episode is None else episode, now, state)
         try:
             delivered = self.escalation.escalate(prefix + text, subject) is True
         except Exception as e:
@@ -1070,9 +1135,41 @@ class Supervisor:
         else:
             self._retry_at[subject] = now + ESCALATE_RETRY_S
 
-    def _clear(self, subject):
+    def _clear(self, subject, over=True):
+        """`over=False` lets the subject be paged again as part of the same episode, with the same report."""
         self._sent.discard(subject)
         self._retry_at.pop(subject, None)
+        if over:
+            self._reports.pop(subject, None)
+
+    def _report(self, subject, now, state=None):
+        """The report of this subject's episode, begun now when there is none, or None. The caller keeps or drops it."""
+        kind, _, name = subject.partition(":")
+        if self.reports is None or kind not in report.REASONS:
+            return None
+        made = self._reports.get(subject)
+        if made is not None and made.kept:
+            return made
+        row, entry, st = self._now_rows.get(name), self._now_sessions.get(name) or {}, self._rows.get(name) or {}
+        read_pane = None
+        if row is not None and (self._driver(row).kind(row) == "session"
+                                or (row.get("harness") != "hermes" and "tmux_cmd" in row)):
+            read_pane = lambda: runtime_for(self.runtime, row).pane_facts(name)
+        made = self.reports.begin(name, kind, {
+            "state": state or entry.get("state"), "pane_state": entry.get("pane_state"),
+            "attempts": st.get("attempts", 0), "last_spawn_at": st.get("last_spawn_at"),
+            "next_retry_at": st.get("next_at") or None}, read_pane, now)
+        if made is not None:
+            self._reports[subject] = made
+        return made
+
+    def _facts_note(self, subject, now, state=None):
+        """The end of a page: the name of the file with the facts, or "" when there is none."""
+        made = self._report(subject, now, state)
+        if made is None:
+            return ""
+        made.keep()
+        return "; facts: " + made.file
 
     # ---- status file ----
     def _write_status(self):
@@ -1120,24 +1217,22 @@ def enabled():
 
 
 def _all_registry_names():
-    """Every name in the registry file, any host. A recipient may live on another host."""
-    path = registry_path()
-    if not path:
-        return []
-    with open(path) as f:
-        return [r.get("name") for r in session_rows(json.load(f)) if isinstance(r, dict) and r.get("name")]
+    """{bus name: registry name} for every row, any host. A recipient may live on another host."""
+    return bus_names()
 
 
 def _escalation_names(to):
-    """The names the escalation bus may send to: every registry name plus the configured recipient. The
+    """What the escalation bus may send to: every registry name plus the configured recipient. The
     recipient stays reachable when the registry is missing or unreadable, so the alert about that failure (and
     every other one) still goes out. Send-only: this list never admits a sender."""
     try:
         names = _all_registry_names()
     except Exception as e:                           # missing, unreadable or malformed registry
         log.warning("fleetctl supervise: registry names unavailable (%s), escalating to %s only", e, to)
-        names = []
-    return names + [to]
+        names = {}
+    if to not in (name.strip().lower() for name in names.values()):
+        names[to] = to
+    return names
 
 
 def send_only_bus(to, bus_factory=None):
@@ -1234,7 +1329,8 @@ def from_env(runtime=None, escalation=None, notifier=None):
                       automode_s=automode_s, ready_s=_num("FLEETCTL_SUPERVISE_READY_S", DEFAULT_READY_S, 0),
                       reap_dead=os.environ.get("FLEETCTL_SUPERVISE_REAP_DEAD", "").strip().lower() in _TRUE,
                       restart_wait_s=_num("FLEETCTL_RESTART_WAIT_S", DEFAULT_RESTART_WAIT_S, 1),
-                      bus=_agent_bus(need_bus) if need_bus and classifier is not None else None)
+                      bus=_agent_bus(need_bus) if need_bus and classifier is not None else None,
+                      reports=report.from_env())
 
 
 def start_from_env():

@@ -61,6 +61,7 @@ A bare list of rows also works. Each row:
 | `stand_down_modes` | no | List of fleet modes (`high`, `normal`, `lean`, `min`, `zero`) in which the agent is treated as stood down, for example `["min", "zero"]`. Needs `FLEETCTL_MODE_PATH`. See [Standing an agent down by mode](#standing-an-agent-down-by-mode). |
 | `respawn_on_mode` | no | `true` or `false`. `true` lets a mode change that gives the agent another model restart it. Needs `FLEETCTL_RESPAWN_ON_MODE`. See [Restarts on a mode change](#restarts-on-a-mode-change). |
 | `host` | no | Non-empty string: the host that owns the session. |
+| `bus_name` | no | The agent's name on the bus when it is not `name`: lowercase letters, digits, `.`, `_` and `-`. See [Borrowed bus names](#borrowed-bus-names). |
 | `env` | no | Object of string to string: extra environment for the session. |
 | `harness` | no | `claude-code` (default), `codex` or `hermes`. Selects the busy gate, clear path and context source per row. An unsupported name cannot clear or supply context. |
 | `run_as` | no | Account name matching `[A-Za-z_][A-Za-z0-9_-]{0,63}[$]?`. Requires an explicit `harness`: `codex`, `hermes`, or `claude-code` with `tmux_cmd` and `tmux_socket`. Launches through non-interactive sudo into that account's own tmux (Hermes: its service), never the broker's server. See [Codex](#codex-under-a-separate-account), [Claude Code](#claude-code-under-a-separate-account) and [Hermes](#hermes). |
@@ -353,6 +354,53 @@ fleetctl broker. With `BROKER_HOST` unset, a broker owns nothing.
 This lets two machines share one registry while agents move from one to the other: give a moved agent a new
 row with the new `host`, and stand the old row down.
 
+## Temporary agents
+
+An agent started for one job has no row in the registry file. Set `FLEETCTL_SESSIONS_DIR` to a folder and give each such
+agent its own `*.json` file there with one row. It needs the registry settings too. The file name does not matter.
+
+```json
+{"name": "job-a", "host": "box-a", "cwd": "/srv/agents/job-a", "launch_cmd": "run-agent job-a",
+ "temporary": true, "bus_name": "spare-c", "expires_at": 1765000000}
+```
+
+The row follows the same rules as a registry row, and two more keys count:
+
+| Field | Required | Meaning |
+|---|---|---|
+| `temporary` | yes | Must be `true`. In the registry file itself the key has no effect. |
+| `expires_at` | no | Unix seconds. From then on the row does not count, even if the session still runs. |
+
+Clears, compacts, `context-check` and the context watcher treat these agents like any other. The supervise loop watches
+them but never starts or restarts one, and refuses their `respawn-request`. When the session is clearly gone, it writes
+`ended_at` into the file, and the row does not count any more. A row without a terminal session (Hermes, or Codex with
+`run_as`) has to be gone in two sweeps in a row. It deletes no files. A control plane that does not run as root can't mark
+a file owned by root, so that row keeps its bus name until the file is removed or `expires_at` passes. An agent that has
+not been seen yet reads `starting` and has 5 minutes to come up, so write the file first and then start the session.
+
+- The folder must be an absolute path and belong to the control plane's account or root, and nobody else may be able to
+  write to it (no group write either). Otherwise it is refused as a whole. The same goes for each file.
+- A bad file is logged and skipped. The other rows still count.
+- The registry file wins. A temporary row that reuses a name, a bus name, `codex_socket`, `codex_state_dir` or
+  `hermes_socket` from any of its rows, stood down or not, is skipped. When two files have the same
+  `name`, or share one of those three paths, both are.
+- Write a file under another name and rename it into place, so that a half-written one is never read.
+
+### Borrowed bus names
+
+`bus_name` is for an agent whose bot has another name than its session. It works in the registry file too. With
+`"bus_name": "spare-c"` a DM from `spare-c-bot@chat.example.com` counts as this row's, answers go back to that bot, and the
+row's own `name` is no longer accepted as a sender.
+
+When the bot goes to the next agent, the old row must stop counting first: through its `ended_at`, its `expires_at`, or by
+deleting the file. While two live rows have the same bus name, or a skipped file claims it as well, requests from that bot
+are refused for both, so a clear does not reach the old session. That includes a file skipped because others can write to
+it, even when its row says it is over.
+
+There is one exception: the bus name in a file that has broken JSON, is too large or can't be read is not known. If the
+old row is still live then, a clear from the new agent reaches the old session. So write each file under another name and
+rename it into place, and end the old row first. Without the supervise loop nothing writes `ended_at`.
+
 ## Chat wake and hosts
 
 The chat wake auto-reply ([settings.md](settings.md#chat-wake)) reads the same kind of registry from
@@ -461,8 +509,8 @@ message that says "I am builder" is just text. The mapping:
 
 1. The address must match `FLEETCTL_BUS_ADDRESS_PATTERN` on `FLEETCTL_BUS_DOMAIN`. With the default pattern
    `{name}-bot@` and domain `chat.example.com`, `builder-bot@chat.example.com` maps to `builder`.
-2. The name must be one the registry knows right now. The registry is passed in as a callable and read on
-   every lookup.
+2. The name must be one the registry knows right now: a row's `bus_name`, or its `name` when it has none. The registry is
+   passed in as a callable and read on every lookup. The result is always the row's `name`.
 
 Anything else is dropped: another domain, a lookalike domain such as `chat.example.com.evil.example.net`, an
 address of the wrong shape, or a name the registry does not know. If the registry cannot be read, every
@@ -606,8 +654,9 @@ minutes. By default escalations go to the broker log at error level. Set `FLEETC
 name and, with a bus configured ([The bus](#the-bus)), they are also sent to that name as a DM. The name must map
 to an address through `FLEETCTL_BUS_ADDRESS_PATTERN` like any registry name, but it does not have to be one of
 this host's rows. It stays reachable when the registry is missing or unreadable, so the alert about that failure
-still reaches it. This only widens who the supervisor may send to; who the bus accepts messages from is still
-checked against the registry alone. A different sink is a subclass of `fleetctl.supervise.Escalation`.
+still reaches it. Name an agent whose bus name is its registry name (no other `bus_name`): the name itself is the address
+used when the registry can't be read. This only widens who the supervisor may send to; who the bus accepts messages from
+is still checked against the registry alone. A different sink is a subclass of `fleetctl.supervise.Escalation`.
 
 Separate-account launcher failures keep a secret-shaped-text-redacted stderr tail (at most 400 UTF-8 bytes,
 flattened to one line) in the spawn warning and `last_error`. Escalation pages keep only the exit summary.
@@ -958,6 +1007,36 @@ file can't be read, no agent is restarted for a mode change; when it is damaged,
 | `FLEETCTL_RESPAWN_ON_MODE` | unset (off) | `1`, `true`, `yes` or `on` turns this on for rows with `respawn_on_mode`. |
 | `FLEETCTL_RESPAWN_ON_MODE_DRY_RUN` | unset (off) | The same values: only log each decision. No restart, no page, and nothing is saved. |
 
+### Fact sheets
+
+A restart wipes most of what could explain why an agent got stuck. Set `FLEETCTL_REPORT_DIR` to a folder, as an absolute
+path, and every page of the loop about one agent (a failed start, a crash loop, a dialog, a stall, dead panes, an agent
+that did not come up, a restart on request that failed) saves a JSON file there and ends with its name:
+
+```
+PROMPT stuck: helper (3 min); facts: fleetctl-report-20260102T030405Z-helper-dialog-1a2b3c4d.json
+```
+
+| Field | Meaning |
+|---|---|
+| `agent`, `reason` | The agent's name and one of a few fixed reasons. |
+| `noticed_at`, `read_at` | When the loop noticed, and when `pane` and `processes` had been read (epoch seconds; `null`: not in time). |
+| `state`, `pane_state`, `attempts`, `last_spawn_at`, `next_retry_at` | As in the [status file](#status-file). |
+| `context_tokens` | The [context watcher](#the-context-watcher)'s last reading, or `null`. |
+| `pane` | `dead`, `pid`, `program`, `width`, `height` and `path` (its folder), or `null` when there is no pane to read. |
+| `processes` | The pane's process and all below it, parents first, at most 300: `pid`, `parent`, `state` (the letter `ps` shows), `age_s` and `program`. |
+
+- Command arguments, environments, pane text, message text and error texts are never in it.
+- There is one file per episode. A stall, its restart and a second stall right after it are one episode. A reload of
+  `serve` pages again for what still stands, and that gets a new file.
+- Only the account fleetctl runs as can read the files. It creates the folder if needed.
+- Neither the page nor a restart waits for the file. A stalled agent's facts are asked for before it is restarted, but a
+  slow answer can come from after the restart: compare `read_at` and `age_s`. After 10 seconds the file is written
+  without what is missing. When it can't be saved, for example on a full disk, the log says why, and the page names a file
+  that does not exist.
+- At most 100 files are kept, for at most 14 days. The clean-up only deletes files whose name has the form above, so other
+  files in the folder are safe.
+
 ### Status file
 
 Set `FLEETCTL_SUPERVISE_STATUS_PATH` and every sweep replaces that file (atomically) with JSON like:
@@ -972,7 +1051,8 @@ Set `FLEETCTL_SUPERVISE_STATUS_PATH` and every sweep replaces that file (atomica
 servers it sums them up (`up` only when every server is up, `down` when any is down) and a `servers` map gives
 each server's state, keyed `default` for the configured one and by socket path for the rest. A session's `state` is one of
 `alive`, `spawned`, `starting` ([not up yet](#agents-that-start-but-do-not-come-up)), `backoff`, `spawn_failed`, `stood_down`, `error`, `unknown` (liveness cannot be
-determined, no restart), or `unchecked` (the runtime server was not up, so an ordinary row was not looked at).
+determined, no restart), `unchecked` (the runtime server was not up, so an ordinary row was not looked at), or `ended` (a
+[temporary agent](#temporary-agents) whose session is gone; the next sweep leaves it out).
 
 An `alive` session also has `pane_state` when its row's harness matches `FLEETCTL_PANE_CLASSIFIER` (Claude Code
 by default): the [pane classifier](#pane-classifier-and-gates)'s reading of its pane (`idle`, `busy`, `dialog`,
@@ -993,7 +1073,7 @@ With `SUPERVISOR_STATUS_PATH` set to this file, the dashboard's Fleet view shows
 | `backoff`, `spawned`, `starting` | "resurrecting, attempt N", once there has been an attempt |
 | `spawn_failed`, `error` | "supervisor can't start the session" |
 | `unknown` | "health probe unanswered" |
-| `stood_down`, `unchecked` | no flag |
+| `stood_down`, `unchecked`, `ended` | no flag |
 
 A `server` that is `down` shows as "tmux server down". A file whose `updated_at` is older than 180 seconds gives no
 flags, only its age. `last_error` is never shown, because it can quote a launcher's output: read it in this file.
@@ -1014,6 +1094,7 @@ flags, only its age. `last_error` is never shown, because it can quote a launche
 | `FLEETCTL_SUPERVISE_AUTOMODE_S` | `0` (off) | Seconds an agent may sit idle under Claude Code's auto-mode banner before it is sent a wake message ([Agents stopped by auto mode](#agents-stopped-by-auto-mode)). `300` is a good value. Needs a bus. |
 | `FLEETCTL_SUPERVISE_READY_S` | `0` (off) | Seconds a started agent may take to come up before one page goes out ([Agents that start but do not come up](#agents-that-start-but-do-not-come-up)). |
 | `FLEETCTL_SUPERVISE_REAP_DEAD` | unset (off) | `1`, `true`, `yes` or `on` ends and restarts a session of ours in which every pane is dead ([Dead panes](#dead-panes)). |
+| `FLEETCTL_REPORT_DIR` | unset (off) | Folder (absolute path) for a file with facts about each agent that is paged about ([Fact sheets](#fact-sheets)). |
 | `FLEETCTL_SUPERVISE_STATUS_PATH` | unset (no file) | JSON status file, replaced every sweep. |
 | `FLEETCTL_WATCHDOG` | unset (off) | `1`, `true`, `yes` or `on` sends systemd `READY=1` after the first sweep and `WATCHDOG=1` after every sweep, from the sweep thread only ([Watchdog](#watchdog-systemd)). Needs a `Type=notify` unit and, in the broker, `FLEETCTL_SUPERVISE`; `serve` without the loop [reports by itself](#the-packaged-unit). |
 
@@ -1922,6 +2003,7 @@ All of these have working defaults. They are listed with the rest in [settings.m
 |---|---|---|
 | `BROKER_HOST` | unset | This broker's host name in registry `host` fields. |
 | `FLEETCTL_REGISTRY_PATH` | unset | The registry file. |
+| `FLEETCTL_SESSIONS_DIR` | unset (off) | The folder with the rows of [temporary agents](#temporary-agents). |
 | `FLEETCTL_SESSION_RUNTIME` | `tmux` | Which session runtime to build. |
 | `FLEETCTL_TMUX_SOCKET` | unset (the server a bare `tmux` picks: `$TMUX`'s inside a pane, else the default) | tmux socket name, or a path when it has a `/`. |
 | `FLEETCTL_TMUX_TIMEOUT_S` | `5` | Seconds per runtime call. |
@@ -1943,6 +2025,8 @@ FLEETCTL_TMUX_TIMEOUT_S=10
 
 `tests/test_fleetctl.py` covers the registry: host match, rows with no host, a bad file, the last-good copy and
 standing an agent down by mode.
+`tests/test_fleetctl_temporary.py` covers temporary agents: the folder's checks, bad files, name clashes, expiry, a clear
+by borrowed bus name, a bus name passed on to the next agent, and that none is ever restarted.
 `tests/test_fleetctl_runtime.py` covers command building, the slice refusal, timeout-as-alive and a real tmux
 server on a throwaway socket in a temp directory. The tmux cases skip on a host without tmux and never touch the
 default tmux server.
@@ -1955,6 +2039,8 @@ throwaway socket to show that a down server is never started.
 refusal, the limits across a restart of fleetctl, an agent that stays away, and the word `respawn-request`.
 `tests/test_fleetctl_mode_restarts.py` covers restarts on a mode change: the same and another model, busy, a dialog, no
 answer, an unreadable mode, quick changes, a restart of fleetctl in between, refusals, the dry run and the default off.
+`tests/test_fleetctl_report.py` covers the fact sheets: one file per episode, permissions, the clean-up, a full disk, a
+slow read, and that arguments and pane text never appear.
 `tests/test_fleetctl_drivers.py` covers the harness drivers: which driver each harness gets, a harness without one, and
 that a liveness answer of `None` never starts anything.
 `tests/test_fleetctl_panes.py` classifies the Claude Code fixture panes in `tests/fixtures/panes/claude-code/`

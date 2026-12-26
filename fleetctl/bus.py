@@ -17,8 +17,8 @@ import abc, collections, logging, os, re
 log = logging.getLogger("eph-broker.fleetctl.bus")
 
 DEFAULT_ADDRESS_PATTERN = "{name}-bot@"
-# Registry names: lowercase letters, digits, '.', '_' and '-', starting with a letter or digit.
-_NAME_RE = r"[a-z0-9][a-z0-9._-]*"
+# Registry and bus names: lowercase letters, digits, '.', '_' and '-', starting with a letter or digit.
+NAME_RE = r"[a-z0-9][a-z0-9._-]*"
 
 # One received DM. sender = the registry name derived from the authenticated address (never from text);
 # address = that authenticated address; text = the body, untrusted; msg_id = the bus's message id (a string).
@@ -29,8 +29,10 @@ class SenderMap:
     """Registry name <-> bus address, both directions, from one pattern.
 
     `pattern` is the address local part with a `{name}` placeholder, ending in '@' (`{name}-bot@`). `domain` is
-    the bus's own domain; an address on any other domain is refused. `known_names` is a callable returning the
-    registry's current names (re-read on every lookup, so a registry change applies without a restart)."""
+    the bus's own domain; an address on any other domain is refused. `known_names` is a callable returning
+    {bus name: registry name} (fleetctl.registry.bus_names), or plain names for agents whose bus name is their registry
+    name. It is re-read on every lookup, so a registry change applies without a restart. Every request word gets its
+    sender from name_for(), so this is the only place where a borrowed bus name turns into a row's name."""
 
     def __init__(self, known_names, domain, pattern=DEFAULT_ADDRESS_PATTERN):
         pattern = str(pattern or "").strip().lower()
@@ -41,30 +43,32 @@ class SenderMap:
             raise ValueError("bus domain is required (FLEETCTL_BUS_DOMAIN)")
         self.pattern, self.domain, self._known = pattern, domain, known_names
         pre, post = pattern.split("{name}")
-        self._re = re.compile("^" + re.escape(pre) + "(?P<name>" + _NAME_RE + ")" + re.escape(post)
+        self._re = re.compile("^" + re.escape(pre) + "(?P<name>" + NAME_RE + ")" + re.escape(post)
                               + re.escape(domain) + "$")
 
     def _names(self):
+        """{bus name: registry name}, bus names in lower case."""
         try:
-            return {str(n).strip().lower() for n in (self._known() or ())}
+            known = self._known() or ()
+            if isinstance(known, dict):
+                return {str(bus_name).strip().lower(): name for bus_name, name in known.items()}
+            return {n: n for n in (str(n).strip().lower() for n in known)}
         except Exception as e:                          # a registry read is I/O: refuse everyone, keep running
             log.warning("fleetctl bus: registry names unavailable (%s): every sender refused", e)
-            return set()
+            return {}
 
     def name_for(self, address):
         """The registry name for an authenticated sender address, or None (refused)."""
         m = self._re.fullmatch(str(address or "").strip().lower())
-        if not m:
-            return None
-        name = m.group("name")
-        return name if name in self._names() else None
+        return self._names().get(m.group("name")) if m else None
 
     def address_for(self, name):
         """The bus address for a registry name, or None (malformed or not in the registry)."""
         name = str(name or "").strip().lower()
-        if not re.fullmatch(_NAME_RE, name) or name not in self._names():
+        bus_name = next((b for b, known in self._names().items() if known.strip().lower() == name), "")
+        if not re.fullmatch(NAME_RE, bus_name):
             return None
-        return self.pattern.replace("{name}", name) + self.domain
+        return self.pattern.replace("{name}", bus_name) + self.domain
 
 
 class Bus(abc.ABC):

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- fleetctl can look after agents that were started for one job: each has a JSON file in the folder `FLEETCTL_SESSIONS_DIR`
+  (unset: off). They can ask for a clear, a compact and their context size like any other agent, and are never restarted.
+  With the new row key `bus_name` an agent can use a bot whose name is not its session's. See
+  [docs/fleetctl.md](docs/fleetctl.md#temporary-agents).
+- fleetctl can save a file with facts about an agent it pages about (state, pane, processes, context size), so that a
+  restart does not wipe them. The page names the file. Arguments, environments and pane text are never in it. Off by
+  default: `FLEETCTL_REPORT_DIR` names the folder. See [docs/fleetctl.md](docs/fleetctl.md#fact-sheets).
 - An agent can ask fleetctl to compact its context: it DMs `compact-request` to the control-plane bot and keeps a summary
   of its work instead of losing all context. Off by default (`FLEETCTL_COMPACT`, which needs `FLEETCTL_CLEAR`). It shares
   the clear's cooldown. See [docs/fleetctl.md](docs/fleetctl.md#compacting-instead-of-clearing).

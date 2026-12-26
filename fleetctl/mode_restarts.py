@@ -79,7 +79,7 @@ class ModeRestarts:
         """`sessions` is the sweep's result by name, `clock` gives the current time."""
         if not self._load():
             return
-        mine = [row for row in rows if row.get("respawn_on_mode") is True]
+        mine = [row for row in rows if row.get("respawn_on_mode") is True and row.get("temporary") is not True]
         if rows and not getattr(self.supervisor.loader, "error", ""):
             for name in set(self._records) - {row["name"] for row in mine}:     # seen as new if it ever comes back
                 del self._records[name]

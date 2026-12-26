@@ -34,6 +34,7 @@ is one standing agent session. Schema, checked on every read (a session supervis
   heartbeat_interval_high, heartbeat_interval_normal, heartbeat_interval_lean
               optional, whole seconds or "off". Not checked here: fleetctl/heartbeat.py reports a bad value and uses
               its default
+  bus_name    optional, the agent's name on the bus when it is not `name` (a borrowed bot), lowercase. See bus_names()
   other keys  allowed and passed through untouched
 
 One bad row fails the whole read. A supervisor that silently dropped a mistyped row would stop watching that
@@ -54,16 +55,25 @@ current mode of its harness's axis with `stood_down` true, so every reader treat
 restarted, and a session that is running is left alone. A mode that cannot be told stands nobody down. Only the
 returned copies change, never the file or the last good set.
 
+TEMPORARY AGENTS: `FLEETCTL_SESSIONS_DIR` (unset: off) is a folder with one `*.json` file per agent started for one job.
+A file holds one row with the keys above, `temporary` (must be true) and optionally `expires_at` (Unix seconds). load()
+adds this host's rows to the registry's. The folder is refused unless it is ours (or root's) and nobody else can write to
+it. A bad file is logged and skipped, and so is a row that reuses a name, bus name or control socket of the registry
+file. Of two rows with one name or control socket both are skipped. A row past its `expires_at`, or with an `ended_at`
+(end() writes it once the session is gone), does not count any more. In the registry file itself `temporary` means nothing.
+
 The host predicates (host_matches, live_elsewhere) are shared with zulip_wake.py so the chat auto-reply and
 the supervisor agree on who owns a session.
 """
-import json, logging, os, re, shlex, threading, urllib.parse
+import collections, contextlib, json, logging, os, re, shlex, stat, threading, time, urllib.parse
 
 from fleetctl import mode as fleet_mode
+from fleetctl.bus import NAME_RE
 
 log = logging.getLogger("eph-broker.fleetctl.registry")
 
 REQUIRED_STR = ("name", "cwd", "launch_cmd")
+MAX_ROW_BYTES = 65536           # one temporary agent's file
 
 # Shared by every loader in the process (each fleetctl part has its own), so a change is logged once and not per part.
 _mode_lock = threading.Lock()       # guards the two below and every read of the mode source
@@ -153,6 +163,9 @@ def validate(data):
             if not isinstance(modes, list) or not all(m in fleet_mode.MODES for m in modes):
                 raise RegistryError("registry: row %d (%s): stand_down_modes must be a list with values from %s"
                                     % (i, name, ", ".join(fleet_mode.MODES)))
+        if "bus_name" in row and not (isinstance(row["bus_name"], str) and re.fullmatch(NAME_RE, row["bus_name"])):
+            raise RegistryError("registry: row %d (%s): bus_name must be lowercase letters, digits, '.', '_' or '-'"
+                                % (i, name))
         if "host" in row and (not isinstance(row["host"], str) or not row["host"].strip()):
             raise RegistryError("registry: row %d (%s): host must be a non-empty string" % (i, name))
         for key in ("harness", "codex_context_regex"):
@@ -231,6 +244,159 @@ def ours(rows, host):
     return [r for r in rows if host_matches(r, host)]
 
 
+# ---- temporary agents ----
+_told = {}                      # what a problem is about -> the problems logged, so that a sweep does not repeat them
+
+
+def _tell(about, problems):
+    for text in sorted(set(problems) - _told.get(about, set())):
+        log.error("fleetctl registry: %s", text)
+    _told[about] = set(problems)
+
+
+def sessions_dir():
+    """The folder of temporary agents (`FLEETCTL_SESSIONS_DIR`, read at call time). "" when unset."""
+    return os.getenv("FLEETCTL_SESSIONS_DIR", "").strip()
+
+
+def _check_private(fd, what):
+    st = os.fstat(fd)
+    if st.st_uid not in (os.geteuid(), 0) or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise RegistryError("others can write to %s" % what)
+
+
+@contextlib.contextmanager
+def _open_folder(folder):
+    """A descriptor of the folder, checked. Everything after goes through it, so the folder can't be swapped."""
+    if not os.path.isabs(folder):
+        raise RegistryError("not an absolute path")
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        _check_private(fd, "the folder")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _row_files(folder_fd):
+    return sorted(f for f in os.listdir(folder_fd) if f.endswith(".json") and not f.startswith("."))
+
+
+@contextlib.contextmanager
+def _open_row(folder_fd, file, flags=os.O_RDONLY, private=True):
+    """(descriptor, content) of one agent's file. With `private` false the caller has to call _check_private() itself."""
+    fd = os.open(file, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise RegistryError("not a regular file")
+        if private:
+            _check_private(fd, "the file")
+        raw = os.read(fd, MAX_ROW_BYTES + 1)
+        if len(raw) > MAX_ROW_BYTES:
+            raise RegistryError("larger than %d bytes" % MAX_ROW_BYTES)
+        yield fd, raw
+    finally:
+        os.close(fd)
+
+
+def _is_time(value):
+    return type(value) in (int, float) and abs(value) < 1e12     # False for NaN and infinity too
+
+
+def _is_over(row, now):
+    return "ended_at" in row or (_is_time(row.get("expires_at")) and row["expires_at"] <= now)
+
+
+def _bus_name(row):
+    """The row's name on the bus, or "" for a row without a usable one. For rows that may not have been checked."""
+    value = row.get("bus_name", row.get("name"))
+    return value.strip().lower() if isinstance(value, str) else ""
+
+
+def _sockets(row):
+    """The paths that lead to the row's session."""
+    return {row[key] for key in ("codex_socket", "codex_state_dir", "hermes_socket")
+            if row.get(key) and isinstance(row[key], str)}
+
+
+def _claims(row):
+    """What no temporary row may share with a row of the registry file: names, and the sockets that lead to a session."""
+    return {_bus_name(row), str(row.get("name")).strip().lower()} | _sockets(row)
+
+
+def _temporary_rows(folder, standing):
+    """(rows, blocked): the usable rows of the folder, any host, next to the registry file's rows `standing`. `blocked`
+    holds the bus names of the skipped ones: such an agent may well run, so its DMs must not count as another row's."""
+    if not folder:
+        return [], set()
+    now, taken = time.time(), set().union(*(_claims(r) for r in standing))
+    found, problems, blocked = [], [], set()
+    try:
+        with _open_folder(folder) as folder_fd:
+            for file in _row_files(folder_fd):
+                row = None
+                try:
+                    with _open_row(folder_fd, file, private=False) as (fd, raw):
+                        row = json.loads(raw)           # first, for its bus name: see `blocked`
+                        _check_private(fd, "the file")  # before anything in the row is believed, even that it is over
+                    if isinstance(row, dict) and _is_over(row, now):
+                        continue
+                    validate([row])
+                    if row.get("temporary") is not True:
+                        raise RegistryError("temporary must be true")
+                    if "expires_at" in row and not _is_time(row["expires_at"]):
+                        raise RegistryError("expires_at must be a time in Unix seconds")
+                    if _claims(row) & taken:
+                        raise RegistryError("the registry file already has %s" % ", ".join(sorted(_claims(row) & taken)))
+                    found.append(row)
+                except FileNotFoundError:               # removed since the listing
+                    continue
+                except (OSError, ValueError, RecursionError) as e:
+                    problems.append("skipping %s in %s: %s" % (file, folder, e))
+                    if isinstance(row, dict):
+                        blocked.add(_bus_name(row))
+    except (OSError, ValueError) as e:
+        _tell(folder, ["no temporary agents, refusing FLEETCTL_SESSIONS_DIR=%s: %s" % (folder, e)])
+        return [], set()
+    names = collections.Counter(row["name"].strip().lower() for row in found)
+    sockets = collections.Counter(path for row in found for path in _sockets(row))
+    rows = [row for row in found if names[row["name"].strip().lower()] == 1
+            and all(sockets[path] == 1 for path in _sockets(row))]
+    blocked.update(_bus_name(row) for row in found if row not in rows)
+    problems += ["skipping every row named %r in %s: there are %d" % (name, folder, n)
+                 for name, n in names.items() if n > 1]
+    problems += ["skipping every row with the socket or state folder %s in %s: there are %d" % (path, folder, n)
+                 for path, n in sockets.items() if n > 1]
+    _tell(folder, problems)
+    return rows, blocked - taken
+
+
+def bus_names():
+    """{bus name: registry name} for every row, any host: who may send, and as which row. SenderMap maps each message
+    through it, whatever the request word. A name that two live rows claim belongs to neither; a retired row only has
+    its name while no live row uses it. Raises when the registry file can't be read."""
+    path = registry_path()
+    if not path:
+        return {}
+    with open(path) as f:
+        standing = [r for r in session_rows(json.load(f))
+                    if isinstance(r, dict) and isinstance(r.get("name"), str) and r["name"].strip()]
+    temporary, blocked = _temporary_rows(sessions_dir(), standing)
+    claimed = {}
+    for row in standing + temporary:
+        claimed.setdefault(_bus_name(row), []).append(row)
+    out, problems = {}, []
+    for bus_name, rows in claimed.items():
+        rows = [r for r in rows if r.get("stood_down") is not True] or rows
+        if len(rows) == 1 and bus_name and bus_name not in blocked:
+            out[bus_name] = rows[0]["name"]
+        else:
+            problems.append("nobody is %r on the bus, it is claimed by more than one row or by a bad one: %s"
+                            % (bus_name, ", ".join(sorted(r["name"] for r in rows))))
+    _tell("bus", problems)
+    return out
+
+
 def named_row(name):
     """Look up a local row for a one-shot caller. Refuse missing config, bad reads and unknown names rather
     than falling back to the default server for an agent that might live on another server."""
@@ -250,11 +416,13 @@ def named_row(name):
 class RegistryLoader:
     """Reads, checks and host-filters the registry on every load(). path/host default to the config read at
     call time; tests pass both. load() never raises: on any failure it logs and returns the last good set, with the
-    current mode applied either way."""
+    current mode applied either way. The rows of temporary agents are read anew each time and have no last good copy."""
 
-    def __init__(self, path=None, host=None):
+    def __init__(self, path=None, host=None, folder=None):
         self._path = path
         self._host = host
+        self._folder = folder       # of the temporary agents
+        self._standing = []         # every host's rows, from the read that gave self._good
         self._good = None           # last good host-filtered rows, None before the first good read
         self._good_key = None       # the (path, host) self._good was loaded under
         self.error = ""             # the last failure ("" after a good read), for status pages
@@ -267,9 +435,37 @@ class RegistryLoader:
     def host(self):
         return self._host if self._host is not None else broker_host()
 
+    @property
+    def folder(self):
+        return self._folder if self._folder is not None else sessions_dir()
+
     def pin(self):
-        """Stay with the path and host of now, whatever the settings say later."""
-        self._path, self._host = self.path, self.host
+        """Stay with the paths and host of now, whatever the settings say later."""
+        self._path, self._host, self._folder = self.path, self.host, self.folder
+
+    def end(self, row, now):
+        """Mark a temporary agent as ended: write `ended_at` into its file, if that still holds exactly `row`. It is
+        written in place, so a file that is replaced meanwhile, for a new agent, is left alone. True when it was
+        marked."""
+        folder, why = self.folder, "its file has changed or can't be used"
+        try:
+            with _open_folder(folder) as folder_fd:
+                for file in _row_files(folder_fd):
+                    try:
+                        with _open_row(folder_fd, file, os.O_RDWR) as (fd, raw):
+                            if json.loads(raw) == row:
+                                # One write that covers the old content; JSON allows the spaces after it.
+                                text = json.dumps(dict(row, ended_at=now)).encode().ljust(len(raw))
+                                if os.pwrite(fd, text, 0) != len(text):
+                                    raise OSError("short write")
+                                _told.pop((folder, row["name"]), None)
+                                return True
+                    except (OSError, ValueError, RecursionError) as e:
+                        why = "%s: %s" % (file, e)
+        except (OSError, ValueError) as e:
+            why = str(e)
+        _tell((folder, row["name"]), ["could not mark %s as ended: %s" % (row["name"], why)])
+        return False
 
     def load(self):
         path, host = self.path, self.host
@@ -287,11 +483,15 @@ class RegistryLoader:
             log.warning("fleetctl registry: read of %s failed (%s) - keeping last good set", path, self.error)
             if self._good_key != (path, host):
                 return []           # the last good set belongs to another path or host: fail closed
-            return self._with_mode(self._good or [], path, host)
-        self._good = [dict(r) for r in ours(rows, host)]
+            return self._with_mode(self._with_temporary(host), path, host)
+        self._good = [{k: v for k, v in r.items() if k != "temporary"} for r in ours(rows, host)]
+        self._standing = rows
         self._good_key = (path, host)
         self.error = ""
-        return self._with_mode(self._good, path, host)
+        return self._with_mode(self._with_temporary(host), path, host)
+
+    def _with_temporary(self, host):
+        return (self._good or []) + ours(_temporary_rows(self.folder, self._standing)[0], host)
 
     def _with_mode(self, rows, path, host):
         """Copies of `rows`, with stood_down true on those whose stand_down_modes lists the current mode."""

@@ -22,7 +22,8 @@ PERIOD_S = 15
 MAX_AGENTS = 200
 MAX_NAME = 200
 MAX_COUNT = 10 ** 9
-STATES = ("alive", "backoff", "spawned", "starting", "spawn_failed", "error", "unknown", "unchecked", "stood_down")
+STATES = ("alive", "backoff", "spawned", "starting", "spawn_failed", "error", "unknown", "unchecked", "stood_down",
+          "ended")
 PANE_STATES = ("idle", "busy", "dialog", "unsent")
 
 # agents: name -> {"state", "pane_state", "attempts", "tokens", "floor", "ceiling"}, None for what is not known.

@@ -698,6 +698,7 @@ reads the registry until both `BROKER_HOST` and `FLEETCTL_REGISTRY_PATH` are set
 |---|---|---|
 | `BROKER_HOST` | unset | This broker's host name as registry rows spell it in their `host` field. Only matching rows are this broker's sessions; rows with no `host` are never its own. Also filters the chat wake registry. Unset: owns no sessions, and chat wake reads the registry as before. |
 | `FLEETCTL_REGISTRY_PATH` | unset | The standing-session registry JSON. Unset: no sessions. |
+| `FLEETCTL_SESSIONS_DIR` | unset (off) | Absolute path of a folder with one JSON file per [temporary agent](fleetctl.md#temporary-agents). Refused when others can write to it. Needs the two settings above. |
 | `FLEETCTL_ROLE` | `embedded` | Which process runs the control plane: `embedded` is the broker, `separate` is `python3 -m fleetctl serve` ([fleetctl.md](fleetctl.md#its-own-process)). With an unknown value neither does. Needs a restart. |
 | `FLEETCTL_STATE_DIR` | `~/.local/state/fleetctl` | Absolute path of the folder with the control plane's lock file and its record of restarts on request. Give the broker and `serve` the same one. Needs a restart. |
 | `FLEETCTL_BIND_HOST`, `FLEETCTL_PORT` | `127.0.0.1`, `8788` | Address `serve` listens on. It has no login, so any other host logs a warning. Needs a restart. |
@@ -723,6 +724,7 @@ reads the registry until both `BROKER_HOST` and `FLEETCTL_REGISTRY_PATH` are set
 | `FLEETCTL_RESTART_INTERVAL_S` | `1800` | Seconds between two restarts on request of the same agent. `0` is no limit. |
 | `FLEETCTL_RESTART_MAX_PER_HOUR` | `3` | Most restarts on request on this box in one hour (at least 1). |
 | `FLEETCTL_RESTART_WAIT_S` | `300` | Seconds an agent restarted on request may take to be up again before one escalation goes out (at least 1). |
+| `FLEETCTL_REPORT_DIR` | unset (off) | Folder (absolute path) where the supervise loop saves a file with facts about each agent it pages about. No arguments, environment, pane text or message text. At most 100 files and 14 days ([fleetctl.md](fleetctl.md#fact-sheets)). |
 | `FLEETCTL_SUPERVISE_STATUS_PATH` | unset | JSON status file replaced after every sweep. Unset: no file. |
 | `FLEETCTL_WATCHDOG` | unset (off) | `1`, `true`, `yes` or `on` makes the supervise thread send systemd `READY=1` after its first sweep and `WATCHDOG=1` after every sweep, so a hung sweep gets the broker restarted. Needs `FLEETCTL_SUPERVISE` and a `Type=notify` unit with `WatchdogSec`; `python3 -m fleetctl serve` without the supervise loop reports by itself. Without `NOTIFY_SOCKET` it logs and sends nothing ([fleetctl.md](fleetctl.md#watchdog-systemd)). |
 | `FLEETCTL_PANE_CLASSIFIER` | `claude-code` | Which harness's screen the pane gates read ([details](fleetctl.md#pane-classifier-and-gates)). Only `claude-code` ships. An unknown value refuses. |

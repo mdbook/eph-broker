@@ -33,6 +33,7 @@ RECHECK_S = 30              # a start not sent by then asks for its ticket and t
 ARRIVES_S = 2 * fleet_api.MAX_AGE_S     # after this long the box refuses a request that is still on its way
 ALERT_AFTER = 5             # failed tries, a few minutes
 RUNNING_MAX_S = 24 * 3600   # a start that is still `running` by then ends as unclear
+REASON_MAX = 1000           # characters of the box's reason. The steps for freeing a bot name by hand have to fit.
 BUS_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 # The box answers these before it does anything.
 NOT_DONE = {400: "the box did not accept the request", 403: "the box does not allow `start` (FLEETCTL_API_ACTIONS)",
@@ -179,7 +180,7 @@ class FleetLauncher:
                 log.warning("fleet launcher: %s sent an unusable bus name for %s: %.200r", job["host"], request["name"],
                             bus_name)
                 bus_name = None
-            return outcome, str(reason)[:500], bus_name
+            return outcome, str(reason)[:REASON_MAX], bus_name
         if outcome != "running":
             raise ValueError("the box sent no outcome")
         job.update(fails=0, failed_at=0, running_at=job.get("running_at") or now, next_at=now + POLL_S)

@@ -427,10 +427,12 @@ The launch file has one template per harness. `config/fleet-launch.example.json`
   are kept and someone is paged (`FLEETCTL_SUPERVISE_ESCALATE_TO`). Look at it, then run `fleetctl stop NAME`. When the
   undo fails, the error and the page give both reasons and say what to do once the cause is gone. Mostly that is
   `fleetctl stop NAME`. When the start failed before it had saved its lease, for example because the name is in use or the
-  disk is full, `stop` can't free the bot name: [free it by hand](#identity-leases). Don't stop a name that is in use, that
-  would end the other agent.
-- When `stop` finds that the start never saved its whole lease and a bot name is still leased to that agent, it fails and
-  names the bot. Free it by hand, then run `stop` again.
+  disk is full, `stop` can't free the bot name: [free it by hand](#identity-leases). When the error also names a claim file
+  (`.NAME.lease` in the sessions folder) that stays behind, run `stop` after that to clear it.
+- A name that `exists already` may belong to an agent that has ended. Then `fleetctl stop NAME` frees it. Don't stop one that
+  still runs, that would end the other agent: use another name.
+- When `stop` finds that the start never saved its whole lease, or was killed before it made its claim file, and a bot name
+  is still leased to that agent, it fails and names the bot. Free it by hand. If there is a claim file, run `stop` again.
 - `stop` only takes agents that `start` started, and keeps everything until the agent is clearly gone. Run it for an agent
   that ended by itself too: nothing else frees its bot name. A Codex driver counts as gone 5 minutes after the last
   update of its `status.json`, or at once when `stop_argv` removes that file.
@@ -462,7 +464,8 @@ agent's name, its harness, its account (the row's `run_as`, empty without one) a
   even when the prepare command itself failed. When it fails, run `stop` again until it succeeds. After a failed `stop` the
   bot name is free but the agent's name is not, after a failed start both are taken.
 - The start saves the clean-up command before it runs the prepare command, so `stop` can also clean up after a start that
-  was killed. A changed setting counts from the next start.
+  was killed. A changed setting counts from the next start. When a power cut left only a part of that saved command, the
+  prepare command never ran: `stop` logs it and skips the clean-up.
 - The clean-up must be harmless, and succeed, when the prepare command never ran or never finished, and when it runs a
   second time. The prepare command can even still be running: it outlives a start that was killed, and one that runs as
   root outlives the time limit. If yours can take long, let the clean-up end it or wait for it first, or it may finish
@@ -1784,6 +1787,8 @@ The store passes `bot_env` paths on and never opens the files. Two rows with the
 
 - `acquire` returns a lease with a random token, which release and renew need. The state file holds only the token's
   hash, and the token is never logged.
+- When saving a new lease fails after the state file was replaced, `acquire` takes the lease out again. If that fails too it
+  raises `LeaseUnclear` with the identity's name, and `fleetctl start` pages someone and ends as unclear.
 - An expired lease goes to someone else only when the `owner_gone` check the caller passed in returns `True`. If the
   check says no, can't tell or fails, or there is none, the owner keeps the lease and may still renew it. `fleetctl start`
   passes none, so waiting never frees a bot name.
@@ -1847,10 +1852,11 @@ FLEETCTL_RATCHET_PAGE_TO=operator
 - **Memory.** The mode to go back to is in `ratchet-KEY.json` in `FLEETCTL_STATE_DIR`, so a restart changes nothing.
   Without a usable file nothing is loosened: set the mode yourself.
 - **Messages.** One message per change goes to `FLEETCTL_RATCHET_PAGE_TO` with the old and new mode, the window, its
-  percentage and its reset time. Each window of an account is watched on its own and paged once when it has had no usable
-  reading for an hour. That hour starts when the last reading gets too old, so with the default settings the page comes
-  about two hours after the last write. It starts earlier when the window's reset passes first. An unsent message is tried
-  again at every look.
+  percentage and its reset time. An account is paged when one of its windows has had no usable reading for an hour. That
+  hour starts when the last reading gets too old, so with the default settings the page comes about two hours after the
+  last write. It starts earlier when a window's reset passes first. The page names every window of the account without a
+  usable reading, and there is no other until the usage file is written again. A window that is still missing then is
+  paged on its own, unless a page has named it already. An unsent message is tried again at every look.
 - It never sets `high` or `zero`. Unlike `mode set`, it doesn't tell the agents and doesn't run `FLEETCTL_MODE_AFTER_CMD`.
 - Run it on one box only when several share a mode file: the memory is per box.
 
@@ -1979,8 +1985,9 @@ Each fire opens an episode, `hb-NAME-TIME`, with `TIME` in Unix seconds:
 
 - No answer: a reminder after 30 minutes, at most 3, then one escalation 30 minutes after the last. The next fire waits
   until then, even when the interval is shorter. After an escalation the agent still gets its heartbeats, but there is no
-  other escalation until it has answered once, was stood down or had its heartbeats off. The sender reports a delivered
-  escalation with `escalation_sent()`; one without that report doesn't count, and the next silent episode escalates again.
+  other escalation until it has answered once, was stood down, had its heartbeats off or was gone from the registry. The
+  sender reports a delivered escalation with `escalation_sent()`; one without that report doesn't count, and the next
+  silent episode escalates again.
 - Answered "complete": nothing until the next fire.
 - Answered "deferred": one reminder 30 minutes later, then nothing until the next fire.
 - Heartbeats turned off, or the row stood down: the episode ends without another message.
@@ -2015,7 +2022,7 @@ heartbeat: another agent's id or an old one is logged and changes nothing.
 - **Pause.** After each message the sender waits `FLEETCTL_HEARTBEAT_PAUSE_S`, so that the fleet doesn't wake at once.
 - **Silence.** 30 minutes after the last reminder one page with the agent's name and the age of the heartbeat goes to
   `FLEETCTL_HEARTBEAT_PAGE_TO`. The agent is not restarted, and not paged about again until it has answered once, was
-  stood down or had its heartbeats off.
+  stood down, had its heartbeats off or was gone from the registry.
 - **Left alone:** [temporary agents](#temporary-agents), an agent whose mode can't be read, and, until it is over, one whose
   clear, compact, start or restart is running.
 - **Failures.** A message that can't be sent is tried again after 1 minute, then at growing gaps up to 30 minutes, and does
@@ -2141,8 +2148,9 @@ FLEETCTL_METRICS_PREFIX=fleetctl
 - A number that is not known is left out: a usage reading that is [too old or malformed](#plan-usage), a mode line with
   any problem, a part that is off or has not finished a sweep.
 - In names, everything but ASCII letters, digits, `-` and `_` becomes `_`, so `a.b` and `a_b` share a path.
-- Connecting and sending get 5 seconds together, on a thread of their own, so the server never delays a sweep. Values that
-  can't be delivered are dropped. The log says so once, and once more when it works again.
+- Connecting and sending get 5 seconds together. Looking up the server's host name comes before that and is outside this
+  limit: it takes as long as the system's resolver allows. All of it is on a thread of its own, so the server never
+  delays a sweep. Values that can't be delivered are dropped. The log says so once, and once more when it works again.
 - Give each box its own prefix, for example `fleet.box-a`. Otherwise their numbers land on the same paths.
 - The lines are not encrypted and hold agent and account names. Keep them on a network you trust.
 

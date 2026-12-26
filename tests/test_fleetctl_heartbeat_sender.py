@@ -201,17 +201,18 @@ def test_a_failing_bus_is_paged_once_and_nobody_is_called_silent():
 def test_common_spellings_of_an_answer():
     for name in ("coder", "coder-2", "build box"):
         run_id = "hb-%s-%d" % (name, T0)
-        for text in ("`TASKS_COMPLETE {id}`", "TASKS_COMPLETE `{id}`", "`TASKS_COMPLETE` {id}", "```\nTASKS_COMPLETE {id}\n```",
-                     "TASKS_COMPLETE: {id}", "TASKS_COMPLETE:\n`{id}`.", "TASKS_COMPLETE\n{id}", "TASKS_COMPLETE {id}, all done",
-                     "TASKS_COMPLETE {id},see-3", "TASKS_COMPLETE {name} {id}", "TASKS_COMPLETE `{name}`: {id} ok",
-                     "**TASKS_COMPLETE** {id}"):
+        for text in ("`TASKS_COMPLETE {id}`", "TASKS_COMPLETE `{id}`", "`TASKS_COMPLETE` {id}",
+                     "```\nTASKS_COMPLETE {id}\n```", "TASKS_COMPLETE: {id}", "TASKS_COMPLETE:\n`{id}`.",
+                     "TASKS_COMPLETE\n{id}", "TASKS_COMPLETE {id}, all done", "TASKS_COMPLETE {id},see-3",
+                     "TASKS_COMPLETE {name} {id}", "TASKS_COMPLETE `{name}`: {id} ok", "**TASKS_COMPLETE** {id}"):
             with rig([name]) as r:
                 r.sweep(0)
                 r.bus.dm_from(name, text.replace("{id}", run_id).replace("{name}", name))
                 assert r.state(name.replace(" ", "%20")) == H.COMPLETE, (name, text)
     with rig(["coder", "coder-2"]) as r:
         r.sweep(0)
-        for sender, text in (("coder", "TASKS_COMPLETE coder-2 " + ID), ("coder", "`TASKS_COMPLETE hb-coder-2-%d`" % T0),
+        for sender, text in (("coder", "TASKS_COMPLETE coder-2 " + ID),
+                             ("coder", "`TASKS_COMPLETE hb-coder-2-%d`" % T0),
                              ("coder-2", "TASKS_COMPLETE: " + ID), ("coder-2", "TASKS_COMPLETE coder " + ID),
                              ("coder", "I am not at TASKS_COMPLETE " + ID), ("coder", "`clear-request`")):
             r.bus.dm_from(sender, text)
@@ -272,7 +273,7 @@ def test_a_dry_run_shows_one_page_per_silent_agent():
 def test_a_flapping_bus_is_paged_at_most_every_half_hour():
     with rig([TC.row("a", heartbeat_interval_normal=60)]) as r:
         paged = []
-        for at in range(0, 100):                        # every other minute a message fails, and the next one gets through
+        for at in range(0, 100):                        # every other minute a message fails, the next one gets through
             r.bus.down = () if at % 2 else True
             before = len(r.pager.pages)
             for name, text in r.sweep(at):
@@ -336,6 +337,40 @@ def test_a_state_folder_that_cannot_be_written_is_paged_once():
         with patch.object(H.os, "replace", side_effect=OSError("full")):
             r.sweep(230)
         assert len(r.pager.pages) == 2, "a new failure is a new page"
+
+
+def test_a_state_folder_that_works_again_is_not_paged():
+    with rig(["a", "b"]) as r:
+        r.sweep(0)
+        with patch.object(H.os, "replace", side_effect=OSError("full")):
+            r.bus.dm_from("a", "TASKS_COMPLETE hb-a-%d" % T0)       # its answer can't be saved
+        assert list(r.sender.store.failing()) == ["a"]
+        assert r.sweep(1) == [], "nothing is due"
+        assert r.sender.store.failing() == {} and r.pager.pages == []
+        with patch.object(H.os, "replace", side_effect=OSError("full")):
+            r.bus.dm_from("a", "TASKS_COMPLETE hb-a-%d" % T0)
+            r.sweep(2)
+        assert [s for s, _ in r.pager.pages] == ["heartbeat-state"], "one that still fails is"
+
+
+def test_a_new_agent_under_an_old_name_is_paged():
+    for live in (True, False):
+        with rig(["coder", "other"], live=live) as r, logged() as lines:
+            def silences():
+                pages = [text for _, text in r.pager.pages] if live else [x for x in lines if ": escalate " in x]
+                return len([x for x in pages if "coder" in x])
+
+            for at in range(0, 200):
+                r.sweep(at)
+            assert silences() == 1
+            coder = r.rows.pop(0)
+            r.loader.rows = list(r.rows)
+            r.sweep(200)
+            r.rows.insert(0, coder)
+            r.loader.rows = list(r.rows)
+            for at in range(201, 400):
+                r.sweep(at)
+            assert silences() == 2, (live, r.pager.pages)
 
 
 def test_an_answer_to_a_try_that_was_taken_back_counts():

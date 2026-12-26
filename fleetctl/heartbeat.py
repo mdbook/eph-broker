@@ -27,16 +27,16 @@ delivered such a message all the same, so the record keeps the episode of a fire
 counts, and the next fire uses its id again.
 
 ONE ESCALATION PER SILENCE: after an escalation an agent still gets its heartbeats and reminders, but no other escalation
-until it has answered once, was stood down or had its heartbeats off. An escalation is the one action that does not
-count until the sender says it went out, with escalation_sent(). Without that (fleetctl ended before, or neither that nor
-put_back() could be saved) the next episode without an answer escalates again: a late page, or a second one, but never
-none.
+until it has answered once, was stood down, had its heartbeats off or was gone from the registry (forget_gone()). An
+escalation is the one action that does not count until the sender says it went out, with escalation_sent(). Without that
+(fleetctl ended before, or neither that nor put_back() could be saved) the next episode without an answer escalates
+again: a late page, or a second one, but never none.
 
 A saved time in the future (the clock was set back) is invalid: it becomes `now`, reported once. The agent then waits
 a full interval, where firing at once would message the whole fleet after a clock change.
 
-Reports are error lines in the log. plan(), answer(), put_back() and escalation_sent() read, change and save a record
-without a lock: call them for one store from one thread, or with a lock of your own.
+Reports are error lines in the log. plan(), answer(), put_back(), escalation_sent(), recheck() and forget_gone() read,
+change and save records without a lock: call them for one store from one thread, or with a lock of your own.
 """
 import abc
 import collections
@@ -84,6 +84,10 @@ class HeartbeatStore(abc.ABC):
     def save(self, name, record):
         """Replace the agent's record, all or nothing. Must raise when it is not safely stored."""
 
+    @abc.abstractmethod
+    def names(self):
+        """The names of all agents that have a record. May raise when it cannot tell."""
+
     def problem(self, name, what, text):
         """Log a problem once until it changes or clears (text ""), not on every sweep."""
         if text and self._problems.get((name, what)) != text:
@@ -128,6 +132,13 @@ class FileHeartbeatStore(HeartbeatStore):
             except OSError:
                 pass
             raise
+
+    def names(self):
+        try:
+            files = os.listdir(self.folder)
+        except FileNotFoundError:
+            return []
+        return [urllib.parse.unquote(file[:-len(".json")]) for file in files if file.endswith(".json")]
 
 
 def plan(rows, modes, store, now, settings):
@@ -201,6 +212,34 @@ def escalation_sent(store, name):
     if record and record.get("escalated") == SENDING:
         record["escalated"] = True
         _save(store, name, record)
+
+
+def recheck(store):
+    """Read and save the state of every agent in failing() again, so that one leaves it as soon as that works and not
+    only with its next planned action."""
+    for name in store.failing():
+        try:
+            record = _load(store, name)
+        except ValueError:                               # damaged: plan() starts it over
+            continue
+        if record is not None and name in store.failing():      # it can be read, so the last save had failed
+            _save(store, name, record)
+
+
+def forget_gone(store, names):
+    """Drop the `escalated` flag of every agent that is not in `names`, all agents of the registry: the next one under
+    its name may be another agent, and its silence has to be paged."""
+    try:
+        gone = set(store.names()) - set(names)
+    except Exception:                                    # the agents' own records fail too then, and that is reported
+        return
+    for name in gone:
+        try:
+            record = _load(store, name)
+        except ValueError:
+            continue
+        if record and record.pop("escalated", False):
+            _save(store, name, record)
 
 
 def _plan_row(row, mode, store, now, settings):

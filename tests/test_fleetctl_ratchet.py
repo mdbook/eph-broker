@@ -50,9 +50,9 @@ class Ratchets(unittest.TestCase):
         self.ratchet.clock, self.ratchet.page_sink = lambda: self.now, self.pager
         R.connect(self.ratchet, str(self.state))
 
-    def use(self, percent, account="main", left=3 * DAY):
+    def use(self, percent, account="main", left=3 * DAY, five_left=HOUR):
         (self.dir / account).write_text(json.dumps(dict(
-            five_hour_pct=1, five_hour_resets_at=self.now + HOUR, seven_day_pct=percent,
+            five_hour_pct=1, five_hour_resets_at=self.now + five_left, seven_day_pct=percent,
             seven_day_resets_at=self.now + left, wrote_at=self.now)))
 
     def sweep(self, percent=None, after=0):
@@ -208,6 +208,56 @@ class Ratchets(unittest.TestCase):
         self.sweep(10, 5 * MIN)
         self.sweep(10, HOUR)
         self.assertEqual(self.pager.pages, [])
+
+    def test_a_window_past_its_reset_is_paged_when_no_write_comes(self):
+        self.use(10, left=5 * MIN)                                      # main's weekly window
+        for after in (6 * MIN, 59 * MIN):
+            self.use(10, "second")
+            self.sweep(after=after)
+        self.assertEqual(self.pager.pages, [], "the hour is not over")
+        for _ in range(3):
+            self.use(10, "second")
+            self.sweep(after=MIN)
+        self.assertEqual([subject for subject, _ in self.pager.pages], ["ratchet-usage:" + FLEET])
+        self.assertIn("seven_day of main", self.pager.pages[0][1])
+
+    def quiet(self, minutes):
+        """That many minutes in which only the second account's file is written. Returns the new pages."""
+        self.pager.pages.clear()
+        for _ in range(0, minutes, 5):
+            self.use(10, "second")
+            self.sweep(after=5 * MIN)
+        return [text.split("(")[1].split(")")[0] for _, text in self.pager.pages]
+
+    def test_one_page_per_account_and_outage(self):
+        for age, named in ((HOUR, "five_hour of main for 0 min, seven_day of main"), (3 * HOUR, "seven_day of main")):
+            with self.subTest(age):
+                self.start(FLEETCTL_USAGE_MAX_AGE_S=str(age))
+                self.use(10, left=2 * MIN, five_left=4 * HOUR)          # the week resets, then the rest gets too old
+                self.assertEqual(self.quiet(8 * 60), [named])
+                self.use(10)
+                self.assertEqual(self.quiet(5), [])
+                self.assertEqual(len(self.quiet(8 * 60)), 1, "the next outage")
+
+    def test_a_window_alone_is_paged_after_an_outage_of_another(self):
+        self.start(FLEETCTL_USAGE_MAX_AGE_S=str(3 * HOUR))
+        self.use(10, left=2 * MIN, five_left=4 * HOUR)
+        self.assertEqual(self.quiet(65), ["seven_day of main"])
+        doc = json.loads((self.dir / "main").read_text())
+        pages = []
+        for _ in range(8):                                              # the writer is back, without the five hours
+            doc.update(five_hour_pct=None, seven_day_resets_at=self.now + DAY, wrote_at=self.now)
+            (self.dir / "main").write_text(json.dumps(doc))
+            pages += self.quiet(10)
+        self.assertEqual(pages, ["five_hour of main"])
+
+    def test_a_reload_keeps_what_was_paged(self):
+        self.use(10, left=2 * MIN)
+        self.assertEqual(len(self.quiet(65)), 1)
+        old = self.ratchet
+        self.start()
+        R.connect(self.ratchet, str(self.state), old)
+        self.assertEqual(self.quiet(3 * 60), [])
 
     def test_two_axes(self):
         self.use(99, "second")

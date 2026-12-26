@@ -11,8 +11,8 @@ MEMORY: one JSON file per axis in FLEETCTL_STATE_DIR with the mode to go back to
 Tightening twice keeps the first of them. A file that is missing, broken or about another mode than the current one means
 that nothing is loosened. A file about another mode is deleted, so that it can't come true again later.
 
-MESSAGES: one per change, and one when a window of an account has had no usable reading for BLIND_S. One that can't be sent
-is tried again in every sweep, until this process ends.
+MESSAGES: one per change, and one per account and outage when one of its windows has had no usable reading for BLIND_S.
+One that can't be sent is tried again in every sweep, until this process ends.
 
 It never sets `high` or `zero`. It tells no agent about a change and does not run FLEETCTL_MODE_AFTER_CMD.
 
@@ -48,7 +48,8 @@ class Ratchet:
         self.live, self.limits, self.period, self.clock = live, limits, float(period), clock
         self.folder = None
         self._messages = []         # (subject, text) still to be sent, oldest first
-        self._blind = {}            # axis -> {"window of account" without a usable reading: since when, None once paged}
+        self._blind = {}            # axis -> {(account, name) of an unreadable window: since when, None once paged}
+        self._paged = {}            # axis -> {account: wrote_at of its last page} while nothing newer was written
         self._said = {}             # axis, or (axis, "memory") for its file -> key of the last thing logged about it
         self._unsaved = set()       # axes whose last change could not be saved: their file is not about it
         self._stop = threading.Event()
@@ -70,6 +71,7 @@ class Ratchet:
         if self.live == old.live:
             self._messages, self._said = old._messages, old._said
             self._blind = {axis: known for axis, known in old._blind.items() if axis in self.sources}
+            self._paged = old._paged
 
     def _loop(self):
         while not self._stop.is_set():
@@ -134,22 +136,35 @@ class Ratchet:
             self._forget(axis)
 
     def _watch(self, axis, readings, now):
-        """Page once about each window of an account without a usable reading for BLIND_S, until it has one again. A window
-        that has just passed its reset has no usable reading either, but the next write gives it one well within BLIND_S."""
-        blind = {"%s of %s" % (r.window, r.account) for r in readings if usage.projected(r, now, self.limits) is None}
+        """Page about an account when one of its windows has had no usable reading for BLIND_S. The page names every
+        window of the account that has none, and none of these is paged again until it had one. Another window that goes
+        blind without a write since that page is the same outage, so it isn't paged either.
+
+        A window that has just passed its reset has no usable reading. The next write gives it one well within BLIND_S,
+        but only while the usage writer keeps running: without a write it is paged like any other."""
+        blind = {(r.account, "%s of %s" % (r.window, r.account)): r.wrote_at for r in readings
+                 if usage.projected(r, now, self.limits) is None}
         if not readings:
-            blind = {"every account"}
+            blind = {(None, "every account"): None}
         before = self._blind.get(axis, {})
         known = {}
-        for name in blind:
-            since = before.get(name, now)
-            known[name] = since if since is None else min(since, now)           # the clock may have been set back
+        for key in blind:
+            since = before.get(key, now)
+            known[key] = since if since is None else min(since, now)            # the clock may have been set back
         self._blind[axis] = known
-        due = sorted(name for name, since in known.items() if since is not None and now - since >= BLIND_S)
+        last = self._paged.get(axis, {})
+        paged = self._paged[axis] = {r.account: r.wrote_at for r in readings
+                                     if r.wrote_at is not None and last.get(r.account) == r.wrote_at}
+        due = {key[0]: blind[key] for key, since in known.items()
+               if since is not None and now - since >= BLIND_S and key[0] not in paged}
         if due:
-            self._messages.append(("ratchet-usage:" + axis, "USAGE: no usable reading for %s for %d min (%s). The mode is not "
-                                   "loosened until there is one" % (axis, BLIND_S // 60, ", ".join(due))))
-            known.update(dict.fromkeys(due))
+            named = {key: now - since for key, since in known.items() if since is not None and key[0] in due}
+            text = ", ".join(name if age >= BLIND_S else "%s for %d min" % (name, age // 60)
+                             for (_, name), age in sorted(named.items(), key=lambda item: item[0][1]))
+            self._messages.append(("ratchet-usage:" + axis, "USAGE: no usable reading for %s for %d min (%s). The mode "
+                                   "is not loosened until there is one" % (axis, BLIND_S // 60, text)))
+            known.update(dict.fromkeys(named))
+            paged.update(due)
 
     def _send(self):
         while self._messages:

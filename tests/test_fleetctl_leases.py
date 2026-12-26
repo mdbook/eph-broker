@@ -213,6 +213,54 @@ class LeaseTests(unittest.TestCase):
         self.assertEqual(Path(self.state_file).read_bytes(), before)
         self.assertEqual(store.acquire("agent-2").name, "helper-b")
 
+    def fail_late(self, times):
+        """The folder's fsync fails that often, after the new state file is in place."""
+        real, left = os.fsync, [times]
+
+        def fsync(fd):
+            if os.path.isdir("/proc/self/fd/%d" % fd) and left[0]:
+                left[0] -= 1
+                raise OSError(5, "disk")
+            real(fd)
+        return patch.object(L.os, "fsync", fsync)
+
+    def test_a_save_that_fails_late_is_taken_back(self):
+        mark, marks = L.FileLease._mark, []
+
+        def mark_fails_once(fd):
+            marks.append(fd)
+            if len(marks) == 1:
+                raise OSError(28, "disk full")
+            mark(fd)
+        for late in (patch.object(L.FileLease, "_mark", staticmethod(mark_fails_once)), self.fail_late(1)):
+            with late, self.assertRaisesRegex(L.LeaseError, "cannot write") as caught:
+                self.store().acquire("agent-1")
+            self.assertNotIsInstance(caught.exception, L.LeaseUnclear)
+            self.assertEqual(json.loads(Path(self.state_file).read_text())["leases"], {})
+        self.assertEqual(self.store().acquire("agent-1").name, "helper-a")
+
+    def test_a_late_failure_that_cannot_be_taken_back_names_the_identity(self):
+        self.store().acquire("agent-1")
+        with self.fail_late(2), self.assertRaises(L.LeaseUnclear) as caught:
+            self.store().acquire("agent-2")
+        self.assertEqual(caught.exception.name, "helper-b")
+        real, calls = os.replace, []
+
+        def replace(*args):                             # the second save does not even get that far
+            calls.append(args)
+            if len(calls) == 2:
+                raise OSError(28, "disk full")
+            real(*args)
+        with self.fail_late(1), patch.object(L.os, "replace", replace), self.assertRaises(L.LeaseUnclear) as caught:
+            self.store().acquire("agent-2")
+        self.assertEqual(caught.exception.name, "helper-b")
+        self.assertEqual([(x.name, x.owner) for x in self.store().list()], [("helper-a", "agent-1"), ("helper-b", "agent-2")])
+
+    def test_how_to_free_says_when_it_is_safe(self):
+        for text in (self.store().how_to_free("helper-a", "agent-1"),
+                     L.IdentityLease.how_to_free(self.store(), "helper-a", "agent-1")):
+            self.assertIn("while no start or stop runs and no agent uses the bot name", text)
+
     def test_bad_pool_refuses(self):
         row = {"name": "a", "bot_env": "/srv/a"}
         for data in ({}, "x", ["a"], [{"name": "a"}], [dict(row, name=" ")], [dict(row, bot_env="a")],

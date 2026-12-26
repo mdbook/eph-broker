@@ -155,12 +155,23 @@ class StartStop(Case):
                 patch.object(TL.leases.FileLease, "release", side_effect=X.LeaseError("cannot write")):
             outcome, reason = self.outcome("start")
         self.assertEqual(outcome, "unclear")
-        self.assertNotIn("stop job-a", reason)
+        self.assertIn("once the bot name is free, run `fleetctl stop job-a`", reason)
         outcome, reason = self.outcome("stop")
         self.assertEqual(outcome, "unclear")
         self.assertIn('delete the entry "spare-1"', reason)
         self.write("leases/leases.json", {"version": 1, "leases": {}})
         self.assertEqual((self.outcome("stop"), self.prompts(), os.listdir(self.folder)), (("ok", "stopped"), [], []))
+
+    def test_a_lease_nobody_has_the_token_of(self):
+        error = TL.leases.LeaseUnclear("cannot write", "spare-1")
+        with patch.object(TL.leases.FileLease, "acquire", side_effect=error):
+            outcome, reason = self.outcome("start")
+        self.assertEqual((outcome, len(self.sink.sent)), ("unclear", 1))
+        self.assertIn('delete the entry "spare-1"', reason)
+        self.store.acquire("job-a")
+        outcome, reason = self.outcome("stop")
+        self.assertEqual(outcome, "unclear")
+        self.assertIn('delete the entry "spare-1"', reason)
 
     def test_an_error_on_closing_the_claim_file_does_not_hide_how_the_start_went(self):
         claim = X.launcher.Launcher._claim

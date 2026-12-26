@@ -89,6 +89,19 @@ class MetricsTests(unittest.TestCase):
         points = dict(metrics.collect(T0))
         self.assertEqual((points["agents", "supervise", "alive"], points["agents", "supervise", "spawned"]), (2, 0))
 
+    def test_a_state_that_empties_across_a_reload_is_sent_as_0(self):
+        rows, runtime = [TS._row("agent-a"), TS._row("agent-b")], TS.FakeRuntime(alive={"agent-a"})
+        sup = TS._sup(rows, runtime)
+        sup.sweep(now=T0)
+        old = self.metrics(sup)
+        self.assertEqual(dict(old.collect(T0))["agents", "supervise", "spawned"], 1)
+        sup, new = TS._sup(rows, runtime), X.from_env()
+        X.connect(new, sup, None, old)
+        self.assertEqual(new.collect(T0), [], "not known before the first sweep, so not 0")
+        sup.sweep(now=T0)
+        points = dict(new.collect(T0))
+        self.assertEqual((points["agents", "supervise", "alive"], points["agents", "supervise", "spawned"]), (2, 0))
+
     def test_what_is_not_known_is_left_out(self):
         sup = TS._sup([TS._row("agent-a")], TS.FakeRuntime())                       # no sweep yet
         (self.dir / "bad").write_text("no json")
@@ -161,11 +174,13 @@ class MetricsTests(unittest.TestCase):
             self.assertTrue(sending.acquire(timeout=30))
             old.supervisor = TS._sup([TS._row("agent-a")], TS.FakeRuntime())
             old.supervisor.sweep()
+            old._states.add(("supervise", "spawned"))
             with patch.object(V.site_env, "load_settings", lambda *args: None), patch.object(V.site_env, "load", lambda *args: None):
                 service.reload()
             new = service.parts.metrics
             self.assertEqual((service.last_reload_ok, service.states["metrics"]), (True, "on"))
             self.assertTrue(new is not old and old._stop.is_set() and old._sender.is_alive(), "it did not wait")
+            self.assertIn(("supervise", "spawned"), new._states, "the reload hands them over")
             self.assertTrue(sending.acquire(timeout=30), "the new one sends")
             V.stop_all(service.parts)
             finish.set()

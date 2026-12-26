@@ -105,10 +105,9 @@ def floor(env=None):
     return {"files": list(prov.FLOOR_FILES), "terms": list(prov.FLOOR_TERMS) + literal}
 
 
-def prepare_session(spec, save, env=None):
+def prepare_session(spec, env, save):
     """What the selected provider's prepare_session returns, None when it has no such hook. ValueError = do not start, and
     run the clean-up if `save` got one."""
-    env = os.environ if env is None else env
     fn = getattr(selected(env), "prepare_session", None)
     return fn(spec, env, save) if fn else None
 

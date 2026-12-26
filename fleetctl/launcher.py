@@ -14,7 +14,7 @@ format in docs/fleetctl.md). Placeholders are filled in argument by argument, an
   just before the launch the last line is `tried`, so that a row file that went missing is not read as "never started".
 - A failed start that can't be undone is Unclear too. Once the token was safely in the claim file, stop() can finish it.
   Before that only a person can free the bot name, and the error says how (IdentityLease.how_to_free). stop() says the
-  same when it finds a claim file without a whole token while a bot name is still leased to that agent.
+  same when it finds no claim file, or one without a whole token, while a bot name is still leased to that agent.
 - A gate that fails to prepare refuses the start. With FLEETCTL_REQUIRE_GATE so does one that has nothing to prepare.
 
 Off by default: from_env() returns None without FLEETCTL_LAUNCH_PATH.
@@ -44,6 +44,7 @@ DEFAULT_READY_S = 120.0
 MAX_READY_S = supervise.TEMPORARY_START_S - supervise.LAUNCH_TIMEOUT_S - 60
 STOP_WAIT_S = 30.0          # how long an ended agent may take to be gone
 POLL_S = 1.0
+EXISTS = "%s exists already. If that agent has ended, run `fleetctl stop %s`, else use another name"
 ENV_KEEP = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TZ")
 ENV_KEEP_PREFIX = ("LC_", "XDG_")
 PANE_TERM = "screen-256color"       # what a tmux pane understands; the caller's TERM is another terminal's
@@ -195,7 +196,13 @@ class Launcher:
         config = load_launch_file(self.path)
         tpl, folder = self._check(spec, config)
         with registry._open_folder(registry.sessions_dir()) as folder_fd, contextlib.ExitStack() as stack:
-            lease = self.leases.acquire(spec.name)
+            try:
+                lease = self.leases.acquire(spec.name)
+            except leases.LeaseUnclear as e:
+                text = "the start of %s failed (%s) and could not be undone. The bot name %s %s" % (
+                    spec.name, e, e.name, self._by_hand(e.name, spec.name))
+                self._page(spec.name, text)
+                raise Unclear(text) from e
             undo, claimed, tried = [lambda: self.leases.release(lease.name, lease.token)], False, False
             try:
                 self._check_unused(folder_fd, spec.name)
@@ -216,14 +223,17 @@ class Launcher:
                     if isinstance(e, (OSError, registry.RegistryError)):    # as such they mean that nothing was started
                         raise Unclear("the start is unclear (%s)" % type(e).__name__) from e
                     raise
+                own_file = len(undo) > 1                # _claim() made the claim file, so nobody else has this name
                 try:
                     while undo:
                         undo.pop()()
                 except Exception as failed:             # the steps before it stay, so nobody else gets the bot name
                     # Without the claim, stop() would find no token, or end another agent that has this name.
                     what = ("may still be leased: run `fleetctl stop %s`" % spec.name if claimed else
-                            "may still be leased, and `fleetctl stop` can't free it. Once the cause is gone, %s"
-                            % self.leases.how_to_free(lease.name, spec.name))
+                            self._by_hand(lease.name, spec.name))
+                    if own_file and not claimed:
+                        what += (". The claim file .%s.lease in the sessions folder stays too: once the bot name is free, run "
+                                 "`fleetctl stop %s` to clear it" % (spec.name, spec.name))
                     text = "the start of %s failed (%s) and could not be undone (%s). The bot name %s %s" % (
                         spec.name, _why(e), _why(failed), lease.name, what)
                     self._page(spec.name, text)
@@ -232,6 +242,10 @@ class Launcher:
                 raise
         log.info("fleetctl launcher: %s is up with the bot name %s", spec.name, lease.name)
         return row
+
+    def _by_hand(self, bot_name, name):
+        return "may still be leased, and `fleetctl stop` can't free it. Once the cause is gone, %s" % (
+            self.leases.how_to_free(bot_name, name))
 
     def _check(self, spec, config):
         for field, value in spec._asdict().items():
@@ -266,7 +280,7 @@ class Launcher:
             os.stat(name + ".json", dir_fd=folder_fd, follow_symlinks=False)    # also one that the registry skips
             taken = True
         if taken:
-            raise LaunchError("%s exists already. Use another name" % name)
+            raise LaunchError(EXISTS % (name, name))
 
     @staticmethod
     def _claim(folder_fd, name, lease, undo, stack):
@@ -276,7 +290,7 @@ class Launcher:
         try:
             f = os.fdopen(os.open(file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=folder_fd), "w")
         except FileExistsError:
-            raise LaunchError("%s exists already. Use another name" % name) from None
+            raise LaunchError(EXISTS % (name, name)) from None
         undo.insert(0, lambda: os.unlink(file, dir_fd=folder_fd))       # undone last: a failed release needs the token
         try:
             fcntl.flock(f, fcntl.LOCK_EX)
@@ -325,7 +339,7 @@ class Launcher:
             cls._append(fd, json.dumps(cleanup), undo)
             undo.append(clean)                          # undone before the line is: one that fails is left for stop()
         try:
-            env = providers.prepare_session(spec, save)
+            env = providers.prepare_session(spec, os.environ, save)
         except ValueError as e:
             raise LaunchError("the command gate did not prepare the session: %s" % e) from None
         if env is None:
@@ -410,11 +424,11 @@ class Launcher:
                 f.flush()
                 os.fsync(f.fileno())
             os.link(tmp, file, src_dir_fd=folder_fd, dst_dir_fd=folder_fd)      # unlike a rename, never replaces a file
+            undo.append(lambda: os.unlink(file, dir_fd=folder_fd))      # before the unlink below, which can fail too
         except FileExistsError:
             raise LaunchError("%s exists already in the sessions folder" % file) from None
         finally:
             os.unlink(tmp, dir_fd=folder_fd)
-        undo.append(lambda: os.unlink(file, dir_fd=folder_fd))
         seen = next((r for r in self._load_rows() if r["name"] == row["name"]), None)
         if seen is None or seen.get("stood_down") is True:
             raise LaunchError("the registry %s, see the log" % ("does not take the row" if seen is None else
@@ -469,6 +483,10 @@ class Launcher:
                 fd, _ = stack.enter_context(registry._open_row(folder_fd, claim, os.O_RDWR))
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except FileNotFoundError:
+                by_hand = self._free_by_hand(name)      # a start can die between the lease and the claim file
+                if by_hand:
+                    raise Unclear("there is no claim file for %s, but a bot name is still leased to it, and `fleetctl stop` can't "
+                                  "free that without the file. To free it, %s" % (name, by_hand)) from None
                 raise LaunchError("%s is not a temporary agent that `fleetctl start` started" % name) from None
             except BlockingIOError:
                 raise LaunchError("a start or stop of %s is running" % name) from None
@@ -508,7 +526,16 @@ class Launcher:
                     log.warning("fleetctl launcher: %s no longer held the lease on %s", name, held["name"])
             if cleanup:                                 # after the release: a broken gate must not use up the bot names
                 try:
-                    providers.clean_up(json.loads(cleanup))
+                    argv = json.loads(cleanup)
+                except ValueError:
+                    # Cut off by a power cut. Skipping it is safe only because _append() syncs the whole line before the
+                    # prepare command runs: with half a line that command never ran, so there is nothing to clean up.
+                    log.warning("fleetctl launcher: the clean-up command in %s is cut off, so the gate was never prepared and "
+                                "there is no clean-up", claim)
+                    argv = None
+                try:
+                    if argv is not None:
+                        providers.clean_up(argv)
                 except ValueError as e:
                     raise Unclear("%s is gone and its bot name is free, but the command gate's clean-up failed (%s). "
                                   "Run `fleetctl stop %s` again" % (name, e, name)) from None
@@ -529,11 +556,15 @@ class Launcher:
         """For a claim file without a whole token: raise Unclear while a bot name is still leased to this agent."""
         if not os.fstat(fd).st_size:
             os.ftruncate(fd, 1)     # tells a start that is just waiting for the lock to give up. Needs no disk space.
-        left = [lease.name for lease in self.leases.list() if lease.owner == name]
-        if left:
+        by_hand = self._free_by_hand(name)
+        if by_hand:
             raise Unclear("no agent %s runs, but its start failed before it had saved its lease, and `fleetctl stop` can't "
                           "free the bot name without that. To free it, %s. Then run `fleetctl stop %s` again"
-                          % (name, ", and ".join(self.leases.how_to_free(bot, name) for bot in left), name))
+                          % (name, by_hand, name))
+
+    def _free_by_hand(self, name):
+        """How a person frees every bot name that is still leased to this agent, "" when there is none."""
+        return ", and ".join(self.leases.how_to_free(lease.name, name) for lease in self.leases.list() if lease.owner == name)
 
     def _gone(self, row):
         """True when the agent is clearly not there, in two looks: a gateway that restarts refuses one connection."""

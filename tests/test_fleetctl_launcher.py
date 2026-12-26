@@ -371,9 +371,11 @@ class FailureTests(Case):
                 text = self.start_without_release()
                 if hidden:
                     os.rename(self.path("hidden"), hidden)
-                self.assertIn("job-a exists already", text)
+                advice = "job-a exists already. If that agent has ended, run `fleetctl stop job-a`, else use another name"
+                self.assertIn(advice, text)
                 self.assertIn("`fleetctl stop` can't free it", text)
-                self.assertNotIn("stop job-a", text)
+                self.assertNotIn("stop job-a", text.replace(advice, ""))
+                self.assertNotIn("claim file", text)
                 self.free_by_hand(text, "spare-2")
         self.assertEqual((self.runtime.alive, [lease.name for lease in self.store.list()]), ({"job-a"}, ["spare-1"]))
         self.launcher().stop("job-a")
@@ -403,14 +405,66 @@ class FailureTests(Case):
                 with patch.object(L, "json", Mock(wraps=json, dump=dump)):
                     text = self.start_without_release()
                 self.assertIn("`fleetctl stop` can't free it", text)
-                self.assertNotIn("stop job-a", text)
-                for _ in range(2):                      # it stays that way until someone frees the bot name
+                self.assertIn("The claim file .job-a.lease in the sessions folder stays too: once the bot name is free, run "
+                              "`fleetctl stop job-a` to clear it", text)
+                for _ in range(2):                     # it stays that way until someone frees the bot name
                     with self.assertRaisesRegex(L.Unclear, "no agent job-a runs.*Then run `fleetctl stop job-a` again") as e:
                         self.launcher().stop("job-a")
                     self.assertEqual((len(self.store.list()), os.listdir(self.folder)), (1, [".job-a.lease"]))
                 self.free_by_hand(str(e.exception), "spare-1")
                 self.launcher().stop("job-a")
                 self.assertEqual((os.listdir(self.folder), self.store.list()), ([], []))
+
+    def test_the_claim_file_stays_locked_until_the_undo_is_over(self):
+        real, stops = leases.FileLease.release, []
+
+        def release(store, *args):
+            stops.append("job-a")
+            with self.assertRaisesRegex(L.LaunchError, "a start or stop of job-a is running"):
+                self.launcher().stop("job-a")
+            return real(store, *args)
+        with patch.object(L, "json", Mock(wraps=json, dump=Mock(side_effect=OSError(28, "disk full")))), \
+                patch.object(leases.FileLease, "release", release):
+            self.assert_undone(OSError, "disk full")
+        self.assertEqual(stops, ["job-a"])
+
+    def test_a_lease_that_failed_late_is_paged_with_what_to_do(self):
+        real = leases.FileLease._save
+
+        def save(store, fd, state):                     # the file is written, then the disk gives an error
+            real(store, fd, state)
+            raise leases.LeaseUnclear("cannot write")
+        with patch.object(leases.FileLease, "_save", save), self.assertRaises(L.Unclear) as caught:
+            self.launcher().start(self.spec())
+        self.assertRegex(str(caught.exception), r"start of job-a failed \(cannot write\).*bot name spare-1 may still be leased")
+        self.assertIn('delete the entry "spare-1"', str(caught.exception))
+        self.assertEqual(self.sink.sent, [("launch:job-a", "fleetctl launcher: %s" % caught.exception)])
+        self.assertEqual((os.listdir(self.folder), self.runtime.spawns), ([], []))
+
+    def test_stop_after_a_start_that_was_killed_before_its_claim_file(self):
+        launch = self.launcher()
+        with patch.object(launch, "_check_unused", side_effect=KeyboardInterrupt), \
+                patch.object(leases.FileLease, "release", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            launch.start(self.spec())
+        self.assertEqual((len(self.store.list()), os.listdir(self.folder)), (1, []))
+        with self.assertRaisesRegex(L.Unclear, "no claim file for job-a") as caught:
+            launch.stop("job-a")
+        self.free_by_hand(str(caught.exception), "spare-1")
+        with self.assertRaisesRegex(L.LaunchError, "not a temporary agent"):
+            launch.stop("job-a")
+
+    def test_the_row_is_undone_when_its_temporary_file_cannot_be_removed(self):
+        real = os.unlink
+
+        def unlink(path, *args, **kw):
+            if path == ".job-a.tmp":
+                raise OSError(5, "disk")
+            return real(path, *args, **kw)
+        with patch.object(os, "unlink", unlink), self.assertRaisesRegex(OSError, "disk"):
+            self.launcher().start(self.spec())
+        self.assertEqual((os.listdir(self.folder), self.store.list(), self.sink.sent), ([".job-a.tmp"], [], []))
+        self.launcher().start(self.spec())              # that file is in nobody's way
+        self.assertEqual(sorted(os.listdir(self.folder)), [".job-a.lease", "job-a.json"])
 
     def test_a_stop_just_before_the_start_locks_its_claim_file(self):
         real, stops = L.fcntl.flock, []
@@ -605,6 +659,28 @@ class GateTests(Case):
         self.write("cleanup", cleanup)
         self.launcher().stop("job-a")
         self.assertEqual((os.listdir(self.folder), self.store.list(), os.path.exists(self.prepared)), ([], [], False))
+
+    def test_a_short_write_to_the_claim_file_refuses_the_start(self):
+        real = os.write
+        for line, calls in ((b"\n[", []), (b"\ntried", ["prepare", "cleanup"])):
+            def write(fd, data):
+                return real(fd, data[:4] if data.startswith(line) else data)
+            with self.subTest(line), patch.object(os, "write", write):
+                self.assert_undone(OSError, os.strerror(28))
+                self.assertEqual(self.called() if os.path.exists(self.calls) else [], calls)
+        self.assertEqual(self.runtime.spawns, [])
+
+    def test_a_clean_up_line_that_was_cut_off_does_not_block_stop(self):
+        launch = self.launcher()
+        with patch.object(leases.FileLease, "release", side_effect=leases.LeaseError("died")), \
+                patch.object(launch, "_prepare_gate", side_effect=OSError("died")), self.assertRaises(L.Unclear):
+            launch.start(self.spec())
+        with open(os.path.join(self.folder, ".job-a.lease"), "a") as f:
+            f.write('\n["%s", "job' % self.path("cleanup"))
+        with self.assertLogs("eph-broker.fleetctl.launcher", "WARNING") as logs:
+            launch.stop("job-a")
+        self.assertIn("is cut off", logs.output[0])
+        self.assertEqual((os.listdir(self.folder), self.store.list(), os.path.exists(self.calls)), ([], [], False))
 
     def test_a_missing_row_still_keeps_the_lease_and_the_clean_up(self):
         launch = self.launcher()

@@ -1625,6 +1625,17 @@ def test_fleet_launch_text_from_the_box():
     ok("fleet launch: the box can't forge a log line, and only a plain bus name is used")
 
 
+def test_fleet_launch_keeps_the_end_of_a_long_reason():
+    for size, kept in ((1000, True), (1001, False)):
+        with _fleet_launch_rig() as rig:
+            rig.box.says = ("unclear", "x" * (size - 5) + "still")
+            rig.b.ingest(dict(FLEET_EVT))
+            rig.tick()
+            rig.tick(6)
+            assert ("still</code>" in rig.comments[0][1]) is kept and "x" * 900 in rig.comments[0][1], size
+    ok("fleet launch: a reason of up to 1000 characters reaches the ticket whole")
+
+
 def test_fleet_launch_running_without_an_end():
     with _fleet_launch_rig() as rig:
         rig.b.ingest(dict(FLEET_EVT))

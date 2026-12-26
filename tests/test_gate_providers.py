@@ -482,8 +482,8 @@ SESSION = {"name": "job-a", "harness": "codex", "account": "", "folder": "/srv/a
 
 def refused(saved=None, **env):
     try:
-        P.prepare_session(SESSION, [].append if saved is None else saved.append,
-                          dict(env, EXEC_GATE=env.get("EXEC_GATE", "exec")))
+        P.prepare_session(SESSION, dict(env, EXEC_GATE=env.get("EXEC_GATE", "exec")),
+                          [].append if saved is None else saved.append)
     except ValueError as e:
         return str(e)
     raise AssertionError("%r must refuse the start" % env)
@@ -492,8 +492,8 @@ def refused(saved=None, **env):
 def test_prepare_session_without_the_hook_or_its_setting():
     saved = []
     for name in ("deny", "none", "portcullis", "portcullis03", "exec"):
-        assert P.prepare_session(SESSION, saved.append, {"EXEC_GATE": name}) is None, name
-    assert P.prepare_session(SESSION, saved.append, {}) is None and saved == []
+        assert P.prepare_session(SESSION, {"EXEC_GATE": name}, saved.append) is None, name
+    assert P.prepare_session(SESSION, {}, saved.append) is None and saved == []
     assert "unknown exec gate" in refused(EXEC_GATE="exce")
     ok("prepare_session: None without a hook or its command; an unknown gate refuses")
 
@@ -513,7 +513,7 @@ json.dump(sys.argv[1:], open(%r, "w"))
         def save(cleanup):
             assert not os.path.exists(seen), "the clean-up must be saved before the prepare command runs"
             saved.append(cleanup)
-        extra = P.prepare_session(SESSION, save, env)
+        extra = P.prepare_session(SESSION, env, save)
         assert extra == {"GATE_DIR": "/run/gate/job-a"}, extra
         argv, names, cwd = json.load(open(seen))
         assert argv == ["--new", "job-a", "codex", "", "/srv/a b"] and cwd == "/", (argv, cwd)
@@ -522,7 +522,7 @@ json.dump(sys.argv[1:], open(%r, "w"))
         P.clean_up(json.loads(json.dumps(cleanup)), env)
         assert json.load(open(seen)) == ["job-a", "codex", "", "/srv/a b"]
         del env["EXEC_GATE_CLEANUP_COMMAND"]
-        assert P.prepare_session(SESSION, saved.append, env) == extra and len(saved) == 1
+        assert P.prepare_session(SESSION, env, saved.append) == extra and len(saved) == 1
     ok("exec prepare_session: arguments, minimal env and the listed names; the clean-up is a plain JSON list")
 
 

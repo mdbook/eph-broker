@@ -286,7 +286,7 @@ class Service:
         report.connect(new.supervisor, new.context)
         heartbeat_sender.connect(new.heartbeat, new.supervisor, self.folder, old.heartbeat)
         ratchet.connect(new.ratchet, self.folder, old.ratchet)
-        metrics.connect(new.metrics, new.supervisor, new.context)
+        metrics.connect(new.metrics, new.supervisor, new.context, old.metrics)
         for part in new:
             if part is not None:
                 part.start()

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- fleetctl's pages and graphs stay true after a disk error, a reload or a removed agent. A state folder that works again is
+  no longer paged. A new agent under the name of a removed one is paged about when it stays silent. An account whose usage
+  file is no longer written gets one page that names its windows, not two. An agent state that empties during a reload is
+  still sent as 0 to the metrics server. See [docs/fleetctl.md](docs/fleetctl.md#sending-heartbeats).
+- The last gaps after a `fleetctl start` or `stop` that goes half wrong. A bot name whose lease was saved but then reported as
+  failed is given back, or the start reads `unclear` and pages. `fleetctl stop` says how to free a bot name when the start
+  died before it made its claim file, and no longer gets stuck on a clean-up command that a power cut left half written.
+  `exists already` now says what to do about an agent that has ended, the advice for freeing a bot name by hand is complete,
+  and a ticket comment shows up to 1000 characters of the reason. Gate providers: the wrapper `providers.prepare_session`
+  takes `(spec, env, save)`, like the hook. See [docs/fleetctl.md](docs/fleetctl.md#starting-one).
 - A `fleetctl start` or `stop` that goes half wrong now cleans up or says what is left. The gate's clean-up command is saved
   before the prepare command runs, so `fleetctl stop` can finish a start that was killed. A failed start that can't be
   undone reads `unclear` instead of `refused` and says what to do, and so does a `stop` that can't free the bot name.

@@ -149,15 +149,16 @@ class Metrics:
         fleet = status.detail(self.supervisor, None, self.context, now)
         if fleet is None:
             return points
-        counts = {}
+        counts, known = {}, set()
         for part in ("supervise", "context"):
             sweep = fleet[part]
             if sweep is None or sweep["last_sweep_age_s"] is None:
                 continue
+            known.add(part)
             points.append((("sweep_age_s", part), sweep["last_sweep_age_s"]))
             counts.update(((part, state), count) for state, count in sweep["states"].items())
         self._states.update(counts)
-        points.extend((("agents",) + key, counts.get(key, 0)) for key in sorted(self._states))
+        points.extend((("agents",) + key, counts.get(key, 0)) for key in sorted(self._states) if key[0] in known)
         points.extend((("tokens", name), agent["tokens"]) for name, agent in fleet["agents"].items()
                       if agent["tokens"] is not None)
         return points
@@ -210,10 +211,14 @@ def from_env():
                    period=supervise._num("FLEETCTL_METRICS_PERIOD_S", DEFAULT_PERIOD_S, 1))
 
 
-def connect(metrics, supervisor, watcher):
-    """Give the metrics, when there are any, the running parts whose numbers they send (None for one that is off)."""
-    if metrics is not None:
-        metrics.supervisor, metrics.context = supervisor, watcher
+def connect(metrics, supervisor, watcher, old=None):
+    """Give the metrics, when there are any, the running parts whose numbers they send (None for one that is off). `old`
+    is the stopped one that a reload replaces: a state that empties meanwhile still gets its 0."""
+    if metrics is None:
+        return
+    metrics.supervisor, metrics.context = supervisor, watcher
+    if old is not None:
+        metrics._states = set(old._states)      # a copy: a delivery of the old one may still be under way
 
 
 def start_from_env(supervisor, watcher):

@@ -50,6 +50,15 @@ class LeaseRefused(LeaseError):
     """No lease on that name with that token."""
 
 
+class LeaseUnclear(LeaseError):
+    """The change may have been saved, although the call failed. From acquire(): the identity `name` may still be leased to
+    the owner, and nobody has its token."""
+
+    def __init__(self, text, name=""):
+        super().__init__(text)
+        self.name = name
+
+
 class Lease:
     """One lease. `token` is set only on what acquire() returns; `bot_env` is a path, never opened here."""
 
@@ -70,7 +79,8 @@ class IdentityLease(abc.ABC):
     @abc.abstractmethod
     def acquire(self, owner):
         """Lend one identity to `owner` (a non-empty string the owner check can recognise). Returns a Lease with its
-        token, or raises PoolFull. Each call lends another identity, also to the same owner."""
+        token, or raises PoolFull. Each call lends another identity, also to the same owner. LeaseUnclear, with the
+        identity's name, when it failed but may have left a lease behind."""
 
     @abc.abstractmethod
     def release(self, name, token):
@@ -87,7 +97,8 @@ class IdentityLease(abc.ABC):
 
     def how_to_free(self, name, owner):
         """What a person has to do to free an identity whose token is lost, as half a sentence for an error message."""
-        return "free %s, leased to %s, in the lease store by hand" % (name, owner)
+        return "while no start or stop runs and no agent uses the bot name, free %s, leased to %s, in the lease store by hand" % (
+            name, owner)
 
 
 def _is_text(value):
@@ -209,8 +220,8 @@ class FileLease(IdentityLease):
 
     def how_to_free(self, name, owner):
         # The owner, because a release that failed late may have freed it, and then it can be someone else's by now.
-        return 'while no start or stop runs, delete the entry "%s" from "leases" in %s if its "owner" is still "%s"' % (
-            name, self.state_path, owner)
+        return ('while no start or stop runs and no agent uses the bot name, delete the entry "%s" from "leases" in %s if its '
+                '"owner" is still "%s"' % (name, self.state_path, owner))
 
     # ---- rules ----
     @staticmethod
@@ -242,7 +253,15 @@ class FileLease(IdentityLease):
             token = secrets.token_urlsafe(32)
             expires = self.clock() + self.ttl_s
             leases[name] = {"owner": owner, "bot_env": bot_env, "token_hash": _digest(token), "expires": expires}
-            self._save(fd, leases)
+            try:
+                self._save(fd, leases)
+            except LeaseUnclear as e:           # the caller gets no token, so take the record out again
+                del leases[name]
+                try:
+                    self._save(fd, leases)
+                except LeaseError as again:
+                    raise LeaseUnclear(str(again), name) from e
+                raise LeaseError(str(e)) from e
             log.info("leases: %s lent to %s", name, owner)
             return Lease(name, bot_env, owner, expires, token)
         return None
@@ -296,13 +315,16 @@ class FileLease(IdentityLease):
             raise LeaseError("leases: cannot trust %s (%s), refusing" % (self.state_path, type(e).__name__)) from e
 
     def _save(self, fd, leases):
+        """Write the state file. LeaseUnclear when it failed after the new file was in place, else LeaseError."""
         tmp = self.state_path + ".tmp"      # one fixed name: only the lock holder writes, and a crash leaves one file
+        error = LeaseError
         try:
             with os.fdopen(os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
                 json.dump({"version": VERSION, "leases": leases}, f, indent=1, sort_keys=True, allow_nan=False)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, self.state_path)
+            error = LeaseUnclear
             dfd = os.open(self.state_dir, os.O_RDONLY)
             try:
                 os.fsync(dfd)               # make the rename itself durable
@@ -310,7 +332,7 @@ class FileLease(IdentityLease):
                 os.close(dfd)
             self._mark(fd)
         except (OSError, ValueError) as e:
-            raise LeaseError("leases: cannot write %s (%s)" % (self.state_path, type(e).__name__)) from e
+            raise error("leases: cannot write %s (%s)" % (self.state_path, type(e).__name__)) from e
 
     @staticmethod
     def _mark(fd):

@@ -6,24 +6,26 @@ the next reminder or heartbeat makes up for it. A page about a silent agent coun
 fleetctl ends before that is saved, the page comes (again) after the agent's next heartbeat without an answer. The pause
 keeps the fleet from waking all at once.
 
-ANSWERS are the request words `TASKS_COMPLETE RUN_ID` and `TASKS_DEFERRED RUN_ID` (fleetctl/verbs.py), also in backticks,
-with a colon or a line break before the id, or with the agent's own name there. Text after the id is ignored. The
-sender's name comes from the bus and only that agent's own episode is looked at, so nobody can answer for another agent,
-and an old id changes nothing.
+ANSWERS are the request words `TASKS_COMPLETE RUN_ID` and `TASKS_DEFERRED RUN_ID` (fleetctl/verbs.py), also in
+backticks, with a colon or a line break before the id, or with the agent's own name there. Text after the id is ignored.
+The sender's name comes from the bus and only that agent's own episode is looked at, so nobody can answer for another
+agent, and an old id changes nothing.
 
-SILENCE: after the last reminder one page goes out with the agent's name and the age of the heartbeat, and no other about
-that agent until it has answered once, was stood down or had its heartbeats off. Nobody is restarted for it.
+SILENCE: after the last reminder one page goes out with the agent's name and the age of the heartbeat, and no other
+about that agent until it has answered once, was stood down, had its heartbeats off or was gone from the registry.
+Nobody is restarted for it.
 
-LEFT ALONE: temporary agents, an agent whose clear or restart is running (it is planned again in the next sweep), and an
-agent whose mode can't be told.
+LEFT ALONE: temporary agents, an agent whose clear, compact, start or restart is running (it is planned again in the
+next sweep), and an agent whose mode can't be told.
 
 FAILURES: a message that can't be sent is taken back and tried again after RETRY_S, doubling up to RETRY_MAX_S, or an
 agent that never got one would be paged as silent. The sweep ends there, so a hanging bus costs one time-out per sweep.
-One page goes out until every such message is through, and another when an agent joins that the last page did not name: in
-an outage they join one by one. State that can't be read or saved is paged in the same way; the agents it is about get no
-heartbeat until it can. Two pages about the bus, or two about the state, are at least REPAGE_S apart, also when all was
-well in between. A registry that can't be read is paged once, and nothing is sent until it can: without it the bus knows
-no names, so no answer could come in either.
+One page goes out until every such message is through, and another when an agent joins that the last page did not name:
+in an outage they join one by one. State that can't be read or saved is paged in the same way; the agents it is about
+get no heartbeat until it can. It is tried again right before the page, which so never names one that works by then. Two
+pages about the bus, or two about the state, are at least REPAGE_S apart, also when all was well in between. A registry
+that can't be read is paged once, and nothing is sent until it can: without it the bus knows no names, so no answer
+could come in either.
 
 Off by default: from_env() returns None unless FLEETCTL_HEARTBEAT is on, and it needs the clear driver, whose bus and
 request words it uses. Without FLEETCTL_HEARTBEAT_LIVE it is a dry run: it logs what would be sent to whom, sends no
@@ -69,6 +71,9 @@ class DryRunStore(heartbeat.HeartbeatStore):
 
     def save(self, name, record):
         self._records[name] = copy.deepcopy(record)
+
+    def names(self):
+        return set(self._records) | set(self.files.names())
 
 
 class HeartbeatSender:
@@ -128,6 +133,8 @@ class HeartbeatSender:
         self._pages.pop("registry", None)
         for gone in set(self._unsent) - {row["name"] for row in rows}:
             del self._unsent[gone]
+        with self._lock:
+            heartbeat.forget_gone(self.store, [row["name"] for row in rows if row.get("temporary") is not True])
         for row in rows:
             if self._stop.is_set():
                 return
@@ -143,10 +150,12 @@ class HeartbeatSender:
         self._page_agents("bus", set(self._unsent), "messages can't be sent, trying again: %s" % (
             ", ".join(sorted(self._unsent))))
         with self._lock:
+            heartbeat.recheck(self.store)
             failing = self.store.failing()
         failing = {row["name"]: failing[row["name"]] for row in rows if row["name"] in failing}
-        self._page_agents("state", set(failing), "the saved state can't be used, no heartbeats until it can: %s (%s)" % (
-            ", ".join(sorted(failing)), "; ".join(sorted(set(failing.values())))))
+        text = "the saved state can't be used, no heartbeats until it can: %s (%s)" % (
+            ", ".join(sorted(failing)), "; ".join(sorted(set(failing.values()))))
+        self._page_agents("state", set(failing), text)
 
     def _beat(self, row):
         """Plan one agent and send what is due. True when a message went out, False when it could not be sent, None when
@@ -229,8 +238,9 @@ class HeartbeatSender:
         return DEFAULT_TEXT if error else text
 
     def _page_agents(self, subject, agents, text):
-        """Page a problem that `agents` (a set, empty when it is over) have: when one of them was not in the last page, and
-        at most every REPAGE_S. That time runs on when the problem is over, so one that comes and goes can't page more."""
+        """Page a problem that `agents` (a set, empty when it is over) have: when one of them was not in the last page,
+        and at most every REPAGE_S. That time runs on when the problem is over, so one that comes and goes can't page
+        more."""
         named = self._named[subject] = self._named.get(subject, set()) & agents
         if agents - named and self._page(subject, text, REPAGE_S):
             self._named[subject] = agents

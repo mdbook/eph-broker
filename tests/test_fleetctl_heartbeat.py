@@ -242,6 +242,42 @@ def test_full_disk_drops_every_kind_of_action():
             assert f.plan(at * MIN) == [action]
 
 
+def test_a_state_that_works_again_leaves_failing_without_an_action():
+    with fleet() as f, logged():
+        f.store = H.FileHeartbeatStore(f.folder)
+        assert f.plan(0) == FIRE
+        with patch.object(H.os, "fsync", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+            assert not H.answer(f.store, "coder", "hb-coder-%d" % T0, H.COMPLETE, T0 + 1)
+            H.recheck(f.store)
+            assert list(f.store.failing()) == ["coder"], "still full"
+        before = f.saved()
+        H.recheck(f.store)
+        assert f.store.failing() == {} and f.saved() == before
+        path = os.path.join(f.folder, "coder.json")
+        os.rename(path, path + ".away")
+        os.mkdir(path)
+        assert f.plan(2) == [] and list(f.store.failing()) == ["coder"]
+        os.rmdir(path)
+        os.rename(path + ".away", path)
+        H.recheck(f.store)
+        assert f.store.failing() == {} and f.saved() == before
+
+
+def test_only_an_agent_that_is_gone_loses_its_escalation():
+    with tempfile.TemporaryDirectory() as d:
+        store = H.FileHeartbeatStore(os.path.join(d, "none"))
+        H.forget_gone(store, [])
+        assert os.listdir(d) == [], "no folder, nothing to do"
+        store = H.FileHeartbeatStore(d)
+        for name in ("a", "b/../c"):
+            store.save(name, {"episode": None, "reported": {}, "escalated": True})
+        with open(os.path.join(d, "bad.json"), "w") as file:
+            file.write("{")
+        assert sorted(store.names()) == ["a", "b/../c", "bad"]
+        H.forget_gone(store, ["a"])
+        assert store.load("a")["escalated"] is True and "escalated" not in store.load("b/../c")
+
+
 def test_unreadable_state_means_no_actions():
     with fleet() as f:
         f.store = H.FileHeartbeatStore(f.folder)

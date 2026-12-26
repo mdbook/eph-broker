@@ -397,6 +397,16 @@ def bus_names():
     return out
 
 
+def every_row():
+    """The rows of every host as the files have them, with the temporary agents and without the mode. Raises when the
+    registry can't be read: there is no last good copy here."""
+    if not registry_path():
+        raise RegistryError("fleetctl: set FLEETCTL_REGISTRY_PATH")
+    with open(registry_path()) as f:
+        standing = validate(json.load(f))
+    return standing + _temporary_rows(sessions_dir(), standing)[0]
+
+
 def named_row(name):
     """Look up a local row for a one-shot caller. Refuse missing config, bad reads and unknown names rather
     than falling back to the default server for an agent that might live on another server."""

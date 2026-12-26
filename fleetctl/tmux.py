@@ -225,10 +225,12 @@ class TmuxRuntime(SessionRuntime):
             args += [";", "set-option", _OWNER_OPT, owner]
             try:
                 r = self._run(args)
-            except subprocess.TimeoutExpired as e:
+            except subprocess.TimeoutExpired:
                 # The server may have created the session before the client gave up waiting.
                 outcome = self._reap(name, owner, "new-session timed out")
-                raise SessionError("tmux new-session %s: %s (%s)" % (name, e, outcome))
+                # Without the exception, whose text quotes the command, and with it the agent's environment.
+                raise SessionError("tmux new-session %s: timed out after %g s (%s)"
+                                   % (name, self.timeout_s, outcome)) from None
             except (OSError, subprocess.SubprocessError) as e:
                 raise SessionError("tmux new-session %s: %s" % (name, e))
             if r.returncode != 0:

@@ -66,6 +66,7 @@ run 2 python3 tests/test_fleetctl_clear.py
 run 2 python3 tests/test_fleetctl_verbs.py
 run 2 python3 tests/test_fleetctl_context.py
 run 2 python3 tests/test_fleetctl_mode.py
+run 2 python3 tests/test_fleetctl_mode_set.py
 run 2 python3 tests/test_fleetctl_models.py
 run 2 python3 tests/test_fleetctl_watchdog.py
 run 2 python3 tests/test_fleetctl_leases.py
@@ -75,6 +76,7 @@ run 2 python3 tests/test_fleetctl_heartbeat.py
 run 2 python3 tests/test_fleetctl_status.py
 run 2 python3 tests/test_fleetctl_service.py
 run 2 python3 tests/test_fleetctl_api.py
+run 2 python3 tests/test_fleetctl_api_actions.py
 run 2 python3 tests/test_fleetctl_boxes.py -v
 run 2 python3 tools/check-packaging.py fleetctl.zulip_bus
 run 2 python3 tests/test_events.py

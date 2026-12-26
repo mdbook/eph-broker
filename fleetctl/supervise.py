@@ -136,9 +136,9 @@ _HOSTS_BROKER = "hosts_broker"     # a row's own session server that this broker
 _Reading = collections.namedtuple("_Reading", "state digest stopped dead ready", defaults=(False, None, None))
 
 
-# What _restart did: REFUSED (text says why) and CALLED_OFF (by the caller's last look) touched nothing; FAILED and
-# STARTED did, and text is how it ended.
-REFUSED, CALLED_OFF, FAILED, STARTED = "refused", "called off", "failed", "started"
+# What _restart did: REFUSED (text says why) and CALLED_OFF (by the caller's last look) touched nothing; FAILED, ENDED (the
+# session is gone, but no start was seen: the next sweeps try again) and STARTED did, and text is how it ended.
+REFUSED, CALLED_OFF, FAILED, ENDED, STARTED = "refused", "called off", "failed", "ended", "started"
 _Outcome = collections.namedtuple("_Outcome", "step text")
 
 
@@ -223,7 +223,7 @@ class Supervisor:
         self.restarts = None        # fleetctl.restarts.RestartLog; without one every requested restart is refused
         self.clears = None          # the ClearDriver whose clears a requested restart must not cross, or None
         self.mode_restarts = None   # fleetctl.mode_restarts.ModeRestarts, or None: a mode change restarts nobody
-        self._requests = {}         # name -> (reason, refused, failed) of a queued restart
+        self._requests = {}         # name -> (reason, {step: callback}) of a queued restart
         self._requests_lock = threading.Lock()
         self._awaited = {}          # name -> {"until", "reason", "paged"}: restarted on request, not seen up again
         self.ready_s = float(ready_s)       # page when a started agent is not up after this long; 0 = never look
@@ -898,7 +898,7 @@ class Supervisor:
         outcome = _Outcome(FAILED, "restart failed, the session could not be ended")
         try:
             if rt.kill(name):
-                outcome = _Outcome(STARTED, "ended the session, but it has not started again yet")
+                outcome = _Outcome(ENDED, "ended the session, but it has not started again yet")
                 sessions[name] = self._entry("unchecked", self._rows.get(name))
                 ended = rt.session_state(name) is False
                 sessions[name] = self._sweep_row(row, clock(), rt, ended=ended)
@@ -940,15 +940,17 @@ class Supervisor:
         return _Outcome(FAILED, "its restart command failed") if error else _Outcome(STARTED, "restarted")
 
     # ---- restarts on request ----
-    def request_restart(self, name, reason, refused=None, failed=None, alone=False):
+    def request_restart(self, name, reason, refused=None, failed=None, alone=False, started=None, ended=None):
         """Queue a restart of the agent `name` for the sweep thread, from any thread. `reason` is a few fixed words for
         the log and a page. `refused(why)` is called when nothing was touched, `failed(why)` when the restart was tried
-        and failed, which is paged too. Both run on the sweep thread and must return at once. False when one is already
-        queued for that agent, or with `alone` for any agent: then it is sure to be the next one served."""
+        and failed, which is paged too, `started(text)` when the agent was started again, before it is known to be up, and
+        `ended(why)` when its session was ended but no start was seen, which later sweeps try again. They run on the sweep
+        thread and must return at once. False when one is already queued for that agent, or with `alone` for any agent:
+        then it is sure to be the next one served."""
         with self._requests_lock:
             if name in self._requests or (alone and self._requests):
                 return False
-            self._requests[name] = (reason, refused, failed)
+            self._requests[name] = (reason, {REFUSED: refused, FAILED: failed, STARTED: started, ENDED: ended})
         return True
 
     def coming_up(self, name):
@@ -970,7 +972,7 @@ class Supervisor:
         by_name = {row["name"]: row for row in rows}
         with self._requests_lock:
             queued = list(self._requests.items())
-        for name, (reason, refused, failed) in queued:
+        for name, (reason, callbacks) in queued:
             try:
                 outcome = self._serve_request(name, by_name.get(name), sessions, clock)
             except Exception as e:                       # one request's bug must not cost the sweep its status
@@ -979,7 +981,7 @@ class Supervisor:
             with self._requests_lock:
                 self._requests.pop(name, None)
             log.info("fleetctl supervise: restart of %s (%s): %s: %s", name, reason, outcome.step, outcome.text)
-            tell = {REFUSED: refused, FAILED: failed}.get(outcome.step)
+            tell = callbacks.get(outcome.step)
             if tell is not None:
                 try:
                     tell(outcome.text)
@@ -987,7 +989,7 @@ class Supervisor:
                     log.warning("fleetctl supervise: telling %s of the outcome failed: %s", name, type(e).__name__)
             if outcome.step == REFUSED:
                 continue
-            if outcome.step == STARTED:
+            if outcome.step in (STARTED, ENDED):
                 self._awaited[name] = {"until": clock() + self.restart_wait_s, "reason": reason, "paged": False}
             else:
                 self._restart_reports["restart:" + name] = "RESTART: %s (%s), %s%s" % (

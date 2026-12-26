@@ -1818,6 +1818,46 @@ A mode source is a subclass of `fleetctl.mode.ModeSource` with one method, `read
 |---|---|---|
 | `FLEETCTL_MODE_PATH` | unset (off) | The mode file. |
 | `FLEETCTL_MODE_KEYS` | unset (`FLEET_MODE` for every harness) | Comma-separated `harness=KEY` pairs, for example `codex=CHATGPT_MODE`. A bad entry, or a second one for the same harness, is logged and left out. |
+| `FLEETCTL_MODE_AFTER_CMD` | unset | A command that [`fleetctl mode set`](#changing-the-mode) runs after a change. |
+
+### Changing the mode
+
+```sh
+fleetctl mode show
+fleetctl mode set lean --by alice
+fleetctl mode set zero --by alice --axis CHATGPT_MODE --expect lean --dry-run
+```
+
+`mode set` (`fleetctl/mode_set.py`) needs three lines in the file for the axis, each exactly once. It never adds one:
+
+```
+FLEET_MODE: normal
+FLEET_MODE_SINCE: 2030-01-01
+FLEET_MODE_BY: alice
+```
+
+1. It replaces the values of these three lines and no other byte. The new file is written next to the old one, checked and
+   renamed over it, with the same owner and permissions. An account that can't keep the owner and group is refused.
+2. It runs `FLEETCTL_MODE_AFTER_CMD`, for example a script that commits and pushes the file. The command gets no arguments
+   and no shell, runs in the caller's folder and environment, and may take 2 minutes. fleetctl itself never uses git or a
+   login.
+3. It DMs `FLEET_MODE: lean` to every agent of that axis in the registry, on any host, that isn't stood down, with 5 seconds
+   between two messages. Agents that the new mode stands down get none. Before each message it reads the file again, and it
+   stops if the mode has changed. This needs [the bus](#the-bus); without `FLEETCTL_BUS` nobody is told, and it says so.
+
+Two commands at once take turns. `--expect` names the mode that the change starts from, by default the one in the file when
+the command starts. If the mode is another one by the time of the write, or an editor saved the file in between, the command
+refuses. Setting the mode that is already there does nothing.
+
+`--dry-run` makes the same checks and prints what would happen. It changes, runs and sends nothing.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | Done. |
+| 1 | The mode is changed, but the command failed or not every agent was told. Nothing is undone. For `mode show`: the file has a problem. |
+| 2 | Refused, nothing is changed. |
+
+Another place to keep the mode is a subclass of `fleetctl.mode.ModeSink` with one method, `write()`.
 
 ### Standing an agent down by mode
 
@@ -1981,7 +2021,8 @@ and `/fleetctl/status` no longer show the control plane. Both listen on `FLEETCT
 have no login. The dashboard's Fleet view keeps working through the [status file](#status-file).
 
 For a broker on another box, `serve` can also answer `GET /fleet/v1/status`, to signed requests only
-([security.md](security.md#status-requests-from-another-box)). It is off until `FLEETCTL_API_KEY_ENV` is set.
+([security.md](security.md#status-requests-from-another-box)). It is off until `FLEETCTL_API_KEY_ENV` is set. It can take
+[actions](#actions-from-another-box) from there too.
 
 **One control plane per box.** Whichever process runs the parts holds a lock on `control-plane.lock` in
 `FLEETCTL_STATE_DIR` until it exits. If the lock is taken, `serve` exits with an error, and a broker logs an error and
@@ -2000,6 +2041,50 @@ prefix, except `BROKER_HOST`, need a restart, and so does the key for signed req
 `SIGHUP` still does not rebuild its embedded parts.
 
 `SIGTERM` stops the parts and exits with 0. The agents' sessions are not touched.
+
+### Actions from another box
+
+`serve` can also start, stop, clear and restart agents for [signed requests](security.md#actions-from-another-box).
+`FLEETCTL_API_ACTIONS` lists what is allowed, such as `clear,restart`. The default is nothing. A reload reads it again.
+
+| Request | JSON body | What it does |
+|---|---|---|
+| `POST /fleet/v1/sessions` | `id`, `name`, `harness`, `folder`, `prompt`, and if wanted `model`, `effort`, `slice` | [Starts](#starting-one) an agent for one job. `prompt` is the text, not a path. |
+| `POST /fleet/v1/sessions/NAME/stop` | `id` | Stops an agent that was started like that. |
+| `POST /fleet/v1/sessions/NAME/clear` | `id` | Like the agent's own `clear-request`. |
+| `POST /fleet/v1/sessions/NAME/restart` | `id` | Like `respawn-request`, but the agent is not warned, so work it has not saved is lost. |
+| `GET /fleet/v1/requests/ID` | none | The outcome. |
+
+A body has strings only, at most 256 KiB, and any other field refuses it. The caller makes up the `id`: 8 to 64 letters,
+digits, `_` and `-`. The answer comes at once, with 202 while the work is under way:
+
+```json
+{"ok": true, "id": "request-1", "action": "start", "name": "job-a", "outcome": "running", "reason": ""}
+```
+
+`ok` only says that the request was understood. Ask for the `outcome` until it is no longer `running`:
+
+| Outcome | Meaning |
+|---|---|
+| `ok` | It was done. A restarted agent may still be coming up. |
+| `refused` | It was not done, and a failed start was undone. A clear can also be refused halfway, `reason` says where. |
+| `unclear` | It may have been done, for example when `serve` was stopped in the middle, or only half: a restart ended the session, but no start was seen. Look at the agent. |
+
+- An id is saved before anything is done, in `api-requests` in `FLEETCTL_STATE_DIR`. The same request with the same id
+  gets the first result and never acts again, also after a restart, so send it again when no answer came. Another request
+  with that id gets a 409. To try something again after `refused`, use a new id. The files are never deleted: remove old
+  ones yourself, once nobody can send those ids any more.
+- A request that is not allowed (403), is malformed (400), or comes during a reload or while 16 others run (503) is not
+  saved, so its id is still free. A 503 that says the request could not be saved is different: nothing was done, but the id
+  may be taken already and then reads `unclear`. Use a new id after that one.
+- While a start or stop of an agent is under way, another one for the same name is `refused`.
+- Cooldowns, limits and stood-down agents hold as for the [request words](#request-words). `clear` needs the clear driver,
+  `restart` the supervise loop, and `start` and `stop` the settings of `fleetctl start`. `FLEETCTL_RESPAWN` can be off.
+- The prompt is kept in `api-prompts` in the same folder until the agent is stopped through the API or its name is used
+  again. Only the control plane's account can read it, so a harness whose row has `run_as` is refused, and an
+  `account_argv` alone must lead to an account that can.
+
+`fleet_api.Client` in `fleetctl/fleet_api.py` has a method for each: `start()`, `act()` and `request()`.
 
 ### The packaged unit
 
@@ -2110,6 +2195,8 @@ child that cannot be killed), the check for something still running (each check,
 hours), the settings and the off-by-default case.
 `tests/test_fleetctl_mode.py` covers the fleet mode: every mode, a missing file or line, equal and conflicting
 duplicates, extra text on the line, two axes, logging once and the settings.
+`tests/test_fleetctl_mode_set.py` covers changing the mode: each axis, every other byte and the permissions kept, missing and
+double lines, two writers at once, a failing command, a second change during the messages and the dry run.
 `tests/test_fleetctl_models.py` covers the model table: the file and its last good copy, stand-down, an unknown agent,
 the command with each bad answer and a hanging one, the settings and the off-by-default case.
 `tests/test_fleetctl_watchdog.py` covers the watchdog: a sweep that stalls stops the pings and they resume when

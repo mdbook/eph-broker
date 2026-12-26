@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `python3 -m fleetctl serve` can start, stop, clear and restart agents for signed requests from another box. Each request
+  has an id from its caller and is acted on once, also after a restart of `serve`. Off by default: `FLEETCTL_API_ACTIONS`
+  lists the allowed actions. See [docs/fleetctl.md](docs/fleetctl.md#actions-from-another-box).
+- `fleetctl mode set MODE --by WHO` changes the fleet's mode in the mode file, runs a site command
+  (`FLEETCTL_MODE_AFTER_CMD`, for example to commit the file) and tells the agents. `fleetctl mode show` prints it. Both need
+  `FLEETCTL_MODE_PATH`. See [docs/fleetctl.md](docs/fleetctl.md#changing-the-mode).
 - `fleetctl start --spec FILE` starts an agent for one job from a short description: it lends the agent a bot name, picks
   its model, writes its row and waits until it is ready, and undoes all of it when a step fails. `fleetctl stop NAME` ends
   it. Off by default: `FLEETCTL_LAUNCH_PATH` names the JSON file that says how each harness is started. See

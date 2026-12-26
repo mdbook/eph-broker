@@ -1,8 +1,9 @@
-"""fleetctl/fleet_api.py: signed requests from one broker to the control plane on another box. Reading status only.
+"""fleetctl/fleet_api.py: signed requests from one broker to the control plane on another box: the signature, the client.
 
-`python3 -m fleetctl serve` answers `GET /fleet/v1/status` when FLEETCTL_API_KEY_ENV names a variable that holds a key
-of at least 32 bytes, the same one on both boxes. Off by default, and off when the key is missing, short or the same as
-the `/event` key: whoever can send events must not be able to ask here.
+`python3 -m fleetctl serve` answers `GET /fleet/v1/status`, and takes the actions of fleetctl/api_actions.py, when
+FLEETCTL_API_KEY_ENV names a variable that holds a key of at least 32 bytes, the same one on both boxes. Off by
+default, and off when the key is missing, short or the same as the `/event` key: whoever can send events must not be able
+to ask here.
 
 The signature is an HMAC-SHA256 over the method, the path as sent, the target's BROKER_HOST, the time, a random value
 and the hash of the body, so a request can't be changed, sent to another box, kept for later or sent twice. verify()
@@ -25,11 +26,13 @@ import socket
 import ssl
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 log = logging.getLogger("eph-broker.fleetctl.fleet_api")
 
 STATUS_PATH = "/fleet/v1/status"
+SESSIONS_PATH = "/fleet/v1/sessions"
+REQUESTS_PATH = "/fleet/v1/requests/"
 TIME_HEADER, NONCE_HEADER, SIGNATURE_HEADER = "X-Fleet-Time", "X-Fleet-Nonce", "X-Fleet-Signature"
 MIN_KEY_BYTES = 32
 MAX_AGE_S = 60              # also how far ahead the sender's clock may be
@@ -129,7 +132,7 @@ def _loopback(hostname):
 
 
 class Client:
-    """Reads the control plane at `url` (scheme, host and port only), on the box whose BROKER_HOST is `host`. Raises
+    """Asks the control plane at `url` (scheme, host and port only), on the box whose BROKER_HOST is `host`. Raises
     ValueError for a URL it must not use. It follows no redirect and uses no proxy from the environment."""
 
     def __init__(self, url, host, key, timeout_s=DEFAULT_TIMEOUT_S, max_bytes=DEFAULT_MAX_BYTES, allow_http=False):
@@ -155,12 +158,28 @@ class Client:
 
     def status(self):
         """The other box's `GET /fleet/v1/status` as a dict. Raises FleetApiError."""
-        return self._get(STATUS_PATH)
+        return self._send("GET", STATUS_PATH)
 
-    def _get(self, path):
+    def start(self, request_id, name, harness, folder, prompt, **optional):
+        """Ask for a new agent. `prompt` is the text itself; `optional` may have model, effort and slice. Returns the
+        request as a dict with its `outcome`, at first `running`. `request_id` is the caller's, 8 to 64 letters, digits,
+        '_' and '-': after an error send the same one again, because the server acts on an id only once."""
+        return self._send("POST", SESSIONS_PATH, dict(optional, id=request_id, name=name, harness=harness, folder=folder,
+                                                      prompt=prompt))
+
+    def act(self, request_id, action, name):
+        """Ask for a `stop`, `clear` or `restart` of an agent. Answer and `request_id` as for start()."""
+        # The server takes the path as sent, and a name may have an '@'.
+        return self._send("POST", "%s/%s/%s" % (SESSIONS_PATH, quote(name, safe="@"), action), {"id": request_id})
+
+    def request(self, request_id):
+        """An earlier request with its `outcome`: running, ok, refused or unclear."""
+        return self._send("GET", REQUESTS_PATH + quote(request_id, safe=""))
+
+    def _send(self, method, path, body=None):
         # Socket timeouts count from the last byte, so a server that trickles could hold the caller for hours. The
         # request gets a thread, the caller waits timeout_s in all, and then cuts the connection under the thread.
-        call = _Call(self, path)
+        call = _Call(self, method, path, b"" if body is None else json.dumps(body).encode("ascii"))
         threading.Thread(target=call.run, name="fleet-api-client", daemon=True).start()
         try:
             result = call.result.get(timeout=self.timeout_s)
@@ -175,8 +194,8 @@ class Client:
 class _Call:
     """One request of a Client, on a thread of its own."""
 
-    def __init__(self, client, path):
-        self.client, self.path = client, path
+    def __init__(self, client, method, path, body):
+        self.client, self.method, self.path, self.body = client, method, path, body
         self.result = queue.SimpleQueue()       # the answer or an exception
         self.sock = None
         self.late = False
@@ -219,9 +238,10 @@ class _Call:
             self.sock.do_handshake()
         conn = kind(*client.address)
         conn.sock = self.sock
-        conn.request("GET", self.path, headers=sign(client.key, "GET", self.path, client.host))
+        conn.request(self.method, self.path, body=self.body or None,
+                     headers=sign(client.key, self.method, self.path, client.host, self.body))
         with conn.getresponse() as response:
-            if response.status != 200:      # a redirect too: the signature is for this host only
+            if response.status not in (200, 202):      # a redirect too: the signature is for this host only
                 raise FleetApiError("the server answered %d" % response.status, response.status)
             raw = response.read(client.max_bytes + 1)
         if len(raw) > client.max_bytes:

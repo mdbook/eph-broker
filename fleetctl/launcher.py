@@ -175,8 +175,8 @@ class Launcher:
 
     # ---- start ----
     def start(self, spec):
-        """Start the agent and return its row once it is ready. Raises LaunchError or LeaseError when nothing was started
-        or all of it was undone, and Unclear when the agent may be running."""
+        """Start the agent and return its row once it is ready. Raises LaunchError, LeaseError, OSError or RegistryError when
+        nothing was started or all of it was undone, and Unclear when the agent may be running."""
         config = load_launch_file(self.path)
         tpl, folder = self._check(spec, config)
         with registry._open_folder(registry.sessions_dir()) as folder_fd, contextlib.ExitStack() as stack:
@@ -194,6 +194,8 @@ class Launcher:
                     why = e if isinstance(e, Unclear) else type(e).__name__
                     self._page(spec.name, "the start of %s is unclear (%s). Its row and the bot name %s are kept. Look at "
                                "it, then run `fleetctl stop %s`" % (spec.name, why, lease.name, spec.name))
+                    if isinstance(e, (OSError, registry.RegistryError)):    # as such they mean that nothing was started
+                        raise Unclear("the start is unclear (%s)" % type(e).__name__) from e
                     raise
                 try:
                     while undo:
@@ -369,8 +371,8 @@ class Launcher:
 
     # ---- stop ----
     def stop(self, name):
-        """End a temporary agent, then remove its row and free its bot name. Raises LaunchError, with everything kept, when
-        the agent is not clearly gone. Can be run again."""
+        """End a temporary agent, then remove its row and free its bot name. Raises Unclear, with everything kept, when the
+        agent is not clearly gone, and LaunchError when it was refused. Can be run again."""
         if not _NAME.fullmatch(name):
             raise LaunchError("not an agent name: %r" % name)
         if any(r["name"] == name and r.get("temporary") is not True for r in self._load_rows()):
@@ -403,7 +405,7 @@ class Launcher:
                         row, registry.broker_host()):
                     raise LaunchError("%s does not hold a temporary agent %s of this host" % (file, name))
                 if not self._end(row):
-                    raise LaunchError("%s is not clearly gone, so its row and bot name are kept. Try again later" % name)
+                    raise Unclear("%s is not clearly gone, so its row and bot name are kept. Try again later" % name)
                 os.ftruncate(fd, len(saved))            # the mark goes first, so that a stop that fails below can be repeated
                 os.fsync(fd)
                 os.unlink(file, dir_fd=folder_fd)

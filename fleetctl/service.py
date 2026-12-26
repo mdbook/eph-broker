@@ -8,11 +8,12 @@ Two control planes on one box would start the same agent twice and type into the
 holds a lock file in FLEETCTL_STATE_DIR until it exits. The kernel drops the lock with the process, so a crash leaves
 nothing to clean up. A broker that can't have the lock still serves tickets, without the parts.
 
-serve() answers `GET /health`, `GET /fleetctl/status` and, to requests signed with the fleet key, `GET /fleet/v1/status`
-(fleetctl/fleet_api.py, off by default), and nothing else. It loads the site config but starts nothing of the ticket
-side. Signals only queue work for the main thread: SIGHUP reads the site config again, builds new parts and swaps them
-in when all of them are valid; SIGTERM and SIGINT stop. While no supervise loop runs, the main thread sends the systemd
-readiness and watchdog pings (fleetctl/watchdog.py) instead of it. Settings are in docs/fleetctl.md.
+serve() answers `GET /health`, `GET /fleetctl/status` and, to requests signed with the fleet key (fleetctl/fleet_api.py, off
+by default), `GET /fleet/v1/status`, the actions of fleetctl/api_actions.py and their outcomes, and nothing else. It
+loads the site config but starts nothing of the ticket side. Signals only queue work for the main thread:
+SIGHUP reads the site config again, builds new parts and swaps them in when all of them are valid; SIGTERM and SIGINT
+stop. While no supervise loop runs, the main thread sends the systemd readiness and watchdog pings (fleetctl/watchdog.py)
+instead of it. Settings are in docs/fleetctl.md.
 """
 import collections
 import fcntl
@@ -21,12 +22,13 @@ import json
 import logging
 import os
 import queue
+import re
 import signal
 import threading
 
 import site_env
-from fleetctl import (bus, clear, context, fleet_api, mode_restarts, panes, registry, report, restarts, status, supervise,
-                      watchdog)
+from fleetctl import (api_actions, bus, clear, context, fleet_api, mode_restarts, panes, registry, report, restarts, status,
+                      supervise, watchdog)
 
 log = logging.getLogger("eph-broker.fleetctl.service")
 
@@ -186,6 +188,7 @@ class Service:
         self.notifier = None            # fleetctl.watchdog.Notifier while no supervisor runs to report instead
         self._ready_sent = False
         self.stopping = False
+        self.reloading = False
         self.signals = queue.SimpleQueue()      # its put() is safe inside a signal handler
         self.api_key = fleet_api.key_from_env()
         self.api_seen = fleet_api.SeenNonces()
@@ -194,6 +197,8 @@ class Service:
         self.api_key_env = os.environ.get("FLEETCTL_API_KEY_ENV", "").strip()
         self._drop_key(os.environ)
         self._drop_key(self.environ)
+        # One for the life of the process: it knows which requests are under way.
+        self.actions = api_actions.Actions(self.folder, self.api_key_env, lambda: self.parts)
 
     def _drop_key(self, environ):
         environ.pop(self.api_key_env, None)
@@ -207,6 +212,7 @@ class Service:
         self.states = {name: "on" if part is not None else "refused" if module.enabled() else "off"
                        for name, module, part in zip(NAMES, MODULES, parts)}
         self.parts = parts
+        self.actions.allowed = api_actions.allowed_from_env()
         # Next to a supervisor only its sweep thread reports, so that a hung sweep is noticed.
         self.notifier = watchdog.from_env() if parts.supervisor is None else None
         self._ready_sent = False
@@ -225,7 +231,11 @@ class Service:
             except queue.Empty:
                 continue
             if signum == signal.SIGHUP and not self.stopping:
-                self.reload()
+                self.reloading = True
+                try:
+                    self.reload()
+                finally:
+                    self.reloading = False
 
     def _report(self):
         """Readiness once and a watchdog ping, when that is this thread's job. Returns the seconds until the next one,
@@ -302,19 +312,30 @@ class Service:
             return 404, {"ok": False, "error": "fleetctl is off"}
         return 200, {"ok": True, **fleet}
 
-    def signed_status(self, request):
-        """`GET /fleet/v1/status`: fleet_status() for a signed request. `request` is the Handler."""
+    def signed(self, request, max_bytes, answer):
+        """answer(body) for a signed request whose body is at most `max_bytes` long. `request` is the Handler."""
         host, headers = registry.broker_host(), request.headers
         if self.api_key is None or not host:
             return 404, {"ok": False, "error": "not found"}
-        if "Transfer-Encoding" in headers or (headers.get("Content-Length") or "0").strip() != "0":
-            return 400, {"ok": False, "error": "this request takes no body"}
+        length = (headers.get("Content-Length") or "0").strip()
+        if "Transfer-Encoding" in headers or not re.fullmatch("[0-9]{1,12}", length):
+            return 400, {"ok": False, "error": "the body needs a plain Content-Length"}
+        if int(length) > max_bytes:
+            if not max_bytes:
+                return 400, {"ok": False, "error": "this request takes no body"}
+            return 413, {"ok": False, "error": "the body is over %d bytes" % max_bytes}
+        body = request.rfile.read(int(length))
         try:
-            fleet_api.verify(self.api_key, headers, request.command, request.path, host, b"", self.api_seen)
+            fleet_api.verify(self.api_key, headers, request.command, request.path, host, body, self.api_seen)
         except fleet_api.Refused as e:
             log.warning("fleet api: refused a request from %s: %s", request.client_address[0], e)
             return 401, {"ok": False, "error": str(e)}
-        return self.fleet_status()
+        return answer(body)
+
+    def act(self, route, body):
+        if self.reloading:      # the settings that a start reads are being changed
+            return 503, {"ok": False, "error": "a reload is under way, nothing was done"}
+        return self.actions.post(*route, body)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -328,9 +349,20 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/fleetctl/status":
             code, obj = service.fleet_status()
         elif path == fleet_api.STATUS_PATH:
-            code, obj = service.signed_status(self)
+            code, obj = service.signed(self, 0, lambda body: service.fleet_status())
+        elif path.startswith(fleet_api.REQUESTS_PATH):
+            code, obj = service.signed(self, 0, lambda body: service.actions.get(path[len(fleet_api.REQUESTS_PATH):]))
         else:
             code, obj = 404, {"ok": False, "error": "not found"}
+        self._answer(code, obj)
+
+    def do_POST(self):
+        service, route = self.server.service, api_actions.route(self.path)
+        if route is None:
+            return self._answer(404, {"ok": False, "error": "not found"})
+        self._answer(*service.signed(self, api_actions.MAX_BODY_BYTES, lambda body: service.act(route, body)))
+
+    def _answer(self, code, obj):
         body = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
@@ -370,6 +402,8 @@ def serve(environ):
             log.info("fleet api: on, BROKER_HOST is %s", registry.broker_host() or "unset, so every request gets a 404")
         try:
             service.start()
+            if service.api_key is not None and service.actions.allowed:
+                log.info("fleet api: allowed actions: %s", ", ".join(sorted(service.actions.allowed)))
             threading.Thread(target=server.serve_forever, name="fleetctl-http", daemon=True).start()
             log.info("fleetctl serve: up on %s:%d", address[0], server.server_address[1])
             service.run()

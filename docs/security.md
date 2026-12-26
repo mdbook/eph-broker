@@ -60,9 +60,9 @@ harness dispatch, with a blocked ticket comment that says why.
 ### Status requests from another box
 
 `python3 -m fleetctl serve` can answer `GET /fleet/v1/status`, the same fields as `/fleetctl/status`, to a broker on
-another box. It only reads. It is off (404) until `BROKER_HOST` is set and `FLEETCTL_API_KEY_ENV` names a variable that
-holds a key of at least 32 bytes. Use the same key on both boxes, and not the `/event` key: `serve` refuses that one when
-it can see it in its own environment.
+another box. That only reads; [actions](#actions-from-another-box) are a setting of their own. It is off (404) until
+`BROKER_HOST` is set and `FLEETCTL_API_KEY_ENV` names a variable that holds a key of at least 32 bytes. Use the same key on
+both boxes, and not the `/event` key: `serve` refuses that one when it can see it in its own environment.
 
 - **What is signed.** An HMAC-SHA256 covers the method, the path, the target's `BROKER_HOST`, the time, a random value
   and the hash of the body. The answer is 401 when any of them was changed, when the request is more than 60 seconds old
@@ -79,6 +79,17 @@ commands it starts don't inherit it. Anyone with the key can read the status of 
 
 A broker that shows other boxes (`FLEET_CONTROL_PLANES`) needs the key too, and keeps it in its environment. Ticket workers
 don't get it, but `FLEET_STATUS_GEN` and agents started by a supervisor inside that broker do.
+
+### Actions from another box
+
+With `FLEETCTL_API_ACTIONS` set, the same key also starts, stops, clears or restarts agents on that box
+([fleetctl.md](fleetctl.md#actions-from-another-box)). Allow only what the other box needs. With `start`, whoever has the
+key can have an agent do anything that the launch file's templates let it do, in any folder below its `roots`. All boxes
+that share the key have this power over each other, and so does everything that can read the key there.
+
+A start can't bring a command or a variable: those come from the launch file on the box itself. The proxy has to forward
+`/fleet/v1/sessions` and `/fleet/v1/requests/` too. A caught request that is sent again after a restart of `serve` does not
+act twice, because its id is saved. The log names the key's variable, the action, the agent and the outcome, not the prompt.
 
 ### Granted writes on Codex
 

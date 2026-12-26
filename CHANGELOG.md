@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `fleetctl start --spec FILE` starts an agent for one job from a short description: it lends the agent a bot name, picks
+  its model, writes its row and waits until it is ready, and undoes all of it when a step fails. `fleetctl stop NAME` ends
+  it. Off by default: `FLEETCTL_LAUNCH_PATH` names the JSON file that says how each harness is started. See
+  [docs/fleetctl.md](docs/fleetctl.md#starting-one).
 - fleetctl can look after agents that were started for one job: each has a JSON file in the folder `FLEETCTL_SESSIONS_DIR`
   (unset: off). They can ask for a clear, a compact and their context size like any other agent, and are never restarted.
   With the new row key `bus_name` an agent can use a bot whose name is not its session's. See

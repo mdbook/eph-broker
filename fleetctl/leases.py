@@ -1,6 +1,6 @@
 """fleetctl/leases.py: lend bot identities from a pool to temporary agents, never one identity to two agents.
 
-IdentityLease is the interface; FileLease ships. Off by default, and nothing in the broker calls it yet.
+IdentityLease is the interface; FileLease ships. Off by default. fleetctl/launcher.py uses it.
 
 The pool (`FLEETCTL_LEASE_POOL_PATH`) is a JSON file, {"identities": [row, ...]} or a bare list of rows. A row has a
 `name` and a `bot_env`, the absolute path of that bot's env file. The path is only ever passed on: nothing here opens

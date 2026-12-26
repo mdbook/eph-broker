@@ -1057,12 +1057,13 @@ class Supervisor:
         self._launch(row, ["sudo", "-n", "-u", row["run_as"], "--"], "/", "account launcher")
 
     @staticmethod
-    def _launch(row, prefix, cwd, what, key="launch_cmd"):
+    def _launch(row, prefix, cwd, what, key="launch_cmd", env=None):
         """Run the row's launch_cmd (or the command in `key`), which must return within LAUNCH_TIMEOUT_S. It is argv
-        syntax, not shell syntax. `what` names it in the error."""
+        syntax, not shell syntax. `what` names it in the error. `env` is its whole environment, by default ours and
+        the row's."""
         try:
             argv = prefix + shlex.split(row[key])
-            env = dict(os.environ, **(row.get("env") or {}))
+            env = dict(os.environ, **(row.get("env") or {})) if env is None else env
             raw, overflow = bytearray(), False
             with subprocess.Popen(argv, cwd=cwd, env=env, shell=False,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:

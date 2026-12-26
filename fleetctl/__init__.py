@@ -25,7 +25,8 @@ Modules:
   fleet_api signed requests between two boxes: `GET /fleet/v1/status` on `serve`, and the client that asks.
   boxes     asks the control planes on other boxes in the background, for the dashboard's Fleet view.
   tree_check  the watcher's clean-tree check as a command, for a row's `tree_cmd` to run as the agent's account.
-  leases    the IdentityLease interface (FileLease ships): lends bot identities from a pool. No caller yet.
+  leases    the IdentityLease interface (FileLease ships): lends bot identities from a pool. The launcher uses it.
+  launcher  starts and stops an agent for one job from a short description (`fleetctl start` and `stop`).
   inflight_check  does an agent that looks idle still have something running, for the watcher and `inflight_cmd`.
   heartbeat the heartbeat plan: who is due, who gets a reminder, who is escalated. It sends nothing and has no caller yet.
   models    the ModelPolicy interface: an agent's model and effort per mode, from a JSON file or a site's command.

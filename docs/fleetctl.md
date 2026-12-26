@@ -386,6 +386,52 @@ not been seen yet reads `starting` and has 5 minutes to come up, so write the fi
   `name`, or share one of those three paths, both are.
 - Write a file under another name and rename it into place, so that a half-written one is never read.
 
+### Starting one
+
+`fleetctl start --spec FILE` does all of this from a short description, and `fleetctl stop NAME` ends the agent, removes
+its file and frees its bot name. Both are off until `FLEETCTL_LAUNCH_PATH` is set. They also need the registry settings,
+`FLEETCTL_SESSIONS_DIR` and the [identity leases](#identity-leases), all exported in the shell as for
+[attach](#operator-attach). Run them as the control plane's account.
+
+```json
+{"name": "job-a", "harness": "claude-code", "folder": "/srv/agents/job-a", "prompt": "/srv/prompts/job-a.md",
+ "model": null, "effort": "high", "slice": "agents.slice"}
+```
+
+`model`, `effort` and `slice` are optional; `prompt` is the path of a file with the first prompt. Without a model, the
+[model table](#the-model-table) is asked for the leased bot name in the current mode. No answer refuses the start, and so
+does `stand-down`, even next to a model in the spec. With no model table either, the harness uses its own default.
+
+The launch file has one template per harness. `config/fleet-launch.example.json` has one for each that fleetctl knows.
+
+| Key | Meaning |
+|---|---|
+| `roots` | Absolute paths. An agent's folder must be below one of them once all symlinks are resolved. |
+| `ready_s` | Seconds an agent may take to be ready (default 120, at most 180). |
+| `harnesses.H.argv` | The command, one argument per item. |
+| `harnesses.H.account_argv` | Optional command in front of it, such as `sudo -n -u helper --`. |
+| `harnesses.H.stop_argv` | Command that ends the agent. Required without a terminal session (Hermes, or Codex with `run_as`); otherwise the session is ended. It must succeed when nothing runs, and also end an agent that is still coming up: it runs after a failed direct launch too. |
+| `harnesses.H.env` | Extra variables. |
+| `harnesses.H.row` | More keys for the agent's row, such as `tmux_socket`, `run_as` or `hermes_socket`. |
+
+- Placeholders: `{name}`, `{folder}`, `{prompt_file}`, `{model}`, `{effort}`, `{slice}`, `{bot_name}` and `{bot_env}` (the
+  path of the bot's env file). They are filled in inside each argument, so spaces and quotes in a value do no harm. A
+  list within `argv`, like `["--model", "{model}"]`, is left out when its value is empty. A prompt, model, effort
+  or slice that `argv` has no place for refuses the start (for the slice, `account_argv` counts too).
+- The agent's environment is `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `TZ`, `LC_*`, `XDG_*`, a `TERM` for tmux
+  and the template's `env`, nothing else. sudo drops most of that, so hand such an agent its values as arguments.
+- A row with `run_as` needs `account_argv`. That command and a Hermes one are run directly and must return within 60
+  seconds. Everything else gets a session on its tmux server, which must be running. `slice` puts that session in the
+  slice; a command that is run directly has to take `{slice}` itself.
+- When a step fails, the earlier ones are undone. When it is not clear whether the agent runs, its file and its bot name
+  are kept and someone is paged (`FLEETCTL_SUPERVISE_ESCALATE_TO`). Look at it, then run `fleetctl stop NAME`.
+- `stop` only takes agents that `start` started, and keeps everything until the agent is clearly gone. Run it for an agent
+  that ended by itself too: nothing else frees its bot name. A Codex driver counts as gone 5 minutes after the last
+  update of its `status.json`, or at once when `stop_argv` removes that file.
+- When an agent was launched but its row file is missing, `stop` can't tell whether it runs: it keeps the bot name and
+  pages. Once you are sure the agent is gone, delete the line `tried` from `.NAME.lease` in the sessions folder and run
+  `stop` again.
+
 ### Borrowed bus names
 
 `bus_name` is for an agent whose bot has another name than its session. It works in the registry file too. With
@@ -1679,7 +1725,7 @@ A value that is not a number in range is logged and the default is used.
 ## Identity leases
 
 `fleetctl/leases.py` lends bot identities from a pool to temporary agents, never one identity to two agents. It is
-only the store: nothing in the broker calls it yet. `IdentityLease` is the interface (`acquire(owner)`,
+only the store, and [`fleetctl start`](#starting-one) uses it. `IdentityLease` is the interface (`acquire(owner)`,
 `release(name, token)`, `renew(name, token)`, `list()`) and `FileLease` ships. The pool is a JSON file:
 
 ```json
@@ -1827,8 +1873,8 @@ logged once and replaced, and that agent gets a new heartbeat.
 ## The model table
 
 One place that says which model and effort each agent gets in each mode (`fleetctl/models.py`). It is off until one
-of the settings below is set. Only [restarts on a mode change](#restarts-on-a-mode-change) ask it; worker
-routing does not. A caller builds the policy once with `fleetctl.models.from_env()` and asks `model_for(name, mode)`,
+of the settings below is set. [Restarts on a mode change](#restarts-on-a-mode-change) and
+[`fleetctl start`](#starting-one) ask it; worker routing does not. A caller builds the policy once with `fleetctl.models.from_env()` and asks `model_for(name, mode)`,
 which returns a `ModelChoice(model, effort)` or `None`. An `effort` of `""` means that none is given.
 
 `FLEETCTL_MODELS_PATH` names a JSON file: agent, then mode, then the entry. Mode names are your own.
@@ -2004,6 +2050,7 @@ All of these have working defaults. They are listed with the rest in [settings.m
 | `BROKER_HOST` | unset | This broker's host name in registry `host` fields. |
 | `FLEETCTL_REGISTRY_PATH` | unset | The registry file. |
 | `FLEETCTL_SESSIONS_DIR` | unset (off) | The folder with the rows of [temporary agents](#temporary-agents). |
+| `FLEETCTL_LAUNCH_PATH` | unset (off) | How `fleetctl start` [starts](#starting-one) such an agent. |
 | `FLEETCTL_SESSION_RUNTIME` | `tmux` | Which session runtime to build. |
 | `FLEETCTL_TMUX_SOCKET` | unset (the server a bare `tmux` picks: `$TMUX`'s inside a pane, else the default) | tmux socket name, or a path when it has a `/`. |
 | `FLEETCTL_TMUX_TIMEOUT_S` | `5` | Seconds per runtime call. |
@@ -2070,6 +2117,8 @@ it returns, readiness goes out once, `SdNotify` against a real datagram socket, 
 run inside the supervised tmux server.
 `tests/test_fleetctl_leases.py` covers the identity leases: two processes asking at once, a full pool, wrong tokens,
 expiry with the owner gone, alive and unknown, broken and lost state, and that no bot env file is opened.
+`tests/test_fleetctl_launcher.py` covers starting and stopping a temporary agent: each harness, a failure at every step
+with its undo, unclear outcomes, and on a real tmux that every argument arrives unchanged and no broker secret does.
 `tests/test_fleetctl_usage.py` covers plan usage: the limits, unusable readings, loosening and two accounts.
 `tests/test_fleetctl_heartbeat.py` covers the heartbeat plan: each mode, row overrides, reminders up to the escalation,
 deferral, a stood-down row, a folder that cannot be written, a full disk, a damaged file and a time in the future.

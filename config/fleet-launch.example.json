@@ -1,0 +1,22 @@
+{
+  "roots": ["/srv/agents"],
+  "ready_s": 120,
+  "harnesses": {
+    "claude-code": {
+      "argv": ["claude", ["--model", "{model}"], ["--effort", "{effort}"], "Read {prompt_file} and do what it says."],
+      "env": {"AGENT_NAME": "{name}", "BOT_ENV_FILE": "{bot_env}"}
+    },
+    "codex": {
+      "account_argv": ["sudo", "-n", "-u", "helper", "--"],
+      "argv": ["/usr/local/bin/start-codex-agent", "{name}", "{folder}", "{prompt_file}", "{bot_env}", ["--model", "{model}"],
+               ["--effort", "{effort}"]],
+      "stop_argv": ["sudo", "-n", "-u", "helper", "--", "/usr/local/bin/stop-codex-agent", "{name}"],
+      "row": {"run_as": "helper", "codex_state_dir": "/var/lib/agents/{name}"}
+    },
+    "hermes": {
+      "argv": ["/usr/local/bin/start-gateway", "{name}", "{folder}", "{prompt_file}", "{bot_env}", ["--model", "{model}"]],
+      "stop_argv": ["/usr/local/bin/stop-gateway", "{name}"],
+      "row": {"hermes_health_url": "http://127.0.0.1:8642/health", "hermes_socket": "/run/agents/{name}/gateway.sock"}
+    }
+  }
+}

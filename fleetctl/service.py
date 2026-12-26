@@ -25,7 +25,7 @@ import signal
 import threading
 
 import site_env
-from fleetctl import bus, clear, context, fleet_api, panes, registry, restarts, status, supervise, watchdog
+from fleetctl import bus, clear, context, fleet_api, mode_restarts, panes, registry, restarts, status, supervise, watchdog
 
 log = logging.getLogger("eph-broker.fleetctl.service")
 
@@ -53,6 +53,7 @@ def start_all():
     supervisor = supervise.start_from_env()
     driver = clear.start_from_env()
     restarts.connect(supervisor, driver, state_dir())
+    mode_restarts.connect(supervisor, state_dir())
     return Parts(supervisor, driver, context.start_from_env(driver))
 
 
@@ -263,6 +264,7 @@ class Service:
         if new.supervisor is not None and old.supervisor is not None:
             new.supervisor.take_over(old.supervisor)
         restarts.connect(new.supervisor, new.clear, self.folder)
+        mode_restarts.connect(new.supervisor, self.folder, old.supervisor)
         for part in new:
             if part is not None:
                 part.start()

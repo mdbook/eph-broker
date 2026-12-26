@@ -90,6 +90,7 @@ def test_schema_rules():
         ([_row("a", cwd="")], "cwd"),
         ([_row("a"), _row("a")], "duplicate"),
         ([_row("a", stood_down="yes")], "stood_down"),
+        ([_row("a", respawn_on_mode="yes")], "respawn_on_mode"),
         ([_row("a", stand_down_modes="min")], "stand_down_modes"),
         ([_row("a", stand_down_modes=None)], "stand_down_modes"),
         ([_row("a", stand_down_modes=["min", "off"])], "stand_down_modes"),

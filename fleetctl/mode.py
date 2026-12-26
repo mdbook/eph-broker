@@ -11,8 +11,8 @@ Unlike the floors file (fleetctl/context.py) no last good copy is kept: when the
 with an error text, so an old `zero` cannot outlive the file that said it. The file is read again on every call.
 
 Off by default: FLEETCTL_MODE_PATH unset means from_env() returns None. The registry (fleetctl/registry.py) returns
-rows that list the current mode in `stand_down_modes` as stood down; nothing else in the broker acts on the mode yet.
-A new source is a `ModeSource` subclass.
+rows that list the current mode in `stand_down_modes` as stood down, and fleetctl/mode_restarts.py restarts agents that
+get another model. A new source is a `ModeSource` subclass.
 """
 import abc, logging, os, re
 

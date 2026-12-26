@@ -70,7 +70,8 @@ DEAD PANES: with reap_dead (FLEETCTL_SUPERVISE_REAP_DEAD, off by default) a sess
 RESTART ON REQUEST: request_restart() queues one, and the sweep thread carries it out through _restart, which the stall
 check uses too. Refused for a stood-down row, while a clear runs, and past the limits (fleetctl/restarts.py). A row with
 `restart_cmd` gets that command run instead of having its session ended. An agent that is not up again after
-restart_wait_s (FLEETCTL_RESTART_WAIT_S) is paged once.
+restart_wait_s (FLEETCTL_RESTART_WAIT_S) is paged once. fleetctl/mode_restarts.py asks for one when the fleet's mode gives
+an agent another model.
 
 Off by default: from_env() returns None unless FLEETCTL_SUPERVISE is on, and even then a broker without
 BROKER_HOST and FLEETCTL_REGISTRY_PATH owns no rows, so it spawns nothing. Settings are in docs/fleetctl.md.
@@ -205,6 +206,7 @@ class Supervisor:
         self.restart_wait_s = float(restart_wait_s)
         self.restarts = None        # fleetctl.restarts.RestartLog; without one every requested restart is refused
         self.clears = None          # the ClearDriver whose clears a requested restart must not cross, or None
+        self.mode_restarts = None   # fleetctl.mode_restarts.ModeRestarts, or None: a mode change restarts nobody
         self._requests = {}         # name -> (reason, refused, failed) of a queued restart
         self._requests_lock = threading.Lock()
         self._awaited = {}          # name -> {"until", "reason", "paged"}: restarted on request, not seen up again
@@ -409,7 +411,13 @@ class Supervisor:
                 self._check_ready(rows, sessions, read, now)
         except Exception as e:                           # a pane bug must not cost the sweep its status
             log.error("fleetctl supervise: the pane pass failed: %s", type(e).__name__)
-        self._serve_requests(rows, sessions, lambda: now + time.monotonic() - began)
+        clock = lambda: now + time.monotonic() - began
+        if self.mode_restarts is not None:
+            try:
+                self.mode_restarts.sweep(rows, sessions, clock)
+            except Exception as e:                       # nor may a bug here
+                log.error("fleetctl supervise: the mode change check failed: %s", type(e).__name__)
+        self._serve_requests(rows, sessions, clock)
 
         self._status = {"updated_at": now, "host": self.host, "server": server_state,
                         "registry_error": reg_error, "sessions": sessions}
@@ -872,16 +880,29 @@ class Supervisor:
         return _Outcome(FAILED, "its restart command failed") if error else _Outcome(STARTED, "restarted")
 
     # ---- restarts on request ----
-    def request_restart(self, name, reason, refused=None, failed=None):
+    def request_restart(self, name, reason, refused=None, failed=None, alone=False):
         """Queue a restart of the agent `name` for the sweep thread, from any thread. `reason` is a few fixed words for
         the log and a page. `refused(why)` is called when nothing was touched, `failed(why)` when the restart was tried
         and failed, which is paged too. Both run on the sweep thread and must return at once. False when one is already
-        queued for that agent."""
+        queued for that agent, or with `alone` for any agent: then it is sure to be the next one served."""
         with self._requests_lock:
-            if name in self._requests:
+            if name in self._requests or (alone and self._requests):
                 return False
             self._requests[name] = (reason, refused, failed)
         return True
+
+    def coming_up(self, name):
+        """Whether the agent was restarted on request and has not been seen up again. Sweep thread only."""
+        return name in self._awaited
+
+    def page_once(self, subject, text, now):
+        """Page `text` unless `subject` has been paged since the last page_over(). True once it is delivered. Sweep thread
+        only."""
+        self._escalate(subject, text, now, prefix="")
+        return subject in self._sent
+
+    def page_over(self, subject):
+        self._clear(subject)
 
     def _serve_requests(self, rows, sessions, clock):
         """Carry out the queued restarts. At most one agent is touched per sweep, so that slow launchers cannot add up;

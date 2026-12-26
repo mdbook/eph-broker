@@ -59,6 +59,7 @@ A bare list of rows also works. Each row:
 | `launch_cmd` | yes | Non-empty string: the command that starts the session. |
 | `stood_down` | no | `true` or `false`. `true` means the session is retired and must not be restarted. |
 | `stand_down_modes` | no | List of fleet modes (`high`, `normal`, `lean`, `min`, `zero`) in which the agent is treated as stood down, for example `["min", "zero"]`. Needs `FLEETCTL_MODE_PATH`. See [Standing an agent down by mode](#standing-an-agent-down-by-mode). |
+| `respawn_on_mode` | no | `true` or `false`. `true` lets a mode change that gives the agent another model restart it. Needs `FLEETCTL_RESPAWN_ON_MODE`. See [Restarts on a mode change](#restarts-on-a-mode-change). |
 | `host` | no | Non-empty string: the host that owns the session. |
 | `env` | no | Object of string to string: extra environment for the session. |
 | `harness` | no | `claude-code` (default), `codex` or `hermes`. Selects the busy gate, clear path and context source per row. An unsupported name cannot clear or supply context. |
@@ -914,6 +915,49 @@ Other parts of fleetctl restart an agent with `Supervisor.request_restart(name, 
 | `FLEETCTL_RESTART_MAX_PER_HOUR` | `3` | Most restarts on this box in one hour. At least 1. |
 | `FLEETCTL_RESTART_WAIT_S` | `300` | Seconds until an agent that is not up again is paged. |
 
+### Restarts on a mode change
+
+An agent keeps the model it was started with. When the [fleet mode](#the-fleet-mode) changes and the
+[model table](#the-model-table) names another model for the agent in the new mode, the supervise loop can restart it, so
+that its launcher picks the new one. This is off by default. It needs the mode file, a model table and a key in the row:
+
+```sh
+FLEETCTL_SUPERVISE=1
+FLEETCTL_MODE_PATH=/var/lib/eph-broker/fleet-mode.md
+FLEETCTL_MODELS_PATH=/etc/eph-broker/fleet-models.json
+FLEETCTL_RESPAWN_ON_MODE=1
+```
+
+```json
+{"name": "helper", "host": "box-a", "cwd": "/srv/agents/helper", "launch_cmd": "run-agent helper",
+ "respawn_on_mode": true}
+```
+
+fleetctl does not pass the model on: `launch_cmd` must choose it from the same mode and table.
+
+- The first time an agent is seen, only its mode is remembered.
+- With the same model in both modes nothing is restarted. Another `effort` alone does not count.
+- With another model, the agent is restarted as soon as its [driver](#harness-drivers) says twice in a row that it is
+  idle. A busy agent, one on a dialog, one with unsent text and one that can't be read are left alone. After 30 minutes
+  of waiting one page goes out, and it keeps waiting. Idle means its prompt or queue: a background job that it left
+  running does not hold the restart back.
+- Each mode change restarts an agent at most once. If that restart fails, it is paged and not tried again until the mode
+  changes again. An agent that was started again for another reason meanwhile is not restarted.
+- When the table has no answer, the agent stands down in the new mode, or the mode can't be read, nothing happens and the
+  next sweep looks again.
+
+The checks and limits of [restarts on request](#restarts-on-request) apply. A refused restart is tried again every five
+minutes. With the default of three restarts per hour a large fleet takes hours to change over, so raise
+`FLEETCTL_RESTART_MAX_PER_HOUR` if that is too slow.
+
+What is remembered is in `mode-restarts.json` in `FLEETCTL_STATE_DIR`, so a restart of fleetctl changes nothing. If that
+file can't be read, no agent is restarted for a mode change; when it is damaged, look at it and delete it.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FLEETCTL_RESPAWN_ON_MODE` | unset (off) | `1`, `true`, `yes` or `on` turns this on for rows with `respawn_on_mode`. |
+| `FLEETCTL_RESPAWN_ON_MODE_DRY_RUN` | unset (off) | The same values: only log each decision. No restart, no page, and nothing is saved. |
+
 ### Status file
 
 Set `FLEETCTL_SUPERVISE_STATUS_PATH` and every sweep replaces that file (atomically) with JSON like:
@@ -1611,7 +1655,8 @@ The numbers are the `FLEETCTL_USAGE_` settings in [settings.md](settings.md#flee
 
 `fleetctl/mode.py` reads which operating mode the fleet is in: `high`, `normal`, `lean`, `min` or `zero`. It is off
 until `FLEETCTL_MODE_PATH` is set. The registry uses it to
-[stand agents down](#standing-an-agent-down-by-mode); no other part of the broker uses it yet.
+[stand agents down](#standing-an-agent-down-by-mode), and the supervise loop to
+[restart agents that get another model](#restarts-on-a-mode-change).
 
 The file can be any text file, such as a status page people also read. The mode is a line that starts with the key and
 holds nothing but the mode after it:
@@ -1701,9 +1746,9 @@ logged once and replaced, and that agent gets a new heartbeat.
 ## The model table
 
 One place that says which model and effort each agent gets in each mode (`fleetctl/models.py`). It is off until one
-of the settings below is set. So far nothing in the broker asks it, and worker routing does not use it. A caller
-builds the policy once with `fleetctl.models.from_env()` and asks `model_for(name, mode)`, which returns a
-`ModelChoice(model, effort)` or `None`. An `effort` of `""` means that none is given.
+of the settings below is set. Only [restarts on a mode change](#restarts-on-a-mode-change) ask it; worker
+routing does not. A caller builds the policy once with `fleetctl.models.from_env()` and asks `model_for(name, mode)`,
+which returns a `ModelChoice(model, effort)` or `None`. An `effort` of `""` means that none is given.
 
 `FLEETCTL_MODELS_PATH` names a JSON file: agent, then mode, then the entry. Mode names are your own.
 
@@ -1908,6 +1953,8 @@ row, per-row backoff, a down or silent server, escalation and the status file. O
 throwaway socket to show that a down server is never started.
 `tests/test_fleetctl_restarts.py` covers restarts on request: each harness with and without `restart_cmd`, every
 refusal, the limits across a restart of fleetctl, an agent that stays away, and the word `respawn-request`.
+`tests/test_fleetctl_mode_restarts.py` covers restarts on a mode change: the same and another model, busy, a dialog, no
+answer, an unreadable mode, quick changes, a restart of fleetctl in between, refusals, the dry run and the default off.
 `tests/test_fleetctl_drivers.py` covers the harness drivers: which driver each harness gets, a harness without one, and
 that a liveness answer of `None` never starts anything.
 `tests/test_fleetctl_panes.py` classifies the Claude Code fixture panes in `tests/fixtures/panes/claude-code/`

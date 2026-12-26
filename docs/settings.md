@@ -762,6 +762,8 @@ reads the registry until both `BROKER_HOST` and `FLEETCTL_REGISTRY_PATH` are set
 | `FLEETCTL_MODELS_PATH` | unset (off) | JSON file with each agent's model and effort per mode ([format](fleetctl.md#the-model-table)), read again on every question. Setting this and `FLEETCTL_MODELS_CMD` logs an error and uses neither. |
 | `FLEETCTL_MODELS_CMD` | unset (off) | Command to ask instead of a file, run without a shell with the agent and the mode added. It must print one line: `model`, `model effort` or `stand-down`. |
 | `FLEETCTL_MODELS_CMD_TIMEOUT_S` | `5` | Seconds `FLEETCTL_MODELS_CMD` may take. Invalid, non-positive or non-finite values log an error and use 5. |
+| `FLEETCTL_RESPAWN_ON_MODE` | unset (off) | `1`, `true`, `yes` or `on` restarts an agent once, when it is idle, after a mode change that gives it another model ([fleetctl.md](fleetctl.md#restarts-on-a-mode-change)). Only rows with `respawn_on_mode`. Needs `FLEETCTL_SUPERVISE`, `FLEETCTL_MODE_PATH` and a model table; without them it logs an error. |
+| `FLEETCTL_RESPAWN_ON_MODE_DRY_RUN` | unset (off) | `1`, `true`, `yes` or `on`: only log what `FLEETCTL_RESPAWN_ON_MODE` would do. |
 
 ## Runtime settings and reload inventory
 

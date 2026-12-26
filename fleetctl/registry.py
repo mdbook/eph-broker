@@ -8,6 +8,8 @@ is one standing agent session. Schema, checked on every read (a session supervis
   launch_cmd  required, non-empty string
   stood_down  optional, bool (true: the session is retired here and must not be resurrected)
   stand_down_modes  optional, list of fleet modes (fleetctl/mode.py) in which load() returns the row as stood down
+  respawn_on_mode  optional, bool (true: restarted once when a mode change gives it another model, see
+              fleetctl/mode_restarts.py)
   host        optional, non-empty string: the host that owns the session
   env         optional, object of string -> string
   harness     optional, non-empty string (default claude-code; codex uses its driver socket, hermes its gateway's
@@ -143,8 +145,9 @@ def validate(data):
         if name in seen:
             raise RegistryError("registry: row %d: duplicate name %r" % (i, name))
         seen.add(name)
-        if "stood_down" in row and not isinstance(row["stood_down"], bool):
-            raise RegistryError("registry: row %d (%s): stood_down must be true or false" % (i, name))
+        for key in ("stood_down", "respawn_on_mode"):
+            if key in row and not isinstance(row[key], bool):
+                raise RegistryError("registry: row %d (%s): %s must be true or false" % (i, name, key))
         if "stand_down_modes" in row:
             modes = row["stand_down_modes"]
             if not isinstance(modes, list) or not all(m in fleet_mode.MODES for m in modes):

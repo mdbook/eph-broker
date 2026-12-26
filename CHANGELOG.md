@@ -5,6 +5,10 @@
 - An agent can ask fleetctl to compact its context: it DMs `compact-request` to the control-plane bot and keeps a summary
   of its work instead of losing all context. Off by default (`FLEETCTL_COMPACT`, which needs `FLEETCTL_CLEAR`). It shares
   the clear's cooldown. See [docs/fleetctl.md](docs/fleetctl.md#compacting-instead-of-clearing).
+- fleetctl can restart an agent when the fleet's mode changes and the model table names another model for it: once per
+  change, and only while the agent is idle. Off by default: it needs `FLEETCTL_RESPAWN_ON_MODE` and the new row key
+  `respawn_on_mode`. `FLEETCTL_RESPAWN_ON_MODE_DRY_RUN` only logs. See
+  [docs/fleetctl.md](docs/fleetctl.md#restarts-on-a-mode-change).
 - An agent can ask fleetctl for a fresh process: it DMs `respawn-request` to the control-plane bot. Off by default
   (`FLEETCTL_RESPAWN`), at most once per agent in 30 minutes and three times per box in an hour. Hermes rows, and Codex
   rows under their own account without a `tmux_cmd`, need the new row key `restart_cmd`. See

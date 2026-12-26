@@ -21,6 +21,9 @@ V1 rules, per agent and sweep:
    FLEETCTL_CONTEXT_UNTRACKED_S is set (git_tree_clean). Files named in FLEETCTL_CONTEXT_IGNORE_FILES do not count.
    A row with `tree_cmd` has its tree checked by that command instead, usually as the agent's own account
    (_CommandCheck). An idle agent held back by its tree is logged with the reason, once until the reason changes.
+   With FLEETCTL_CONTEXT_INFLIGHT on, an agent with something still running, or where that cannot be told, is held
+   back and logged the same way (fleetctl/inflight_check.py, or the row's `inflight_cmd`). The same such hold for
+   HOLD_PAGE_S is paged once, to where the clear driver's refusals go.
 3. At or above the ceiling: one nudge DM to the agent over the fleetctl bus, asking it to save its state and send
    `clear-request`.
 
@@ -51,7 +54,7 @@ import time
 from fleetctl.panes import IDLE
 from fleetctl.registry import RegistryLoader
 from fleetctl.runtime import runtime_for
-from fleetctl import codex, drivers, hermes
+from fleetctl import codex, drivers, hermes, inflight_check
 import worktree
 
 log = logging.getLogger("eph-broker.fleetctl.context")
@@ -61,12 +64,14 @@ DEFAULT_PANE_REGEX = (r"Context\b[^\n(]*?(?:\d+(?:\.\d+)?%\s*)?"
                       r"\(\s*(?P<used>\d+(?:\.\d+)?\s*[kKmM]?)\s*/\s*(?P<limit>\d+(?:\.\d+)?\s*[kKmM]?)\s*\)")
 DEFAULT_TAIL = 8
 DEFAULT_PERIOD_S = 60.0
-DEFAULT_IDLE_S = 600.0
+DEFAULT_IDLE_S = inflight_check.DEFAULT_IDLE_S
 DEFAULT_GIT_TIMEOUT_S = 10.0
 DEFAULT_UNTRACKED_S = 0.0       # 0: every untracked file blocks a force-clear, however old
 TREE_CMD_TIMEOUT_S = DEFAULT_GIT_TIMEOUT_S + 5.0        # a tree_cmd's whole run: its git check, sudo and startup
 TREE_CMD_WAIT_S = 2.0           # how long a sweep waits for a tree_cmd not known to be slow
 TREE_CMD_LIMIT = 8192           # bytes of output; an answer from fleetctl/tree_check.py stays well below
+                                # (all three also hold for an inflight_cmd)
+HOLD_PAGE_S = 4 * 3600.0        # the same in-flight hold for this long is paged
 # The status codes that mean only new content in a file: not a delete, rename, type change or merge conflict.
 _CONTENT_CHANGES = (" M", "M ", "MM", "A ", " A", "AM", "??")
 UNREADABLE_LOG_S = 1800.0       # an alive agent unreadable for this long is logged
@@ -461,24 +466,39 @@ def _old_file(path, now, age_s):
     return now - max(st.st_mtime, st.st_ctime) > age_s
 
 
-# ---- clean tree, asked of a row's own command ----
+# ---- clean tree and in-flight work, asked of a row's own command ----
 def _tree_cmd_argv(command, untracked_s, ignore):
     """A row's `tree_cmd` with the watcher's settings appended, as fleetctl/tree_check.py reads them."""
     return (shlex.split(command) + ["--timeout-s=%r" % DEFAULT_GIT_TIMEOUT_S, "--untracked-s=%r" % untracked_s]
             + ["--ignore=" + name for name in ignore])
 
 
-def _parse_answer(raw):
-    """The TreeCheck in a tree_cmd's output. Clean only for one line of JSON whose `clean` is exactly true."""
+def _parse_answer(raw, what, verdict):
+    """The TreeCheck in a command's output: `verdict` of its one line of JSON."""
     text = raw.decode("utf-8", "replace")
     if not text.strip():
-        return TreeCheck(False, "the tree check printed nothing")
+        return TreeCheck(False, "the %s check printed nothing" % what)
     if "\n" in (text[:-1] if text.endswith("\n") else text):
-        return TreeCheck(False, "the tree check printed more than one line")
+        return TreeCheck(False, "the %s check printed more than one line" % what)
     try:
         doc = json.loads(text)
     except (ValueError, RecursionError):
-        return TreeCheck(False, "the tree check's output is not JSON")
+        return TreeCheck(False, "the %s check's output is not JSON" % what)
+    return verdict(doc)
+
+
+def _inflight_verdict(doc):
+    """The TreeCheck in fleetctl/inflight_check.py's answer. Clean only for the state `clear`."""
+    if (not isinstance(doc, dict) or doc.get("state") not in inflight_check.STATES
+            or not isinstance(doc.get("reason"), str)):
+        return TreeCheck(False, "the in-flight check's answer has no known `state` with a `reason` text")
+    if doc["state"] == inflight_check.CLEAR:
+        return TreeCheck(True, "")
+    return TreeCheck(False, _printable(doc["reason"]) or "the in-flight check gave no reason")
+
+
+def _tree_verdict(doc):
+    """The TreeCheck in fleetctl/tree_check.py's answer. Clean only when `clean` is exactly true."""
     if not isinstance(doc, dict) or type(doc.get("clean")) is not bool or not isinstance(doc.get("reason"), str):
         return TreeCheck(False, "the tree check's answer has no true or false `clean` with a `reason` text")
     if doc["clean"]:
@@ -487,14 +507,16 @@ def _parse_answer(raw):
 
 
 class _CommandCheck:
-    """One run of a row's `tree_cmd`, on its own thread. The sweep cannot run it itself: the broker often may not kill
-    a sudo child that is past its time, and waiting for that child to exit has no end. The answer is there at the
-    time limit at the latest; the thread then stays until the child is gone, and `stuck` is true until then."""
+    """One run of a row's `tree_cmd` or `inflight_cmd`, on its own thread. The sweep cannot run it itself: the broker
+    often may not kill a sudo child that is past its time, and waiting for that child to exit has no end. The answer
+    is there at the time limit at the latest; the thread then stays until the child is gone, and `stuck` is true
+    until then. `what` names the check in messages, `verdict` turns its JSON into a TreeCheck."""
 
-    def __init__(self, argv):
+    def __init__(self, argv, what, verdict):
+        self.what, self.verdict = what, verdict
         self.answer, self.answered = None, threading.Event()
         self.stuck = self.timed_out = self.slow = self.reported = False
-        threading.Thread(target=self._run, args=(argv,), name="fleetctl-tree-check", daemon=True).start()
+        threading.Thread(target=self._run, args=(argv,), name="fleetctl-%s-check" % what, daemon=True).start()
 
     def _run(self, argv):
         started = time.monotonic()
@@ -506,9 +528,9 @@ class _CommandCheck:
             answer = self._read(proc, started + TREE_CMD_TIMEOUT_S)
         except subprocess.TimeoutExpired:
             self.timed_out = True
-            answer = TreeCheck(False, "the tree check timed out after %gs" % TREE_CMD_TIMEOUT_S)
+            answer = TreeCheck(False, "the %s check timed out after %gs" % (self.what, TREE_CMD_TIMEOUT_S))
         except Exception as e:                          # whatever it is, the sweep must get an answer
-            answer = TreeCheck(False, "the tree check could not be run: %s" % _printable(str(e)))
+            answer = TreeCheck(False, "the %s check could not be run: %s" % (self.what, _printable(str(e))))
         self.slow = not self.timed_out and time.monotonic() - started > TREE_CMD_WAIT_S
         self.stuck = proc is not None and proc.poll() is None
         self.answer = answer
@@ -522,8 +544,7 @@ class _CommandCheck:
             proc.wait()
             self.stuck = False
 
-    @staticmethod
-    def _read(proc, deadline):
+    def _read(self, proc, deadline):
         """The TreeCheck from a running child. Raises TimeoutExpired at `deadline`."""
         raw = b""
         with selectors.DefaultSelector() as selector:
@@ -539,13 +560,14 @@ class _CommandCheck:
                         break
                     raw += chunk
                     if len(raw) > TREE_CMD_LIMIT:
-                        return TreeCheck(False, "the tree check printed more than %d bytes" % TREE_CMD_LIMIT)
+                        return TreeCheck(False, "the %s check printed more than %d bytes"
+                                         % (self.what, TREE_CMD_LIMIT))
                 elif exited:
                     break                               # a detached child can keep the pipe open
         code = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
         if code != 0:
-            return TreeCheck(False, "the tree check failed with exit status %d" % code)
-        return _parse_answer(raw)
+            return TreeCheck(False, "the %s check failed with exit status %d" % (self.what, code))
+        return _parse_answer(raw, self.what, self.verdict)
 
 
 # ---- liveness ----
@@ -563,13 +585,14 @@ class ContextWatcher:
     force-clear (the clear driver's path) and `observe(name)` returns the pane's Classification; with either None
     there are no force-clears. `tree_clean(row)` says whether the agent's work is all saved, as a TreeCheck or a
     plain bool; the default is git_tree_clean on the row's cwd with `untracked_s` and `ignore_files`. A row with
-    `tree_cmd` is asked through that command instead.
+    `tree_cmd` is asked through that command instead. With `inflight` on, a force-clear also needs the answer that
+    nothing is in flight, and `page(text, subject)` reports a long hold (True when delivered; None: only logged).
     `alive(row, now)` is True, False or None (cannot tell) for the agent's session; without it an unreadable agent
     is never logged."""
 
     def __init__(self, loader, source, floors, bus=None, clear=None, observe=None, tree_clean=None,
                  nudge=DEFAULT_NUDGE, idle_s=DEFAULT_IDLE_S, period=DEFAULT_PERIOD_S, host="", clock=time.time,
-                 untracked_s=DEFAULT_UNTRACKED_S, alive=None, ignore_files=()):
+                 untracked_s=DEFAULT_UNTRACKED_S, alive=None, ignore_files=(), inflight=False, page=None):
         self.loader = loader
         self.source = source
         self.floors = floors
@@ -581,14 +604,17 @@ class ContextWatcher:
         self.tree_clean = tree_clean or (lambda row: git_tree_clean(row.get("cwd"), untracked_s=self.untracked_s,
                                                                     ignore=self.ignore_files))
         self.alive = alive
+        self.inflight = inflight
+        self.page = page
         self.nudge = nudge
         self.idle_s = float(idle_s)
         self.period = float(period)
         self.host = host
         self.clock = clock
-        self._state = {}            # name -> {"nudged", "cleared", "idle_since", "tokens", "held"}
+        self._state = {}            # name -> {"nudged", "cleared", "idle_since", "tokens", "held", "held_at", "paged"}
         self._unread = {}           # name -> {"since", "logged"} while the agent cannot be read
         self._tree_checks = {}      # name -> its last _CommandCheck
+        self._inflight_checks = {}  # the same, for inflight_cmd
         self._status = {}
         self._stop = threading.Event()
         self._thread = None
@@ -633,9 +659,10 @@ class ContextWatcher:
             self._state.pop(gone, None)
         for gone in set(self._unread) - names:
             self._unread.pop(gone, None)
-        for gone in set(self._tree_checks) - names:
-            if self._tree_checks[gone].answered.is_set() and not self._tree_checks[gone].stuck:
-                del self._tree_checks[gone]     # else kept, so a row that comes back gets no second child
+        for checks in (self._tree_checks, self._inflight_checks):
+            for gone in set(checks) - names:
+                if checks[gone].answered.is_set() and not checks[gone].stuck:
+                    del checks[gone]            # else kept, so a row that comes back gets no second child
         self._status = {"updated_at": now, "host": self.host, "agents": agents}
         return self._status
 
@@ -658,7 +685,7 @@ class ContextWatcher:
         self._note_readable(name, now)
         out = {"tokens": reading.tokens, "floor": limits.floor, "ceiling": limits.ceiling}
         st = self._state.setdefault(name, {"nudged": False, "cleared": False, "idle_since": None, "tokens": None,
-                                           "held": None})
+                                           "held": None, "held_at": None, "paged": False})
         changed = st["tokens"] != reading.tokens
         st["tokens"] = reading.tokens
         if reading.tokens < limits.floor:
@@ -719,33 +746,71 @@ class ContextWatcher:
         if tree is None:
             return False                                # the command has not answered yet: the next sweep asks again
         if not tree:
-            reason = getattr(tree, "reason", "") or "its tree is not clean"
-            if reason != st["held"]:                    # not on every sweep
-                st["held"] = reason
-                log.warning("fleetctl context: %s is idle above its floor but not force-cleared: %s", name, reason)
+            self._note_held(name, st, getattr(tree, "reason", "") or "its tree is not clean", now)
             return False
+        if self.inflight:
+            flight = self._inflight(row, now)
+            if flight is None:
+                return False                            # as above
+            if not flight:
+                self._note_held(name, st, flight.reason, now)
+                self._page_held(name, st, now)
+                return False
         st["cleared"] = True                            # one attempt: a refusal is paged by the driver, not retried
         log.info("fleetctl context: %s is idle above its floor with a clean tree, force-clearing", name)
         self.clear(name)
         return True
 
+    def _note_held(self, name, st, reason, now):
+        """Log why an idle agent is not force-cleared: once until the reason changes, not on every sweep."""
+        if reason != st["held"]:
+            st.update(held=reason, held_at=now, paged=False)
+            log.warning("fleetctl context: %s is idle above its floor but not force-cleared: %s", name, reason)
+
+    def _page_held(self, name, st, now):
+        """Page once when the same in-flight hold has lasted HOLD_PAGE_S. An undelivered page is sent again."""
+        if st["paged"] or self.page is None or now - st["held_at"] < HOLD_PAGE_S:
+            return
+        try:
+            st["paged"] = self.page("fleetctl context: %s is above its floor and has not been force-cleared for %d h: %s"
+                                    % (name, (now - st["held_at"]) // 3600, st["held"]), "context:" + name) is True
+        except Exception as e:                          # paging must not cost the sweep
+            log.warning("fleetctl context: page for %s raised (%s)", name, type(e).__name__)
+
+    def _inflight(self, row, now):
+        """Whether nothing is in flight for the row's agent, as a TreeCheck, or None when there is no answer yet."""
+        harness = drivers.harness_of(row)
+        if "inflight_cmd" in row:
+            argv = shlex.split(row["inflight_cmd"]) + ["--idle-s=%r" % self.idle_s, "--harness=" + harness]
+            return self._ask(self._inflight_checks, row["name"], argv, "in-flight", _inflight_verdict)
+        if harness == inflight_check.CLAUDE_CODE and ("run_as" in row or "tmux_cmd" in row):
+            # This account's own session files could answer for the wrong agent.
+            return TreeCheck(False, "it runs under its own account and its row has no inflight_cmd")
+        return _inflight_verdict(inflight_check.check(row["cwd"], self.idle_s, harness,
+                                                      (row.get("env") or {}).get("CLAUDE_CONFIG_DIR"), now))
+
     def _command_tree(self, row):
-        """The TreeCheck of the row's `tree_cmd`, or None when there is no answer yet.
+        """The TreeCheck of the row's `tree_cmd`, or None when there is no answer yet."""
+        return self._ask(self._tree_checks, row["name"],
+                         _tree_cmd_argv(row["tree_cmd"], self.untracked_s, self.ignore_files), "tree", _tree_verdict)
+
+    @staticmethod
+    def _ask(checks, name, argv, what, verdict):
+        """The TreeCheck from running a row's command, or None when there is no answer yet. `checks` holds the last
+        _CommandCheck of this kind for each agent.
 
         The sweep waits only TREE_CMD_WAIT_S, so a command that hangs does not hold up the other agents, and it starts
         no second one while the first still runs. An answer that comes later is not used, because the agent may have
         worked since: the next sweep runs the command again and, now that it is known to be slow but to answer, waits
         for it. Only a time-out is reported late."""
-        name = row["name"]
-        last = self._tree_checks.get(name)
+        last = checks.get(name)
         if last is not None:
             if not last.answered.is_set():
                 return None
             if last.stuck or (last.timed_out and not last.reported):
                 last.reported = True
                 return last.answer                      # never a clean one: that takes a child that has exited
-        check = self._tree_checks[name] = _CommandCheck(
-            _tree_cmd_argv(row["tree_cmd"], self.untracked_s, self.ignore_files))
+        check = checks[name] = _CommandCheck(argv, what, verdict)
         slow = last is not None and last.slow
         if not check.answered.wait(TREE_CMD_TIMEOUT_S + 1 if slow else TREE_CMD_WAIT_S):
             return None
@@ -768,8 +833,8 @@ class ContextWatcher:
 
 
 # ---- config ----
-def enabled():
-    return os.environ.get("FLEETCTL_CONTEXT", "").strip().lower() in _TRUE
+def enabled(key="FLEETCTL_CONTEXT"):
+    return os.environ.get(key, "").strip().lower() in _TRUE
 
 
 def _num(key, default, minimum):
@@ -832,8 +897,9 @@ def from_env(clear_driver=None, runtime=None, bus_factory=None):
     bus = bus_factory(supervise._all_registry_names)    # send only: never started, so it admits no sender
     if bus is None:
         log.error("fleetctl config: FLEETCTL_CONTEXT is on but no bus is configured (FLEETCTL_BUS), no nudges")
-    clear = observe = None
+    clear = observe = page = None
     if clear_driver is not None:
+        page = clear_driver.page_sink.escalate
         clear = lambda name: clear_driver.run(lambda: clear_driver.handle(name))   # noqa: E731
         observe = clear_driver.observe
     else:
@@ -846,7 +912,8 @@ def from_env(clear_driver=None, runtime=None, bus_factory=None):
                           period=_num("FLEETCTL_CONTEXT_PERIOD_S", DEFAULT_PERIOD_S, 1),
                           host=os.environ.get("BROKER_HOST", "").strip(),
                           untracked_s=_num("FLEETCTL_CONTEXT_UNTRACKED_S", DEFAULT_UNTRACKED_S, 0),
-                          alive=lambda row, now: session_alive(runtime, row, now), ignore_files=_ignore_files())
+                          alive=lambda row, now: session_alive(runtime, row, now), ignore_files=_ignore_files(),
+                          inflight=enabled("FLEETCTL_CONTEXT_INFLIGHT"), page=page)
 
 
 def start_from_env(clear_driver=None):

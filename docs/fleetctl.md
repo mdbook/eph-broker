@@ -67,6 +67,7 @@ A bare list of rows also works. Each row:
 | `bot_env` | no | Absolute path of the env file of the agent's own chat bot. The [stalled-session check](#stalled-sessions) needs it, or `inbox_cmd`, to see waiting messages. |
 | `inbox_cmd` | no | Argv string run as the stalled-session check's inbox listener for this row, usually a sudo wrapper into the agent's account. Used instead of `bot_env`, which the row then does not need. See [Watching an inbox as the agent's own account](#watching-an-inbox-as-the-agents-own-account). |
 | `tree_cmd` | no | Argv string run in place of the context watcher's own git check for this row, usually a sudo wrapper into the agent's account. See [Checking a tree as the agent's own account](#checking-a-tree-as-the-agents-own-account). |
+| `inflight_cmd` | no | Argv string run in place of the context watcher's own check for something still running, usually a sudo wrapper into the agent's account. See [Holding back while something is running](#holding-back-while-something-is-running). |
 | `codex_state_dir` | no | Codex driver's state directory, containing `status.json` and, by default, `codex-driver.sock`. |
 | `codex_socket` | no | Override the Codex command socket path. A non-empty `<socket>.path` pointer takes precedence. |
 | `hermes_peer_uid` | no | Optional non-negative integer peer uid allowed in addition to the broker's uid for the command socket (Codex and Hermes). |
@@ -555,8 +556,8 @@ Each sweep:
 For ordinary rows the only check is whether the session exists. The loop does not look for a heartbeat, and what
 a pane shows never causes a restart unless you turn on [restarts of stalled sessions](#stalled-sessions).
 Separate-account rows instead use the signals described above. Once every row has been checked, the sweep reads the
-panes of live Claude Code sessions for the [status file](#status-file), the [stuck-dialog page](#stuck-dialogs) and
-the [stalled-session check](#stalled-sessions).
+panes of live Claude Code sessions for the [status file](#status-file), the [stuck-dialog page](#stuck-dialogs),
+the [stalled-session check](#stalled-sessions) and the [auto-mode wake message](#agents-stopped-by-auto-mode).
 
 ### Backoff
 
@@ -759,6 +760,37 @@ STALLED: helper (61 min), restarted
   it, and the broker must not start one. The page says so. Keep a placeholder session on that server to allow the
   restart. A `run_as` launcher starts its account's own server, so those rows have no such limit.
 - A row still waiting out its backoff is paged, and restarted when the backoff is over if it is still stalled.
+- A session that [auto mode stopped](#agents-stopped-by-auto-mode) is paged, never restarted, while the banner stands.
+
+### Agents stopped by auto mode
+
+Claude Code sometimes ends a turn with a banner that starts with "Auto mode is unavailable". The agent then sits idle
+until someone writes to it. The loop can send it one fixed message that asks it to carry on. It is off by default. This
+example sends it after five minutes:
+
+```sh
+FLEETCTL_SUPERVISE=1
+FLEETCTL_SUPERVISE_AUTOMODE_S=300
+FLEETCTL_BUS=zulip
+FLEETCTL_BUS_DOMAIN=chat.example.com
+FLEETCTL_BUS_BOT_ENV=/etc/eph-broker/bots/.control-bot-env
+```
+
+The message comes from the bot in `FLEETCTL_BUS_BOT_ENV`, so that bot must be allowed to wake your agents. The agent's
+address must match `FLEETCTL_BUS_ADDRESS_PATTERN`.
+
+- An agent counts as stopped when its pane reads `idle` and the banner starts one of the last 15 lines above the
+  prompt.
+- The message is repeated at most every 30 minutes per agent, even when the agent worked in between and stopped again.
+- A message that fails to send is tried again after 60 seconds. The wait doubles up to 30 minutes. After a failure the
+  other agents wait for the next sweep, so a hanging bus cannot hold a sweep up for long.
+- A `busy` pane, or any other screen without the banner, ends the stop. A pane that reads `unknown` or cannot be read
+  neither ends it nor counts toward the wait.
+- The session is never restarted for this and nothing is typed into its pane. The message, the log and the status
+  file never hold pane text.
+- With the [stalled-session check](#stalled-sessions) on, a wake message the agent ignores counts as a waiting DM, so
+  that check pages about it.
+- The times are kept in memory, so a broker restart starts the wait again.
 
 ### Status file
 
@@ -780,9 +812,12 @@ An `alive` session also has `pane_state` when its row's harness matches `FLEETCT
 by default): the [pane classifier](#pane-classifier-and-gates)'s reading of its pane (`idle`, `busy`, `dialog`,
 `unsent` or `unknown`), from one capture per sweep. Separate-account Claude Code rows have it too, read on their
 own server. It is left out for Codex rows and a pane that cannot be read in time. The sweep reads panes only when
-a status file is set, or the [stuck-dialog page](#stuck-dialogs) or the [stalled-session check](#stalled-sessions)
-is on. The dashboard shows `dialog`
+a status file is set, or the [stuck-dialog page](#stuck-dialogs), the [stalled-session check](#stalled-sessions) or
+the [auto-mode wake message](#agents-stopped-by-auto-mode) is on. The dashboard shows `dialog`
 and `unsent` as **Needs you at the pane** ([configuration.md](configuration.md#the-dashboard)).
+
+With `FLEETCTL_SUPERVISE_AUTOMODE_S` set, a session stopped by auto mode also has `automode_stop_since`, the time
+(epoch seconds) the stop was first seen. The Fleet view shows it as "auto-mode stopped Nm ago".
 
 With `SUPERVISOR_STATUS_PATH` set to this file, the dashboard's Fleet view shows for each `state`:
 
@@ -810,6 +845,7 @@ flags, only its age. `last_error` is never shown, because it can quote a launche
 | `FLEETCTL_SUPERVISE_DIALOG_PAGE_S` | `180` | Seconds a session's pane must read `dialog` before one page goes out ([Stuck dialogs](#stuck-dialogs)). `0` turns it off. |
 | `FLEETCTL_SUPERVISE_STALL_S` | `0` (off) | Seconds a DM may wait for an idle agent that does nothing before it is paged ([Stalled sessions](#stalled-sessions)). Must be longer than any time a message bridge holds messages. Needs a bus and `bot_env` or `inbox_cmd` in the row. |
 | `FLEETCTL_SUPERVISE_STALL_RESTART` | unset (off) | `1`, `true`, `yes` or `on` also restarts a stalled session, once per episode. No effect while `FLEETCTL_SUPERVISE_STALL_S` is `0`. |
+| `FLEETCTL_SUPERVISE_AUTOMODE_S` | `0` (off) | Seconds an agent may sit idle under Claude Code's auto-mode banner before it is sent a wake message ([Agents stopped by auto mode](#agents-stopped-by-auto-mode)). `300` is a good value. Needs a bus. |
 | `FLEETCTL_SUPERVISE_STATUS_PATH` | unset (no file) | JSON status file, replaced every sweep. |
 | `FLEETCTL_WATCHDOG` | unset (off) | `1`, `true`, `yes` or `on` sends systemd `READY=1` after the first sweep and `WATCHDOG=1` after every sweep, from the sweep thread only ([Watchdog](#watchdog-systemd)). Needs `FLEETCTL_SUPERVISE` and a `Type=notify` unit. |
 
@@ -982,7 +1018,8 @@ Build one from settings with `fleetctl.panes.pane_gate_from_env(runtime, page=..
 
 Subclass `PaneClassifier`: set `harness`, `clear_keys` (keys that are harmless on an empty prompt) and
 `process_re`, implement `classify(text)`, and register it in `CLASSIFIERS` in `fleetctl/panes.py`. Add fixture
-panes under `tests/fixtures/panes/<harness>/` and their expected states to the test table.
+panes under `tests/fixtures/panes/<harness>/` and their expected states to the test table. Override `stopped(text)` if
+the harness can end a turn early and leave the agent idle until someone writes to it.
 
 A runtime with a scrollback mode overrides `SessionRuntime.exit_copy_mode`; the tmux runtime cancels copy mode
 when `#{pane_in_mode}` is set.
@@ -1215,6 +1252,42 @@ fleet-control ALL=(agent-helper) NOPASSWD: /usr/local/libexec/tree-check
 - Run the command by hand once, as the broker's account, before turning it on. The broker discards its error output, so
   a refused sudo only shows as an exit status in the log.
 
+#### Holding back while something is running
+
+An agent can look idle while it waits for a timer or a reply. With `FLEETCTL_CONTEXT_INFLIGHT=1` the watcher checks
+for that after the tree check, and only the answer `clear` allows the force-clear. The agent's own `clear-request` is
+not affected. An agent counts as having something in flight when:
+
+1. Its `cwd` holds a file `.inflight`. The first word may be an end time in epoch seconds. Without one, or with a later
+   one, the file counts for 12 hours after its own modification time. Keep it out of git with `.git/info/exclude`,
+   because an untracked file already blocks the force-clear.
+2. One of its 5 newest Claude Code session files has, in its last 2 MiB, a `ScheduleWakeup` call that is neither
+   stopped nor due yet.
+3. A session file was written within `FLEETCTL_CONTEXT_IDLE_S`.
+
+For other harnesses only the first check runs. The session files are looked up in `projects/` below the
+`CLAUDE_CONFIG_DIR` of the row's `env`, else of the broker, else `~/.claude`. A missing or unreadable session folder
+means the answer is unknown, which holds back the force-clear too. The log gives the reason once until it changes, never
+session text. When the same reason has held for 4 hours, one page goes where the clear driver's refusals go
+(`FLEETCTL_CLEAR_PAGE_TO`). Time the agent spends working in between counts.
+
+A Claude Code agent with `run_as` or `tmux_cmd` has its session files in another account, so its row needs an
+`inflight_cmd`, without which it is never force-cleared:
+
+```json
+{"inflight_cmd": "sudo -n -u agent-helper /usr/local/libexec/inflight-check"}
+```
+
+```sh
+#!/bin/sh
+cd /opt/eph-broker && exec /usr/bin/python3 -m fleetctl.inflight_check /srv/agents/helper "$@"
+```
+
+The rules for `tree_cmd` above apply: ownership, sudoers line, time limits and what counts as an answer. Three things
+differ. The folder must be the row's `cwd`, because Claude Code names the session folder after it. The broker appends
+`--idle-s=` and `--harness=`. The answer is `{"state": "inflight", "reason": "..."}` with `clear`, `inflight` or
+`unknown`. If the agent sets `CLAUDE_CONFIG_DIR`, export it in the wrapper.
+
 ### The floors file
 
 One agent per line: its registry name, its floor and its ceiling, separated by spaces. Counts are tokens, written
@@ -1268,6 +1341,7 @@ Hermes rows use `HermesContextSource`, which reads the gateway's state file: see
 | `FLEETCTL_CONTEXT_IDLE_S` | `600` | Seconds an agent above its floor must sit idle, with an unchanged token count, before the force-clear. `0` means the first idle read is enough. |
 | `FLEETCTL_CONTEXT_UNTRACKED_S` | `0` | An untracked file blocks the force-clear only if it changed within this many seconds. `0`: any untracked file blocks. |
 | `FLEETCTL_CONTEXT_IGNORE_FILES` | empty | Comma-separated file names, relative to the repo's top folder, whose changed content does not count as unsaved work. A deleted or renamed one still counts. An absolute name or one outside the repo is logged and left out. |
+| `FLEETCTL_CONTEXT_INFLIGHT` | unset (off) | `1`, `true`, `yes` or `on` holds back a force-clear while the agent [still has something running](#holding-back-while-something-is-running), or when that cannot be told. |
 | `FLEETCTL_CONTEXT_NUDGE` | `Your context is at {tokens} tokens, past your ceiling of {ceiling}. Reach a clean stopping point, save your state, then send clear-request.` | The ceiling DM. `{name}`, `{tokens}`, `{floor}` and `{ceiling}` are filled in. |
 | `FLEETCTL_CONTEXT_PANE_REGEX` | the claude-hud status line | The pane source's regex. One that does not compile or has no `used` group keeps the watcher off and logs an error. |
 
@@ -1532,7 +1606,8 @@ not confirmed, a nudge never submitted), each paging exactly once, plus the sett
 copy), the claude-hud pane source, below the floor, one nudge at the ceiling, one force-clear when idle with a
 clean tree, a busy pane, a dirty tree, linked worktrees and other nested repos, the idle clock restarting, a
 force-clear run through the real clear driver against a fake pane, a row's `tree_cmd` (a clean answer, each bad one, a
-child that cannot be killed), the settings and the off-by-default case.
+child that cannot be killed), the check for something still running (each check, its `inflight_cmd`, the page after 4
+hours), the settings and the off-by-default case.
 `tests/test_fleetctl_mode.py` covers the fleet mode: every mode, a missing file or line, equal and conflicting
 duplicates, extra text on the line, two axes, logging once and the settings.
 `tests/test_fleetctl_models.py` covers the model table: the file and its last good copy, stand-down, an unknown agent,

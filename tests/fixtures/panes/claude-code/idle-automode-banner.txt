@@ -1,0 +1,13 @@
+⏺ Bash(sh tools/check.sh)
+  ⎿  ALL 12 CHECKS PASSED
+
+⏺ The checks pass. Committing the change next.
+
+⏺ Auto mode is unavailable: the safety check did not answer. This turn has ended.
+
+✻ Worked for 48s
+
+────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)

@@ -37,6 +37,7 @@ run 1 python3 tests/test_hermes.py
 run 1 python3 tests/test_hermes_gate.py
 run 2 python3 tests/test_codex.py
 run 2 python3 tests/test_sandbox.py -v
+run 2 python3 tests/test_worker_processes.py -v
 run 2 python3 tests/test_fleetctl_runtime.py -v
 run 2 python3 tests/test_fleetctl_panes.py
 # the RPM must ship fleetctl/: import it from a tree staged from the spec's own copy lines

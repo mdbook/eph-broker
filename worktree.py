@@ -32,6 +32,20 @@ class CutShaMismatch(RuntimeError):
     """The worktree could not be cut at the expected MR head SHA (after refetch retries)."""
 
 
+class LeftoverWorktree(subprocess.CalledProcessError):
+    """The folder of an earlier run is still there after the cleanup, so no worktree can be cut in its place.
+
+    A CalledProcessError, so callers that retry or refuse on a failed git command treat it the same way."""
+
+    def __init__(self, path, cause=None):
+        super().__init__(getattr(cause, "returncode", 128), getattr(cause, "cmd", "git worktree add"), stderr=(
+            f"the worktree folder {path} of an earlier run is still there after the cleanup; "
+            "a process may still be writing to it, or its files can't be deleted"))
+
+    def __str__(self):
+        return self.stderr
+
+
 def _fetch_branch_sha(repo, remote, ref, *pre, env=None):
     """Fetch branch `ref` with an EXPLICIT refspec (+refs/heads/X:refs/remotes/<remote>/X) and return
     the SHA that tracking ref now holds. Never goes through FETCH_HEAD: it is per-worktree, and these fetches
@@ -637,6 +651,8 @@ class WorktreeManager:
                        check=False, capture_output=True, text=True)
         if os.path.exists(path):
             shutil.rmtree(path, ignore_errors=True)
+        if os.path.lexists(path):
+            raise LeftoverWorktree(path)
         self._made.pop(key, None)                # drop any stale in-process tracking for this key
         self._gitdirs.pop(key, None)
         self._git_identities.pop(key, None)
@@ -645,7 +661,7 @@ class WorktreeManager:
             # freshen the upstream tip before the cut; cut from the SHA THIS fetch stored (explicit
             # refspec), never the shared, raceable FETCH_HEAD
             tip = _fetch_branch_sha(repo, "origin", publish_ref)
-            _git(repo, "worktree", "add", "--detach", path, tip)
+            self._add(repo, path, tip)
             _cut_desc = f"origin/{publish_ref}"
         else:
             # This used to cut straight off `repo`'s current checked-out HEAD with no fetch, so a
@@ -664,9 +680,9 @@ class WorktreeManager:
                 log.warning("worktree make key=%s: git fetch origin failed (%s); falling back to local HEAD",
                             key, (e.stderr or "").strip() or e)
             if base_ref:
-                _git(repo, "worktree", "add", "--detach", path, base_ref)
+                self._add(repo, path, base_ref)
             else:
-                _git(repo, "worktree", "add", "--detach", path)   # fallback: current HEAD (fetch skipped/failed)
+                self._add(repo, path)   # fallback: current HEAD (fetch skipped/failed)
                 _cut_desc = "local HEAD"
         # Worker git trust is injected by adapters.cc.worker_env for every harness.
         # No shared global config writes here: concurrent spawns must not race on ~/.gitconfig.lock.
@@ -688,6 +704,16 @@ class WorktreeManager:
             self._identity_repos[key] = identity_repo
         log.info("worktree cut key=%s base=%s sha=%s path=%s", key, _cut_desc, cut_sha, path)
         return path
+
+    @staticmethod
+    def _add(repo, path, *ref):
+        """`git worktree add`. The folder can also come back during the fetch, after the cleanup looked."""
+        try:
+            _git(repo, "worktree", "add", "--detach", path, *ref)
+        except subprocess.CalledProcessError as e:
+            if os.path.lexists(path):            # git removes what it created itself when it fails
+                raise LeftoverWorktree(path, e) from e
+            raise
 
     def remove(self, key):
         repo, path, _ = self._made.pop(key, (self.base_repo, self.path_for(key), None))

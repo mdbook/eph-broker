@@ -44,7 +44,7 @@ JSON status file for dashboards and watchdogs. An alive session of the classifie
 its pane read once per sweep through the pane classifier (fleetctl/panes.py: idle, busy, dialog, unsent, unknown),
 so a dashboard can show an agent stuck on a dialog or holding unsent text. Each pane is read on the
 row's own server, run_as rows included, on its own thread after every row has been checked. Panes are read only
-when there is a status file or the page below is on.
+when there is a status file or one of the checks below is on.
 
 STUCK DIALOG: a session whose pane reads `dialog` for dialog_page_s (FLEETCTL_SUPERVISE_DIALOG_PAGE_S, 0 = off) is
 escalated once per episode, by name and duration only. Pane text never goes into a page, a log line or the status.
@@ -55,6 +55,10 @@ bus (Bus.waiting_dm), "last activity" from the sweep's own pane read: a busy pan
 of which only a digest is kept, in memory. Every time is rounded towards "it reacted", and a source that cannot be
 read means no page and no restart. With stall_restart (FLEETCTL_SUPERVISE_STALL_RESTART, off by default) the session
 is ended and started again through _sweep_row, once per episode: see _restart_stalled.
+
+AUTO-MODE STOP: a session that stays idle under Claude Code's auto-mode banner for automode_s
+(FLEETCTL_SUPERVISE_AUTOMODE_S, 0 = off, the default) is sent WAKE_TEXT over the bus, at most every WAKE_REPEAT_S. It
+is never restarted for this: while the banner stands, the stall check above only pages.
 
 Off by default: from_env() returns None unless FLEETCTL_SUPERVISE is on, and even then a broker without
 BROKER_HOST and FLEETCTL_REGISTRY_PATH owns no rows, so it spawns nothing. Settings are in docs/fleetctl.md.
@@ -86,6 +90,12 @@ DEFAULT_BACKOFF_MAX_S = 900.0
 DEFAULT_ESCALATE_AFTER = 3
 DEFAULT_DIALOG_PAGE_S = 180.0
 DEFAULT_STALL_S = 0.0       # off
+DEFAULT_AUTOMODE_S = 0.0    # off
+WAKE_REPEAT_S = 1800.0      # at most one wake message per agent in this time; also the longest wait after a failure
+WAKE_RETRY_S = 60.0         # wait after the first failed wake message; doubles
+# The whole wake message. It must not start with the banner's words, or its echo in the pane would read as a new stop.
+WAKE_TEXT = ("Automatic wake: your last turn was cut short because the auto-mode check could not be reached. Continue "
+             "where you left off. If nothing was left to do, ignore this message.")
 PANE_WAIT_S = 2.0           # how long one sweep waits for all of its pane reads together
 LAUNCH_TIMEOUT_S = 60       # a run_as launcher must have returned by then
 ESCALATE_RETRY_S = 300.0
@@ -95,9 +105,10 @@ _TRUE = ("1", "true", "yes", "on")
 _HOSTS_BROKER = "hosts_broker"     # a row's own session server that this broker process runs inside
 
 
-# One reading of a pane: the classifier's state, and a digest of the lines above the prompt (None unless the stall
-# check is on). Both None when the pane could not be read.
-_Reading = collections.namedtuple("_Reading", "state digest")
+# One reading of a pane: the classifier's state, a digest of the lines above the prompt (None unless the stall check is
+# on), and whether auto mode stopped the agent (False unless that check is on). State and digest are None when the pane
+# could not be read.
+_Reading = collections.namedtuple("_Reading", "state digest stopped", defaults=(False,))
 
 
 class _LauncherError(SessionError):
@@ -166,10 +177,12 @@ class Supervisor:
     def __init__(self, loader, runtime, escalation=None, status_path="", period=DEFAULT_PERIOD_S,
                  backoff_s=DEFAULT_BACKOFF_S, backoff_max_s=DEFAULT_BACKOFF_MAX_S,
                  escalate_after=DEFAULT_ESCALATE_AFTER, host="", notifier=None, classifier=None,
-                 dialog_page_s=DEFAULT_DIALOG_PAGE_S, stall_s=DEFAULT_STALL_S, stall_restart=False, bus=None):
+                 dialog_page_s=DEFAULT_DIALOG_PAGE_S, stall_s=DEFAULT_STALL_S, stall_restart=False, bus=None,
+                 automode_s=DEFAULT_AUTOMODE_S):
         self.loader = loader
-        self.bus = bus              # fleetctl.bus.Bus for waiting_dm(), or None: nobody is ever judged stalled
+        self.bus = bus              # fleetctl.bus.Bus, or None: nobody is ever judged stalled or sent a wake message
         self.stall_s = float(stall_s) if bus is not None and classifier is not None else 0.0    # 0 = never
+        self.automode_s = float(automode_s) if bus is not None and classifier is not None else 0.0      # 0 = never
         self.stall_restart = bool(stall_restart)
         self.classifier = classifier  # fleetctl.panes.PaneClassifier, or None: panes are never read
         self.dialog_page_s = float(dialog_page_s)   # page after this long on a dialog; 0 = never
@@ -188,6 +201,8 @@ class Supervisor:
         self._reads = {}            # name -> _PaneRead not consumed yet
         self._dialogs = {}          # name -> {"seconds", "since"}: the dialog episode it is in
         self._stalls = {}           # name -> {"digest", "active_at", "restarted", "settled"}: see _check_stall
+        self._autostops = {}        # name -> {"since", "seconds", "seen_at"}: the auto-mode stop it is in
+        self._wakes = {}            # name -> {"next_at", "wait"}: earliest next wake message; outlives the stop
         self._restart_reports = {}  # name -> text of a stall restart's report that has not been delivered yet
         self._status = {}
         self._status_error = ""
@@ -343,6 +358,8 @@ class Supervisor:
                 if pane.state:
                     sessions[name]["pane_state"] = pane.state
             self._page_dialogs(sessions, now)
+            if self.automode_s > 0:
+                self._wake_stopped(sessions, read, now)
             if self.stall_s > 0:
                 # A slow launcher can hold a sweep up for a minute, so this pass needs the time it is now.
                 self._check_stalls(rows, sessions, read, lambda: now + time.monotonic() - began)
@@ -452,7 +469,8 @@ class Supervisor:
                 return _Reading(None, None)
             above = self.classifier.above_prompt(text) if self.stall_s > 0 else None
             digest = None if above is None else hashlib.sha256(above.encode("utf-8", "replace")).hexdigest()
-            return _Reading(self.classifier.classify(text).state, digest)
+            stopped = self.automode_s > 0 and self.classifier.stopped(text) is True
+            return _Reading(self.classifier.classify(text).state, digest, stopped)
         except Exception as e:                           # the exception's text may quote the pane: type only
             log.warning("fleetctl supervise: reading %s's pane failed: %s", row["name"], type(e).__name__)
             return _Reading(None, None)
@@ -512,6 +530,53 @@ class Supervisor:
             if pane == panes.DIALOG and episode["seconds"] >= self.dialog_page_s:
                 self._escalate("dialog:" + name, "PROMPT stuck: %s (%d min)"
                                % (name, max(1, episode["seconds"] // 60)), now, prefix="")
+
+    # ---- the auto-mode wake message ----
+    def _wake_stopped(self, sessions, read, now):
+        """Send WAKE_TEXT to every session that auto mode has stopped for automode_s. Time is counted as in
+        _page_dialogs: an unknown or missing reading neither ends the stop nor counts. Any other reading without the
+        banner ends it, and so does a session that is gone or stood down."""
+        for known in (self._autostops, self._wakes):
+            for name in set(known) - set(sessions):
+                del known[name]
+        due = []
+        for name, entry in sessions.items():
+            reading = read.get(name)
+            readable = reading is not None and reading.state not in (None, panes.UNKNOWN)
+            if entry["state"] not in ("alive", "unknown", "unchecked", "error") or (readable and not reading.stopped):
+                self._autostops.pop(name, None)
+                continue
+            stop = self._autostops.get(name)
+            if stop is None:
+                if not readable:
+                    continue
+                stop = self._autostops[name] = {"since": now, "seconds": 0.0, "seen_at": None}
+            if stop["seen_at"] is not None:
+                stop["seconds"] += max(0.0, now - stop["seen_at"])
+            stop["seen_at"] = now if readable else None
+            entry["automode_stop_since"] = stop["since"]
+            if (readable and stop["seconds"] >= self.automode_s
+                    and now >= self._wakes.get(name, {}).get("next_at", 0)):
+                due.append(name)
+        for name in due:
+            if not self._wake(name, now):
+                break                                    # a hanging bus may cost a sweep one timeout, not one per agent
+
+    def _wake(self, name, now):
+        """Send one wake message and set when the next may go out. True when it was sent."""
+        try:
+            sent = self.bus.send_dm(name, WAKE_TEXT) is True
+        except Exception as e:
+            log.warning("fleetctl supervise: the wake message to %s raised: %s", name, type(e).__name__)
+            sent = False
+        if sent:
+            self._wakes[name] = {"next_at": now + WAKE_REPEAT_S, "wait": 0.0}
+            log.info("fleetctl supervise: auto mode stopped %s, sent it a wake message", name)
+            return True
+        wait = min(self._wakes.get(name, {}).get("wait", 0.0) * 2 or WAKE_RETRY_S, WAKE_REPEAT_S)
+        self._wakes[name] = {"next_at": now + wait, "wait": wait}
+        log.warning("fleetctl supervise: the wake message to %s was not delivered, next try in %.0fs", name, wait)
+        return False
 
     # ---- the stalled-session check ----
     def _check_stalls(self, rows, sessions, read, clock):
@@ -580,7 +645,9 @@ class Supervisor:
         name = row["name"]
         rt = runtime_for(self.runtime, row)
         refused = ""
-        if not row.get("run_as"):                        # a run_as launcher starts its own account's server
+        if name in self._autostops:                      # the message left waiting may be our own wake message
+            refused = "auto mode stopped it"
+        elif not row.get("run_as"):                      # a run_as launcher starts its own account's server
             count = rt.session_count()
             if count is None or count < 2:
                 refused = "it may be the only session on its server"
@@ -803,16 +870,17 @@ def escalation_from_env(bus_factory=None, key="FLEETCTL_SUPERVISE_ESCALATE_TO"):
     return BusEscalation(bus, to)
 
 
-def _stall_bus(bus_factory=None):
-    """The bus that watches the agents' inboxes for the stall check, or None (logged) when none is configured. Its
-    own instance, never start()ed: it reads arrival times and admits nobody's messages."""
+def _agent_bus(keys, bus_factory=None):
+    """The bus that watches the agents' inboxes for the stall check and sends the wake messages, or None (logged with
+    `keys`, the settings that need it) when none is configured. Its own instance, never start()ed: it reads arrival
+    times and admits nobody's messages."""
     if bus_factory is None:
         from fleetctl import bus as _bus
         bus_factory = _bus.from_env
     bus = bus_factory(_all_registry_names)
     if bus is None:
-        log.error("fleetctl config: FLEETCTL_SUPERVISE_STALL_S is set but no bus is configured (FLEETCTL_BUS), "
-                  "stalled sessions are not detected")
+        log.error("fleetctl config: %s set but no bus is configured (FLEETCTL_BUS), so it has no effect",
+                  " and ".join(keys))
     return bus
 
 
@@ -849,12 +917,16 @@ def from_env(runtime=None, escalation=None, notifier=None):
     status_path = os.environ.get("FLEETCTL_SUPERVISE_STATUS_PATH", "").strip()
     dialog_page_s = _num("FLEETCTL_SUPERVISE_DIALOG_PAGE_S", DEFAULT_DIALOG_PAGE_S, 0)
     stall_s = _num("FLEETCTL_SUPERVISE_STALL_S", DEFAULT_STALL_S, 0)
+    automode_s = _num("FLEETCTL_SUPERVISE_AUTOMODE_S", DEFAULT_AUTOMODE_S, 0)
+    need_bus = [key for key, value in (("FLEETCTL_SUPERVISE_STALL_S", stall_s),
+                                       ("FLEETCTL_SUPERVISE_AUTOMODE_S", automode_s)) if value > 0]
     classifier = None
-    if status_path or dialog_page_s > 0 or stall_s > 0:     # nothing else needs the panes
+    if status_path or dialog_page_s > 0 or need_bus:        # nothing else needs the panes
         try:
             classifier = panes.classifier_from_env()
         except ValueError as e:
-            log.error("%s; no pane_state in the supervise status and no pages for stuck dialogs or stalled sessions", e)
+            log.error("%s; no pane_state in the supervise status, no pages for stuck dialogs or stalled sessions and "
+                      "no wake messages", e)
     return Supervisor(RegistryLoader(), runtime,
                       escalation=escalation or escalation_from_env(),
                       status_path=status_path,
@@ -865,7 +937,8 @@ def from_env(runtime=None, escalation=None, notifier=None):
                       host=os.environ.get("BROKER_HOST", "").strip(), notifier=notifier, classifier=classifier,
                       dialog_page_s=dialog_page_s, stall_s=stall_s,
                       stall_restart=os.environ.get("FLEETCTL_SUPERVISE_STALL_RESTART", "").strip().lower() in _TRUE,
-                      bus=_stall_bus() if stall_s > 0 and classifier is not None else None)
+                      automode_s=automode_s,
+                      bus=_agent_bus(need_bus) if need_bus and classifier is not None else None)
 
 
 def start_from_env():

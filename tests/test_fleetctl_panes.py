@@ -36,6 +36,7 @@ EXPECTED = {
     "unsent-looks-like-menu.txt": (UNSENT, "1. Yes"),
     "busy-footer-nbsp.txt": (BUSY, ""),
     "idle-footer-nbsp.txt": (IDLE, ""),
+    "idle-automode-banner.txt": (IDLE, ""),
 }
 
 
@@ -509,6 +510,42 @@ class StyledCaptureTests(unittest.TestCase):
             with self.subTest(fixture=name):
                 got = ClaudeCodeClassifier().classify(color(name))
                 self.assertEqual((got.state, got.composer), (state, composer), got.detail)
+
+
+class StoppedTests(unittest.TestCase):
+    """stopped(): idle, with the auto-mode banner close above the prompt."""
+
+    BANNER = "⏺ Auto mode is unavailable: made-up reason."
+
+    def stopped(self, text):
+        return ClaudeCodeClassifier().stopped(text)
+
+    def test_only_the_banner_fixture_is_stopped(self):
+        self.assertEqual([n for n in EXPECTED if self.stopped(fixture(n))], ["idle-automode-banner.txt"])
+
+    def test_banner_shapes(self):
+        for above in (self.BANNER, "Auto mode is unavailable", "  ⎿  Auto mode is unavailable now",
+                      "⏺ Auto mode is\n  unavailable, wrapped", "\x1b[2m" + self.BANNER + "\x1b[0m"):
+            self.assertTrue(self.stopped(screen(above=above)), above)
+
+    def test_quoted_or_mentioned_words_are_not_the_banner(self):
+        for above in ("⏺ It said Auto mode is unavailable.", "❯ Auto mode is unavailable, why?",
+                      '⏺ "Auto mode is unavailable" is a banner.', "⏺ Auto mode is unavailability-proof"):
+            self.assertFalse(self.stopped(screen(above=above)), above)
+
+    def test_only_the_last_fifteen_lines_count(self):
+        # screen() draws one blank line of its own between `above` and the prompt.
+        self.assertTrue(self.stopped(screen(above=self.BANNER + "\n  more" * 13)))
+        self.assertFalse(self.stopped(screen(above=self.BANNER + "\n  more" * 14)))
+
+    def test_not_idle_is_not_stopped(self):
+        for kw in ({"footer": MODE + " · esc to interrupt"}, {"prompt": "❯ half a thought"}):
+            self.assertFalse(self.stopped(screen(above=self.BANNER, **kw)), kw)
+        for text in (None, "", self.BANNER, "\x1b[5q" + screen(above=self.BANNER)):
+            self.assertFalse(self.stopped(text))
+
+    def test_other_harnesses_default_to_false(self):
+        self.assertFalse(panes.PaneClassifier.stopped(ClaudeCodeClassifier(), screen(above=self.BANNER)))
 
 
 class SuggestingRuntime(FakeRuntime):

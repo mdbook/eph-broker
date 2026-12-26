@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
 from fleetctl import context as X
+from fleetctl import inflight_check as I
 from fleetctl import tree_check
 from fleetctl.panes import BUSY, DIALOG, IDLE, UNSENT, Classification
 
@@ -1246,6 +1247,203 @@ class TreeCmdTests(unittest.TestCase):
             self.assertEqual(cm.exception.code, 2)
 
 
+class InflightTests(unittest.TestCase):
+    """The check for something still running, with real files at a fixed time, and what the watcher makes of it."""
+    NOW = 1800000000
+    TIMER = "a ScheduleWakeup timer is not due yet"
+
+    def setUp(self):
+        self.dir = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.cwd = os.path.join(self.dir, "my_agent.v2")
+        os.mkdir(self.cwd)
+        self.sessions = os.path.join(self.dir, "claude", "projects",
+                                     "".join(c if c.isalnum() else "-" for c in self.cwd))
+        os.makedirs(self.sessions)
+        self.row = row("agent-a", cwd=self.cwd, env={"CLAUDE_CONFIG_DIR": os.path.join(self.dir, "claude")})
+
+    def write(self, path, text, age):
+        Path(path).write_text(text)
+        os.utime(path, (self.NOW - age, self.NOW - age))
+
+    def mark(self, text, age=0):
+        self.write(os.path.join(self.cwd, ".inflight"), text, age)
+
+    def session(self, *entries, name="a", age=700):
+        self.write(os.path.join(self.sessions, name + ".jsonl"),
+                   "".join((e if isinstance(e, str) else json.dumps(e)) + "\n" for e in entries), age)
+
+    def call(self, age, call="t1", **args):
+        """The session entry of a ScheduleWakeup call made `age` seconds ago."""
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S.250Z", time.gmtime(self.NOW - age))
+        return {"type": "assistant", "timestamp": stamp, "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "SECRET"},
+            {"type": "tool_use", "id": call, "name": "ScheduleWakeup", "input": args}]}}
+
+    def check(self, **kw):
+        out = I.check(self.cwd, config_dir=os.path.join(self.dir, "claude"), now=self.NOW, **kw)
+        self.assertNotIn("SECRET", json.dumps(out))
+        return out["state"], out["reason"]
+
+    def test_mark_file(self):
+        self.session()
+        for text, age, want in (
+                ("", 0, "inflight"), ("", 12 * 3600 - 1, "inflight"), ("", 12 * 3600, "clear"),
+                ("SECRET build", 60, "inflight"), ("3 builds", 60, "inflight"),
+                ("%d a build" % (self.NOW + 1), 60, "inflight"), ("%d" % self.NOW, 60, "clear"),
+                ("%d" % (self.NOW + 10 ** 6), 12 * 3600, "clear")):
+            with self.subTest(text=text, age=age):
+                self.mark(text, age)
+                self.assertEqual(self.check()[0], want)
+                self.assertEqual(self.check(harness="codex")[0], want)
+
+    def test_mark_that_cannot_be_judged_is_unknown(self):
+        self.session()
+        os.mkfifo(os.path.join(self.cwd, ".inflight"))
+        self.assertEqual(self.check(), ("unknown", "its .inflight file cannot be checked: not a regular file"))
+        with patch.object(I.os, "open", side_effect=PermissionError(13, "Permission denied")):
+            self.assertEqual(self.check(), ("unknown", "its .inflight file cannot be checked: Permission denied"))
+        shutil.rmtree(self.cwd)
+        self.assertEqual(self.check(harness="codex")[0], "unknown")
+
+    def test_timers(self):
+        failed = {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t2", "is_error": True, "content": "SECRET"}]}}
+        for entries, want in (
+                ([self.call(700, delaySeconds=1200)], "inflight"),
+                ([self.call(700, delaySeconds=600)], "clear"),                                      # overdue
+                ([self.call(3700, delaySeconds=10 ** 9)], "clear"),                                 # at most an hour
+                ([self.call(800, delaySeconds=1200), self.call(700, "t2", stop=True)], "clear"),
+                ([self.call(800, delaySeconds=1200), self.call(700, "t2", stop=True), failed], "inflight"),
+                ([self.call(800, stop=True), self.call(700, "t2", delaySeconds=1200)], "inflight"),
+                ([self.call(800, stop=True), self.call(700, "t2", delaySeconds=1200), failed], "clear"),
+                ([self.call(700, delaySeconds="soon")], "inflight"),
+                ([dict(self.call(700, delaySeconds=1200), timestamp=None)], "inflight"),
+                (["ScheduleWakeup", "[" * 5000 + "ScheduleWakeup", '["ScheduleWakeup"]',
+                  {"message": {"content": "ScheduleWakeup"}}], "clear")):
+            with self.subTest(entries=entries):
+                self.session(*entries)
+                self.assertEqual(self.check(), (want, self.TIMER if want == "inflight" else ""))
+                self.assertEqual(self.check(harness="hermes"), ("clear", ""))
+
+    def test_reads_only_the_tail_of_the_newest_files(self):
+        timer = self.call(700, delaySeconds=1200)
+        with patch.object(I, "SESSION_TAIL", len(json.dumps(timer)) + 100):
+            self.session("SECRET" * 100 + "ScheduleWakeup", timer)      # its first line is cut off
+            self.assertEqual(self.check(), ("inflight", self.TIMER))
+            self.session(timer, "x" * 200)
+            self.assertEqual(self.check(), ("clear", ""))
+        self.session(timer, age=800)
+        for i in range(4):
+            self.session(name="b%d" % i)
+        self.assertEqual(self.check(), ("inflight", self.TIMER))
+        self.session(name="b4")                                         # now the timer is in the sixth newest
+        self.assertEqual(self.check(), ("clear", ""))
+
+    def test_recent_write_and_unreadable_sessions(self):
+        self.session(age=599)
+        self.assertEqual(self.check(), ("inflight", "a session file was written in the last 600s"))
+        self.assertEqual(self.check(idle_s=599), ("clear", ""))
+        os.unlink(os.path.join(self.sessions, "a.jsonl"))
+        self.assertEqual(self.check(), ("unknown", "it has no session files"))
+        with patch.object(I.os, "scandir", side_effect=PermissionError(13, "Permission denied")):
+            self.assertEqual(self.check(), ("unknown", "its session files cannot be read: Permission denied"))
+        os.rmdir(self.sessions)
+        self.assertEqual(self.check(), ("unknown", "its session files cannot be read: No such file or directory"))
+
+    # ---- in the watcher ----
+    def watch(self, page=None, **fields):
+        self.row.update(fields)
+        w, _, clear = watcher({"agent-a": 120000}, rows=[self.row], idle_s=0, inflight=True, page=page)
+        return w, clear
+
+    def holds(self, w, *ages):
+        """The reasons logged over sweeps this many seconds after NOW."""
+        with self.assertLogs("eph-broker.fleetctl.context", "WARNING") as cm:
+            X.log.warning("sentinel")
+            for age in ages:
+                w.sweep(now=self.NOW + age)
+        return [r.getMessage().partition("not force-cleared: ")[2] for r in cm.records[1:]]
+
+    def test_off_by_default(self):
+        self.mark("")
+        w, _, clear = watcher({"agent-a": 120000}, rows=[self.row], idle_s=0)
+        with patch.object(I, "check", side_effect=AssertionError("checked")):
+            w.sweep(now=self.NOW)
+        self.assertEqual(clear.calls, ["agent-a"])
+
+    def test_only_clear_allows_the_force_clear_and_a_hold_is_logged_once(self):
+        w, clear = self.watch()
+        self.assertEqual(self.holds(w, 0, 60), ["it has no session files"])
+        self.session(self.call(0, delaySeconds=600))
+        self.assertEqual(self.holds(w, 120, 180, 599), [self.TIMER])
+        self.assertEqual(clear.calls, [])
+        self.assertEqual(self.holds(w, 601), [])
+        self.assertEqual(clear.calls, ["agent-a"])
+
+    def test_the_same_hold_for_four_hours_is_paged_once(self):
+        pager = TC.Pager(deliver=False)
+        w, _ = self.watch(page=pager.escalate)
+        self.mark("")
+        self.holds(w, 0, 4 * 3600 - 1)
+        self.assertEqual(pager.pages, [])
+        self.holds(w, 4 * 3600)                                         # not delivered: sent again
+        pager.deliver = True
+        self.holds(w, 4 * 3600 + 60, 5 * 3600)
+        text = ("fleetctl context: agent-a is above its floor and has not been force-cleared for 4 h: "
+                "its folder has a current .inflight file")
+        self.assertEqual(pager.pages, [("context:agent-a", text)] * 2)
+        self.holds(w, 13 * 3600, 17 * 3600 - 1)                         # the mark ran out: another reason, from zero
+        self.assertEqual(len(pager.pages), 2)
+
+    def test_an_agent_on_its_own_account_needs_the_command(self):
+        self.session()
+        w, clear = self.watch(tmux_cmd="sudo tmux", tmux_socket="/run/a")
+        self.assertEqual(self.holds(w, 0), ["it runs under its own account and its row has no inflight_cmd"])
+        self.row["harness"] = "codex"
+        self.assertEqual((self.holds(w, 60), clear.calls), ([], ["agent-a"]))
+
+    def test_command_answers(self):
+        for code, want in (
+                ("print('{\"state\": \"clear\", \"reason\": \"\"}')", None),
+                ("print('{\"state\": \"inflight\", \"reason\": \"a\\\\nbuild\"}')", "a?build"),
+                ("print('{\"state\": \"unknown\", \"reason\": \"\"}')", "the in-flight check gave no reason"),
+                ("print('{\"state\": \"clear\"}')", "the in-flight check's answer has no known `state` with a "
+                                                    "`reason` text"),
+                ("print('{\"clean\": true, \"reason\": \"\"}')", "the in-flight check's answer has no known `state` "
+                                                                 "with a `reason` text"),
+                ("print('clear')", "the in-flight check's output is not JSON"),
+                ("raise SystemExit(1)", "the in-flight check failed with exit status 1")):
+            with self.subTest(code=code), patch.object(X, "TREE_CMD_WAIT_S", 20.0):
+                w, clear = self.watch(inflight_cmd=shlex.join([sys.executable, "-c", code]))
+                self.assertEqual(self.holds(w, 0, 60), [want] if want else [])
+                self.assertEqual(clear.calls, [] if want else ["agent-a"])
+
+    def test_a_hanging_command_holds_the_clear_and_is_named(self):
+        w, clear = self.watch(inflight_cmd=shlex.join([sys.executable, "-c", "import time; time.sleep(120)"]))
+        with patch.object(X, "TREE_CMD_WAIT_S", 0.05), patch.object(X, "TREE_CMD_TIMEOUT_S", 0.5):
+            self.assertEqual(self.holds(w, 0), [])
+            self.assertTrue(w._inflight_checks["agent-a"].answered.wait(20))
+            self.assertEqual(self.holds(w, 60), ["the in-flight check timed out after 0.5s"])
+        self.assertEqual(clear.calls, [])
+
+    def test_command_end_to_end(self):
+        # A wrapper as in docs/fleetctl.md. The broker's config must not matter: the account often may not read it.
+        wrapper = os.path.join(self.dir, "wrapper")
+        Path(wrapper).write_text("#!/bin/sh\ncd %s && exec %s -m fleetctl.inflight_check %s \"$@\"\n"
+                                 % tuple(map(shlex.quote, (str(ROOT), sys.executable, self.cwd))))
+        os.chmod(wrapper, 0o755)
+        self.session()
+        os.utime(os.path.join(self.sessions, "a.jsonl"))
+        env = dict(self.row["env"], BROKER_CONFIG="/nonexistent/broker.json", BROKER_SITE_ENV="/nonexistent/site.conf")
+        with patch.dict(os.environ, env), patch.object(X, "TREE_CMD_WAIT_S", 20.0):
+            w, clear = self.watch(inflight_cmd=shlex.quote(wrapper))
+            w.idle_s = 900.0
+            self.assertEqual(self.holds(w, 0, 900), ["a session file was written in the last 900s"])
+            self.row["harness"] = "codex"                               # passed on too: no session files for Codex
+            self.assertEqual((self.holds(w, 960), clear.calls), ([], ["agent-a"]))
+
+
 class UnreadableLogTests(unittest.TestCase):
     LOGGER = "eph-broker.fleetctl.context"
 
@@ -1338,6 +1536,10 @@ class ConfigTests(unittest.TestCase):
         # The pane source routes each name to its row's own server, over the clear driver's runtime.
         self.assertIs(w.source.sources["claude-code"].runtime.base, pane)
         self.assertIsNotNone(w.clear)
+        self.assertIs(w.inflight, False)
+        self.assertEqual(w.page, drv.page_sink.escalate)
+        with self.env(FLEETCTL_CONTEXT="1", FLEETCTL_CONTEXT_INFLIGHT="on"):
+            self.assertIs(X.from_env(clear_driver=drv, bus_factory=lambda names: FakeBus()).inflight, True)
 
     def test_default_floors_path_is_in_the_config_dir(self):
         with self.env(CONFIG_DIR="/etc/eph-broker"):

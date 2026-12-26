@@ -51,6 +51,7 @@ from trackers.github import GitHubTracker   # native opened-issue intake and iss
 from trackers.vikunja import VikunjaTracker, _TICKET_DONE_RE, _ticket_text_is_done   # noqa: F401
 from worktree import KEEP_REPO_INSTRUCTIONS   # charters stay in the checkout: the brief must not say otherwise
 from worktree import CutShaMismatch      # Review worktree could not be cut at the MR head
+from worktree import LeftoverWorktree    # an earlier run's folder is in the way: no fetch or branch problem
 import inbox_accounts   # spawn-time fail-closed account gate (inbox_fact_block / UnknownInboxAccount)
 import routing   # general worker: spawn-time repo-allowlist gate (general_repo_allowed)
 from dispatch import PrioritySlots, RepoLock
@@ -60,6 +61,7 @@ import write_grant   # Deterministic infra live-write grants (mcp-rw.sh) + their
 import repo_companions
 import runtime_settings
 import site_env
+import worker_processes
 from prompts import PromptNotApproved   # mr-review quick-tier prompt soft-fallback (see the load() try/except)
 from transcript_redaction import _redact_secretish
 
@@ -870,6 +872,8 @@ def worker_env(base, route, backend_env=None, worker=None):
                        BROKER_MAIL_ARCHIVE="1" if archive else "0")
     env.update(routing.worker_git_identity(route))
     _worker_git_trust(env, worker)
+    if getattr(worker, "process_mark", None):
+        env[worker_processes.MARK_ENV] = worker.process_mark    # last, so no route or backend env can replace it
     if worker is not None:
         # A write relay with SSH settings of its own needs its files bound, also on a row without a bridge grant.
         _worker_ssh(env, base, worker, mcp_granted=_worker_mcp_granted(route) or (
@@ -2705,6 +2709,7 @@ class Worker:
     def __init__(self, key, run_id, worktree, readonly_cwd=False, required_sandbox=False):
         self.key = key
         self.run_id = run_id
+        self.process_mark = worker_processes.new_mark()     # in the env of all its processes, to end them with the run
         self.worktree = worktree
         self.git_worktree = None if readonly_cwd else worktree  # broker overrides for a subdirectory cwd
         # The cwd the sandbox binds WRITABLE. A routes.json `workdir` row (readonly_cwd) runs in a live agent home
@@ -4253,6 +4258,15 @@ class CCAdapter(Adapter):
             "<code>base:</code> line to work from the default branch, then re-trigger.</p>"), run_id)
         self._alert_ops(f"code worker {key} rejected: {reason}", subject=f"reject:{key}")
 
+    def _refuse_leftover_worktree(self, key, run_id, reason):
+        """An earlier run's folder is in the way of the new worktree -> no worker. The ticket is fine. Never raises."""
+        log.warning("code spawn REJECTED key=%s: %s (fail-closed, no worker cut)", key, reason)
+        self._post_ticket_note(key, (
+            f"<p><b>Blocked:</b> no code worker was spawned (fail-closed).</p><p>{html.escape(reason)}.</p>"
+            "<p>Nothing is wrong with the ticket or its branch. The operator has been notified; re-trigger once the "
+            "folder is gone.</p>"), run_id)
+        self._alert_ops(f"code worker {key} rejected: {reason}", subject=f"reject:{key}")
+
     def _refuse_sync_clone(self, key, run_id, reason):
         """A granted worker's separate clone could not give a fresh cut -> no worker, never old code. Never raises."""
         log.warning("code spawn REJECTED key=%s: %s (fail-closed, no worker cut)", key, reason)
@@ -4689,6 +4703,7 @@ class CCAdapter(Adapter):
             if worker:
                 result.update(session_id=worker.session_id or worker.stream_session, turn_count=worker.turns)
                 worker.done = True
+                worker_processes.end(worker.process_mark, key)
                 with self._lock:
                     self._workers.pop(key, None)
             try:
@@ -5348,6 +5363,9 @@ class CCAdapter(Adapter):
                         why = sync_clone.redact(why)
                     if continuation:
                         raise                           # Report the saved WIP failure, not the ticket's base
+                    elif isinstance(e, LeftoverWorktree):
+                        attempted = False                # nothing was cut; a later trigger may succeed
+                        self._refuse_leftover_worktree(key, run_id, str(e))
                     elif continue_branch:
                         self._refuse_continue_mr(key, run_id, f"could not fetch continue-mr branch "
                                                  f"{continue_branch!r} ({why})")
@@ -5725,6 +5743,8 @@ class CCAdapter(Adapter):
                 self._note_review_refused(key, brief, run_id, e)
             self._chat_notice(chat_zc, CHAT_LIMIT_REPLY, run_id)   # A dead chat worker tells its sender
         finally:
+            # First: a command still running in the background could change the tree while it is published or removed.
+            worker_processes.end(getattr(worker, "process_mark", None), key)
             # Judge the committed deliverable on every stop, not the presence of a final envelope.
             # Unstaged/uncommitted tracked work still falls back to recovery, never the normal MR path.
             if (worktree and worker is not None and (publish or {}).get("code_repo_path")
@@ -6908,6 +6928,9 @@ class CCAdapter(Adapter):
                     worker.proc.kill()                   # pid: kill only
                 except OSError:
                     pass
+        # Also what it started in other sessions. Here and not only in the worker thread: a leftover that holds the
+        # CLI's pipes would keep that thread waiting. The thread's own cleanup catches a launch that raced this one.
+        worker_processes.end(getattr(worker, "process_mark", None), key)
         worker.cmdq.put(("close",))                      # wake the loop so it exits, removes the worktree, reclaims slot
         steer.clear_inbox(key)                           # undelivered dashboard messages die with the worker
         # JOIN the worker thread here so its finally-block

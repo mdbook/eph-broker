@@ -2,10 +2,18 @@
 
 ## Unreleased
 
+- When a worker's run is over, the broker ends every process the worker started, including background commands in a
+  session of their own, before it removes the worktree. When an earlier run's worktree folder can't be removed, the
+  rejection now says so instead of blaming the fetch. See
+  [docs/worker-runtime.md](docs/worker-runtime.md#processes-a-worker-leaves-behind).
 - The broker no longer sends a `NO-FIRST-TURN` alert for a ticket that is waiting for a free turn slot or a repository
   lock. The five minutes to start count again from the end of the wait.
 - fleetctl has a store that lends bot identities from a pool to temporary agents, never one identity to two agents. It
   is off by default and nothing uses it yet. See [docs/fleetctl.md](docs/fleetctl.md#identity-leases).
+- fleetctl can wake an agent that Claude Code's "Auto mode is unavailable" banner left idle: it sends the agent one
+  fixed message, at most every 30 minutes, and the Fleet view shows since when it stands still. Off by default:
+  `FLEETCTL_SUPERVISE_AUTOMODE_S` sets the wait and it needs a bus. See
+  [docs/fleetctl.md](docs/fleetctl.md#agents-stopped-by-auto-mode).
 - fleetctl can read plan usage files and work out which mode the usage calls for (`fleetctl/usage.py`). Nothing uses
   the answer yet. See [docs/fleetctl.md](docs/fleetctl.md#plan-usage).
 - The Fleet view reads fleetctl's own status file. With `SUPERVISOR_STATUS_PATH` set to the file at
@@ -50,6 +58,11 @@
   broker's account needs no read access to the agent's files. The wrapper picks the folder, which may differ from the
   row's `cwd`. Rows without the key work as before. An example wrapper is in
   [docs/fleetctl.md](docs/fleetctl.md#checking-a-tree-as-the-agents-own-account).
+- The fleetctl context watcher can hold back a force-clear while an agent that looks idle still has something running: a
+  current `.inflight` file, a pending `ScheduleWakeup` timer or a freshly written session file. Turn it on with
+  `FLEETCTL_CONTEXT_INFLIGHT`; it is off by default. **Claude Code agents on their own account then need the new row key
+  `inflight_cmd`**, or they are never force-cleared. See
+  [docs/fleetctl.md](docs/fleetctl.md#holding-back-while-something-is-running).
 - fleetctl's liveness checks and context reading for Claude Code, Codex and Hermes sit behind one driver class per
   harness in `fleetctl/drivers.py`. Nothing behaves differently. To add a harness, see
   [docs/fleetctl.md](docs/fleetctl.md#harness-drivers).

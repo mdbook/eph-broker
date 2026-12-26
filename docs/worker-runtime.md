@@ -54,6 +54,20 @@ directly in that `t` folder and never follows a symlink out of one.
 This bounds the worker root, not every nested socket path. Pytest `tmp_path` adds username and test-name
 directories that can still exceed the AF_UNIX limit; socket tests must keep their full paths short.
 
+## Processes a worker leaves behind
+
+A harness starts background commands in a session of their own, so they outlive it. When a run is over (finished, failed,
+out of time or stopped), the broker ends every process the worker started, before it publishes or removes the
+worktree. Between the turns of one run, background commands are left alone.
+
+Each run has a random `EPH_WORKER_MARK` in its environment, which its processes inherit. The broker looks for that
+value in `/proc` and kills only the processes that carry it, and their children. With `WORKER_SANDBOX=off`, a process
+that cleared its environment and whose parent is gone is not found. In the sandbox, all processes of a turn end with
+that turn.
+
+If an earlier run's worktree folder is still there when the next run starts, no worker starts, and the ticket comment
+and the ops alert name the folder. Trigger the ticket again once the folder is gone.
+
 ## Interrupted worker commits
 
 With `TURN_CAP_PUBLISH_CLEAN_COMMIT=1`, a stopped code worker's commit ahead of the cut can take the

@@ -30,7 +30,7 @@ _ENV_KEYS = ("FLEETCTL_SUPERVISE", "FLEETCTL_SUPERVISE_PERIOD_S", "FLEETCTL_SUPE
              "FLEETCTL_SUPERVISE_BACKOFF_MAX_S", "FLEETCTL_SUPERVISE_ESCALATE_AFTER",
              "FLEETCTL_SUPERVISE_STATUS_PATH", "FLEETCTL_SUPERVISE_ESCALATE_TO", "FLEETCTL_REGISTRY_PATH",
              "FLEETCTL_SUPERVISE_DIALOG_PAGE_S", "FLEETCTL_PANE_CLASSIFIER",
-             "FLEETCTL_SUPERVISE_STALL_S", "FLEETCTL_SUPERVISE_STALL_RESTART",
+             "FLEETCTL_SUPERVISE_STALL_S", "FLEETCTL_SUPERVISE_STALL_RESTART", "FLEETCTL_SUPERVISE_AUTOMODE_S",
              "BROKER_HOST", "FLEETCTL_SESSION_RUNTIME", "FLEETCTL_BUS", "FLEETCTL_BUS_DOMAIN",
              "FLEETCTL_BUS_ADDRESS_PATTERN", "FLEETCTL_BUS_BOT_ENV")
 
@@ -686,8 +686,172 @@ def test_stall_settings():
     inbox = InboxBus()
     sup = _dialog_sup([_row("helper-b")], StallRuntime({"helper-b": "idle"}), FakeSink(), bus=inbox, stall_restart=True)
     sup.sweep(now=1000)
-    assert inbox.watched is None and sup._stalls == {} and sup._pane_state(_row("helper-b")) == ("idle", None)
+    assert inbox.watched is None and sup._stalls == {} and sup._pane_state(_row("helper-b")) == ("idle", None, False)
     ok("the stall check is off by default, needs a bus, and does nothing at all while off")
+
+
+# ---- the auto-mode wake message ----
+class WakeBus(InboxBus):
+    """An InboxBus that also sends. `works` is send_dm's answer, or an exception to raise. A sent DM is waiting in the
+    agent's inbox afterwards, as on a real bus."""
+
+    def __init__(self):
+        super().__init__()
+        self.sent, self.works, self.now, self.watched = [], True, 0, {}
+
+    def send_dm(self, name, text):
+        self.sent.append((self.now, name, text))
+        if isinstance(self.works, Exception):
+            raise self.works
+        if self.works:
+            self.dms.setdefault(name, []).append(self.now)
+        return self.works
+
+
+with open(os.path.join(HERE, "fixtures", "panes", "claude-code", "idle-automode-banner.txt"), encoding="utf-8") as _f:
+    BANNER = PRIVATE + "\n" + _f.read()
+
+
+class Wake:
+    """Agents on StallRuntime screens, or `banner` for the fixture, swept every 30 s from t=0, 300 s limit."""
+
+    def __init__(self, names=("helper-b",), automode_s=300, **kw):
+        self.rt, self.sink, self.bus, self.t = StallRuntime({}), FakeSink(), WakeBus(), -30
+        self.rt.alive = set(names)
+        for name in names:
+            self.show("banner", name)
+        self.sup = _dialog_sup([_row(n) for n in names], self.rt, self.sink, automode_s=automode_s, bus=self.bus, **kw)
+
+    def show(self, state, name="helper-b"):
+        self.rt.panes[name] = (lambda: BANNER) if state == "banner" else state
+
+    def run(self, seconds):
+        """Sweep for `seconds`; the times of the messages tried meanwhile."""
+        before = len(self.bus.sent)
+        for _ in range(seconds // 30):
+            self.t += 30
+            self.bus.now = self.t
+            self.sup.sweep(now=self.t)
+        return [t for t, _, _ in self.bus.sent[before:]]
+
+    def since(self, name="helper-b"):
+        return self.sup.status()["sessions"][name].get("automode_stop_since")
+
+
+def test_automode_stop_is_woken_after_the_wait_and_at_most_every_30_min():
+    w = Wake()
+    assert w.run(300) == [] and w.since() == 0                  # t=0..270
+    assert w.run(30) == [300] and w.bus.sent[0][1:] == ("helper-b", S.WAKE_TEXT)
+    assert w.run(3600) == [2100, 3900] and w.since() == 0
+    # A new stop starts its own wait, but the repeat limit holds across stops.
+    w.show("busy"); w.run(30)
+    assert w.since() is None and not w.sup._autostops
+    w.show("banner")
+    assert w.run(1800) == [5700] and w.since() == 3960
+    assert w.sink.sent == [] and w.rt.kills == [] and w.rt.spawns == []
+    ok("an agent under the banner gets one fixed DM after the wait, repeated at most every 30 minutes")
+
+
+def test_automode_episode_rules():
+    for other in ("busy", "idle", "unsent", "dialog"):          # working, no banner, someone is there
+        w = Wake()
+        w.run(270); w.show(other)
+        assert w.run(3600) == [] and w.since() is None, other
+        w.show("banner")
+        assert w.run(300) == [] and w.run(30) == [w.t], other   # the wait starts again
+    for blind in ("unknown", None):                             # cannot tell: the stop stays, its time does not count
+        w = Wake()
+        w.run(180); w.show(blind)
+        assert w.run(3600) == [] and w.since() == 0, blind
+        w.show("banner")
+        assert w.run(120) == [] and w.run(30) == [w.t], blind
+    w = Wake()
+    w.run(270); w.sup.loader.rows = [_row("helper-b", stood_down=True)]
+    assert w.run(600) == [] and w.since() is None
+    w.sup.loader.rows = []
+    w.run(30)
+    assert not w.sup._autostops and not w.sup._wakes
+    ok("busy, any screen without the banner and stand-down end the stop; an unreadable pane only pauses it")
+
+
+def test_automode_words_far_up_do_not_wake():
+    w = Wake()
+    head, prompt = BANNER.split("\n" + "─" * 20, 1)
+    far = head + "\n  later output" * 20 + "\n" + "─" * 20 + prompt
+    w.rt.panes["helper-b"] = lambda: far
+    assert w.run(3600) == [] and w.since() is None and w.sup.status()["sessions"]["helper-b"]["pane_state"] == "idle"
+    # Nor does the echo of the wake message itself.
+    w.rt.panes["helper-b"] = lambda: S.WAKE_TEXT + "\n" + StallRuntime._END["idle"]
+    assert w.run(3600) == [] and w.since() is None
+    ok("the banner's words far up in the text, or the echoed wake message, wake nobody")
+
+
+def test_automode_failing_bus_backs_off():
+    for failure in (False, RuntimeError(PRIVATE)):
+        w = Wake()
+        w.bus.works = failure
+        tried = w.run(7530)
+        assert [b - a for a, b in zip(tried, tried[1:])] == [60, 120, 240, 480, 960, 1800, 1800], tried
+        w.bus.works = True
+        assert len(w.run(1800)) == 1 and w.sup._wakes["helper-b"]["wait"] == 0
+    # One failure ends the sweep's sending, so a hanging bus costs one timeout; the others follow.
+    w = Wake(names=("agent-a", "agent-b"))
+    w.bus.works = False
+    assert w.run(330) == [300]
+    w.bus.works = True
+    w.run(60)
+    assert [(t, n) for t, n, _ in w.bus.sent] == [(300, "agent-a"), (330, "agent-b"), (360, "agent-a")], w.bus.sent
+    ok("a failed wake message is tried again after 60 s, doubling up to 30 minutes")
+
+
+def test_automode_stop_is_never_restarted():
+    w = Wake(stall_s=600, stall_restart=True)
+    w.run(3600)
+    assert w.rt.kills == [] and w.rt.spawns == [], "the unanswered wake message must not lead to a restart"
+    assert [t for _, t in w.sink.sent] == ["STALLED: helper-b (10 min), not restarted: auto mode stopped it"]
+    ok("an agent that ignores its wake message is paged by the stall check, never restarted")
+
+
+def test_automode_keeps_pane_text_out():
+    lines, status = [], os.path.join(_TMP.name, "automode-status.json")
+    handler = logging.Handler()
+    handler.emit = lambda record: lines.append(logging.Formatter().format(record))
+    root = logging.getLogger("eph-broker")
+    level = root.level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    try:
+        w = Wake(status_path=status)
+        w.bus.works = RuntimeError(PRIVATE)
+        w.run(330)
+        w.bus.works = True
+        w.run(60)
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(level)
+    with open(status) as f:
+        out = "\n".join(lines) + repr(w.bus.sent) + f.read()
+    assert "sent it a wake message" in out and '"automode_stop_since": 0' in out
+    assert PRIVATE not in out and "safety check" not in out, out
+    ok("the wake message, the log and the status file hold no pane text")
+
+
+def test_automode_settings():
+    def build():
+        return S.from_env(runtime=FakeRuntime(), escalation=FakeSink())
+    base = {"FLEETCTL_SUPERVISE": "1", "FLEETCTL_SUPERVISE_DIALOG_PAGE_S": "0"}
+    bus = {"FLEETCTL_BUS": "zulip", "FLEETCTL_BUS_DOMAIN": "bus.example.com",
+           "FLEETCTL_BUS_BOT_ENV": "/nonexistent/.ctl-bot-env"}
+    sup = _with_env(dict(base, **bus), build)
+    assert (sup.automode_s, sup.bus, sup.classifier) == (0, None, None)
+    assert _with_env(dict(base, FLEETCTL_SUPERVISE_AUTOMODE_S="-5", **bus), build).automode_s == 0
+    on = dict(base, FLEETCTL_SUPERVISE_AUTOMODE_S="300")
+    assert _with_env(on, build).automode_s == 0                 # no bus: off, with an error in the log
+    sup = _with_env(dict(on, **bus), build)
+    assert sup.automode_s == 300 and sup.stall_s == 0 and isinstance(sup.bus, B.Bus) and sup.classifier is not None
+    w = Wake(automode_s=0)
+    assert w.run(3600) == [] and w.since() is None
+    ok("the wake message is off by default and needs a bus; off, nothing is sent or shown")
 
 
 def test_above_prompt_ignores_the_prompt_and_footer():

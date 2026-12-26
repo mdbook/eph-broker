@@ -82,6 +82,11 @@ class PaneClassifier(abc.ABC):
         an agent on a harness without this is never judged stalled."""
         return None
 
+    def stopped(self, text):
+        """Whether the harness itself ended the agent's turn early and the agent now sits idle until someone writes to
+        it. The supervise loop then wakes it with a message. Must not raise. The default is False: never woken."""
+        return False
+
 
 # Styled captures ---------------------------------------------------------------------------------------------
 
@@ -172,6 +177,11 @@ _OPTION_CURSOR = re.compile(r"^\s*[│\s]*[❯>]\s*\d+\.\s+\S")
 _DIALOG_FOOTER = re.compile(r"\b(esc to cancel|enter to (confirm|select)|esc to exit)\b", re.IGNORECASE)
 # The fresh-session hint inside an empty prompt, matched by its words so it counts even when it is not drawn dim.
 _PLACEHOLDER = re.compile(r'^Try "[^"\n]*"$')
+# The banner Claude Code ends a turn with when its auto-mode check cannot be reached, and how many lines above the
+# prompt it may be. It starts its line, after a glyph or indent at most; a quote or a prompt marker before it means
+# someone is only quoting it.
+_AUTOMODE_BANNER = re.compile(r"""^[^\w\n>❯"'`]*Auto\s+mode\s+is\s+unavailable\b""", re.MULTILINE)
+_AUTOMODE_LINES = 15
 _AMBIGUOUS = "ambiguous"                                        # _find_prompt's answer for an untrustworthy screen
 
 
@@ -241,6 +251,13 @@ class ClaudeCodeClassifier(PaneClassifier):
         except Exception as e:                      # as in classify(); the exception may quote the pane: type only
             log.error("claude-code classifier failed to read above the prompt: %s", type(e).__name__)
             return None
+
+    def stopped(self, text):
+        """True when the pane is idle and the auto-mode banner is among the last lines above the prompt."""
+        if self.classify(text).state != IDLE:
+            return False
+        above = (self.above_prompt(text) or "").split("\n")[-_AUTOMODE_LINES:]
+        return _AUTOMODE_BANNER.search("\n".join(above)) is not None
 
     @staticmethod
     def _split(text, mask):

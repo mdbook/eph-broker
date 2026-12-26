@@ -457,6 +457,9 @@ CC local-thinking and upstream fail-fast switches are per-row booleans in `routi
 | `CD_ACCEPT_HERMES` | off | Lets a hermes reviewer's PASS auto-merge under CD. |
 | `EXEC_GATE` | `deny` | Who judges a general worker's shell and write calls: `deny`, `none`, `exec`, `portcullis` or `portcullis03` ([hermes.md](hermes.md#plugging-in-your-own-exec-gate-general-worker-only)). |
 | `EXEC_GATE_COMMAND` | unset | With `exec`: the program that gets each request as JSON on stdin. |
+| `EXEC_GATE_PREPARE_COMMAND` | unset (off) | With `exec`: command that sets the gate up for an agent before `fleetctl start` starts it ([contract](fleetctl.md#preparing-the-command-gate)). |
+| `EXEC_GATE_PREPARE_ENV` | unset (none) | Comma list of the env names that command may set for the agent. |
+| `EXEC_GATE_CLEANUP_COMMAND` | unset (off) | Command that undoes it after `fleetctl stop` or a failed start. |
 | `EXEC_GATE_PORTCULLIS_WRAPPER` | unset (required) | With `portcullis`: absolute path of the hook-mode wrapper. |
 | `EXEC_GATE_PORTCULLIS_HOOK` | unset (required) | Absolute path of the hook script. |
 | `EXEC_GATE_PORTCULLIS_PYTHON` | unset (required) | Absolute path of the hook's interpreter. |
@@ -700,6 +703,7 @@ reads the registry until both `BROKER_HOST` and `FLEETCTL_REGISTRY_PATH` are set
 | `FLEETCTL_REGISTRY_PATH` | unset | The standing-session registry JSON. Unset: no sessions. |
 | `FLEETCTL_SESSIONS_DIR` | unset (off) | Absolute path of a folder with one JSON file per [temporary agent](fleetctl.md#temporary-agents). Refused when others can write to it. Needs the two settings above. |
 | `FLEETCTL_LAUNCH_PATH` | unset (off) | JSON file that says how `fleetctl start` starts an agent of each harness, and below which folders ([format](fleetctl.md#starting-one)). Needs the settings above, `FLEETCTL_LEASE_POOL_PATH` and `FLEETCTL_LEASE_STATE_DIR`. |
+| `FLEETCTL_REQUIRE_GATE` | unset (off) | Refuses `fleetctl start` unless the `EXEC_GATE` provider [prepares the session](fleetctl.md#preparing-the-command-gate). Anything but `0`, `false`, `no` or `off` turns it on. |
 | `FLEETCTL_ROLE` | `embedded` | Which process runs the control plane: `embedded` is the broker, `separate` is `python3 -m fleetctl serve` ([fleetctl.md](fleetctl.md#its-own-process)). With an unknown value neither does. Needs a restart. |
 | `FLEETCTL_STATE_DIR` | `~/.local/state/fleetctl` | Absolute path of the folder with the control plane's lock file and its record of restarts on request. Give the broker and `serve` the same one. Needs a restart. |
 | `FLEETCTL_BIND_HOST`, `FLEETCTL_PORT` | `127.0.0.1`, `8788` | Address `serve` listens on. It has no login, so any other host logs a warning. Needs a restart. |

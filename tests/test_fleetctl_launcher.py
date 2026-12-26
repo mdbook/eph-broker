@@ -108,6 +108,8 @@ class Case(unittest.TestCase):
             "BROKER_HOST": "box-a", "FLEETCTL_REGISTRY_PATH": self.path("registry.json"), "FLEETCTL_MODE_PATH": "",
             "FLEETCTL_SESSIONS_DIR": self.folder, "BROKER_HMAC_SECRET": SECRET, "GITLAB_MR_TOKEN": SECRET}))
         self.enter(patch("fleetctl.hermes.alive", lambda row: os.path.exists(self.up)))
+        for key in [k for k in os.environ if k.startswith("EXEC_GATE") or k == "FLEETCTL_REQUIRE_GATE"]:
+            del os.environ[key]                         # the patch above puts them back
         registry._told.clear()
 
     def enter(self, patcher):
@@ -397,6 +399,115 @@ class UnclearTests(Case):
         self.write("agent", "#!/bin/sh\n")              # returns, but the gateway never answers
         self.templates["hermes"]["stop_argv"] = ["false"]
         self.assert_kept("not known to be ready", self.spec("hermes", model=""))
+
+
+class GateTests(Case):
+    """The gate's commands are real scripts. `prepared` exists from the prepare command until the clean-up."""
+
+    def setUp(self):
+        super().setUp()
+        self.prepared, self.calls = self.path("prepared"), self.path("calls")
+        self.gate('echo \'{"env": {"GATE_DIR": "/run/gate/job a"}}\'')
+        self.script("cleanup", 'echo "cleanup $*" >> %s; rm -f %s' % (self.calls, self.prepared))
+        self.enter(patch.dict(os.environ, {
+            "EXEC_GATE": "exec", "EXEC_GATE_PREPARE_COMMAND": self.path("prepare"), "EXEC_GATE_PREPARE_ENV": "GATE_DIR",
+            "EXEC_GATE_CLEANUP_COMMAND": self.path("cleanup"), "FLEETCTL_REQUIRE_GATE": "1"}))
+
+    def script(self, name, body):
+        os.chmod(self.write(name, "#!/bin/sh\n%s\n" % body), 0o700)
+
+    def gate(self, body):
+        self.script("prepare", 'echo "prepare $*" >> %s; touch %s\n%s' % (self.calls, self.prepared, body))
+
+    def called(self):
+        return [line.split()[0] for line in Path(self.calls).read_text().splitlines()]
+
+    def test_the_agent_gets_the_values_and_stop_cleans_up(self):
+        launch = self.launcher()
+        launch.start(self.spec())
+        self.assertIn("GATE_DIR=/run/gate/job a", self.runtime.spawns[0][1])
+        self.assertEqual(Path(self.calls).read_text(),
+                         "prepare job-a claude-code  %s\n" % self.path("roots/job"))
+        self.launcher().stop("job-a")                   # as another process would: all it has is the claim file
+        self.assertEqual((self.called(), os.path.exists(self.prepared)), (["prepare", "cleanup"], False))
+        self.assertEqual((os.listdir(self.folder), self.store.list()), ([], []))
+
+    def test_the_account_and_a_direct_launch(self):
+        self.templates["hermes"]["account_argv"] = ["env"]
+        self.templates["hermes"]["row"]["run_as"] = "helper"
+        launch = self.launcher()
+        launch.start(self.spec("hermes", model=""))
+        self.assertIn("job-a hermes helper /", Path(self.calls).read_text())
+        self.assertEqual(json.loads(Path(self.up).read_text())["env"]["GATE_DIR"], "/run/gate/job a")
+        launch.stop("job-a")
+        self.assertFalse(os.path.exists(self.prepared))
+
+    def test_a_gate_that_does_not_prepare_refuses_the_start(self):
+        with patch.object(L.providers.command, "TIMEOUT_S", 1.0):
+            for body, text in (("exit 3", "exited 3"), ("sleep 20", "took longer"), ("echo '{'", "no JSON"),
+                               ("""echo '{"env": {"PATH": "/x"}}'""", "does not list"),
+                               ("""echo '{"env": {"GATE_DIR": 5}}'""", "not printable text"),
+                               ("""printf %s '{"env": {"GATE_DIR": "a\\u0000 b"}}'""", "not printable text")):
+                with self.subTest(body):
+                    self.gate(body)
+                    self.assert_undone(L.LaunchError, text)
+                    self.assertFalse(os.path.exists(self.prepared))
+        self.assertEqual(self.runtime.spawns, [])
+
+    def test_a_failed_start_cleans_up_and_an_unclear_one_waits_for_stop(self):
+        self.runtime.error = SessionError("refused")
+        self.assert_undone(L.LaunchError, "refused")
+        self.assertEqual(self.called(), ["prepare", "cleanup"])
+        self.runtime.error = SessionError("outcome indeterminate")
+        self.assert_kept("indeterminate")
+        self.assertTrue(os.path.exists(self.prepared))
+        self.launcher().stop("job-a")
+        self.assertFalse(os.path.exists(self.prepared))
+
+    def test_a_clean_up_that_fails_can_be_run_again(self):
+        cleanup = Path(self.path("cleanup")).read_text()
+        for start_fails in (False, True):
+            self.runtime.error = SessionError("refused") if start_fails else None
+            self.script("cleanup", "exit 4")
+            launch = self.launcher()
+            if start_fails:
+                with self.assertRaisesRegex(L.LaunchError, "refused"):
+                    launch.start(self.spec())
+                self.assertIn("could not be undone", self.sink.sent[0][1])
+            else:
+                launch.start(self.spec())
+            with self.assertRaisesRegex(L.Unclear, "clean-up failed .*exited 4"):
+                launch.stop("job-a")
+            self.assertEqual((self.store.list(), os.listdir(self.folder)), ([], [".job-a.lease"]))
+            self.write("cleanup", cleanup)
+            launch.stop("job-a")
+            self.assertEqual((os.listdir(self.folder), os.path.exists(self.prepared)), ([], False))
+
+    def test_a_missing_row_still_keeps_the_lease_and_the_clean_up(self):
+        launch = self.launcher()
+        launch.start(self.spec())
+        os.unlink(os.path.join(self.folder, "job-a.json"))
+        with self.assertRaisesRegex(L.LaunchError, "job-a.json is missing"):
+            launch.stop("job-a")
+        self.assertEqual((len(self.store.list()), self.called()), (1, ["prepare"]))
+        claim = Path(self.folder, ".job-a.lease")
+        claim.write_text(claim.read_text().replace("\ntried", ""))
+        launch.stop("job-a")
+        self.assertEqual((self.store.list(), self.called()), ([], ["prepare", "cleanup"]))
+
+    def test_require_gate(self):
+        for change in ({"EXEC_GATE": "none"}, {"EXEC_GATE": ""}, {"EXEC_GATE": "portcullis"},
+                       {"EXEC_GATE_PREPARE_COMMAND": ""}, {"EXEC_GATE": "none", "FLEETCTL_REQUIRE_GATE": "ture"}):
+            with self.subTest(change), patch.dict(os.environ, change):
+                self.assert_undone(L.LaunchError, "FLEETCTL_REQUIRE_GATE is on")
+        for value in ("", "0", "off"):                  # not required: a provider without the hook changes nothing
+            with self.subTest(value), patch.dict(os.environ, {"EXEC_GATE": "none", "FLEETCTL_REQUIRE_GATE": value}):
+                launch = self.launcher()
+                launch.start(self.spec())
+                claim = Path(self.folder, ".job-a.lease").read_text().split("\n")
+                self.assertEqual((len(claim), claim[1]), (2, "tried"))
+                launch.stop("job-a")
+        self.assertFalse(os.path.exists(self.calls))
 
 
 class StopAndCliTests(Case):

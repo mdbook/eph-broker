@@ -27,6 +27,13 @@ A provider module declares:
     NEEDS_AGENT           optional: True when the gate knows its callers by name. judge_config() then puts the
                           broker's name for this worker in cfg["agent"], through the provider's check_agent(name)
                           (ValueError on a missing or bad one)
+    prepare_session(spec, env)
+                          optional, LAUNCHER side (`fleetctl start`): set the gate up for one agent before it starts.
+                          spec = {name, harness, account ("" when its row has no run_as), folder}; env = the settings.
+                          Returns (extra env for the agent, clean-up), or None when it is not configured. The
+                          clean-up is an argument list for clean_up(), or None. It is saved as JSON, because another
+                          process may run it, and it can run twice. Raise ValueError to refuse the start, after undoing
+                          what was set up
 
 Shared keys every provider gets in cfg: provider (NAME), timeout (EXEC_GATE_TIMEOUT, seconds as a string, default
 "5.0"), inherit_env (EXEC_GATE_INHERIT_ENV: env names a subprocess gate may inherit). EXEC_GATE_PROTECTED_TERMS adds
@@ -36,12 +43,11 @@ STDLIB ONLY and Python 3.9-safe, like gate.py: this package is copied into the w
 """
 import os, re
 
-from . import deny, exec_cmd, none, portcullis, portcullis03
+from . import command, deny, exec_cmd, none, portcullis, portcullis03
 
 PROVIDERS = {m.NAME: m for m in (deny, none, exec_cmd, portcullis, portcullis03)}
 DEFAULT = deny.NAME
 DEFAULT_TIMEOUT = "5.0"
-DEFAULT_INHERIT_ENV = ("TMPDIR", "LANG", "TZ")
 _TOKEN_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
 
 
@@ -58,10 +64,6 @@ def selected(env=None):
     return get(env.get("EXEC_GATE") or DEFAULT)
 
 
-def _csv(v):
-    return [x.strip() for x in (v or "").split(",") if x.strip()]
-
-
 def judge_config(env=None, agent=None):
     """The `judge` block of a per-turn policy: the selected provider's config + the shared keys. ValueError on a
     misconfig. `agent` = the broker's name for this worker; only a NEEDS_AGENT provider uses it."""
@@ -74,11 +76,7 @@ def judge_config(env=None, agent=None):
         ok = False
     if not ok:
         raise ValueError("EXEC_GATE_TIMEOUT must be a positive number of seconds, got %r" % timeout)
-    inherit_env = _csv(env.get("EXEC_GATE_INHERIT_ENV")) if env.get("EXEC_GATE_INHERIT_ENV") is not None \
-        else list(DEFAULT_INHERIT_ENV)
-    bad = [k for k in inherit_env if not k.isidentifier()]
-    if bad:
-        raise ValueError("EXEC_GATE_INHERIT_ENV holds non-identifier name(s) %r" % bad)
+    inherit_env = command.inherit_env(env)
     cfg = dict(prov.config(env))
     cfg.update(provider=prov.NAME, timeout=timeout, inherit_env=inherit_env)
     if getattr(prov, "NEEDS_AGENT", False):
@@ -99,10 +97,22 @@ def floor(env=None):
         except ValueError:
             pass                        # a misconfigured provider refuses every judged turn in judge_config()
     seen, literal = set(), []
-    for t in names + _csv(env.get("EXEC_GATE_PROTECTED_TERMS")):
+    for t in names + command.csv(env.get("EXEC_GATE_PROTECTED_TERMS")):
         if t.lower() not in seen:
             seen.add(t.lower()); literal.append(re.escape(t))
     return {"files": list(prov.FLOOR_FILES), "terms": list(prov.FLOOR_TERMS) + literal}
+
+
+def prepare_session(spec, env=None):
+    """What the selected provider's prepare_session returns, None when it has no such hook. ValueError = do not start."""
+    env = os.environ if env is None else env
+    fn = getattr(selected(env), "prepare_session", None)
+    return fn(spec, env) if fn else None
+
+
+def clean_up(argv, env=None):
+    """Run the clean-up that prepare_session returned. ValueError when it fails."""
+    command.run(argv, os.environ if env is None else env)
 
 
 def valid_token(tok):

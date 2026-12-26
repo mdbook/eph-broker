@@ -12,6 +12,10 @@
   its model, writes its row and waits until it is ready, and undoes all of it when a step fails. `fleetctl stop NAME` ends
   it. Off by default: `FLEETCTL_LAUNCH_PATH` names the JSON file that says how each harness is started. See
   [docs/fleetctl.md](docs/fleetctl.md#starting-one).
+- `fleetctl start` can let the command gate set itself up for an agent first. With `EXEC_GATE=exec` it runs
+  `EXEC_GATE_PREPARE_COMMAND`, hands the agent the variables that `EXEC_GATE_PREPARE_ENV` lists, and runs
+  `EXEC_GATE_CLEANUP_COMMAND` after a stop or a failed start. `FLEETCTL_REQUIRE_GATE` refuses a start without such a gate.
+  All are off by default. See [docs/fleetctl.md](docs/fleetctl.md#preparing-the-command-gate).
 - fleetctl can look after agents that were started for one job: each has a JSON file in the folder `FLEETCTL_SESSIONS_DIR`
   (unset: off). They can ask for a clear, a compact and their context size like any other agent, and are never restarted.
   With the new row key `bus_name` an agent can use a bot whose name is not its session's. See

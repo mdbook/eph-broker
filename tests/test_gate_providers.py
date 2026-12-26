@@ -474,6 +474,74 @@ def test_portcullis03_bad_config_refuses():
     ok("portcullis03: a missing or bad address, bin or agent name refuses the general turn; 0.2 config unchanged")
 
 
+# ==========================================================================================================
+# prepare_session: setting a gate up for one agent before it starts
+# ==========================================================================================================
+SESSION = {"name": "job-a", "harness": "codex", "account": "", "folder": "/srv/a b"}
+
+
+def refused(**env):
+    try:
+        P.prepare_session(SESSION, dict(env, EXEC_GATE=env.get("EXEC_GATE", "exec")))
+    except ValueError as e:
+        return str(e)
+    raise AssertionError("%r must refuse the start" % env)
+
+
+def test_prepare_session_without_the_hook_or_its_setting():
+    for name in ("deny", "none", "portcullis", "portcullis03", "exec"):
+        assert P.prepare_session(SESSION, {"EXEC_GATE": name}) is None, name
+    assert P.prepare_session(SESSION, {}) is None
+    assert "unknown exec gate" in refused(EXEC_GATE="exce")
+    ok("prepare_session: None without a hook or its command; an unknown gate refuses")
+
+
+def test_exec_prepare_session():
+    with tempfile.TemporaryDirectory() as d:
+        seen = os.path.join(d, "seen")
+        env = {"EXEC_GATE": "exec", "EXEC_GATE_PREPARE_ENV": "GATE_DIR, GATE_ID", "GATE_KEY": "hidden", "TZ": "UTC",
+               "EXEC_GATE_PREPARE_COMMAND": script(d, "prepare", """import json, os, sys
+json.dump([sys.argv[1:], sorted(os.environ), os.getcwd()], open(%r, "w"))
+print(json.dumps({"env": {"GATE_DIR": "/run/gate/" + sys.argv[2]}}))
+""" % seen) + " --new", "EXEC_GATE_CLEANUP_COMMAND": script(d, "cleanup", """import json, sys
+json.dump(sys.argv[1:], open(%r, "w"))
+""" % seen)}
+        extra, cleanup = P.prepare_session(SESSION, env)
+        assert extra == {"GATE_DIR": "/run/gate/job-a"}, extra
+        argv, names, cwd = json.load(open(seen))
+        assert argv == ["--new", "job-a", "codex", "", "/srv/a b"] and cwd == "/", (argv, cwd)
+        assert "GATE_KEY" not in names and "EXEC_GATE" not in names and "TZ" in names, names
+        P.clean_up(json.loads(json.dumps(cleanup)), env)
+        assert json.load(open(seen)) == ["job-a", "codex", "", "/srv/a b"]
+        del env["EXEC_GATE_CLEANUP_COMMAND"]
+        assert P.prepare_session(SESSION, env)[1] is None
+    ok("exec prepare_session: arguments, minimal env and the listed names; the clean-up is a plain JSON list")
+
+
+def test_exec_prepare_session_refuses_and_cleans_up():
+    with tempfile.TemporaryDirectory() as d:
+        cleaned = os.path.join(d, "cleaned")
+        env = {"EXEC_GATE_PREPARE_ENV": "GATE_DIR",
+               "EXEC_GATE_CLEANUP_COMMAND": script(d, "cleanup", "open(%r, 'w').close()\n" % cleaned)}
+        hang = "import subprocess, time\nsubprocess.Popen(['sleep', '30'])\ntime.sleep(30)\n"
+        saved, P.command.TIMEOUT_S = P.command.TIMEOUT_S, 2.0
+        try:
+            for body, why in (("raise SystemExit(3)\n", "exited 3"), (hang, "longer than 2s"), ("print('{')\n", "no JSON"),
+                              ("print('[]')\n", "no JSON"), ("print('{}')\n", "no JSON"), ("", "no JSON"),
+                              ("print('{\"env\": [\"GATE_DIR\"]}')\n", "no JSON"), ("print('x' * 70000)\n", "more than"),
+                              ("print('{\"env\": {\"PATH\": \"made-up\"}}')\n", "'PATH', which EXEC_GATE_PREPARE_ENV")):
+                said = refused(EXEC_GATE_PREPARE_COMMAND=script(d, "prepare", body), **env)
+                assert why in said and "made-up" not in said, (body, said)
+                os.unlink(cleaned)      # raises when the clean-up did not run
+        finally:
+            P.command.TIMEOUT_S = saved
+        assert "absolute path" in refused(EXEC_GATE_PREPARE_COMMAND="prepare")
+        assert "did not run" in refused(EXEC_GATE_PREPARE_COMMAND=os.path.join(d, "missing"))
+        env["EXEC_GATE_CLEANUP_COMMAND"] = "/bin/false"
+        assert "clean-up failed too" in refused(EXEC_GATE_PREPARE_COMMAND="/bin/false", **env)
+    ok("exec prepare_session: a failure, a time-out, a wrong answer or a name not listed refuses, after a clean-up")
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     print(f"running {len(tests)} exec-gate provider tests...")

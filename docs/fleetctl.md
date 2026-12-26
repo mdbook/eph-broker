@@ -432,6 +432,32 @@ The launch file has one template per harness. `config/fleet-launch.example.json`
   pages. Once you are sure the agent is gone, delete the line `tried` from `.NAME.lease` in the sessions folder and run
   `stop` again.
 
+### Preparing the command gate
+
+Some command gates need a folder or a registration for each agent. With `EXEC_GATE=exec`, `fleetctl start` runs
+`EXEC_GATE_PREPARE_COMMAND` once it has the lease and before it starts anything. The command gets four more arguments: the
+agent's name, its harness, its account (the row's `run_as`, empty without one) and its folder. It prints one JSON object:
+
+```json
+{"env": {"GATE_DIR": "/run/my-gate/job-a"}}
+```
+
+- The agent gets these variables on top of its environment. Only names listed in `EXEC_GATE_PREPARE_ENV` are accepted.
+  Values must be printable text. They show up in the process list, so pass the path of a secret and never the secret.
+- sudo drops them. With an `account_argv` it has to be told to keep them (`--preserve-env=GATE_DIR`), or the gate must find
+  its folder by the agent's name.
+- A command that fails, takes longer than 30 seconds, prints something else or sets another name refuses the start.
+- `EXEC_GATE_CLEANUP_COMMAND` gets the same arguments. It runs in `stop` once the agent is gone, and after a failed start,
+  even when the prepare command itself failed. It must succeed when there is nothing to clean up. When it fails in `stop`,
+  the bot name is free but the agent's name is not: run `stop` again. The start saves this command for `stop`, so a
+  changed setting counts from the next start.
+- Both commands run in `/` with only `PATH`, `HOME` and the names in `EXEC_GATE_INHERIT_ENV`. Their stderr is shown.
+- With `FLEETCTL_REQUIRE_GATE=1` a start is refused when the gate is `none`, or any other that doesn't prepare sessions,
+  `exec` without a prepare command included.
+
+Export these settings in the shell like the others. A provider module can do the same with its own `prepare_session`
+([hermes.md](hermes.md#plugging-in-your-own-exec-gate-general-worker-only)).
+
 ### Borrowed bus names
 
 `bus_name` is for an agent whose bot has another name than its session. It works in the registry file too. With
@@ -2205,7 +2231,8 @@ run inside the supervised tmux server.
 `tests/test_fleetctl_leases.py` covers the identity leases: two processes asking at once, a full pool, wrong tokens,
 expiry with the owner gone, alive and unknown, broken and lost state, and that no bot env file is opened.
 `tests/test_fleetctl_launcher.py` covers starting and stopping a temporary agent: each harness, a failure at every step
-with its undo, unclear outcomes, and on a real tmux that every argument arrives unchanged and no broker secret does.
+with its undo, unclear outcomes, and on a real tmux that every argument arrives unchanged and no broker secret does. It also
+covers preparing the command gate: its values, each refusal, the clean-up and `FLEETCTL_REQUIRE_GATE`.
 `tests/test_fleetctl_usage.py` covers plan usage: the limits, unusable readings, loosening and two accounts.
 `tests/test_fleetctl_heartbeat.py` covers the heartbeat plan: each mode, row overrides, reminders up to the escalation,
 deferral, a stood-down row, a folder that cannot be written, a full disk, a damaged file and a time in the future.

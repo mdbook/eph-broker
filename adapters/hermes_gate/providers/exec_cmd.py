@@ -6,8 +6,15 @@ Out: one JSON object on stdout: {"decision": "allow" | "deny", "reason": "..."},
 Anything else is a deny: a non-zero exit, a timeout (EXEC_GATE_TIMEOUT), no output, non-JSON, a decision other than
 "allow". The command runs with cwd = the call's cwd and a minimal env (PATH=/usr/bin:/bin, HOME, plus the names in
 EXEC_GATE_INHERIT_ENV), never the worker's own env.
+
+Optional, for agents that `fleetctl start` starts: EXEC_GATE_PREPARE_COMMAND runs before the start with four more
+arguments, name, harness, account and folder, and prints {"env": {...}}. Only names in EXEC_GATE_PREPARE_ENV are accepted.
+Anything else refuses the start. EXEC_GATE_CLEANUP_COMMAND gets the same arguments when the agent was stopped or its start
+failed (command.py runs both).
 """
 import json, os, shlex, subprocess
+
+from . import command
 
 NAME = "exec"
 LABEL = "exec gate"
@@ -16,18 +23,56 @@ FLOOR_TERMS = ()
 _REASON_CAP = 400
 
 
-def config(env):
-    raw = env.get("EXEC_GATE_COMMAND") or ""
+def _argv(env, key):
+    """The command in the setting `key` as a list, empty when it is unset."""
     try:
-        argv = shlex.split(raw)
+        argv = shlex.split(env.get(key) or "")
     except ValueError as e:
-        raise ValueError("EXEC_GATE_COMMAND does not parse (%s)" % e)
+        raise ValueError("%s does not parse (%s)" % (key, e))
+    if argv:
+        argv[0] = os.path.expanduser(argv[0])
+        if not os.path.isabs(argv[0]):
+            raise ValueError("%s must start with an absolute path, got %r" % (key, argv[0]))
+    return argv
+
+
+def config(env):
+    argv = _argv(env, "EXEC_GATE_COMMAND")
     if not argv:
         raise ValueError("EXEC_GATE=exec needs EXEC_GATE_COMMAND")
-    argv[0] = os.path.expanduser(argv[0])
-    if not os.path.isabs(argv[0]):
-        raise ValueError("EXEC_GATE_COMMAND must start with an absolute path, got %r" % argv[0])
     return {"argv": argv}
+
+
+def prepare_session(spec, env):
+    argv, after = _argv(env, "EXEC_GATE_PREPARE_COMMAND"), _argv(env, "EXEC_GATE_CLEANUP_COMMAND")
+    if not argv:
+        return None
+    args = [spec[k] for k in ("name", "harness", "account", "folder")]
+    cleanup = after + args if after else None
+    try:
+        return _session_env(command.run(argv + args, env), command.csv(env.get("EXEC_GATE_PREPARE_ENV"))), cleanup
+    except BaseException as e:          # it may have set up half of it
+        if cleanup:
+            try:
+                command.run(cleanup, env)
+            except ValueError as failed:
+                raise ValueError("%s, and the clean-up failed too: %s" % (str(e) or type(e).__name__, failed)) from None
+        raise
+
+
+def _session_env(text, allowed):
+    """The `env` map in the prepare command's answer. No value is ever named in an error."""
+    try:
+        out = json.loads(text)
+    except (ValueError, RecursionError):
+        out = None
+    env = out.get("env") if isinstance(out, dict) else None
+    if not isinstance(env, dict):
+        raise ValueError("the prepare command printed no JSON object with an `env` map")
+    bad = sorted(set(env) - set(allowed))
+    if bad:
+        raise ValueError("the prepare command set %r, which EXEC_GATE_PREPARE_ENV does not list" % bad[0])
+    return env
 
 
 def _deny(reason):

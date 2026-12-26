@@ -1,16 +1,18 @@
 """fleetctl/launcher.py: start and stop an agent for one job, from a short description.
 
-start() takes a SessionSpec and works in this order: check the spec, lease a bot name, pick the model, write the agent's
-row into FLEETCTL_SESSIONS_DIR (fleetctl/registry.py), start it, wait until its driver says it is ready. How each harness is
-started comes from a JSON file (FLEETCTL_LAUNCH_PATH, format in docs/fleetctl.md). Placeholders are filled in argument by
-argument, and no value is ever read by a shell.
+start() takes a SessionSpec and works in this order: check the spec, lease a bot name, pick the model, let the command gate
+prepare (the EXEC_GATE provider's prepare_session), write the agent's row into FLEETCTL_SESSIONS_DIR (fleetctl/registry.py),
+start it, wait until its driver says it is ready. How each harness is started comes from a JSON file (FLEETCTL_LAUNCH_PATH,
+format in docs/fleetctl.md). Placeholders are filled in argument by argument, and no value is ever read by a shell.
 
 - A step that fails undoes the ones before it, last one first.
 - Once the start was tried, only a clear "nothing runs" counts as failed. Anything else is Unclear: the row and the lease
   stay, someone is paged, and no other agent gets that bot name until stop() has seen the agent gone.
 - The agent gets an allowlisted environment plus the template's own, never that of this process or of the tmux server.
 - `.NAME.lease` next to the row (the registry skips it) holds the lease's token, and is locked while a start or stop runs.
-  From just before the launch it has a second line, so that a row file that went missing is not read as "never started".
+  A line with a JSON list is the gate's clean-up command, for stop(). From just before the launch the last line is `tried`,
+  so that a row file that went missing is not read as "never started".
+- A gate that fails to prepare refuses the start. With FLEETCTL_REQUIRE_GATE so does one that has nothing to prepare.
 
 Off by default: from_env() returns None without FLEETCTL_LAUNCH_PATH.
 """
@@ -25,6 +27,7 @@ import shlex
 import shutil
 import time
 
+from adapters.hermes_gate import providers
 from fleetctl import leases, mode as fleet_mode, models, registry, supervise
 from fleetctl.drivers import driver_for
 from fleetctl.runtime import SessionError, runtime_for
@@ -185,6 +188,7 @@ class Launcher:
             try:
                 claim = stack.enter_context(self._claim(folder_fd, spec.name, lease, undo))
                 row, env = self._prepare(spec, tpl, folder, lease)
+                env.update(self._prepare_gate(row, claim.fileno(), undo))
                 self._write_row(folder_fd, row, undo)
                 self._mark_tried(claim.fileno(), undo)
                 tried = True
@@ -250,6 +254,36 @@ class Launcher:
         f.flush()
         os.fsync(f.fileno())
         return f
+
+    @staticmethod
+    def _prepare_gate(row, fd, undo):
+        """Let the command gate set itself up for this agent, and return the variables it wants the agent to have. Its
+        clean-up goes into the claim file, because stop() runs in another process."""
+        spec = {"name": row["name"], "harness": row["harness"], "account": row.get("run_as") or "", "folder": row["cwd"]}
+        try:
+            answer = providers.prepare_session(spec)
+        except ValueError as e:
+            raise LaunchError("the command gate did not prepare the session: %s" % e) from None
+        if answer is None:
+            # Any word but a clear "off" counts as on: a typo must not start an agent without its gate.
+            if os.environ.get("FLEETCTL_REQUIRE_GATE", "").strip().lower() not in ("", "0", "false", "no", "off"):
+                raise LaunchError("FLEETCTL_REQUIRE_GATE is on, and the gate EXEC_GATE=%s does not prepare sessions"
+                                  % (os.environ.get("EXEC_GATE") or providers.DEFAULT))
+            return {}
+        env, cleanup = answer
+        if cleanup:
+            size = os.fstat(fd).st_size
+
+            def clean():
+                providers.clean_up(cleanup)
+                os.ftruncate(fd, size)
+            undo.append(clean)
+            os.write(fd, b"\n" + json.dumps(cleanup).encode())
+            os.fsync(fd)
+        for key, value in env.items():
+            if not _ENV_NAME.fullmatch(key) or not isinstance(value, str) or not value.isprintable():
+                raise LaunchError("the command gate's value for %r is not printable text for a variable" % key)
+        return env
 
     @staticmethod
     def _mark_tried(fd, undo):
@@ -372,7 +406,8 @@ class Launcher:
     # ---- stop ----
     def stop(self, name):
         """End a temporary agent, then remove its row and free its bot name. Raises Unclear, with everything kept, when the
-        agent is not clearly gone, and LaunchError when it was refused. Can be run again."""
+        agent is not clearly gone, or when it is gone but the gate's clean-up failed, and LaunchError when it was refused.
+        Can be run again."""
         if not _NAME.fullmatch(name):
             raise LaunchError("not an agent name: %r" % name)
         if any(r["name"] == name and r.get("temporary") is not True for r in self._load_rows()):
@@ -388,7 +423,9 @@ class Launcher:
                 raise LaunchError("a start or stop of %s is running" % name) from None
             if os.fstat(fd).st_nlink == 0:              # stopped by another process since it was opened
                 raise LaunchError("%s has just been stopped" % name)
-            saved, _, tried = os.pread(fd, registry.MAX_ROW_BYTES, 0).partition(b"\n")      # under the lock
+            saved, *rest = os.pread(fd, registry.MAX_ROW_BYTES, 0).split(b"\n")     # under the lock
+            cleanup = rest.pop(0) if rest and rest[0].startswith(b"[") else b""
+            tried = b"".join(rest)
             row = None
             with contextlib.suppress(FileNotFoundError):
                 with registry._open_row(folder_fd, file) as (_, text):
@@ -406,7 +443,8 @@ class Launcher:
                     raise LaunchError("%s does not hold a temporary agent %s of this host" % (file, name))
                 if not self._end(row):
                     raise Unclear("%s is not clearly gone, so its row and bot name are kept. Try again later" % name)
-                os.ftruncate(fd, len(saved))            # the mark goes first, so that a stop that fails below can be repeated
+                # The mark goes first, so that a stop that fails below can be repeated.
+                os.ftruncate(fd, len(saved) + (len(cleanup) + 1 if cleanup else 0))
                 os.fsync(fd)
                 os.unlink(file, dir_fd=folder_fd)
             if not saved:
@@ -418,6 +456,12 @@ class Launcher:
                     self.leases.release(held["name"], held["token"])
                 except leases.LeaseRefused:             # an earlier stop got this far
                     log.warning("fleetctl launcher: %s no longer held the lease on %s", name, held["name"])
+            if cleanup:                                 # after the release: a broken gate must not use up the bot names
+                try:
+                    providers.clean_up(json.loads(cleanup))
+                except ValueError as e:
+                    raise Unclear("%s is gone and its bot name is free, but the command gate's clean-up failed (%s). "
+                                  "Run `fleetctl stop %s` again" % (name, e, name)) from None
             os.unlink(claim, dir_fd=folder_fd)
         log.info("fleetctl launcher: stopped %s", name)
 

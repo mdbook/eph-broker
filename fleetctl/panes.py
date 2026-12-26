@@ -236,7 +236,7 @@ class ClaudeCodeClassifier(PaneClassifier):
             return self._classify(text)
         except Exception as e:                      # a classifier bug must refuse, not crash the caller
             log.exception("claude-code classifier failed")
-            return Classification(UNKNOWN, None, "classifier error: %s" % type(e).__name__)
+            return Classification(UNKNOWN, None, "classifier error: %s" % type(e).__name__, False)
 
     def above_prompt(self, text):
         try:

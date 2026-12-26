@@ -149,8 +149,10 @@ def _setting_value(key, v):
     raise BrokerConfigError(f"{BROKER_CONFIG}: settings.{key} must be a string, number or true/false")
 
 
-def load_settings(doc):
-    """setdefault every `settings:` entry into the environment (the real environment wins). Returns the keys set."""
+def load_settings(doc, environ=None):
+    """setdefault every `settings:` entry into `environ`, by default the real environment (what is set there wins).
+    Returns the keys set."""
+    environ = os.environ if environ is None else environ
     settings = doc.get("settings") or {}
     if not isinstance(settings, dict):
         raise BrokerConfigError(f"{BROKER_CONFIG}: settings must be a mapping of NAME: value")
@@ -159,8 +161,8 @@ def load_settings(doc):
         if not (isinstance(k, str) and k.isidentifier()):
             raise BrokerConfigError(f"{BROKER_CONFIG}: settings key {k!r} is not a variable name")
         v = _setting_value(k, v)
-        if k not in os.environ:
-            os.environ[k] = v
+        if k not in environ:
+            environ[k] = v
             out.append(k)
     return out
 
@@ -216,9 +218,10 @@ def require_model_allowed(model, env=None):
                                   "no worker launched, no model fallback (fail-closed)")
 
 
-def load(path=SITE_ENV):
-    """setdefault every KEY=VALUE line of `path` (blank lines and # comments skipped, one layer of matching
-    quotes stripped). Missing file = no-op. Returns the keys it set."""
+def load(path=SITE_ENV, environ=None):
+    """setdefault every KEY=VALUE line of `path` into `environ`, by default the real environment (blank lines and #
+    comments skipped, one layer of matching quotes stripped). Missing file = no-op. Returns the keys it set."""
+    environ = os.environ if environ is None else environ
     try:
         with open(path, encoding="utf-8") as f:
             lines = f.read().splitlines()
@@ -232,8 +235,8 @@ def load(path=SITE_ENV):
         k, v = (s.strip() for s in ln.split("=", 1))
         if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
             v = v[1:-1]
-        if k.isidentifier() and k not in os.environ:
-            os.environ[k] = v
+        if k.isidentifier() and k not in environ:
+            environ[k] = v
             out.append(k)
     return out
 

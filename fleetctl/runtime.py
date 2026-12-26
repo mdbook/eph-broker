@@ -46,6 +46,10 @@ ACK_POLL_S = 0.05
 # `pid` is the pane's top process, `command` its current foreground command.
 PaneFacts = collections.namedtuple("PaneFacts", "dead pid command width height path")
 
+# What reap_dead answers about a session in which every pane is dead: it was ended; somebody else started it; it is the
+# last session on its server.
+REAPED, FOREIGN, LAST = "reaped", "foreign", "last"
+
 
 class SessionError(Exception):
     """A session operation was refused or failed (bad name, duplicate session, runtime error)."""
@@ -113,6 +117,12 @@ class SessionRuntime(abc.ABC):
     @abc.abstractmethod
     def pane_facts(self, name):
         """A PaneFacts for the session's active pane, or None if there is no such session."""
+
+    def reap_dead(self, name, keep_last=False):
+        """End the session if every pane in it is dead and this runtime's own spawn() started it. Both must hold at the
+        moment it is ended. REAPED when it is gone; FOREIGN or LAST (only with `keep_last`) when every pane is dead but
+        it was left alone; None when a pane is alive or the runtime could not tell. The default does nothing."""
+        return None
 
     def server_running(self):
         """True when the runtime's server is up, so a spawn joins it instead of starting a new one. False when it
@@ -274,6 +284,9 @@ class RowRoutedRuntime(SessionRuntime):
 
     def pane_facts(self, name):
         return self.runtime(name).pane_facts(name)
+
+    def reap_dead(self, name, keep_last=False):
+        return self.runtime(name).reap_dead(name, keep_last=keep_last)
 
     def exit_copy_mode(self, name):
         return self.runtime(name).exit_copy_mode(name)

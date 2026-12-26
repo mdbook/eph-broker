@@ -505,7 +505,7 @@ def _supervisor_session(st):
     if not isinstance(state, str) or "alive" in st:
         return st
     pane = st.get("pane_state") if state == "alive" else None
-    return {"alive": True if state == "alive" else False if state in ("backoff", "spawned") else None,
+    return {"alive": True if state == "alive" else False if state in ("backoff", "spawned", "starting") else None,
             "stood_down": state == "stood_down",
             "attempts": st.get("attempts"),
             "start_failed": state in ("spawn_failed", "error"),

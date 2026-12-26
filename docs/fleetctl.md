@@ -316,7 +316,8 @@ the argument check. These are the control-plane argv forms fleetctl sends after 
 | resurrect | `-N new-session -d -s NAME -x WIDTH -y HEIGHT [-c CWD] COMMAND ; set-option @fleetctl_spawn_id OWNER` |
 | resurrect cleanup | `display-message -p -t =NAME: #{session_id}<TAB>#{@fleetctl_spawn_id}`, then `kill-session -t $ID` |
 | kill (restart of a [stalled session](#stalled-sessions), `run_as` rows included) | `kill-session -t =NAME` |
-| pane classifier, context | `display-message -p -t =NAME: #{pane_dead}<TAB>#{pane_pid}<TAB>#{pane_current_command}<TAB>#{pane_width}<TAB>#{pane_height}<TAB>#{pane_current_path}` |
+| [dead panes](#dead-panes), only with `FLEETCTL_SUPERVISE_REAP_DEAD` | `display-message -p -t =NAME: #{session_id}<TAB>#{W:#{P:#{pane_dead}}}<TAB>#{S:x}<TAB>#{@fleetctl_spawn_id}`, then `if-shell -F -t $ID: CONDITION COMMAND`. `CONDITION` is `#{&&:#{==:#{@fleetctl_spawn_id},OWNER},#{==:#{W:#{P:#{pane_dead}}},ONES}}`, for a row without `run_as` wrapped as `#{&&:...,#{!=:#{S:x},x}}`. `COMMAND` is one word: `kill-session -t '$ID'` |
+| pane classifier, context, started and dead-pane checks | `display-message -p -t =NAME: #{pane_dead}<TAB>#{pane_pid}<TAB>#{pane_current_command}<TAB>#{pane_width}<TAB>#{pane_height}<TAB>#{pane_current_path}` |
 | pane classifier | `capture-pane -p -e -J -t =NAME:` |
 | context | `capture-pane -p -J -t =NAME:` (optionally followed by `-S -LINES`) |
 | copy mode | `display-message -p -t =NAME: #{pane_in_mode}`, then `send-keys -t =NAME: -X cancel` |
@@ -325,6 +326,10 @@ the argument check. These are the control-plane argv forms fleetctl sends after 
 A wrapper that checks its arguments must allow `-e` on `capture-pane`. If it refuses, the pane classifier cannot
 read that agent's pane, so every clear for it is refused with "pane could not be read", and the supervisor can
 neither show its `pane_state` nor page when it is [stuck on a dialog](#stuck-dialogs).
+
+`if-shell` can run any tmux command, and without `-F` a shell command. A wrapper should allow only the exact form in the
+table, where `OWNER` is 32 hex digits, `ONES` is one or more `1`, and `$ID` is `$` and a number, the same both times. A
+wrapper that refuses it only loses the dead-pane restart: the broker log then says the session is still there.
 
 The separate operator-only attach command uses `attach-session -t =NAME`. It inherits the terminal and has no
 timeout. Do not add interactive attach to the control-plane account's wrapper permissions.
@@ -510,6 +515,7 @@ supervise loop, the context watcher and the clear driver look it up by the row's
 | Driver method | Answers |
 |---|---|
 | `alive(row, now)` | `True`, `False`, or `None` when it cannot tell. `None` never starts anything. |
+| `ready(row, now)` | Whether the agent inside [really came up](#agents-that-start-but-do-not-come-up): `True`, `False`, or `None` when it cannot tell. Asks `alive` unless overridden. |
 | `uses_session_server(row)` | Whether the row's session lives on a server the broker may only join. False for `run_as` rows and Hermes. |
 | `context_source(loader, pane_regex)` | The harness's [context source](#context-sources), or `None` when its context cannot be read. |
 | `kind(row)` | What `alive` asks, for log lines and pages: `session` unless overridden. Panes are read only for `session`. |
@@ -564,7 +570,9 @@ Each sweep:
    missing is spawned with its `launch_cmd`, `cwd` and `env`, unless it is waiting out its backoff.
 
 For ordinary rows the only check is whether the session exists. The loop does not look for a heartbeat, and what
-a pane shows never causes a restart unless you turn on [restarts of stalled sessions](#stalled-sessions).
+a pane shows never causes a restart unless you turn on [restarts of stalled sessions](#stalled-sessions) or of
+sessions with [dead panes](#dead-panes). It can also check that an agent it started
+[really came up](#agents-that-start-but-do-not-come-up).
 Separate-account rows instead use the signals described above. Once every row has been checked, the sweep reads the
 panes of live Claude Code sessions for the [status file](#status-file), the [stuck-dialog page](#stuck-dialogs),
 the [stalled-session check](#stalled-sessions) and the [auto-mode wake message](#agents-stopped-by-auto-mode).
@@ -802,6 +810,43 @@ address must match `FLEETCTL_BUS_ADDRESS_PATTERN`.
   that check pages about it.
 - The times are kept in memory, so a broker restart starts the wait again.
 
+### Agents that start but do not come up
+
+A session exists as soon as it is created, even when the agent inside stops at a login screen or never starts. Set
+`FLEETCTL_SUPERVISE_READY_S=300` and the loop checks every agent it starts. The agent's `state` is `starting` until it
+is ready. If it clearly is not ready after 300 seconds, one page goes out for that start. The session is not ended.
+
+| Harness | Ready when |
+|---|---|
+| Claude Code | `claude` is the pane's foreground program and the pane reads `idle`, `busy`, `dialog` or `unsent` |
+| Codex | the command socket answers the queue request and `updated` in `status.json` is later than the start |
+| Hermes | the health URL answers with status `ok` |
+| any other, or Codex without `codex_state_dir` | the session exists |
+
+- A check that gets no clear answer, such as a timeout or a screen it cannot read, leaves the agent `starting` and never
+  pages.
+- Once an agent has been ready, it is not checked again until the next start. Agents that were already running when the
+  broker started are not checked.
+- A session that is gone reads `backoff` and is started again as usual. A Hermes gateway or Codex driver that is not
+  answering yet reads `starting` during its backoff.
+- If `launch_cmd` is a script that stays in the foreground, the foreground program is the shell and Claude Code never
+  counts as ready. End the script with `exec claude`.
+
+### Dead panes
+
+With tmux's `remain-on-exit` on, a session stays after its program has exited, and the loop takes it for alive. Set
+`FLEETCTL_SUPERVISE_REAP_DEAD=1` and the loop ends such a session and starts it again with the usual [backoff](#backoff).
+
+- Every pane in every window of the session must be dead.
+- The session must carry the `@fleetctl_spawn_id` tag that fleetctl sets on each session it creates. Without it the
+  session is paged once and left alone. That includes sessions a `run_as` launcher creates.
+- Both are checked again in the same tmux command that ends the session.
+- For a row without `run_as`, the last session on its server is paged and left alone, because the server could exit
+  with it.
+- A dead session that was left alone has `"pane_dead": true` in the [status file](#status-file).
+
+Both checks look at the agents on the threads that read the panes, so a slow answer does not hold up the sweep.
+
 ### Status file
 
 Set `FLEETCTL_SUPERVISE_STATUS_PATH` and every sweep replaces that file (atomically) with JSON like:
@@ -815,7 +860,7 @@ Set `FLEETCTL_SUPERVISE_STATUS_PATH` and every sweep replaces that file (atomica
 `server` is `up`, `down`, `unknown`, or `not_used` (only separate-account and Hermes rows). With rows on their own tmux
 servers it sums them up (`up` only when every server is up, `down` when any is down) and a `servers` map gives
 each server's state, keyed `default` for the configured one and by socket path for the rest. A session's `state` is one of
-`alive`, `spawned`, `backoff`, `spawn_failed`, `stood_down`, `error`, `unknown` (liveness cannot be
+`alive`, `spawned`, `starting` ([not up yet](#agents-that-start-but-do-not-come-up)), `backoff`, `spawn_failed`, `stood_down`, `error`, `unknown` (liveness cannot be
 determined, no restart), or `unchecked` (the runtime server was not up, so an ordinary row was not looked at).
 
 An `alive` session also has `pane_state` when its row's harness matches `FLEETCTL_PANE_CLASSIFIER` (Claude Code
@@ -834,7 +879,7 @@ With `SUPERVISOR_STATUS_PATH` set to this file, the dashboard's Fleet view shows
 | `state` | Fleet view |
 |---|---|
 | `alive` | Working or Idle from `pane_state` `busy` or `idle`, or **Needs you at the pane** |
-| `backoff`, `spawned` | "resurrecting, attempt N", once there has been an attempt |
+| `backoff`, `spawned`, `starting` | "resurrecting, attempt N", once there has been an attempt |
 | `spawn_failed`, `error` | "supervisor can't start the session" |
 | `unknown` | "health probe unanswered" |
 | `stood_down`, `unchecked` | no flag |
@@ -856,6 +901,8 @@ flags, only its age. `last_error` is never shown, because it can quote a launche
 | `FLEETCTL_SUPERVISE_STALL_S` | `0` (off) | Seconds a DM may wait for an idle agent that does nothing before it is paged ([Stalled sessions](#stalled-sessions)). Must be longer than any time a message bridge holds messages. Needs a bus and `bot_env` or `inbox_cmd` in the row. |
 | `FLEETCTL_SUPERVISE_STALL_RESTART` | unset (off) | `1`, `true`, `yes` or `on` also restarts a stalled session, once per episode. No effect while `FLEETCTL_SUPERVISE_STALL_S` is `0`. |
 | `FLEETCTL_SUPERVISE_AUTOMODE_S` | `0` (off) | Seconds an agent may sit idle under Claude Code's auto-mode banner before it is sent a wake message ([Agents stopped by auto mode](#agents-stopped-by-auto-mode)). `300` is a good value. Needs a bus. |
+| `FLEETCTL_SUPERVISE_READY_S` | `0` (off) | Seconds a started agent may take to come up before one page goes out ([Agents that start but do not come up](#agents-that-start-but-do-not-come-up)). |
+| `FLEETCTL_SUPERVISE_REAP_DEAD` | unset (off) | `1`, `true`, `yes` or `on` ends and restarts a session of ours in which every pane is dead ([Dead panes](#dead-panes)). |
 | `FLEETCTL_SUPERVISE_STATUS_PATH` | unset (no file) | JSON status file, replaced every sweep. |
 | `FLEETCTL_WATCHDOG` | unset (off) | `1`, `true`, `yes` or `on` sends systemd `READY=1` after the first sweep and `WATCHDOG=1` after every sweep, from the sweep thread only ([Watchdog](#watchdog-systemd)). Needs `FLEETCTL_SUPERVISE` and a `Type=notify` unit. |
 
@@ -1080,6 +1127,23 @@ is. Each request runs on its own thread, so a slow pane does not hold up the bus
 
 A different page sink is a subclass of `fleetctl.supervise.Escalation`; a different marker is any callable that
 takes the agent name, passed as `marker=` to `ClearDriver`.
+
+### Request words
+
+An agent asks the control plane for something by sending the control-plane bot a DM that is exactly one of these words:
+
+| Word | Available when | What the agent gets |
+|---|---|---|
+| `clear-request` | `FLEETCTL_CLEAR` is on | Its context cleared, as described above. |
+| `context-check` | `FLEETCTL_CLEAR` is on and the [context watcher](#the-context-watcher) runs | A DM with its context size in tokens, its floor and its ceiling, or one saying that the size can't be read. At most one answer per agent every 30 seconds; a request before that is logged and ignored. |
+
+Case and surrounding spaces do not matter. Any other text is logged, without the text itself, and ignored. An agent can
+only ask about itself: the name comes from the bus, never from the message.
+
+The table is a `VerbRouter` (`fleetctl/verbs.py`), which the clear driver owns as `verbs`. To add a word, call
+`register(word, handler)` on it. The handler is called with the agent's registry name and never gets the message text.
+For a word with one argument, pass `pattern=`: the handler also gets the argument, and only when all of it matches.
+`min_interval_s=` limits how often each agent can use the word. A handler that raises is logged.
 
 ### Codex clear requests
 
@@ -1586,6 +1650,44 @@ clear driver on, they are the ones that asked for a clear.
 Error texts and refusal reasons are never in either answer, because they can hold a launcher's output. Read them in
 the broker log. Like the dashboard, both endpoints have no login ([security.md](security.md)).
 
+## Its own process
+
+By default the supervise loop, the clear driver and the context watcher run inside the broker, so restarting the broker
+restarts them too. To keep them apart:
+
+1. Set `FLEETCTL_ROLE=separate` in the site config and restart the broker. It then starts none of the three.
+2. Run `python3 -m fleetctl serve` from the installation directory, as the same account and with the same environment
+   as the broker (`BROKER_CONFIG_DIR` in particular). It reads the same site config and starts nothing of the ticket
+   side. It must not run inside a tmux server it supervises.
+
+```sh
+curl -s 127.0.0.1:8788/health
+```
+
+```json
+{"ok": true, "role": "separate", "idle": false, "last_reload_ok": null,
+ "parts": {"supervise": "on", "clear": "refused", "context": "off"}, "fleetctl": {"...": "as in the broker"}}
+```
+
+`refused` is a part that is turned on but could not start because of its settings; the log says why. With nothing turned
+on, `serve` stays up and `idle` is `true`. `GET /fleetctl/status` answers as it does in the broker, whose own `/health`
+and `/fleetctl/status` no longer show the control plane. Both listen on `FLEETCTL_BIND_HOST` and `FLEETCTL_PORT` and
+have no login. The dashboard's Fleet view keeps working through the [status file](#status-file).
+
+**One control plane per box.** Whichever process runs the parts holds a lock on `control-plane.lock` in
+`FLEETCTL_STATE_DIR` until it exits. If the lock is taken, `serve` exits with an error, and a broker logs an error and
+serves tickets without the control plane. The default folder is in the account's home, so two accounts need the setting
+to share a lock. A broker with no usable folder and no `FLEETCTL_STATE_DIR` logs a warning and runs without the lock.
+
+**Reload.** On `SIGHUP`, `serve` reads the site config again, `site.conf` included, and builds new parts. Only if every
+part that is turned on is valid, and the registry and floors file can be read, does it stop the old ones, wait for their
+last sweep and start the new ones. Otherwise the old ones keep running, the log says why and `last_reload_ok` is
+`false`. The new parts start as after a restart, without the old backoff and nudge history, but clears that are running
+and their cooldowns carry over. The role, the lock folder, the listening address and settings without the `FLEETCTL_`
+prefix, except `BROKER_HOST`, need a restart. The broker's own `SIGHUP` still does not rebuild its embedded parts.
+
+`SIGTERM` stops the parts and exits with 0. The agents' sessions are not touched.
+
 ## Settings
 
 These are the registry and session runtime settings; the bus settings are under [Bus settings](#bus-settings).
@@ -1634,6 +1736,8 @@ whitespace-altered echo, a multiline clear from every cursor position, and text 
 clear with its nudge, unsent text cleared first, a lost Enter on the nudge, the marker, and every refusal (another
 host, stood down, cooldown, a clear already running, busy, dialog, wrong process, dead pane, garbled echo, a clear
 not confirmed, a nudge never submitted), each paging exactly once, plus the settings and the off-by-default case.
+`tests/test_fleetctl_verbs.py` covers the request words: exact words, prose, an unknown sender, an argument, a handler
+that raises, the rate limit, and `context-check` with the watcher on, off and stopped.
 `tests/test_fleetctl_context.py` covers the context watcher: the floors file (default row, bad lines, last good
 copy), the claude-hud pane source, below the floor, one nudge at the ceiling, one force-clear when idle with a
 clean tree, a busy pane, a dirty tree, linked worktrees and other nested repos, the idle clock restarting, a
@@ -1652,6 +1756,8 @@ expiry with the owner gone, alive and unknown, broken and lost state, and that n
 `tests/test_fleetctl_usage.py` covers plan usage: the limits, unusable readings, loosening and two accounts.
 `tests/test_fleetctl_heartbeat.py` covers the heartbeat plan: each mode, row overrides, reminders up to the escalation,
 deferral, a stood-down row, a folder that cannot be written, a full disk, a damaged file and a time in the future.
+`tests/test_fleetctl_service.py` covers both roles, the lock, and the real `serve` command: idle, good and bad reloads,
+SIGTERM and a start with no ticket settings.
 `tests/test_fleetctl_status.py` covers `/health` and `/fleetctl/status` over HTTP: everything off, supervise only, all
 parts on, before the first sweep, and that no error text gets out.
 The Hermes cases sit in the registry, supervise, clear and context suites. They use a fake health server and a fake

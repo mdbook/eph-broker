@@ -34,6 +34,9 @@ left alone, and a sweep that cannot read or observe an agent restarts its idle c
 An agent that stays unreadable for UNREADABLE_LOG_S while its session is alive is logged once, and once more when it
 reads again: its name and how long, never pane text.
 
+While the watcher runs with the clear driver, an agent can DM `context-check` (fleetctl/verbs.py) and is told its own
+size, floor and ceiling, at most once per CHECK_INTERVAL_S.
+
 Off by default: from_env() returns None unless FLEETCTL_CONTEXT is on. Settings are in docs/fleetctl.md.
 """
 import abc
@@ -78,6 +81,8 @@ UNREADABLE_LOG_S = 1800.0       # an alive agent unreadable for this long is log
 DEFAULT_FLOORS_NAME = "context-floors.conf"
 DEFAULT_NUDGE = ("Your context is at {tokens} tokens, past your ceiling of {ceiling}. Reach a clean stopping point, "
                  "save your state, then send clear-request.")
+CHECK_VERB = "context-check"
+CHECK_INTERVAL_S = 30.0         # one agent's context-check is answered at most this often
 DEFAULT_ROW = "*"
 _TRUE = ("1", "true", "yes", "on")
 _COUNT = re.compile(r"^(\d+(?:\.\d+)?)\s*([kKmM]?)$")
@@ -588,11 +593,12 @@ class ContextWatcher:
     `tree_cmd` is asked through that command instead. With `inflight` on, a force-clear also needs the answer that
     nothing is in flight, and `page(text, subject)` reports a long hold (True when delivered; None: only logged).
     `alive(row, now)` is True, False or None (cannot tell) for the agent's session; without it an unreadable agent
-    is never logged."""
+    is never logged. `verbs` (the clear driver's VerbRouter) gets the `context-check` word while the watcher runs."""
 
     def __init__(self, loader, source, floors, bus=None, clear=None, observe=None, tree_clean=None,
                  nudge=DEFAULT_NUDGE, idle_s=DEFAULT_IDLE_S, period=DEFAULT_PERIOD_S, host="", clock=time.time,
-                 untracked_s=DEFAULT_UNTRACKED_S, alive=None, ignore_files=(), inflight=False, page=None):
+                 untracked_s=DEFAULT_UNTRACKED_S, alive=None, ignore_files=(), inflight=False, page=None,
+                 verbs=None):
         self.loader = loader
         self.source = source
         self.floors = floors
@@ -606,6 +612,7 @@ class ContextWatcher:
         self.alive = alive
         self.inflight = inflight
         self.page = page
+        self.verbs = verbs
         self.nudge = nudge
         self.idle_s = float(idle_s)
         self.period = float(period)
@@ -623,8 +630,12 @@ class ContextWatcher:
     def start(self):
         self._thread = threading.Thread(target=self._loop, name="fleetctl-context", daemon=True)
         self._thread.start()
+        if self.verbs is not None and self.bus is not None:
+            self.verbs.register(CHECK_VERB, self.answer_check, min_interval_s=CHECK_INTERVAL_S)
 
     def stop(self):
+        if self.verbs is not None:
+            self.verbs.unregister(CHECK_VERB)
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=5)
@@ -639,6 +650,17 @@ class ContextWatcher:
     def status(self):
         """The last sweep's status (a dict; {} before the first sweep)."""
         return self._status
+
+    # ---- the context-check request ----
+    def answer_check(self, name):
+        """DM the agent its own context size, read now, with its floor and ceiling. It changes nothing the sweep uses."""
+        reading, limits = self.source.read(name), self.floors.for_name(name)
+        text = ("Your context size can't be read right now." if reading is None
+                else "Your context is at %d tokens." % reading.tokens)
+        text += (" No floor or ceiling is set for you." if limits is None
+                 else " Your floor is %d and your ceiling is %d." % limits)
+        if self.bus.send_dm(name, text) is not True:
+            log.warning("fleetctl context: the context-check answer to %s was not delivered", name)
 
     # ---- the sweep ----
     def sweep(self, now=None):
@@ -897,11 +919,12 @@ def from_env(clear_driver=None, runtime=None, bus_factory=None):
     bus = bus_factory(supervise._all_registry_names)    # send only: never started, so it admits no sender
     if bus is None:
         log.error("fleetctl config: FLEETCTL_CONTEXT is on but no bus is configured (FLEETCTL_BUS), no nudges")
-    clear = observe = page = None
+    clear = observe = page = verbs = None
     if clear_driver is not None:
         page = clear_driver.page_sink.escalate
         clear = lambda name: clear_driver.run(lambda: clear_driver.handle(name))   # noqa: E731
         observe = clear_driver.observe
+        verbs = clear_driver.verbs
     else:
         log.error("fleetctl config: FLEETCTL_CONTEXT is on but the clear driver is off (FLEETCTL_CLEAR), "
                   "no force-clears")
@@ -913,7 +936,7 @@ def from_env(clear_driver=None, runtime=None, bus_factory=None):
                           host=os.environ.get("BROKER_HOST", "").strip(),
                           untracked_s=_num("FLEETCTL_CONTEXT_UNTRACKED_S", DEFAULT_UNTRACKED_S, 0),
                           alive=lambda row, now: session_alive(runtime, row, now), ignore_files=_ignore_files(),
-                          inflight=enabled("FLEETCTL_CONTEXT_INFLIGHT"), page=page)
+                          inflight=enabled("FLEETCTL_CONTEXT_INFLIGHT"), page=page, verbs=verbs)
 
 
 def start_from_env(clear_driver=None):

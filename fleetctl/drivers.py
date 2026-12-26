@@ -12,7 +12,7 @@ import collections
 import logging
 
 from fleetctl import codex, control_socket, hermes
-from fleetctl.panes import BUSY, DIALOG, IDLE, TIMEOUT, UNKNOWN, UNSENT, Classification
+from fleetctl.panes import BUSY, CLASSIFIERS, DIALOG, IDLE, TIMEOUT, UNKNOWN, UNSENT, Classification
 from fleetctl.runtime import RowRoutedRuntime, runtime_for
 
 log = logging.getLogger("eph-broker.fleetctl.clear")    # only the clear path logs here, under the clear driver's name
@@ -35,16 +35,22 @@ class RuntimeDriver(abc.ABC):
     """One harness. `runtime` is the configured SessionRuntime; a row's own server is found from it (runtime_for).
 
     `assume_alive` picks the answer for an ordinary row whose session server does not reply in time. The supervise
-    loop sets it and gets True (has_session); the context watcher does not and gets None (session_state)."""
+    loop sets it and gets True (has_session); the context watcher does not and gets None (session_state).
+    `started_at` is when the caller last started the agent, None when it does not know. Only ready() uses it."""
 
     harness = None      # the registry's `harness` value
 
-    def __init__(self, runtime, assume_alive=False):
-        self.runtime, self.assume_alive = runtime, assume_alive
+    def __init__(self, runtime, assume_alive=False, started_at=None):
+        self.runtime, self.assume_alive, self.started_at = runtime, assume_alive, started_at
 
     @abc.abstractmethod
     def alive(self, row, now):
         """True alive, False clearly absent, None could not tell. None must never cause a start."""
+
+    def ready(self, row, now):
+        """Whether the agent inside really came up: True, False (it was looked at and has not), or None could not tell.
+        It may be slow. The default asks alive(), which is all there is to know about some harnesses."""
+        return self.alive(row, now)
 
     @abc.abstractmethod
     def uses_session_server(self, row):
@@ -116,6 +122,26 @@ def _await_idle(observe, ctx):
 
 class ClaudeCodeDriver(SessionDriver):
     harness = "claude-code"
+
+    def ready(self, row, now):
+        """The harness is the pane's foreground program and its screen is one the classifier knows."""
+        rt, classifier = runtime_for(self.runtime, row), CLASSIFIERS[self.harness]()
+        facts = rt.pane_facts(row["name"])
+        if facts is None:
+            return None
+        if facts.dead:
+            return False
+        if not facts.command:
+            return None
+        if not classifier.is_harness(facts.command):
+            return False
+        text = rt.capture_styled(row["name"])
+        if text is None:
+            return None
+        cur = classifier.classify(text)
+        if cur.state in (IDLE, BUSY, DIALOG, UNSENT):
+            return True
+        return False if cur.exact else None             # not exact: there is something, but it cannot be read safely
 
     def context_source(self, loader, pane_regex):
         from fleetctl import context                    # here, because context.py imports this module
@@ -200,6 +226,11 @@ class CodexDriver(SessionDriver):
 
     def alive(self, row, now):
         return codex.alive(row, now) if row.get("run_as") else super().alive(row, now)
+
+    def ready(self, row, now):
+        if not row.get("codex_state_dir"):              # no status file to compare: nothing but alive() to go by
+            return super().ready(row, now)
+        return codex.ready(row, now, self.started_at)
 
     def context_source(self, loader, pane_regex):
         from fleetctl import context
@@ -296,9 +327,9 @@ def harness_of(row):
     return row.get("harness", DEFAULT_HARNESS)
 
 
-def driver_for(row, runtime, assume_alive=False):
+def driver_for(row, runtime, assume_alive=False, started_at=None):
     """The RuntimeDriver for one registry row."""
-    return DRIVERS.get(harness_of(row), SessionDriver)(runtime, assume_alive)
+    return DRIVERS.get(harness_of(row), SessionDriver)(runtime, assume_alive, started_at)
 
 
 def context_sources(loader, runtime, pane_regex):

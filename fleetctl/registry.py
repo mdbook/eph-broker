@@ -262,6 +262,10 @@ class RegistryLoader:
     def host(self):
         return self._host if self._host is not None else broker_host()
 
+    def pin(self):
+        """Stay with the path and host of now, whatever the settings say later."""
+        self._path, self._host = self.path, self.host
+
     def load(self):
         path, host = self.path, self.host
         if not path or not host:

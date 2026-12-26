@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- An agent can ask fleetctl how full its context is: it DMs `context-check` to the control-plane bot and gets its size,
+  floor and ceiling back, at most once every 30 seconds. This needs `FLEETCTL_CLEAR` and `FLEETCTL_CONTEXT`. See
+  [docs/fleetctl.md](docs/fleetctl.md#request-words).
+- fleetctl can check that an agent it started really came up. With `FLEETCTL_SUPERVISE_READY_S` the agent reads
+  `starting` until it is ready and is paged once if it isn't in time. With `FLEETCTL_SUPERVISE_REAP_DEAD` a session
+  whose panes are all dead is ended and started again. Both are off by default, and the second needs two more tmux
+  commands in a `tmux_cmd` wrapper. See [docs/fleetctl.md](docs/fleetctl.md#agents-that-start-but-do-not-come-up).
 - A fleetctl registry row can list the fleet modes in which its agent must not run (`stand_down_modes`). In those modes
   the agent is not restarted, but a running session is not ended. Without the key or `FLEETCTL_MODE_PATH` nothing
   changes. See [docs/fleetctl.md](docs/fleetctl.md#standing-an-agent-down-by-mode).
@@ -82,6 +89,10 @@
   age of the last sweep, the number of agents per state and whether the registry could be read. It never changes the
   status code. The new `GET /fleetctl/status` adds one entry per agent. Neither contains an error text. See
   [docs/fleetctl.md](docs/fleetctl.md#health-and-status).
+- The fleet control plane can run as its own process, so a broker restart leaves it alone: set `FLEETCTL_ROLE=separate`
+  and run `python3 -m fleetctl serve`. The default, `embedded`, keeps it in the broker. In both roles it now takes a
+  lock file in `FLEETCTL_STATE_DIR`, and a second control plane on the box refuses to start. See
+  [docs/fleetctl.md](docs/fleetctl.md#its-own-process).
 - The turn time limit test in `tests/test_config.py` no longer needs bubblewrap, so CI passes again.
 - `sh tools/check.sh` passes on a fresh public checkout with no site config, and CI runs that whole gate on the public
   tree.

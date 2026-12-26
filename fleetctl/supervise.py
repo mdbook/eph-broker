@@ -60,6 +60,13 @@ AUTO-MODE STOP: a session that stays idle under Claude Code's auto-mode banner f
 (FLEETCTL_SUPERVISE_AUTOMODE_S, 0 = off, the default) is sent WAKE_TEXT over the bus, at most every WAKE_REPEAT_S. It
 is never restarted for this: while the banner stands, the stall check above only pages.
 
+STARTED BUT NOT UP: with ready_s (FLEETCTL_SUPERVISE_READY_S, 0 = off, the default) a session started from here reads
+`starting` until its driver's ready() says the agent inside came up. After ready_s of that it is paged, once per start,
+and only on a clear no. It is never ended for this.
+
+DEAD PANES: with reap_dead (FLEETCTL_SUPERVISE_REAP_DEAD, off by default) a session in which every pane is dead is ended
+(SessionRuntime.reap_dead) and started again through _sweep_row. One that nobody here started is paged and left alone.
+
 Off by default: from_env() returns None unless FLEETCTL_SUPERVISE is on, and even then a broker without
 BROKER_HOST and FLEETCTL_REGISTRY_PATH owns no rows, so it spawns nothing. Settings are in docs/fleetctl.md.
 """
@@ -78,7 +85,7 @@ import threading
 import time
 
 from fleetctl.registry import RegistryLoader, registry_path, session_rows
-from fleetctl.runtime import ServerNotRunning, SessionError, runtime_for
+from fleetctl.runtime import FOREIGN, REAPED, ServerNotRunning, SessionError, runtime_for
 from fleetctl import codex, drivers, hermes, panes  # noqa: F401  (codex and hermes stay reachable here for tests)
 from transcript_redaction import _redact_secretish
 
@@ -91,6 +98,7 @@ DEFAULT_ESCALATE_AFTER = 3
 DEFAULT_DIALOG_PAGE_S = 180.0
 DEFAULT_STALL_S = 0.0       # off
 DEFAULT_AUTOMODE_S = 0.0    # off
+DEFAULT_READY_S = 0.0       # off
 WAKE_REPEAT_S = 1800.0      # at most one wake message per agent in this time; also the longest wait after a failure
 WAKE_RETRY_S = 60.0         # wait after the first failed wake message; doubles
 # The whole wake message. It must not start with the banner's words, or its echo in the pane would read as a new stop.
@@ -107,8 +115,9 @@ _HOSTS_BROKER = "hosts_broker"     # a row's own session server that this broker
 
 # One reading of a pane: the classifier's state, a digest of the lines above the prompt (None unless the stall check is
 # on), and whether auto mode stopped the agent (False unless that check is on). State and digest are None when the pane
-# could not be read.
-_Reading = collections.namedtuple("_Reading", "state digest stopped", defaults=(False,))
+# could not be read. dead (is the active pane dead) and ready (the driver's answer) are None unless their check is on and
+# got an answer.
+_Reading = collections.namedtuple("_Reading", "state digest stopped dead ready", defaults=(False, None, None))
 
 
 class _LauncherError(SessionError):
@@ -178,8 +187,10 @@ class Supervisor:
                  backoff_s=DEFAULT_BACKOFF_S, backoff_max_s=DEFAULT_BACKOFF_MAX_S,
                  escalate_after=DEFAULT_ESCALATE_AFTER, host="", notifier=None, classifier=None,
                  dialog_page_s=DEFAULT_DIALOG_PAGE_S, stall_s=DEFAULT_STALL_S, stall_restart=False, bus=None,
-                 automode_s=DEFAULT_AUTOMODE_S):
+                 automode_s=DEFAULT_AUTOMODE_S, ready_s=DEFAULT_READY_S, reap_dead=False):
         self.loader = loader
+        self.ready_s = float(ready_s)       # page when a started agent is not up after this long; 0 = never look
+        self.reap_dead = bool(reap_dead)
         self.bus = bus              # fleetctl.bus.Bus, or None: nobody is ever judged stalled or sent a wake message
         self.stall_s = float(stall_s) if bus is not None and classifier is not None else 0.0    # 0 = never
         self.automode_s = float(automode_s) if bus is not None and classifier is not None else 0.0      # 0 = never
@@ -195,7 +206,7 @@ class Supervisor:
         self.backoff_max_s = max(float(backoff_max_s), self.backoff_s)
         self.escalate_after = int(escalate_after)
         self.host = host
-        self._rows = {}             # name -> {"attempts", "next_at", "last_spawn_at", "last_error"}
+        self._rows = {}             # name -> {"attempts", "next_at", "last_spawn_at", "last_error", "starting"}
         self._sent = set()          # escalation subjects delivered and not yet cleared
         self._retry_at = {}         # escalation subject -> earliest retry after a failed send
         self._reads = {}            # name -> _PaneRead not consumed yet
@@ -310,8 +321,8 @@ class Supervisor:
                 sessions[name] = self._entry("stood_down" if row.get("stood_down") is True else "unchecked", st)
         for gone in set(self._rows) - names:             # dropped from the registry or moved to another host
             self._rows.pop(gone, None)
-            self._clear("session:" + gone)
-            self._clear("liveness:" + gone)
+            for subject in ("session:", "liveness:", "ready:", "dead:"):
+                self._clear(subject + gone)
 
         states = {}
         for key, (rt, state) in servers.items():
@@ -353,16 +364,21 @@ class Supervisor:
 
         # Last, once every row has been checked and restarted, so a slow pane cannot hold any of that up.
         try:
-            read = self._read_panes([r for r in rows if sessions[r["name"]]["state"] == "alive" and self._has_pane(r)])
+            read = self._read_panes([r for r in rows if sessions[r["name"]]["state"] == "alive"
+                                     and (self._has_pane(r) or self._may_reap(r) or self._starting(r))])
             for name, pane in read.items():
                 if pane.state:
                     sessions[name]["pane_state"] = pane.state
+            if self.reap_dead:
+                self._reap_dead(rows, sessions, read, now)
             self._page_dialogs(sessions, now)
             if self.automode_s > 0:
                 self._wake_stopped(sessions, read, now)
             if self.stall_s > 0:
                 # A slow launcher can hold a sweep up for a minute, so this pass needs the time it is now.
                 self._check_stalls(rows, sessions, read, lambda: now + time.monotonic() - began)
+            if self.ready_s > 0:                         # last: the checks above know such a session as alive
+                self._check_ready(rows, sessions, read, now)
         except Exception as e:                           # a pane bug must not cost the sweep its status
             log.error("fleetctl supervise: the pane pass failed: %s", type(e).__name__)
 
@@ -393,11 +409,11 @@ class Supervisor:
         rt = self.runtime if rt is None else rt
         if row.get("stood_down") is True:
             self._rows.pop(name, None)
-            self._clear("session:" + name)
-            self._clear("liveness:" + name)
+            for subject in ("session:", "liveness:", "ready:", "dead:"):
+                self._clear(subject + name)
             return self._entry("stood_down", None)
         st = self._rows.setdefault(name, {"attempts": 0, "next_at": 0.0, "last_spawn_at": None,
-                                          "last_error": ""})
+                                          "last_error": "", "starting": False})
         driver = self._driver(row)
         kind = driver.kind(row)
         unknown = "%s liveness unknown; not restarting" % kind
@@ -426,6 +442,7 @@ class Supervisor:
         before = dict(st)
         st["attempts"] += 1
         st["last_spawn_at"] = now
+        st["starting"] = False
         st["next_at"] = now + self._delay(st["attempts"])
         try:
             if row.get("run_as"):
@@ -446,6 +463,8 @@ class Supervisor:
                            % (name, st["attempts"], getattr(e, "page_text", str(e))), now)
             return self._entry("spawn_failed", st)
         st["last_error"] = ""
+        st["starting"] = self.ready_s > 0
+        self._clear("ready:" + name)                     # one page per start
         log.info("fleetctl supervise: %s was missing, spawned it (attempt %d)", name, st["attempts"])
         if st["attempts"] >= self.escalate_after:
             self._escalate("session:" + name, "session %s keeps dying: restarted %d times without staying up "
@@ -475,8 +494,23 @@ class Supervisor:
             log.warning("fleetctl supervise: reading %s's pane failed: %s", row["name"], type(e).__name__)
             return _Reading(None, None)
 
+    def _read_row(self, row, started_at):
+        """Everything the sweep wants to know about one alive agent. Runs on a _PaneRead thread, so a slow pane, socket
+        or health URL holds nothing up. `started_at` is None unless the agent is still starting."""
+        reading = self._pane_state(row) if self._has_pane(row) else _Reading(None, None)
+        try:
+            if self._may_reap(row):
+                facts = runtime_for(self.runtime, row).pane_facts(row["name"])
+                reading = reading._replace(dead=None if facts is None else facts.dead)
+            if started_at is not None:
+                driver = drivers.driver_for(row, self.runtime, started_at=started_at)
+                reading = reading._replace(ready=driver.ready(row, time.time()))
+        except Exception as e:                           # as in _pane_state: type only
+            log.warning("fleetctl supervise: checking whether %s is up failed: %s", row["name"], type(e).__name__)
+        return reading
+
     def _read_panes(self, rows):
-        """{name: _Reading} for the panes of `rows` that answered. All are read at once, and the sweep waits at most
+        """{name: _Reading} for the agents of `rows` that answered. All are read at once, and the sweep waits at most
         PANE_WAIT_S for the lot. A read that finishes after that is used by the next sweep; one still running then
         is dropped, and that agent gets no second read until it returns, so a hung one holds one thread at most."""
         names = {row["name"] for row in rows}
@@ -488,7 +522,8 @@ class Supervisor:
         started = []
         for row in rows:
             if row["name"] not in self._reads:
-                self._reads[row["name"]] = _PaneRead(lambda row=row: self._pane_state(row))
+                at = self._rows[row["name"]]["last_spawn_at"] if self._starting(row) else None
+                self._reads[row["name"]] = _PaneRead(lambda row=row, at=at: self._read_row(row, at))
                 started.append(row["name"])
         deadline = time.monotonic() + PANE_WAIT_S
         for name in started:
@@ -501,6 +536,69 @@ class Supervisor:
                 out[name] = read.state
                 del self._reads[name]
         return out
+
+    # ---- did a started agent come up, and is its pane still alive ----
+    def _starting(self, row):
+        """Whether the agent was started from here and has not been seen ready since."""
+        return (self._rows.get(row["name"]) or {}).get("starting") is True
+
+    def _may_reap(self, row):
+        return self.reap_dead and self._driver(row).kind(row) == "session"
+
+    def _check_ready(self, rows, sessions, read, now):
+        """Report `starting` for a started agent until it is ready, and page once when it clearly is not after ready_s.
+        No answer never pages. A service that refuses its connection right after its start is starting too; a missing
+        terminal session is not, it is gone and the backoff deals with it."""
+        for row in rows:
+            name, entry = row["name"], sessions[row["name"]]
+            if not self._starting(row):
+                continue
+            if entry["state"] == "alive":
+                reading = read.get(name)
+                ready = None if reading is None else reading.ready
+            elif entry["state"] == "backoff" and self._driver(row).kind(row) != "session":
+                ready = False
+            else:
+                continue
+            st = self._rows[name]
+            if ready is True:
+                st["starting"] = False
+                self._clear("ready:" + name)
+                continue
+            entry["state"] = "starting"
+            waited = now - st["last_spawn_at"]
+            if ready is False and waited >= self.ready_s:
+                self._escalate("ready:" + name, "started %s %d min ago but it did not come up; not restarting it for "
+                               "that" % (name, max(1, waited // 60)), now)
+
+    def _reap_dead(self, rows, sessions, read, now):
+        """End every session whose panes are all dead and start it again the usual way. The runtime decides, on a fresh
+        look, whether it may be ended."""
+        for row in rows:
+            name, subject = row["name"], "dead:" + row["name"]
+            reading = read.get(name)
+            if sessions[name]["state"] not in ("alive", "unknown", "unchecked", "error") or (
+                    reading is not None and reading.dead is False):
+                self._clear(subject)
+                continue
+            if reading is None or not reading.dead:
+                continue
+            try:
+                rt = runtime_for(self.runtime, row)
+                # The server may exit with its last session, and only a run_as launcher may start one.
+                outcome = rt.reap_dead(name, keep_last=not row.get("run_as"))
+                if outcome == REAPED:
+                    self._clear(subject)
+                    log.warning("fleetctl supervise: ended session %s, every pane in it was dead", name)
+                    sessions[name] = self._entry("unchecked", self._rows.get(name))
+                    sessions[name] = self._sweep_row(row, now, rt)
+                elif outcome is not None:
+                    sessions[name]["pane_dead"] = True
+                    self._escalate(subject, "every pane of session %s is dead, left alone: %s" % (
+                        name, "this supervisor did not create it" if outcome == FOREIGN
+                        else "it may be the only session on its server"), now)
+            except Exception as e:                       # the next sweep finds it missing, or dead again
+                log.warning("fleetctl supervise: the dead session %s was not replaced: %s", name, type(e).__name__)
 
     def _page_dialogs(self, sessions, now):
         """Page once per episode for a session that has shown a dialog for dialog_page_s. The page holds the name
@@ -937,7 +1035,8 @@ def from_env(runtime=None, escalation=None, notifier=None):
                       host=os.environ.get("BROKER_HOST", "").strip(), notifier=notifier, classifier=classifier,
                       dialog_page_s=dialog_page_s, stall_s=stall_s,
                       stall_restart=os.environ.get("FLEETCTL_SUPERVISE_STALL_RESTART", "").strip().lower() in _TRUE,
-                      automode_s=automode_s,
+                      automode_s=automode_s, ready_s=_num("FLEETCTL_SUPERVISE_READY_S", DEFAULT_READY_S, 0),
+                      reap_dead=os.environ.get("FLEETCTL_SUPERVISE_REAP_DEAD", "").strip().lower() in _TRUE,
                       bus=_agent_bus(need_bus) if need_bus and classifier is not None else None)
 
 

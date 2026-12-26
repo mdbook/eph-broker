@@ -1508,8 +1508,8 @@ swept = []
 app.test_environment.sweep_tmpdirs = lambda: swept.append(1)
 from unittest.mock import MagicMock
 app.Broker = app.threading.Thread = MagicMock()
-app.modhost.Host = app.fleet_supervise.start_from_env = app.fleet_clear.start_from_env = MagicMock()
-app.fleet_context.start_from_env = MagicMock()
+app.modhost.Host = MagicMock()
+app.fleet_service.start_embedded = lambda: (None, None, None)
 try:
     app.main()
 except Stop:

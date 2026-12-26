@@ -14,8 +14,10 @@ Modules:
   watchdog  the Notifier interface: systemd READY/WATCHDOG pings from the supervise sweep thread (SdNotify).
   panes     the pane classifier (idle, busy, dialog, unsent text) and the gates that type only fixed commands.
   clear     the clear driver: a `clear-request` DM from an agent gets /clear and a boot nudge behind the gates.
+  verbs     the VerbRouter: maps the exact word an agent DMs to its handler, which never sees the message text.
   context   the ContextSource interface (PaneRegexContextSource ships) and the context watcher: one nudge DM at the
             ceiling, one force-clear (through the clear driver) when idle with a clean tree above the floor.
+  service   starts and stops the parts, in the broker or as `python3 -m fleetctl serve`, behind one lock per box.
   status    what the running parts report in `GET /health` and `GET /fleetctl/status`, without error texts.
   tree_check  the watcher's clean-tree check as a command, for a row's `tree_cmd` to run as the agent's account.
   leases    the IdentityLease interface (FileLease ships): lends bot identities from a pool. No caller yet.

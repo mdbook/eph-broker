@@ -88,6 +88,23 @@ def alive(row, now):
     return None
 
 
+def ready(row, now, started_at):
+    """True: the queue answers and the status file was written after `started_at`. False: the socket is absent, or the
+    queue answers but the status file is missing or older. None: anything else, or an unknown start time."""
+    lines, why = call(row, {"op": "queue"}, timeout=CONNECT_TIMEOUT_S)
+    if why == "command socket absent":
+        return False
+    if started_at is None or not any(d.get("type") == "queue" and type(d.get("busy")) is bool for d in lines or []):
+        return None
+    doc, error = _status(row)
+    if error == "missing":
+        return False
+    updated = (doc or {}).get("updated")
+    if type(updated) is not int or updated <= 0 or updated - now > 30:      # a time in the future proves nothing
+        return None
+    return updated > started_at
+
+
 def thread_id(row):
     value = (status(row) or {}).get("thread_id")
     return value if isinstance(value, str) and value.strip() else None

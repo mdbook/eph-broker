@@ -36,13 +36,16 @@ import subprocess
 import tempfile
 import uuid
 
-from fleetctl.runtime import (DEFAULT_SCOPE_CMD, PaneFacts, ScopeUnavailable, ServerNotRunning, SessionError,
-                              SessionRuntime)
+from fleetctl.runtime import (DEFAULT_SCOPE_CMD, FOREIGN, LAST, REAPED, PaneFacts, ScopeUnavailable,
+                              ServerNotRunning, SessionError, SessionRuntime)
 
 log = logging.getLogger("eph-broker.fleetctl")
 
 _NAME = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 _OWNER_OPT = "@fleetctl_spawn_id"
+_OWNER_ID = re.compile(r"[0-9a-f]{32}\Z")                       # what spawn() sets it to
+_PANES_DEAD = "#{W:#{P:#{pane_dead}}}"                          # one 1 or 0 per pane, over every window
+_SESSIONS = "#{S:x}"                                            # one x per session on the server
 _FACTS_FORMAT = "\t".join(["#{pane_dead}", "#{pane_pid}", "#{pane_current_command}",
                            "#{pane_width}", "#{pane_height}", "#{pane_current_path}"])
 
@@ -268,6 +271,34 @@ class TmuxRuntime(SessionRuntime):
     def kill(self, name):
         r = self._safe("kill-session", ["kill-session", "-t", self._session(name)])
         return r is not None and r.returncode == 0
+
+    def reap_dead(self, name, keep_last=False):
+        r = self._safe("display-message", ["display-message", "-p", "-t", self._pane(name), "\t".join(
+            ["#{session_id}", _PANES_DEAD, _SESSIONS, "#{%s}" % _OWNER_OPT])])
+        if r is None:
+            return None
+        parts = r.stdout.decode("utf-8", "replace").rstrip("\n").split("\t", 3)
+        if r.returncode != 0 or len(parts) != 4 or not re.match(r"\$[0-9]+\Z", parts[0]):
+            log.warning("tmux reap-dead %s: could not read the session's panes", name)
+            return None
+        sid, dead, sessions, owner = parts
+        if not dead or set(dead) != {"1"}:
+            return None
+        if not _OWNER_ID.match(owner):                  # also keeps anything but our own tag out of the command below
+            return FOREIGN
+        if keep_last and len(sessions) < 2:
+            return LAST
+        # The server evaluates the condition and runs the kill in one go, so a pane revived, a tag changed or another
+        # session ended since the read above keeps this one alive.
+        still = "#{&&:#{==:#{%s},%s},#{==:%s,%s}}" % (_OWNER_OPT, owner, _PANES_DEAD, dead)
+        if keep_last:
+            still = "#{&&:%s,#{!=:%s,x}}" % (still, _SESSIONS)
+        self._safe("if-shell", ["if-shell", "-F", "-t", sid + ":", still, "kill-session -t '%s'" % sid])
+        if self.session_state(name) is False:
+            log.warning("tmux reap-dead %s: every pane was dead, ended the session", name)
+            return REAPED
+        log.warning("tmux reap-dead %s: the session is still there or tmux did not answer", name)
+        return None
 
     def capture_pane(self, name, lines=None):
         args = ["capture-pane", "-p", "-J", "-t", self._pane(name)]

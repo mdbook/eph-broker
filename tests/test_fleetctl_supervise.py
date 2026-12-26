@@ -19,7 +19,7 @@ for _k, _f in (("BROKER_SITE_ENV", "site.test.conf"), ("BROKER_CONFIG", "broker.
 
 from fleetctl import supervise as S
 from fleetctl import bus as B
-from fleetctl.runtime import ServerNotRunning, SessionError, SessionRuntime
+from fleetctl.runtime import PaneFacts, ServerNotRunning, SessionError, SessionRuntime
 from fleetctl.tmux import TmuxRuntime
 from codex_socket import CodexSocket
 from hermes_health import GOOD, HealthServer, http_reply, refused_url
@@ -31,6 +31,7 @@ _ENV_KEYS = ("FLEETCTL_SUPERVISE", "FLEETCTL_SUPERVISE_PERIOD_S", "FLEETCTL_SUPE
              "FLEETCTL_SUPERVISE_STATUS_PATH", "FLEETCTL_SUPERVISE_ESCALATE_TO", "FLEETCTL_REGISTRY_PATH",
              "FLEETCTL_SUPERVISE_DIALOG_PAGE_S", "FLEETCTL_PANE_CLASSIFIER",
              "FLEETCTL_SUPERVISE_STALL_S", "FLEETCTL_SUPERVISE_STALL_RESTART", "FLEETCTL_SUPERVISE_AUTOMODE_S",
+             "FLEETCTL_SUPERVISE_READY_S", "FLEETCTL_SUPERVISE_REAP_DEAD",
              "BROKER_HOST", "FLEETCTL_SESSION_RUNTIME", "FLEETCTL_BUS", "FLEETCTL_BUS_DOMAIN",
              "FLEETCTL_BUS_ADDRESS_PATTERN", "FLEETCTL_BUS_BOT_ENV")
 
@@ -258,9 +259,9 @@ def test_dashboard_reads_the_status_file():
     with open(path, "w") as f:
         json.dump({"updated_at": 1020, "server": "not_used", "sessions": {
             "a": {"state": "backoff", "attempts": 0}, "b": {"state": ["alive"]}, "c": "x", "d": {"state": "new"},
-            "e": {"state": "alive", "pane_state": "idle", "busy": True}}}, f)
+            "e": {"state": "alive", "pane_state": "idle", "busy": True}, "f": {"state": "starting", "attempts": 1}}}, f)
     assert dash.supervisor_flags(path, 1020) == (
-        {}, {"age": 0, "stale": False, "tmux_server_up": None}, {"e": (True, None)})
+        {"f": retry(1)}, {"age": 0, "stale": False, "tmux_server_up": None}, {"e": (True, None)})
     ok("dashboard: flags and working dots from the status file for every state; none from a stale or broken one")
 
 
@@ -686,7 +687,7 @@ def test_stall_settings():
     inbox = InboxBus()
     sup = _dialog_sup([_row("helper-b")], StallRuntime({"helper-b": "idle"}), FakeSink(), bus=inbox, stall_restart=True)
     sup.sweep(now=1000)
-    assert inbox.watched is None and sup._stalls == {} and sup._pane_state(_row("helper-b")) == ("idle", None, False)
+    assert inbox.watched is None and sup._stalls == {} and sup._pane_state(_row("helper-b")) == S._Reading("idle", None)
     ok("the stall check is off by default, needs a bus, and does nothing at all while off")
 
 
@@ -852,6 +853,185 @@ def test_automode_settings():
     w = Wake(automode_s=0)
     assert w.run(3600) == [] and w.since() is None
     ok("the wake message is off by default and needs a bus; off, nothing is sent or shown")
+
+
+class UpRuntime(StallRuntime):
+    """StallRuntime with scripted pane facts: `command` in the foreground, `dead` names whose panes are dead, and
+    `outcome`, what reap_dead() answers."""
+
+    def __init__(self, panes, own=None, **kw):
+        super().__init__(panes, own, **kw)
+        self.command, self.dead, self.outcome, self.reaps = "claude", set(), S.REAPED, []
+
+    def pane_facts(self, name):
+        return PaneFacts(name in self.dead, 4242, self.command, 200, 50, "/srv") if name in self.alive else None
+
+    def reap_dead(self, name, keep_last=False):
+        self.reaps.append((name, keep_last))
+        if self.outcome == S.REAPED:
+            self.alive.discard(name)
+            self.dead.discard(name)
+        return self.outcome
+
+
+def _started(screen, ready_s=60, row=None, **kw):
+    """(supervisor, runtime, sink) right after helper-b was started at t=1000."""
+    rt, sink = UpRuntime({"helper-b": screen}), FakeSink()
+    rt.alive.clear()
+    sup = _dialog_sup([row or _row("helper-b")], rt, sink, ready_s=ready_s, **dict({"backoff_max_s": 900}, **kw))
+    assert sup.sweep(now=1000)["sessions"]["helper-b"]["state"] == "spawned"
+    return sup, rt, sink
+
+
+def _state(sup, now):
+    return sup.sweep(now=now)["sessions"]["helper-b"]["state"]
+
+
+def test_started_agent_is_starting_until_ready():
+    sup, rt, sink = _started("unknown")
+    assert _state(sup, 1030) == "starting"
+    rt.panes["helper-b"] = "idle"
+    assert _state(sup, 1060) == "alive"
+    rt.panes["helper-b"] = "unknown"                            # it did come up: never looked at again
+    assert _state(sup, 2000) == "alive" and sink.sent == [], sink.sent
+    for screen in ("busy", "dialog", "unsent"):
+        assert _state(_started(screen)[0], 1030) == "alive", screen
+    sup, _, sink = _started("unknown", ready_s=0)               # off
+    assert _state(sup, 1030) == _state(sup, 5000) == "alive" and sink.sent == []
+    # A session that was already there was not started from here.
+    assert _state(_dialog_sup([_row("helper-b")], UpRuntime({"helper-b": "unknown"}), FakeSink(), ready_s=60),
+                  5000) == "alive"
+    ok("a started agent reads `starting` until it is ready; off, or for a session found running, nothing changes")
+
+
+def test_started_agent_that_never_comes_up_pages_once_per_start():
+    sup, rt, sink = _started("unknown")
+    assert _state(sup, 1059) == "starting" and sink.sent == []
+    for t in range(1060, 1400, 30):
+        assert _state(sup, t) == "starting"
+    text = "fleetctl supervise on box-a: started helper-b 1 min ago but it did not come up; not restarting it for that"
+    assert sink.sent == [("ready:helper-b", text)] and rt.kills == rt.reaps == [], sink.sent
+    rt.alive.clear()
+    assert _state(sup, 1400) == "spawned"
+    _state(sup, 1430); _state(sup, 1460); _state(sup, 1490)
+    assert [s for s, _ in sink.sent] == ["ready:helper-b"] * 2 and PRIVATE not in repr((sink.sent, sup.status()))
+    sup, rt, sink = _started("idle")
+    rt.command = "bash"                                         # an idle screen, but not the harness's process
+    assert _state(sup, 1100) == "starting" and len(sink.sent) == 1
+    ok("one page per start for an agent that never comes up; its session is not ended and no pane text gets out")
+
+
+def test_ready_unknown_never_pages():
+    def boom():
+        raise RuntimeError(PRIVATE)
+
+    for screen in (None, boom):
+        sup, _, sink = _started(screen)
+        assert _state(sup, 1100) == _state(sup, 9000) == "starting" and sink.sent == [], sink.sent
+    sup, rt, sink = _started("unknown")
+    with patch.object(rt, "pane_facts", return_value=None):
+        assert _state(sup, 9000) == "starting" and sink.sent == []
+    release = threading.Event()
+    with patch.object(S, "PANE_WAIT_S", 0.1), patch.object(rt, "pane_facts", lambda name: release.wait(5) and None):
+        began = time.monotonic()
+        assert _state(sup, 9030) == "starting" and time.monotonic() - began < 2 and sink.sent == []
+        release.set()
+    ok("an agent whose readiness cannot be told is never paged as failed, and a hanging check does not hold a sweep")
+
+
+def test_gateway_is_starting_while_it_refuses():
+    row = _hermes_row(refused_url(), launch_cmd="true", cwd=ROOT)
+    sink = FakeSink()
+    sup = _sup([row], NoTmux(), sink, backoff_s=300, backoff_max_s=900, ready_s=60)
+    sup.sweep(now=1000)
+    assert sup.sweep(now=1030)["sessions"]["gateway"]["state"] == "starting" and sink.sent == []
+    for t in (1060, 1090):
+        assert sup.sweep(now=t)["sessions"]["gateway"]["state"] == "starting"
+    assert [s for s, _ in sink.sent] == ["ready:gateway"], sink.sent
+    with HealthServer(http_reply()) as up:
+        sup.loader.rows = [dict(row, hermes_health_url=up.url)]
+        assert sup.sweep(now=1120)["sessions"]["gateway"]["state"] == "alive" and "ready:gateway" not in sup._sent
+    ok("a gateway that still refuses its connection is starting; it pages after the wait and clears when healthy")
+
+
+def test_dead_session_is_reaped_and_restarted_with_backoff():
+    rt, sink = UpRuntime({"helper-b": "unknown", "other": "idle"}), FakeSink()
+    rt.dead.add("helper-b")
+    rows = [_row("helper-b", harness="codex"), _row("other")]   # any harness that runs in a session
+    assert _state(_dialog_sup(rows, rt, sink), 1000) == "alive" and rt.reaps == []      # off by default
+    sup = _dialog_sup(rows, rt, sink, reap_dead=True, backoff_s=100)
+    assert _state(sup, 1000) == "spawned" and rt.reaps == [("helper-b", True)] and len(rt.spawns) == 1
+    rt.dead.add("helper-b")
+    assert _state(sup, 1030) == "backoff" and len(rt.reaps) == 2 and len(rt.spawns) == 1
+    assert _state(sup, 1100) == "spawned" and len(rt.spawns) == 2 and sink.sent == []
+    assert sup.status()["sessions"]["other"]["state"] == "alive"
+    ok("a session whose panes are all dead is ended and goes through the normal start and backoff")
+
+
+def test_dead_session_that_must_stay_pages_once():
+    for outcome, words, pages in ((S.FOREIGN, "did not create it", 2), ("last", "only session on its server", 2),
+                                  (None, "", 0)):
+        rt, sink = UpRuntime({"helper-b": "unknown"}), FakeSink()
+        rt.dead.add("helper-b")
+        rt.outcome = outcome
+        sup = _dialog_sup([_row("helper-b")], rt, sink, reap_dead=True)
+        for t in (1000, 1030, 1060):
+            assert _state(sup, t) == "alive"
+        assert len(sink.sent) == pages // 2 and rt.spawns == rt.kills == [], (outcome, sink.sent)
+        assert sup.status()["sessions"]["helper-b"].get("pane_dead") is (True if pages else None)
+        assert all(words in text and s == "dead:helper-b" for s, text in sink.sent), sink.sent
+        rt.dead.clear()
+        _state(sup, 1090)                                       # it lives again: the next time is a new page
+        rt.dead.add("helper-b")
+        _state(sup, 1120)
+        assert len(sink.sent) == pages, (outcome, sink.sent)
+    ok("a dead session that is not ours, or the last on its server, is paged once and left alone; unclear is quiet")
+
+
+def test_real_tmux_dead_pane_through_a_tmux_cmd_row():
+    if shutil.which("tmux") is None:
+        ok("real tmux dead pane (skipped: no tmux)")
+        return
+    d = tempfile.mkdtemp(prefix="fleetctl-dead-")
+    sock, wrapper, calls = (os.path.join(d, n) for n in ("s", "wrap", "calls"))
+    with open(wrapper, "w") as f:
+        f.write('#!/bin/sh\necho "$3" >> %s\nexec tmux "$@"\n' % shlex.quote(calls))
+    os.chmod(wrapper, 0o700)
+    row = _row("agent-9001", launch_cmd="true", cwd=d, tmux_socket=sock, tmux_cmd=shlex.quote(wrapper))
+    base, sink = TmuxRuntime(socket=os.path.join(d, "unused")), FakeSink()
+    rt = base.for_row(row)
+    try:
+        rt.spawn("keeper-9002", "sleep 60")
+        rt._run(["set-option", "-g", "remain-on-exit", "on"])
+        sup = _sup([row], base, sink, reap_dead=True, backoff_s=100, backoff_max_s=900)
+        assert sup.sweep(now=1000)["sessions"]["agent-9001"]["state"] == "spawned"
+        end = time.monotonic() + 5
+        while not rt.pane_facts("agent-9001").dead and time.monotonic() < end:
+            time.sleep(0.05)
+        assert sup.sweep(now=1030)["sessions"]["agent-9001"]["state"] == "backoff"
+        assert rt.has_session("agent-9001") is False and rt.has_session("keeper-9002")
+        with open(calls) as f:
+            assert "if-shell" in f.read().split()
+        sup.loader.rows = [dict(row, launch_cmd="sleep 60")]
+        assert sup.sweep(now=1100)["sessions"]["agent-9001"]["state"] == "spawned"
+        assert sup.sweep(now=1130)["sessions"]["agent-9001"]["state"] == "alive" and sink.sent == []
+        assert not os.path.exists(os.path.join(d, "unused"))
+    finally:
+        rt._safe("kill-server", ["kill-server"])
+        shutil.rmtree(d, ignore_errors=True)
+    ok("real tmux: a tmux_cmd row's dead session is ended through its own command and started again")
+
+
+def test_ready_and_reap_settings():
+    def build():
+        return S.from_env(runtime=FakeRuntime(), escalation=FakeSink())
+    base = {"FLEETCTL_SUPERVISE": "1"}
+    sup = _with_env(base, build)
+    assert (sup.ready_s, sup.reap_dead) == (0, False)
+    assert _with_env(dict(base, FLEETCTL_SUPERVISE_READY_S="-1"), build).ready_s == 0
+    sup = _with_env(dict(base, FLEETCTL_SUPERVISE_READY_S="300", FLEETCTL_SUPERVISE_REAP_DEAD="on"), build)
+    assert (sup.ready_s, sup.reap_dead) == (300, True)
+    ok("the ready and dead-pane checks are off by default and read their settings")
 
 
 def test_above_prompt_ignores_the_prompt_and_footer():

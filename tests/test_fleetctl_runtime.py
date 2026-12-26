@@ -22,6 +22,7 @@ import fleetctl
 from fleetctl import PaneFacts, ScopeUnavailable, SessionError, TmuxRuntime
 import fleetctl.tmux
 from fleetctl.__main__ import main as fleetctl_main
+from fleetctl.runtime import FOREIGN, LAST, REAPED
 
 HAVE_TMUX = shutil.which("tmux") is not None
 
@@ -371,6 +372,90 @@ class RealTmuxTests(unittest.TestCase):
             self.rt.spawn("agent-9116", "exec sleep 60")
         self.assertIn("indeterminate", str(cm.exception))
         self.assertTrue(rival.has_session("agent-9116"), "the rival's session must survive our cleanup")
+
+
+    # ---- reap_dead ----
+    def dead_session(self, name, tagged=True):
+        """A session whose only pane has exited and is kept, next to a live session."""
+        if not self.rt.has_session("keeper-9120"):
+            self.rt.spawn("keeper-9120", "exec sleep 60")
+        self.tmux("set-option", "-g", "remain-on-exit", "on")
+        if tagged:
+            self.rt.spawn(name, "true")
+        else:
+            self.tmux("new-session", "-d", "-s", name, "true")
+        self.wait_dead(name)
+
+    def tmux(self, *args):
+        return subprocess.run(["tmux", "-S", self.sock] + list(args), stdout=subprocess.PIPE, check=True).stdout.decode()
+
+    def wait_dead(self, name):
+        end = time.monotonic() + 5
+        while not self.rt.pane_facts(name).dead:
+            self.assertLess(time.monotonic(), end, "the pane never died")
+            time.sleep(0.05)
+
+    def test_reap_ends_a_dead_session_of_ours(self):
+        self.dead_session("agent-9121")
+        self.tmux("new-window", "-d", "-t", "=agent-9121:", "true")     # a second dead window changes nothing
+        end = time.monotonic() + 5
+        while "0" in self.tmux("list-panes", "-s", "-t", "=agent-9121:", "-F", "#{pane_dead}"):
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.05)
+        self.assertEqual(self.rt.reap_dead("agent-9121", keep_last=True), REAPED)
+        self.assertFalse(self.rt.has_session("agent-9121"))
+        self.assertTrue(self.rt.has_session("keeper-9120"))
+        self.assertIsNone(self.rt.reap_dead("keeper-9120"), "a live session")
+        self.assertIsNone(self.rt.reap_dead("agent-9121"), "no such session")
+        self.assertTrue(self.rt.has_session("keeper-9120"))
+
+    def test_reap_keeps_a_live_second_window_or_pane(self):
+        for name, more in (("agent-9122", "new-window"), ("agent-9123", "split-window")):
+            self.dead_session(name)
+            self.tmux(more, "-d", "-t", "=%s:" % name, "sleep 60")
+            self.assertTrue(self.rt.pane_facts(name).dead, "the active pane is the dead one")
+            self.assertIsNone(self.rt.reap_dead(name))
+            self.assertTrue(self.rt.has_session(name))
+
+    def test_reap_leaves_foreign_and_last_sessions_alone(self):
+        self.dead_session("agent-9124", tagged=False)
+        self.assertEqual(self.rt.reap_dead("agent-9124"), FOREIGN)
+        self.tmux("set-option", "-t", "=agent-9124:", "@fleetctl_spawn_id", "x},1}")     # not a tag spawn() writes
+        self.assertEqual(self.rt.reap_dead("agent-9124"), FOREIGN)
+        self.assertTrue(self.rt.has_session("agent-9124"))
+        self.dead_session("agent-9125")
+        self.rt.kill("agent-9124")
+        self.rt.kill("keeper-9120")
+        self.assertEqual(self.rt.reap_dead("agent-9125", keep_last=True), LAST)
+        self.assertTrue(self.rt.has_session("agent-9125"))
+        self.assertEqual(self.rt.reap_dead("agent-9125"), REAPED)       # the server went with it
+
+    def test_reap_checks_again_in_the_command_that_ends_it(self):
+        def revive():
+            self.tmux("respawn-pane", "-t", "=agent-9126:", "sleep 60")
+
+        def retag():
+            self.tmux("set-option", "-t", "=agent-9126:", "@fleetctl_spawn_id", "0" * 32)
+
+        def lonely():
+            self.rt.kill("keeper-9120")
+
+        real = self.rt._run
+        for change in (revive, retag, lonely):
+            with self.subTest(change=change.__name__):
+                self.dead_session("agent-9126")
+
+                def run(args):
+                    if args[0] == "if-shell":
+                        self.rt._run = real
+                        change()
+                    return real(args)
+
+                self.rt._run = run
+                self.assertIsNone(self.rt.reap_dead("agent-9126", keep_last=True))
+                self.assertIs(self.rt._run.__func__, real.__func__, "the kill command was never sent")
+                self.assertTrue(self.rt.has_session("agent-9126"))
+                self.rt.kill("agent-9126")
 
 
 class RowArgvTests(unittest.TestCase):

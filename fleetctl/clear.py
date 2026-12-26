@@ -7,8 +7,8 @@ steps (4, 5 and 7 below for Claude Code) are in fleetctl/drivers.py; what is the
 One request, in order. Any refusal pages once (a pluggable Escalation sink, see supervise.py), is DMed with its
 reason to the agent that asked, and stops:
 
-1. The sender is the registry name the bus derived from the authenticated address (fleetctl.bus); the body is
-   only compared against the verb, never read for a name. Anything that is not exactly the verb is ignored.
+1. The driver's VerbRouter (fleetctl/verbs.py) matches the exact verb and passes on only the sender, the registry name
+   the bus derived from the authenticated address. Other parts can register their own words on the same router.
 2. The sender must be one of THIS host's registry rows (fleetctl.registry) and not stood down.
 3. No clear for that agent may be running already, and its last clear must be older than the cooldown.
 4. PaneGate.deliver(name, "/clear") (fleetctl.panes): copy mode left, idle wait, unsent text force-cleared, the
@@ -44,6 +44,7 @@ from fleetctl.panes import UNKNOWN, Classification, PaneGate
 from fleetctl.registry import RegistryLoader
 from fleetctl.runtime import RowRoutedRuntime
 from fleetctl.supervise import LogEscalation
+from fleetctl.verbs import VerbRouter
 
 log = logging.getLogger("eph-broker.fleetctl.clear")
 
@@ -85,6 +86,8 @@ class ClearDriver:
         self.clock = clock
         self.sleep = sleep
         self.run = run or self._thread
+        self.verbs = VerbRouter(run=self.run, clock=clock)      # every request word, this driver's own first
+        self.verbs.register(CLEAR_VERB, self._handle_request)
         gate_kw = {"clock": clock, "sleep": sleep}
         if idle_wait_s is not None:
             gate_kw["idle_wait_s"] = idle_wait_s
@@ -99,10 +102,15 @@ class ClearDriver:
 
     # ---- lifecycle ----
     def start(self):
-        self.bus.start(self.on_message)
+        self.bus.start(self.verbs.on_message)
 
     def stop(self):
         self.bus.stop()
+
+    def take_over(self, old):
+        """Replace a stopped driver, before start(). stop() does not end a clear that is under way, so both share what
+        keeps a second one off that agent: the running set and the cooldowns, with their lock."""
+        self._lock, self._running, self._last, self.results = old._lock, old._running, old._last, old.results
 
     @staticmethod
     def _thread(fn):
@@ -126,15 +134,7 @@ class ClearDriver:
         self.results[name] = result
         return result
 
-    # ---- the bus callback ----
-    def on_message(self, msg):
-        """A BusMessage from the bus listener. Only the exact verb counts; anything else is ignored."""
-        if str(msg.text or "").strip().lower() != CLEAR_VERB:
-            log.info("fleetctl clear: ignored a DM from %s that is not %r", msg.sender, CLEAR_VERB)
-            return
-        name = msg.sender
-        self.run(lambda: self._handle_request(name))
-
+    # ---- the request word's handler ----
     def _handle_request(self, name):
         """One DMed request: run it and, when it did not complete, tell the agent that asked why. A forced clear
         (the context watcher calling handle()) has no requester, so it only pages."""

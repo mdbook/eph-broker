@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- You can hide the Docker socket, the user's systemd sockets and SSH keys from workers without breaking write wrappers.
+  The new `EPH_WRITE_RELAY_HIDE`, `EPH_WRITE_RELAY_SECRET_ROOTS`, `EPH_WRITE_RELAY_SSH_CONFIG` and
+  `EPH_WRITE_RELAY_SSH_FILES` replace the matching worker settings for the wrappers the broker runs; unset, nothing
+  changes. **With the sandbox on, a granted Claude Code worker's wrapper calls now run in the broker's write relay**, as
+  on Codex: in an empty directory and without standard input. With `WORKER_SANDBOX=off` they run as before. See
+  [docs/security.md](docs/security.md#granted-writes-on-claude-code).
 - The inbox triage worker can push its own repo with a bare `git push`, and run `git remote -v` and `git branch -r`. A
   push with any argument stays denied, and the inbox chat and mail-event workers still can't push. The triage prompt
   changed, so `approved-prompts.json` carries its new hash.

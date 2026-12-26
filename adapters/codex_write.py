@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Granted live writes for a Codex worker.
+"""Granted live writes for a Codex worker, and for a Claude Code worker that runs in the sandbox (cc._write_relay).
 
 Codex's exec sandbox has no syslog socket, so a write wrapper run inside it cannot record its intent audit and
 refuses. The wrapper therefore runs OUTSIDE that sandbox, started by the broker:
@@ -8,7 +8,11 @@ refuses. The wrapper therefore runs OUTSIDE that sandbox, started by the broker:
                                         a request file in this turn's spool and waits for the answer.
     broker thread: WriteRelay        -> checks the grant file, nonce, expiry and wrapper name, then runs the REAL,
                                         unchanged wrapper inside a required bubblewrap boundary, even when
-                                        WORKER_SANDBOX is off for other workers.
+                                        WORKER_SANDBOX is off for other workers. That boundary has settings of
+                                        its own (sandbox._RELAY_KNOBS), so what is hidden from workers can stay
+                                        reachable for the wrapper.
+
+A sandboxed Claude Code worker needs the same: in its own sandbox a wrapper loses whatever the operator hides.
 
 The wrapper writes its own intent and result lines, as it does for Claude Code, and still refuses the write when
 it cannot. This file writes no audit lines and has no way around that check. The spool is only a request queue:
@@ -40,7 +44,12 @@ PROMPT_NOTE = (
     "a write again because its output is missing: check what happened"
     + (f" with `{_cc._READ_WRAPPER}`" if _cc._READ_WRAPPER else "") + " first.\n")
 
-# The stand-in a worker's shell finds under a wrapper's name. Stdlib only; runs inside Codex's sandbox.
+# The same for a Claude Code worker, in its brief: its signed prompt is the whole system prompt.
+BRIEF_NOTE = ("The broker runs your write wrapper calls, in an empty folder: use absolute paths, and don't pipe input "
+              "into a wrapper, it is not passed on. A call can take up to 10 minutes, so give it a long Bash timeout. "
+              "Never run a write again because its output is missing: check what happened first.")
+
+# The stand-in a worker's shell finds under a wrapper's name. Stdlib only; runs inside the worker's sandbox.
 _STAND_IN = '''#!%(python)s -I
 import json, os, sys, time, uuid
 spool = %(spool)r
@@ -76,9 +85,21 @@ def masked_paths(write_root):
             os.path.join(run_user, "bus"), os.path.join(run_user, "systemd"))
 
 
+def sweep(write_root, max_age_s=24 * 3600):
+    """Remove relay state that a killed broker left behind."""
+    for entry in os.scandir(write_root):
+        try:
+            if entry.is_dir(follow_symlinks=False) and entry.stat().st_mtime < time.time() - max_age_s:
+                shutil.rmtree(entry.path, ignore_errors=True)
+        except OSError as e:
+            log.warning("write relay sweep: %s: %s", entry.path, e)
+
+
 class _Holder:
     """The worker-shaped object cc.worker_env needs to give the wrapper its OWN ssh launcher and control dir.
     Never the worker's: its control dir is writable from inside the sandbox."""
+    write_relay = True          # cc.worker_env: use the relay's SSH settings, not the worker's
+
     def __init__(self, key, grant_path, cwd):
         self.key, self.write_grant_path, self.worktree = key, grant_path, cwd
         self.git_worktree = self.ssh_tmpdir = self.ssh_config = self.ssh_control_dir = None
@@ -95,7 +116,7 @@ class WriteRelay:
         self.grant_path = os.path.abspath(worker.write_grant_path)
         self.nonce, self.ticket = grant.get("nonce"), grant.get("ticket")
         if not self.nonce:
-            raise ValueError("granted codex writes need the broker's own copy of the grant")
+            raise ValueError("granted writes need the broker's own copy of the grant")
         # Operator-owned, never a route env, request argument or worker-edited .git pointer.
         # A broken setup refuses only the sync (docker_sync_refusal); an overlap still refuses the turn.
         self.docker_sync_wrapper = write_grant.docker_sync_wrapper()    # "" matches no wrapper: nobody gets the mounts
@@ -202,7 +223,7 @@ class WriteRelay:
     def _readonly_paths(self):
         paths = (self.holder.ssh_tmpdir, self.grant_path)
         try:
-            sandbox.check_readonly_paths(paths)
+            sandbox.check_relay(paths, self.holder.ssh_config)
         except sandbox.SandboxError as e:
             log.error("write relay: %s", e)
             raise
@@ -216,7 +237,7 @@ class WriteRelay:
                             writable_paths=writable, masked=masked,
                             readonly_paths=self._readonly_paths(),
                             ssh_config=self.holder.ssh_config, ssh_control_dir=self.holder.ssh_control_dir,
-                            syslog=True, required=True)
+                            syslog=True, required=True, relay=True)
         with self._lock:
             if self._killed:
                 return REFUSED_RC, "", "write relay: the turn is over; no write was made\n"

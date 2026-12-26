@@ -123,6 +123,48 @@ Limits:
 - A write that outlasts Codex's command wait can finish after the model has stopped reading it. The worker is
   told never to repeat a write whose output is missing.
 
+#### Granted writes on Claude Code
+
+With the sandbox on (`WORKER_SANDBOX=bwrap`), a granted Claude Code worker uses the same relay: the stand-ins, the
+check of the grant on every call and the broker-side boundary are the ones described above. No setting turns it on,
+and `EPH_WRITE_GRANT_CODEX_ENABLED` has no part in it. With `WORKER_SANDBOX=off` the worker calls the wrapper from its
+own shell, as before.
+
+- The wrapper runs in an empty directory and gets no standard input, so it needs absolute paths. The worker's brief
+  says so, and that a call can take up to 10 minutes.
+- The relay's state is in the grant directory's name plus `-relay`, by default
+  `~/.local/state/eph-broker/write-grants-relay`. If `WORKER_SANDBOX_HIDE` covers it, the launch is refused.
+- While `EPH_WRITE_GRANTS_ENABLED` is on, both directories are hidden from every sandboxed Claude Code worker, except
+  a granted worker's own request queue.
+- Unlike on Codex, the journal and service-manager sockets are not hidden for you. Put them on the
+  [hide list](#hidden-paths-and-deny-lists).
+- A granted worker on the hermes harness has no relay. Its wrapper runs inside the worker's sandbox.
+
+#### Separate settings for write relays
+
+A wrapper that restarts containers or logs in to other servers needs things a worker should not have. These settings
+apply only to write relays, on Codex and on Claude Code:
+
+| Write relay | Worker setting it replaces |
+|---|---|
+| `EPH_WRITE_RELAY_HIDE` | `WORKER_SANDBOX_HIDE` |
+| `EPH_WRITE_RELAY_SECRET_ROOTS` | `WORKER_SANDBOX_SECRET_ROOTS` |
+| `EPH_WRITE_RELAY_SSH_CONFIG` | `WORKER_MCP_SSH_CONFIG` |
+| `EPH_WRITE_RELAY_SSH_FILES` | `WORKER_MCP_SSH_FILES` |
+
+A setting that is not set leaves the worker's in force. One that is set counts alone, even if it is empty: nothing is
+added from the worker's, so list again what the wrappers must not see either. For example, this hides the Docker
+socket from workers and leaves it to the wrappers, while both lose `/srv/private`:
+
+```sh
+WORKER_SANDBOX_HIDE=/run/docker.sock:/srv/private
+EPH_WRITE_RELAY_HIDE=/srv/private
+```
+
+The broker's own config, env file and git credential file stay hidden from relays whatever these settings say, and so
+do secret-named files in the home directory. `WORKER_SANDBOX_EXTRA_RO` and `WORKER_MCP_RESOLVER_FILES` apply to both.
+An invalid path refuses the relay with the setting's name, never falls back to the worker's.
+
 #### Docker sync relay contract
 
 For installations with a write wrapper that updates a live checkout, name the wrapper in
@@ -404,7 +446,8 @@ host:
 
 1. Run `python3 tests/test_sandbox.py -v`. No test may skip.
 2. If `EPH_WRITE_GRANT_CODEX_ENABLED` is on, make one harmless granted write through each write wrapper
-   ([how](#post-release-check-and-rollback)). A wrapper that reads its login from a file on the secret-file list, in
+   ([how](#post-release-check-and-rollback)). If granted tickets run on Claude Code, do the same there after step 3:
+   the sandbox moves those writes [into the relay](#granted-writes-on-claude-code). A wrapper that reads its login from a file on the secret-file list, in
    a searched place, now finds it empty. Move that file out of the searched places.
 3. While nothing else is running, restart the broker with `WORKER_SANDBOX=bwrap`. A launch that is refused names
    the path to fix.
@@ -424,6 +467,18 @@ those children too. Knobs are trusted operator configuration, never ticket input
 With `WORKER_SANDBOX=off`, only granted Codex runs and their write relays require this boundary. Ungranted
 workers and granted Claude Code workers remain unwrapped, running as the same user, and are not covered by
 the masks.
+
+**Hide the Docker socket and the user's systemd sockets from workers.** A read-only mount does not stop a process from
+connecting to a socket. Through a visible Docker socket (`/run/docker.sock`), or the sockets in `/run/user/<uid>`, a
+sandboxed worker can have a process started outside the sandbox, with none of its limits. If the broker's user may use
+them, put both on the worker's hide list, with the numeric user id:
+
+```sh
+WORKER_SANDBOX_HIDE=/run/docker.sock:/run/user/1000
+```
+
+A write wrapper that needs one of them gets it back through
+[settings of its own](#separate-settings-for-write-relays).
 
 The built-in list of secret files goes by common names (env files, SSH keys and similar). If your site keeps a
 key under another name, add it with `EXTRA_SECRET_FILE_GLOBS` ([settings.md](settings.md#process-and-files)).

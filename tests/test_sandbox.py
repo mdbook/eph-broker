@@ -9,6 +9,8 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -40,7 +42,9 @@ class SandboxTests(unittest.TestCase):
         self.addCleanup(env.stop)
         for key in ("WORKER_SANDBOX", "WORKER_SANDBOX_EXTRA_RO", "WORKER_SANDBOX_HIDE",
                     "WORKER_SANDBOX_SECRET_ROOTS", "WORKER_MCP_SSH_CONFIG", "WORKER_MCP_SSH_FILES",
-                    "WORKER_MCP_RESOLVER_FILES", "WORKER_MCP_SSH_CONTROL_BASE"):
+                    "WORKER_MCP_RESOLVER_FILES", "WORKER_MCP_SSH_CONTROL_BASE", "EPH_WRITE_RELAY_HIDE",
+                    "EPH_WRITE_RELAY_SECRET_ROOTS", "EPH_WRITE_RELAY_SSH_CONFIG", "EPH_WRITE_RELAY_SSH_FILES",
+                    "EPH_WRITE_GRANTS_ENABLED", "EPH_WRITE_DOCKER_SYNC_REPO", "EPH_WRITE_DOCKER_SYNC_WRAPPER"):
             os.environ.pop(key, None)
         # Keep the host-root canary outside bwrap's private /tmp, regardless of TMPDIR.
         directory = tempfile.TemporaryDirectory(prefix="sandbox-test-", dir=ROOT)
@@ -55,7 +59,9 @@ class SandboxTests(unittest.TestCase):
         self.patched(site_env, "BROKER_CONFIG", str(self.config / "broker.yaml"))
 
     def fake_bwrap(self):
-        self.patched(sandbox.shutil, "which", lambda _: "/usr/bin/bwrap")
+        real_which = shutil.which
+        self.patched(shutil, "which", lambda name, **kw:
+                     "/usr/bin/bwrap" if name == "bwrap" else real_which(name, **kw))
 
     def test_default_argv_and_real_knobs(self):
         self.fake_bwrap()
@@ -1069,6 +1075,247 @@ print(json.dumps([[n for n in hidden if read(n)], [n for n in shown if not read(
                             self.wt, self.git, ssh_config=str(config))
         result = subprocess.run(argv, capture_output=True, text=True, timeout=30)
         self.assertEqual((result.returncode, result.stdout), (0, "[[], []]\n"), result.stderr)
+
+    # Write relays (adapters/codex_write.py): the same boundary with settings of their own.
+
+    @staticmethod
+    def mounts(argv):
+        """What each path ends up as: the last mount on it wins."""
+        found = {}
+        for i, flag in enumerate(argv[:argv.index("--")]):
+            if flag == "--tmpfs":
+                found[argv[i + 1]] = "empty"
+            elif flag in ("--bind", "--ro-bind"):
+                found[argv[i + 2]] = "empty" if argv[i + 1] == "/dev/null" else argv[i + 1]
+        return found
+
+    def listen(self, path):
+        """A real Unix socket whose server answers every connection."""
+        path.parent.mkdir(exist_ok=True)
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(server.close)
+        here = os.getcwd()
+        os.chdir(path.parent)                   # sun_path is short, a checkout's path may not be
+        try:
+            server.bind(path.name)
+        finally:
+            os.chdir(here)
+        server.listen(8)
+
+        def serve():
+            while True:
+                try:
+                    conn = server.accept()[0]
+                except OSError:
+                    return
+                with conn:
+                    conn.sendall(b"reached")
+        threading.Thread(target=serve, daemon=True).start()
+
+    # Prints "reached" or "no socket". Run with the socket's path as the only argument.
+    CONNECT = ("import os, socket, sys\n"
+               "try:\n"
+               "    os.chdir(os.path.dirname(sys.argv[1]))\n"
+               "    s = socket.socket(socket.AF_UNIX)\n"
+               "    s.connect(os.path.basename(sys.argv[1]))\n"
+               "    print(s.recv(99).decode())\n"
+               "except OSError:\n"
+               "    print('no socket')\n")
+
+    def test_bwrap_relay_reaches_a_socket_hidden_from_workers(self):
+        self.require_bwrap()
+        path = self.root / "run" / "s"
+        self.listen(path)
+
+        def connect(**kw):
+            argv = sandbox.wrap([sys.executable, "-c", self.CONNECT, str(path)], self.wt, self.git, **kw)
+            result = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.strip()
+        self.assertEqual(connect(), "reached")
+        for hide in (path, path.parent):
+            os.environ["WORKER_SANDBOX_HIDE"] = str(hide)
+            os.environ.pop("EPH_WRITE_RELAY_HIDE", None)
+            self.assertEqual((connect(), connect(relay=True)), ("no socket", "no socket"), "no relay setting")
+            os.environ["EPH_WRITE_RELAY_HIDE"] = ""
+            self.assertEqual((connect(), connect(relay=True)), ("no socket", "reached"))
+
+    def relay_settings(self):
+        """Every worker setting set to something that shows up in the launch arguments."""
+        self.fake_bwrap()
+        config, key, known, _ = self.mcp_files()
+        os.environ["WORKER_MCP_SSH_CONFIG"] = str(config)
+        hidden, roots = self.root / "hidden", self.root / "roots"
+        hidden.mkdir()
+        roots.mkdir()
+        (roots / "bot.env").write_text("made-up")
+        os.environ["WORKER_SANDBOX_HIDE"] = str(hidden)
+        os.environ["WORKER_SANDBOX_SECRET_ROOTS"] = str(roots)
+        return config, key, known, hidden, roots / "bot.env"
+
+    def relay_argv(self, relay=True):
+        config = sandbox.mcp_ssh_config(str(self.home), relay=relay)
+        return sandbox.wrap(["wrapper"], self.wt, None, ssh_config=config, relay=relay)
+
+    def test_relay_without_settings_of_its_own_uses_the_workers(self):
+        config, key, known, hidden, secret = self.relay_settings()
+        argv = self.relay_argv()
+        self.assertEqual(argv, self.relay_argv(relay=False))
+        self.assertEqual(argv, sandbox.wrap(["wrapper"], self.wt, None, ssh_config=str(config)))
+        found = self.mounts(argv)
+        self.assertEqual([found.get(str(p)) for p in (config, key, known, hidden, secret)],
+                         [str(config), str(key), str(known), "empty", "empty"])
+        self.assertFalse(sandbox.relay_ssh_configured())
+
+    def test_empty_relay_settings_count(self):
+        config, key, known, hidden, secret = self.relay_settings()
+        worker = self.relay_argv(relay=False)
+        for knob, freed in (("HIDE", [hidden]), ("SECRET_ROOTS", [secret]), ("SSH_FILES", [key, known]),
+                            ("SSH_CONFIG", [config])):
+            with self.subTest(knob=knob), patch.dict(os.environ, {"EPH_WRITE_RELAY_" + knob: ""}):
+                found = self.mounts(self.relay_argv())
+                for path in freed:
+                    self.assertNotIn(str(path), found)
+                changed = {k for k, v in self.mounts(worker).items() if found.get(k) != v}
+                self.assertEqual(changed, set(map(str, freed)), "only this setting's paths change")
+                self.assertEqual(self.relay_argv(relay=False), worker, "workers never read a relay setting")
+
+    def test_broker_secrets_stay_hidden_from_a_relay(self):
+        config, *_ = self.relay_settings()
+        credentials, private = self.home / ".git-credentials", self.home / ".config" / "eph-broker"
+        credentials.write_text("made-up")
+        private.mkdir(parents=True)
+        for value in ("", str(self.root / "other")):
+            os.environ["EPH_WRITE_RELAY_HIDE"] = os.environ["EPH_WRITE_RELAY_SECRET_ROOTS"] = value
+            os.environ["EPH_WRITE_RELAY_SSH_FILES"] = str(credentials)      # even when a relay setting names one
+            found = self.mounts(self.relay_argv())
+            for path in (credentials, private, self.config):
+                self.assertEqual(found.get(str(path)), "empty", (value, path))
+        for secret in (site_env.SITE_ENV, site_env.BROKER_CONFIG):
+            os.environ["EPH_WRITE_RELAY_SSH_FILES"] = str(secret)
+            with self.assertRaisesRegex(sandbox.SandboxError, "EPH_WRITE_RELAY_SSH_FILES"):
+                self.relay_argv()
+
+    def test_relay_and_worker_have_different_ssh_files(self):
+        config, key, known, _, _ = self.relay_settings()
+        own = self.home / ".ssh" / "relay"
+        own.mkdir()
+        relay_config, relay_key = own / "config", own / "id_ed25519"
+        relay_config.write_text("Host relay-test\n")
+        relay_key.touch()
+        os.environ["EPH_WRITE_RELAY_SSH_CONFIG"] = str(relay_config)
+        os.environ["EPH_WRITE_RELAY_SSH_FILES"] = str(relay_key)
+        self.assertTrue(sandbox.relay_ssh_configured())
+        for relay, shown, gone in ((False, (config, key, known), (relay_config, relay_key)),
+                                   (True, (relay_config, relay_key), (config, key, known))):
+            found = self.mounts(self.relay_argv(relay))
+            self.assertEqual(found.get(str(self.home / ".ssh")), "empty")
+            for path in shown:
+                self.assertEqual(found.get(str(path)), str(path))
+            for path in gone:
+                self.assertNotIn(str(path), found)
+        # Without a file list of any kind, the defaults lie beside the config in use.
+        for knob in ("EPH_WRITE_RELAY_SSH_FILES", "WORKER_MCP_SSH_FILES"):
+            del os.environ[knob]
+        found = self.mounts(self.relay_argv())
+        self.assertIn(str(relay_key), found)
+        self.assertNotIn(str(known), found)
+
+    def grant(self, worker):
+        import write_grant
+        grant = {"ticket": 9495, "bundles": ["example"], "nonce": "nonce-a", "expires": time.time() + 600}
+        worker.write_grant, worker.write_grant_path = grant, write_grant.write_grant_file(grant)
+
+    def relay_fixture(self):
+        """A wrapper that needs its grant file and a socket, which is hidden from workers and not from relays."""
+        from adapters import cc
+        self.sock = self.root / "run" / "s"
+        self.listen(self.sock)
+        tools = self.root / "tools"
+        tools.mkdir()
+        (tools / "connect.py").write_text(self.CONNECT)
+        wrapper = tools / "mcp-rw.sh"
+        wrapper.write_text('#!/bin/sh\n[ -r "$EPH_WRITE_GRANT_FILE" ] || { echo "no grant"; exit 9; }\n'
+                           f'exec {sys.executable} {tools}/connect.py {self.sock}\n')
+        wrapper.chmod(0o700)
+        os.environ.update(EPH_WRITE_GRANT_DIR=str(self.root / "grants"), WORKER_SANDBOX_HIDE=str(self.sock.parent),
+                          EPH_WRITE_RELAY_HIDE="", PATH=str(tools) + os.pathsep + os.environ["PATH"])
+        self.patched(cc, "_MCP_DIR", "")
+        self.patched(cc, "_WRITE_WRAPPERS", ("mcp-rw.sh",))
+        return cc
+
+    def test_invalid_relay_setting_refuses_the_relay_by_name(self):
+        cc = self.relay_fixture()
+        from adapters import codex_write
+        from routing import Route
+        self.fake_bwrap()
+        worker = cc.Worker("vikunja:task:9495", "run", str(self.wt))
+        self.grant(worker)
+        route = Route(domain="infra", repo=str(self.wt), prompt_class="p", agent="a", capability="code")
+        for knob in ("HIDE", "SECRET_ROOTS", "SSH_CONFIG", "SSH_FILES"):
+            for value in ("relative/path", "/"):
+                with self.subTest(knob=knob, value=value), \
+                        patch.dict(os.environ, {"EPH_WRITE_RELAY_" + knob: value}), \
+                        self.assertRaisesRegex(sandbox.SandboxError, "EPH_WRITE_RELAY_" + knob):
+                    codex_write.WriteRelay(str(self.root / "relay"), worker, route)
+
+    def claude_turn(self, cc, worker):
+        """One real sandboxed turn of a fake claude that calls the wrapper, tries the socket itself, and counts the
+        grants and relays it can see."""
+        from envelope import EnvelopeParser
+        from routing import Route
+        fake = self.root / "claude"
+        fake.write_text("#!/bin/sh\ncat > /dev/null\nexec > result 2>&1\n"
+                        f'mcp-rw.sh do it; echo "rc=$?"\n{sys.executable} {self.root}/tools/connect.py {self.sock}\n'
+                        'echo "file=[$EPH_WRITE_GRANT_FILE]"\n'
+                        f'{{ ls {self.root}/grants; ls {self.root}/grants-relay; }} | wc -l\n')
+        fake.chmod(0o700)
+        parser = Mock(spec=EnvelopeParser)
+        parser.try_parse_with_diagnostic.return_value = ({"status": "done"}, {})
+        adapter = cc.CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=parser,
+                               claude_bin=str(fake))
+        route = Route(domain="infra", repo=str(self.wt), prompt_class="p", agent="a", capability="code")
+        self.assertEqual(adapter._one_turn(worker, route, "SYS", "P", resume=False), {"status": "done"})
+        return (self.wt / "result").read_text().splitlines()
+
+    def test_bwrap_granted_claude_worker_writes_through_the_relay(self):
+        self.require_bwrap()
+        cc = self.relay_fixture()
+        worker = cc.Worker("vikunja:task:9495", "run", str(self.wt))
+        self.grant(worker)
+        for _ in range(2):                      # a warm worker gets a fresh relay every turn
+            # The wrapper reaches what is hidden from the worker, which sees neither the grant nor a relay's state
+            # apart from the one directory that holds its own queue.
+            self.assertEqual(self.claude_turn(cc, worker), ["reached", "rc=0", "no socket", "file=[]", "1"])
+            self.assertEqual(os.listdir(self.root / "grants-relay"), [], "the turn's state is removed")
+            self.assertFalse(os.path.exists(os.path.join(worker.ssh_tmpdir, "mcp-rw.sh")))
+        os.unlink(worker.write_grant_path)      # revoked, but the worker still has its nonce
+        with patch.object(cc.write_grant, "apply_worker_env",
+                          lambda env, path: env.update(EPH_WRITE_GRANT_NONCE="nonce-a")):
+            self.assertEqual(self.claude_turn(cc, worker)[:2],
+                             ["write refused: no write grant; no write was made", "rc=126"])
+
+    def test_bwrap_ungranted_claude_worker_gets_no_relay(self):
+        self.require_bwrap()
+        cc = self.relay_fixture()
+        os.environ["EPH_WRITE_GRANTS_ENABLED"] = "1"
+        self.grant(cc.Worker("vikunja:task:9495", "other", str(self.wt)))       # somebody else's grant
+        (self.root / "grants-relay" / "run-other").mkdir(parents=True)          # and relay
+        from adapters import codex_write
+        with patch.object(codex_write, "WriteRelay") as relay:
+            self.assertEqual(self.claude_turn(cc, cc.Worker("vikunja:task:9496", "run", str(self.wt))),
+                             ["no grant", "rc=9", "no socket", "file=[]", "0"])
+            relay.assert_not_called()
+
+    def test_claude_relay_hidden_from_the_worker_is_refused(self):
+        cc = self.relay_fixture()
+        self.fake_bwrap()
+        worker = cc.Worker("vikunja:task:9495", "run", str(self.wt))
+        self.grant(worker)
+        os.environ["WORKER_SANDBOX_HIDE"] = str(self.root / "grants-relay")
+        with self.assertRaisesRegex(sandbox.SandboxError, "WORKER_SANDBOX_HIDE"):
+            self.claude_turn(cc, worker)
+        self.assertEqual(os.listdir(self.root / "grants-relay"), [])
 
     def test_secret_named_parent_of_the_worktree_is_searched_not_hidden(self):
         self.fake_bwrap()

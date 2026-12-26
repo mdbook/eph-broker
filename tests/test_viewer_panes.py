@@ -9,6 +9,7 @@ import stat
 import sys
 import threading
 import time
+import types
 import unittest
 
 from viewer import panes
@@ -223,12 +224,33 @@ class PaneServer(ViewerTest):
                 said += part
             except socket.timeout:
                 try:
-                    connection.sock.sendall(trickle)
+                    if trickle:
+                        connection.sock.sendall(trickle)
                 except OSError:
-                    return said
+                    trickle = b''   # the server hung up, but its answer may still be waiting to be read
             except ConnectionError:
                 return said
         raise AssertionError('the connection stayed open')
+
+    def test_talk_reads_an_answer_that_lands_just_before_a_failed_send(self):
+        """The server answers and hangs up after talk() gave up waiting, but before it sends the next byte."""
+        ours, server = socket.socketpair()
+        self.addCleanup(server.close)
+        answer = b'HTTP/1.1 408 Request Timeout\r\n\r\nslow'
+
+        class Late:
+            sendall, settimeout = ours.sendall, ours.settimeout
+
+            def recv(self, size):
+                try:
+                    return ours.recv(size)
+                except socket.timeout:
+                    server.sendall(answer)
+                    server.close()
+                    raise
+
+        self.connect = lambda: types.SimpleNamespace(sock=Late(), connect=lambda: None, close=ours.close)
+        assert self.talk(['POST / HTTP/1.1'], b'{', trickle=b'x') == answer
 
     def test_a_leftover_body_never_becomes_the_next_request(self):
         """A proxy sends several people's requests down one connection."""

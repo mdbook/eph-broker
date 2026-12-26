@@ -20,6 +20,11 @@ _GIT_KEEP = "eph-broker-keep"
 _CLAUDE_FILES = ("settings.json", "settings.local.json")
 _CLAUDE_DIRS = ("hooks", "plugins", "skills", "agents", "commands")
 _SECRET_DEPTH = 4      # directory levels searched below each root for secret-named files, on every launch
+# Worker setting -> the one that replaces it for a write relay (adapters/codex_write.py). Unset: the worker's counts.
+_RELAY_KNOBS = {"WORKER_SANDBOX_HIDE": "EPH_WRITE_RELAY_HIDE",
+                "WORKER_SANDBOX_SECRET_ROOTS": "EPH_WRITE_RELAY_SECRET_ROOTS",
+                "WORKER_MCP_SSH_CONFIG": "EPH_WRITE_RELAY_SSH_CONFIG",
+                "WORKER_MCP_SSH_FILES": "EPH_WRITE_RELAY_SSH_FILES"}
 # Resolved paths of the checkouts worktree.py has cut and not removed yet. The secret search stays out of them: they
 # come and go while it runs, and a mask on a path that is gone fails the launch.
 checkouts = set()
@@ -55,15 +60,40 @@ def _path(value):
     return value
 
 
-def _paths(knob):
-    return [_path(p) for p in os.getenv(knob, "").split(os.pathsep) if p]
+def _setting(knob, relay=False, default=""):
+    """(name, value) of the setting that counts. A write relay's own knob wins as soon as it is set, even if empty."""
+    name = _RELAY_KNOBS.get(knob, knob) if relay else knob
+    if name not in os.environ:
+        name = knob
+    return name, os.getenv(name, default)
 
 
-def mcp_ssh_config(home):
+def _named_path(name, value):
+    """_path(), with the setting's name in the refusal."""
+    try:
+        return _path(value)
+    except SandboxError as e:
+        raise SandboxError(f"{name}: {e}") from None
+
+
+def _paths(knob, relay=False):
+    name, value = _setting(knob, relay)
+    return [_named_path(name, p) for p in value.split(os.pathsep) if p]
+
+
+def mcp_ssh_config(home, relay=False):
     """The managed launcher's config, from broker-owned settings, never a ticket."""
-    config = os.path.expanduser(os.getenv("WORKER_MCP_SSH_CONFIG", os.path.join(home, ".ssh", "config")))
-    _path(config)                        # validate, retaining the original path for ssh -F
+    name, config = _setting("WORKER_MCP_SSH_CONFIG", relay, os.path.join(home, ".ssh", "config"))
+    if not config and name != "WORKER_MCP_SSH_CONFIG":
+        return os.devnull                # the relay's own knob is empty: ssh runs without a config file
+    config = os.path.expanduser(config)
+    _named_path(name, config)            # validate, retaining the original path for ssh -F
     return config
+
+
+def relay_ssh_configured():
+    """Did the operator give write relays SSH files of their own?"""
+    return any(_setting(knob, relay=True)[0] != knob for knob in ("WORKER_MCP_SSH_CONFIG", "WORKER_MCP_SSH_FILES"))
 
 
 def _under(path, parents):
@@ -79,36 +109,41 @@ def _create(path, content="", mode=0o666):
         pass
 
 
-def _mcp_files(config, masks=()):
+def _mcp_files(config, masks=(), relay=False):
     """(source, target) binds. `masks`: secret directories hidden before these binds, such as ~/.ssh."""
     import site_env
 
     secrets = {_path(site_env.SITE_ENV), _path(site_env.BROKER_CONFIG)}
     directory = os.path.dirname(config)
+    files = {config: _setting("WORKER_MCP_SSH_CONFIG", relay)[0]}
     defaults = os.pathsep.join(os.path.join(directory, name) for name in
                                ("known_hosts", "id_ed25519", "id_rsa"))
-    files = [config]
+    if relay and config == os.devnull:      # mcp_ssh_config(): no config, so nothing lies beside it either
+        files, defaults = {}, ""
     for knob, default in (("WORKER_MCP_SSH_FILES", defaults),
                           ("WORKER_MCP_RESOLVER_FILES",
                            "/etc/resolv.conf:/etc/hosts:/etc/nsswitch.conf")):
-        files.extend(p for p in os.getenv(knob, default).split(os.pathsep) if p)
-    for original in dict.fromkeys(files):
+        knob, value = _setting(knob, relay, default)
+        for p in value.split(os.pathsep):
+            if p:
+                files.setdefault(p, knob)
+    for original, knob in files.items():
         original = os.path.expanduser(original)
-        path = _path(original)
+        path = _named_path(knob, original)
         if path in secrets:
-            raise SandboxError("MCP SSH binds must not include broker configuration")
+            raise SandboxError(f"{knob}: MCP SSH binds must not include broker configuration")
         # Do not let a convenience bind expose an env file (including a symlink to one),
         # directory of credentials, or the old broker's multiplexing socket.
         for name in (original, path):
             if any(part == ".env" or (part.startswith(".") and part.endswith("-env"))
                    for part in name.split(os.sep)):
-                raise SandboxError("MCP SSH binds must not include secret env files")
+                raise SandboxError(f"{knob}: MCP SSH binds must not include secret env files")
             if name == "/proc" or name.startswith("/proc/") or name == "/dev" or name.startswith("/dev/"):
-                raise SandboxError("MCP SSH files must not be under /proc or /dev")
+                raise SandboxError(f"{knob}: MCP SSH files must not be under /proc or /dev")
         if not os.path.exists(path):
             continue                    # optional default identities/config may not exist
         if not os.path.isfile(path):
-            raise SandboxError("MCP SSH binds must be individual regular files")
+            raise SandboxError(f"{knob}: MCP SSH binds must be individual regular files")
         # Outside the private /tmp, bind onto the resolved destination, never a
         # host symlink (bwrap refuses those). Inside /tmp the configured name is
         # fresh: restore the resolved file there, not the host's symlink chain.
@@ -307,7 +342,7 @@ def granted_files(env):
     return tuple(p for p in (env.get("ZBUS_ENV"),) if p)
 
 
-def _secret_masks(worktree, common, own, writable, readonly, visible):
+def _secret_masks(worktree, common, own, writable, readonly, visible, relay=False):
     """Existing files and directories on the adapters' secret-file deny list, symlinks resolved.
 
     A `**` glob covers the whole disk, which nobody can search on every launch. Searched to _SECRET_DEPTH levels:
@@ -321,7 +356,7 @@ def _secret_masks(worktree, common, own, writable, readonly, visible):
     mounted = [p for p in (*writable, common, *readonly) if p]
     named = [os.path.expanduser(p) for p in visible]
     visible = {os.path.realpath(p) for p in named}
-    roots = [os.path.realpath(os.path.expanduser("~")), *_paths("WORKER_SANDBOX_SECRET_ROOTS")]
+    roots = [os.path.realpath(os.path.expanduser("~")), *_paths("WORKER_SANDBOX_SECRET_ROOTS", relay)]
     if common and os.path.basename(common) == ".git" and os.path.dirname(common) != worktree:
         roots.append(os.path.dirname(common))
     masks = set()
@@ -380,24 +415,35 @@ def _secret_masks(worktree, common, own, writable, readonly, visible):
     return sorted(masks)
 
 
-def hidden_paths():
-    """Shared secret masks for launch and broker-side executable validation, including symlink targets."""
+def hidden_paths(relay=False):
+    """Shared secret masks for launch and broker-side executable validation, including symlink targets.
+
+    A write relay's own hide list replaces the operator's worker entries, never the broker's own paths.
+    """
     import site_env
 
     hidden = [os.path.expanduser("~/.git-credentials"), os.path.expanduser("~/.config/eph-broker"),
               "/etc/eph-broker",
               os.path.dirname(site_env.SITE_ENV), os.path.dirname(site_env.BROKER_CONFIG),
               site_env.SITE_ENV, site_env.BROKER_CONFIG,
-              *_paths("WORKER_SANDBOX_HIDE")]
+              *_paths("WORKER_SANDBOX_HIDE", relay)]
     return sorted(set(_path(p) for p in hidden), key=lambda p: (p.count("/"), p))
 
 
-def check_readonly_paths(paths):
+def check_relay(paths, ssh_config):
+    """Refuse a write relay whose settings are invalid or hide what it needs, before a worker asks for a write."""
+    check_readonly_paths(paths, relay=True)
+    _paths("WORKER_SANDBOX_SECRET_ROOTS", relay=True)
+    if ssh_config:
+        list(_mcp_files(ssh_config, relay=True))
+
+
+def check_readonly_paths(paths, relay=False):
     """Refuse required read-only binds that the final secret masks would hide.
 
     Includes operator EXTRA_RO binds. Never restore a bind after a secret mask.
     """
-    hidden = hidden_paths()
+    hidden = hidden_paths(relay)
     for path in [*(_path(p) for p in paths), *_paths("WORKER_SANDBOX_EXTRA_RO")]:
         if any(path == parent or path.startswith(parent + os.sep) for parent in hidden):
             raise SandboxError("read-only path resolves under a hidden path; "
@@ -405,7 +451,8 @@ def check_readonly_paths(paths):
 
 
 def wrap(argv, worktree, base_repo_gitdir, *, worktree_gitdir=None, writable_paths=(), readonly_paths=(),
-         visible=(), ssh_config=None, ssh_control_dir=None, masked=(), exposed=(), syslog=False, required=False):
+         visible=(), ssh_config=None, ssh_control_dir=None, masked=(), exposed=(), syslog=False, required=False,
+         relay=False):
     """Return a launch argv (off: an unchanged copy), without mutating the host.
 
     base_repo_gitdir and worktree_gitdir come from prepare_git(); _git_mounts() says what of them stays writable.
@@ -421,6 +468,7 @@ def wrap(argv, worktree, base_repo_gitdir, *, worktree_gitdir=None, writable_pat
     launch only; `exposed` are broker-created dirs bound back writable inside them.
     `syslog` restores /dev/log for broker-side write wrappers only, never workers.
     `required` enforces the boundary even when WORKER_SANDBOX is off.
+    `relay` is for broker-side write wrappers only: their own settings (_RELAY_KNOBS) replace the worker's.
     """
     binary = check(required=required)
     if binary is None:
@@ -438,7 +486,7 @@ def wrap(argv, worktree, base_repo_gitdir, *, worktree_gitdir=None, writable_pat
     for path in [*readonly, *_paths("WORKER_SANDBOX_EXTRA_RO")]:
         out += ["--ro-bind", path, path]
     # After every bind above, before the individual SSH files below: those come back out of a hidden ~/.ssh.
-    secrets = _secret_masks(worktree, common, own, writable, readonly, visible)
+    secrets = _secret_masks(worktree, common, own, writable, readonly, visible, relay)
     for path in secrets:
         if os.path.isdir(path):
             out += ["--tmpfs", path]
@@ -446,7 +494,7 @@ def wrap(argv, worktree, base_repo_gitdir, *, worktree_gitdir=None, writable_pat
             out += ["--ro-bind", "/dev/null", path]
     mcp_binds = []
     if ssh_config:
-        for source, target in _mcp_files(ssh_config, secrets):
+        for source, target in _mcp_files(ssh_config, secrets, relay):
             if target.startswith("/tmp/"):
                 out += ["--dir", os.path.dirname(target)]
             out += ["--ro-bind", source, target]
@@ -465,7 +513,7 @@ def wrap(argv, worktree, base_repo_gitdir, *, worktree_gitdir=None, writable_pat
     # Resolve the files too: a file symlink can escape its hidden parent directory.
     # The parents mask the original locations; realpath masks targets exposed by the readable root.
     covered = []
-    hidden = hidden_paths()
+    hidden = hidden_paths(relay)
     for path in hidden:
         if any(path.startswith(parent + "/") for parent in covered):
             continue

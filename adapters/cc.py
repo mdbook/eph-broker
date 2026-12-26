@@ -809,7 +809,7 @@ def _worker_ssh(env, base, worker, mcp_granted=False):
         weakref.finalize(worker, shutil.rmtree, worker.ssh_tmpdir, ignore_errors=True)
         os.chmod(worker.ssh_tmpdir, 0o700)
         home = base.get("HOME") or os.path.expanduser("~")
-        config = (sandbox.mcp_ssh_config(home) if mcp_granted else
+        config = (sandbox.mcp_ssh_config(home, relay=getattr(worker, "write_relay", False)) if mcp_granted else
                   os.path.abspath(os.path.join(home, ".ssh", "config")))
         options = ""
         if mcp_granted:
@@ -871,8 +871,47 @@ def worker_env(base, route, backend_env=None, worker=None):
     env.update(routing.worker_git_identity(route))
     _worker_git_trust(env, worker)
     if worker is not None:
-        _worker_ssh(env, base, worker, mcp_granted=_worker_mcp_granted(route))
+        # A write relay with SSH settings of its own needs its files bound, also on a row without a bridge grant.
+        _worker_ssh(env, base, worker, mcp_granted=_worker_mcp_granted(route) or (
+            getattr(worker, "write_relay", False) and sandbox.relay_ssh_configured()))
     return env
+
+
+def _write_relay(worker, route, capability, env, writable):
+    """(relay or None, masked paths) for a Claude Code turn. In the sandbox, a granted worker's wrapper calls run in
+    the broker's write relay (codex_write.py), as on Codex. With WORKER_SANDBOX=off nothing changes.
+
+    While grants are on, no sandboxed worker sees the grant files or another run's relay queue."""
+    granted = capability == "code" and bool(getattr(worker, "write_grant_path", None))
+    if sandbox.check() is None or not (granted or write_grant.enabled()):
+        return None, ()
+    grants = write_grant.grant_dir().rstrip("/")
+    root = grants + "-relay"
+    try:
+        for d in (grants, root):
+            os.makedirs(d, mode=0o700, exist_ok=True)     # a mask needs an existing path at launch
+    except OSError as e:
+        if granted:
+            raise
+        log.warning("write relay: cannot create %s (%s)", root, e)     # an ungranted worker does not need it
+    if not granted:
+        return None, (grants, root)
+    from . import codex_write                             # lazy: it imports this module
+    codex_write.sweep(root)
+    try:
+        relay = codex_write.WriteRelay(root, worker, route, writable_by_worker=writable)
+    except ValueError as e:
+        raise sandbox.SandboxError(f"write relay: {e}") from e
+    try:
+        if sandbox._under(os.path.realpath(relay.spool), sandbox.hidden_paths()):
+            raise sandbox.SandboxError(f"the write relay's queue in {root} is hidden from the worker; "
+                                       "check WORKER_SANDBOX_HIDE and EPH_WRITE_GRANT_DIR")
+        relay.install(worker.ssh_tmpdir)                  # first on the worker's PATH, read-only to it
+    except BaseException:
+        relay.close(0)
+        raise
+    env.pop("EPH_WRITE_GRANT_FILE", None)                 # the broker holds the grant; the worker never reads it
+    return relay, (grants, root)
 
 
 # ============================================================================================
@@ -5548,6 +5587,9 @@ class CCAdapter(Adapter):
             if worker.write_grant_path:                   # The signed infra prompt reads this key
                 brief = {**brief, "write_grant": {"bundles": list(worker.write_grant["bundles"]),
                                                   "expires": worker.write_grant["expires"]}}
+                if getattr(route, "adapter", "cc") == "cc" and sandbox.check() is not None:
+                    from .codex_write import BRIEF_NOTE   # the wrapper runs in the write relay (_write_relay)
+                    brief["write_grant"]["note"] = BRIEF_NOTE
             if code_repo is not None:                    # name the granted runner (the prompt promises it)
                 brief = {**brief, "test_runner": {"key": code_runner or "none",
                                                   "command": code_test_hint(code_runner, code_repo)}}
@@ -6582,21 +6624,36 @@ class CCAdapter(Adapter):
         record_launch(worker, eff_model, _backend, "cc")  # dash Worker view: the model this process gets
         claude_state = [os.path.expanduser(p) for p in ("~/.claude", "~/.claude.json")
                         if os.path.exists(os.path.expanduser(p))]
-        launch_argv = sandbox.wrap(argv, getattr(worker, "sandbox_cwd", worker.worktree), worker.sandbox_gitdir,
-                                   worktree_gitdir=worker.sandbox_worktree_gitdir,
-                                   writable_paths=(*claude_state, worker.test_tmpdir, *steer.sandbox_paths(worker.key)),
-                                   readonly_paths=(worker.ssh_tmpdir, *sandbox.claude_config()),
-                                   visible=("~/.claude/.credentials.json", *sandbox.granted_files(env)),
-                                   ssh_config=worker.ssh_config, ssh_control_dir=worker.ssh_control_dir)
+        writable = (*claude_state, worker.test_tmpdir, *steer.sandbox_paths(worker.key))
+        sandbox_cwd = getattr(worker, "sandbox_cwd", worker.worktree)
+        relay, masked = _write_relay(worker, route, capability, env, (
+            *writable, worker.worktree, sandbox_cwd, worker.ssh_control_dir, worker.sandbox_gitdir))
+        try:
+            launch_argv = sandbox.wrap(argv, sandbox_cwd, worker.sandbox_gitdir,
+                                       worktree_gitdir=worker.sandbox_worktree_gitdir, writable_paths=writable,
+                                       readonly_paths=(worker.ssh_tmpdir, *sandbox.claude_config()),
+                                       visible=("~/.claude/.credentials.json", *sandbox.granted_files(env)),
+                                       ssh_config=worker.ssh_config, ssh_control_dir=worker.ssh_control_dir,
+                                       masked=masked, exposed=(relay.spool,) if relay else ())
+        except BaseException:
+            if relay:
+                relay.close(0)
+            raise
         worker.in_turn = True                            # turn-completion signal (liveness consumer)
         worker.turn_started = time.time()                # force-close timing (turn_age)
         worker.hard_killed = False                       # Reset before this turn; set True only below
         replies = _SteerReplies(worker)
         try:                                             # prompt rides STDIN, never argv (E2BIG)
+            if relay:
+                relay.start()
             proc = subprocess.Popen(launch_argv, cwd=worker.worktree, env=env, stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                     **({"errors": "replace"} if capability == "inbox" else {}))
-        except OSError as e:                             # exec failed: the worker never ran
+        except BaseException as e:                       # exec failed: the worker never ran
+            if relay:
+                relay.close(0)
+            if not isinstance(e, OSError):
+                raise
             worker.in_turn = False
             worker.turn_started = None
             raise WorkerSpawnFailed(f"could not start {os.path.basename(argv[0])}: {e}") from e
@@ -6659,6 +6716,10 @@ class CCAdapter(Adapter):
         finally:
             if replies is not None:
                 replies.poll()
+            if relay and (worker.hard_killed or getattr(worker, "done", False)):
+                relay.close(0)
+            elif relay:                                  # before in_turn drops: the write is part of the turn
+                relay.close()
             worker.in_turn = False                       # turn complete: the signal fires here
             worker.turn_started = None                   # between turns
         worker.turns += 1

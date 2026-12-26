@@ -51,6 +51,7 @@ from trackers.github import GitHubTracker   # native opened-issue intake and iss
 from trackers.vikunja import VikunjaTracker, _TICKET_DONE_RE, _ticket_text_is_done   # noqa: F401
 from worktree import KEEP_REPO_INSTRUCTIONS   # charters stay in the checkout: the brief must not say otherwise
 from worktree import CutShaMismatch      # Review worktree could not be cut at the MR head
+from worktree import push_home_repo      # fast-forward push of the inbox workers' own repo
 from worktree import LeftoverWorktree    # an earlier run's folder is in the way: no fetch or branch problem
 import inbox_accounts   # spawn-time fail-closed account gate (inbox_fact_block / UnknownInboxAccount)
 import routing   # general worker: spawn-time repo-allowlist gate (general_repo_allowed)
@@ -66,6 +67,8 @@ from prompts import PromptNotApproved   # mr-review quick-tier prompt soft-fallb
 from transcript_redaction import _redact_secretish
 
 log = logging.getLogger("eph-broker.cc")
+
+INBOX_PUSH_ALERT_REPEAT_S = 24 * 3600   # the same inbox push failure is alerted again after this long
 
 
 class WorkerSpawnFailed(OSError):
@@ -1791,8 +1794,8 @@ _READ_WRAPPER_DENIED = [f"Bash({name}:*)" for name in _READ_WRAPPER_NAMES] + _mc
 # THE DENY-FLOOR IS THE SECURITY CORE (disallow WINS over allow): the only dedicated send tool
 # (`send_gmail_message`) is HARD-DENIED (also excluded at the OAuth scope), and `manage_gmail_filter`
 # (filter CREATION; propose-gated per the signed prompt) is denied while read-only `list_gmail_filters`
-# stays allowed. The _WRITE_DENIED floor (no git config/history-rewrite, no rm/sudo/curl/wget/ssh, no web fetch)
-# is reused, except that triage may run a bare `git push` of its own repo (_INBOX_PUSH_GIT / _INBOX_PUSH_DENIED).
+# stays allowed. Cred-free: the full _WRITE_DENIED floor (no git push/remote/config/history-rewrite, no
+# rm/sudo/curl/wget/ssh, no web fetch) is reused verbatim. The BROKER pushes the inbox repo (_push_inbox_repo).
 #
 # ⚠️ TRASH is NOT grant-separable from ARCHIVE (verified live): there is NO `trash_gmail_message`
 # tool; trashing is `modify_gmail_message_labels` with add_label_ids=TRASH, the SAME tool archive needs
@@ -1875,7 +1878,7 @@ _HINDSIGHT = _MCP_RO
 _ZBUS = ["Bash(zbus:*)"] + ([f"Bash({_ZBUS_BIN}:*)"] if os.path.isabs(_ZBUS_BIN) else [])   # NOTIFY_ZBUS
 # DENY-only: zbus by any path (config-independent). Never on an allow list (would admit any `*/zbus`).
 _ZBUS_ANY_DENIED = ["Bash(*/zbus *)"]
-# git STAGE + COMMIT only (ledger + rules.md grooming in the inbox repo); triage adds _INBOX_PUSH_GIT below.
+# git STAGE + COMMIT only (ledger + rules.md grooming in the inbox repo); cred-free, NEVER pushes.
 # Same narrowing as _WRITE_ALLOWED (see its comment): `git diff:*`/`git commit:*` prefix
 # allows are replaced with exact no-path-args diff forms + the exact `-m` commit form, closing the
 # no-index-without-the-flag and -aF/--fil abbreviation bypasses the deny-floor alone couldn't catch.
@@ -1885,11 +1888,7 @@ _INBOX_GIT = ["Bash(git add:*)", "Bash(git commit -m:*)",
               "Bash(git diff --cached --stat)", "Bash(git diff HEAD)",
               "Bash(git log:*)"]
 
-# Triage ONLY (not inbox-chat, not the mail-event rows): push its own ledger commits. EXACT forms:
-# a bare `git push` goes to the clone's own upstream, so no force / refspec / delete / other remote.
-_INBOX_PUSH_GIT = ["Bash(git push)", "Bash(git remote -v)", "Bash(git branch -r)"]
-
-_INBOX_ALLOWED = _READ_ALLOWED + _INBOX_GIT + _INBOX_PUSH_GIT + _GMAIL_READ + _GMAIL_WRITE_SAFE + _HINDSIGHT
+_INBOX_ALLOWED = _READ_ALLOWED + _INBOX_GIT + _GMAIL_READ + _GMAIL_WRITE_SAFE + _HINDSIGHT
 
 # DENY-FLOOR: reuse the whole write deny-floor (push/remote/config/ref-rewrite + rm/sudo/curl/wget/ssh +
 # web) and ADD the Gmail denies that map to REAL tools: send (the only send tool) + manage_gmail_filter
@@ -1905,20 +1904,8 @@ _GMAIL_DENIED = ["mcp__google-workspace__send_gmail_message",
                  "mcp__*__send_gmail_message",   # server-agnostic belt-and-suspenders (send is the worst op)
                  "mcp__google-workspace__manage_gmail_filter"]
 # The same sensitive paths are off-limits for repo stewardship as for reads.
-# _INBOX_FLOOR is the full floor, used as is by inbox-chat and the mail-event rows.
-_INBOX_FLOOR = (_WRITE_DENIED + _GMAIL_DENIED
-                + [f"{tool}({g})" for tool in ("Edit", "Write") for g in _SECRET_FILE_GLOBS])
-# Triage swaps the three prefix denies that would beat _INBOX_PUSH_GIT for denies of the forms that change
-# something. `**`, not `*`: Claude Code reads one trailing ` *` like `:*`, which also matches the bare command (see
-# the note on `ssh *` above _REMOTE_EXEC_FLOORED). A form not named here (`git branch x`) is still refused, because
-# acceptEdits runs no Bash that is not on the allow-list.
-_INBOX_PUSH_LIFTED = ("Bash(git push:*)", "Bash(git remote:*)", "Bash(git branch:*)")
-_INBOX_PUSH_DENIED = (["Bash(git push **)", "Bash(git remote -v **)", "Bash(git remote --*)"]
-                      + [f"Bash(git remote {verb}:*)" for verb in
-                         ("add", "set-url", "rename", "remove", "rm", "set-head", "set-branches", "prune", "update")]
-                      + ["Bash(git branch -r **)", "Bash(git branch --*)"]
-                      + [f"Bash(git branch -*{flag}*)" for flag in "dDmMcCfut"])
-_INBOX_DENIED = [d for d in _INBOX_FLOOR if d not in _INBOX_PUSH_LIFTED] + _INBOX_PUSH_DENIED
+_INBOX_DENIED = (_WRITE_DENIED + _GMAIL_DENIED
+                 + [f"{tool}({g})" for tool in ("Edit", "Write") for g in _SECRET_FILE_GLOBS])
 
 # The "inbox-chat" capability: an ephemeral worker answering a Zulip DM from the operator (zulip_wake.py
 # routes to routing._ZULIP_INBOX_ROW). Same Gmail surface as triage (read + label/archive/draft, send/filter-create
@@ -1992,10 +1979,10 @@ _INBOX_CHAT_HOOK_SETTINGS = {
 
 # _SECRET_FILE_GLOBS / _SECRET_READ_DENIED are now defined once, near _READ_DENIED above;
 # reused here unchanged (this row's own explicit +_SECRET_READ_DENIED below is belt-and-suspenders: it also
-# rides in via _INBOX_FLOOR -> _WRITE_DENIED now, but this capability keeps its own explicit tail so it
+# rides in via _INBOX_DENIED -> _WRITE_DENIED now, but this capability keeps its own explicit tail so it
 # reads correctly standalone).
 _INBOX_CHAT_ALLOWED = _READ_ALLOWED + _INBOX_GIT + _inbox_chat_gmail_allowed()
-_INBOX_CHAT_DENIED = (_INBOX_FLOOR + _inbox_chat_gmail_denied()
+_INBOX_CHAT_DENIED = (_INBOX_DENIED + _inbox_chat_gmail_denied()
                       + ["NotebookEdit", "MultiEdit", "Bash(zbus say:*)"] + _ZBUS[1:] + _ZBUS_ANY_DENIED
                       + _READ_WRAPPER_DENIED
                       + _SECRET_READ_DENIED)
@@ -2285,8 +2272,8 @@ def capability_tool_grant(capability, test_runner=None, bypass_classifier=False,
                     mail_allowed += [f"Bash({command} archive *)"]
         memory = [f"Bash({_READ_WRAPPER} hindsight:*)"] if _READ_WRAPPER else []
         grant[i] = " ".join(_READ_ALLOWED + _INBOX_GIT + memory + mail_allowed)
-        # Empty strict MCP config below is the containment; deny direct MCP tools too. No push here: the full floor.
-        grant[grant.index("--disallowedTools") + 1] = " ".join(_INBOX_FLOOR + ["mcp__*"])
+        # Empty strict MCP config below is the containment; deny direct MCP tools too.
+        grant[grant.index("--disallowedTools") + 1] += " mcp__*"
     elif mail_account is not None:
         raise ValueError("mail_account requires mail_event_only")
     # Legacy callers build these historically bus-capable grants without a route.
@@ -3070,6 +3057,7 @@ class CCAdapter(Adapter):
         # / _pop_comment_respawn above). Generalizes the `_repo_rerun` queue beyond the repo ladder.
         self._comment_respawn_lock = threading.Lock()
         self._comment_respawn_queue = {}
+        self._inbox_push_alerts = {}              # inbox repo -> (failure cause, time of its alert); _push_inbox_repo
         self._review_refusals = {}                # MR review key -> refusal reason already on its ticket
         self._model_choice = {}                   # subject_key -> model for its next run (queue_model_choice)
         # The startup sweep used to run HERE (once per CCAdapter construction),
@@ -5982,6 +5970,8 @@ class CCAdapter(Adapter):
                 shutil.rmtree(worker.ssh_tmpdir, ignore_errors=True)
             if getattr(worker, "ssh_control_dir", None):
                 shutil.rmtree(worker.ssh_control_dir, ignore_errors=True)
+            if worker is not None and getattr(route, "capability", "") in ("inbox", "inbox-chat"):
+                self._push_inbox_repo(key, route.repo)   # never raises; the run's result is already posted
             if repo_lock_held:                           # whole-run route: release AFTER teardown
                 repo_lock.release()
             self._dispatch_followup.pop(key, None)
@@ -6027,6 +6017,31 @@ class CCAdapter(Adapter):
                                         key, n)
             except Exception as e:                       # a settle failure must never wedge worker teardown
                 log.warning("settle-self key=%s failed: %s", key, e)
+
+    def _push_inbox_repo(self, key, repo):
+        """INBOX_PUSH_ENABLED: push the commits an inbox run left in its own repo. Called after every run, also a
+        failed one. Never raises and never changes the run's result: a failure is logged, and alerted once per cause
+        until a push succeeds or a day passes. That memory is per process, so a restart may repeat the alert."""
+        if not _env_flag("INBOX_PUSH_ENABLED"):
+            return
+        try:
+            # Several inbox workers share this checkout: one push at a time, which also guards the alert memory.
+            with self._repo_operation(key, self._repo_lock(repo), cancellable=False):
+                try:
+                    push_home_repo(repo)
+                    self._inbox_push_alerts.pop(repo, None)
+                    return
+                except Exception as e:
+                    cause = str(e)
+                log.warning("inbox push key=%s repo=%s failed: %s", key, repo, cause)
+                last_cause, last_at = self._inbox_push_alerts.get(repo, (None, 0))
+                if cause == last_cause and time.time() - last_at < INBOX_PUSH_ALERT_REPEAT_S:
+                    return
+                if notify.delivered(self._alert_ops(f"inbox repo {repo} was not pushed: {cause}",
+                                                    subject=f"inbox-push:{repo}")):
+                    self._inbox_push_alerts[repo] = (cause, time.time())
+        except Exception as e:                           # a broken lock or alert sink must not wedge the teardown
+            log.warning("inbox push key=%s: %s", key, e)
 
     def _turn(self, worker, route, system_prompt, prompt_text, resume, run_id):
         """Run one turn under the concurrency cap (acquired PER TURN, off the coalescer lock), with the

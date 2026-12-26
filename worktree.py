@@ -474,6 +474,74 @@ def _git(repo, *args, check=True, env=None, timeout=None):
     return r.stdout.strip()
 
 
+# Why git refused, by a phrase in its (LC_ALL=C) error text. Only these fixed sentences leave push_home_repo: the
+# raw text can hold a URL or a credential helper's output. They also stay the same from run to run, so the caller can
+# tell a repeated cause from a new one.
+_REMOTE_FAILURES = (
+    (("could not read Username", "could not read Password", "Authentication failed"),
+     "the remote refused the login or no push credential matches"),
+    (("(fetch first)", "(non-fast-forward)"), "the remote branch has commits this clone lacks"),
+    (("protected branch", "hook declined", "not allowed to push"), "the remote does not allow this push"),
+    (("Could not resolve host", "Failed to connect", "Connection timed out", "Connection refused"),
+     "the remote could not be reached"),
+)
+
+
+def push_home_repo(path, remote="origin"):
+    """Push the new commits of a worker's own persistent checkout to the remote's default branch, fast-forward only.
+
+    Returns True after a push. Returns False when there is nothing to push or another branch (or no branch) is checked
+    out. Raises PushTargetRefused or RuntimeError, with a text free of git output, when it could not push or the
+    remote has commits the clone lacks. Never forces, deletes, creates a branch, fetches or merges. The remote is
+    asked for its default branch and commit, because the clone's own refs/remotes can be stale or broken.
+    """
+    env = _wt_env(path)
+    env.update(GIT_TERMINAL_PROMPT="0", LC_ALL="C")
+
+    def run(*args):
+        try:
+            return subprocess.run(_wt_argv(path, *args), capture_output=True, text=True, env=env, timeout=120)
+        except subprocess.TimeoutExpired:                # its text would name the whole command line
+            raise RuntimeError("git timed out") from None
+
+    def remote_run(what, *args):
+        r = run(*_wt_cred_args(path), "-c", "push.followTags=false", "-c", "push.recurseSubmodules=no", *args)
+        if r.returncode:
+            raise RuntimeError(f"git {what} failed: " + next(
+                (why for phrases, why in _REMOTE_FAILURES if any(p in r.stderr for p in phrases)),
+                f"exit {r.returncode}"))
+        return r.stdout
+
+    push_url = _gitlab_push_url(path, remote)            # fail closed unless https://<BROKER_PUSH_HOSTS>/
+    branch_ref = remote_sha = None
+    listed = remote_run("ls-remote", "ls-remote", "--symref", push_url, "HEAD")
+    for line in listed.splitlines():                     # "ref: refs/heads/main\tHEAD", then "<sha>\tHEAD"
+        value, _, name = line.partition("\t")
+        if name == "HEAD" and value.startswith("ref: refs/heads/"):
+            branch_ref = value[len("ref: "):]
+        elif name == "HEAD" and _SHA_RE.fullmatch(value):
+            remote_sha = value
+    if not branch_ref or not remote_sha:
+        raise RuntimeError("the remote names no default branch with a commit")
+    current = run("symbolic-ref", "--quiet", "HEAD").stdout.strip()
+    if current != branch_ref:
+        log.warning("push_home_repo %s: %s is checked out, not %s -> nothing pushed", path,
+                    current or "no branch", branch_ref)
+        return False
+    head = run("rev-parse", "--verify", "--quiet", "HEAD^{commit}").stdout.strip()
+    if not _SHA_RE.fullmatch(head):
+        raise RuntimeError("the clone's HEAD is not a readable commit")
+    if head == remote_sha:
+        return False
+    # Fails too when the clone does not have remote_sha at all: the remote moved on without it.
+    if run("merge-base", "--is-ancestor", remote_sha, head).returncode:
+        raise RuntimeError("the remote branch has commits this clone lacks")
+    # The commit checked above, not HEAD: another worker may commit here meanwhile.
+    remote_run("push", "push", *_ci_skip_opts(path, path, remote_sha, push_url), push_url, f"{head}:{branch_ref}")
+    log.info("push_home_repo %s: pushed %s to %s", path, head[:12], branch_ref)
+    return True
+
+
 def _copy_repo_rules(path):
     """Keep cut-commit root charters readable without a harness auto-loading them.
 

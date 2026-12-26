@@ -8338,8 +8338,8 @@ def test_phase2c_inbox_capability_grant_allows_triage_denies_send_filter():
     NOT the per-account --mcp-config: that config only names `google-workspace`, so
     `mcp__hindsight__*` tool ids never existed in this worker's strict-mcp-config surface) + zbus + git
     add/commit + Read/Grep/Glob, and HARD-DENIES the only send tool (send_gmail_message) +
-    manage_gmail_filter (propose-gated creation) + git config, remote changes and any push with arguments +
-    destructive shell + raw mcp.sh + web. Deny WINS. TRASH is a PROMPT-layer block (it shares modify_gmail_message_labels
+    manage_gmail_filter (propose-gated creation) + git push/remote/config + destructive shell + raw mcp.sh
+    + web. Deny WINS. TRASH is a PROMPT-layer block (it shares modify_gmail_message_labels
     with archive; there is no trash tool to deny)."""
     g = capability_tool_grant("inbox")
     pm = g[g.index("--permission-mode") + 1]
@@ -8377,10 +8377,11 @@ def test_phase2c_inbox_capability_grant_allows_triage_denies_send_filter():
     for tok in ("mcp__google-workspace__send_gmail_message",
                 "mcp__*__send_gmail_message",
                 "mcp__google-workspace__manage_gmail_filter",
-                "Bash(git push **)", "Bash(git remote set-url:*)", "Bash(git config:*)",
+                "Bash(git push:*)", "Bash(git remote:*)", "Bash(git branch:*)", "Bash(git config:*)",
                 "Bash(rm:*)", "Bash(sudo:*)", "Bash(curl:*)", "Bash(ssh:*)", "Bash(mcp.sh:*)",
                 "WebFetch", "WebSearch"):
         assert tok in disallowed, (tok, disallowed)
+    assert "git push" not in allowed, "the broker pushes the inbox repo, never the worker"
     # send NEVER appears in the allow-list (belt-and-suspenders: allow-list omits it too)
     assert "send_gmail_message" not in allowed, "send must never be allow-listed"
     # HONEST deny-floor: we do NOT list a nonexistent trash/delete tool (denying one would be a silent no-op
@@ -24185,75 +24186,201 @@ def test_normalize_collapse_route_untrusted_brief():
        "neutralised); routes to inbox/chat with triage's bus identity; never marked completed")
 
 
-def _cc_bash_verdict(allowed, denied, command):
-    """A Claude Code Bash verdict: every `&&` part must match an allow rule and no deny rule. As in Claude Code, a
-    trailing `:*`, or a single wildcard written ` *`, also matches the command without arguments."""
-    from adapters.hermes_gate.gate import split_rules
-
-    def matches(rule, part):
-        if not rule.startswith("Bash("):
-            return False
-        spec = rule[len("Bash("):-1]
-        if spec.endswith(":*"):
-            spec = spec[:-2] + " *"
-        if spec.endswith(" *") and spec.count("*") == 1:
-            pattern = re.escape(spec[:-2]) + "( .*)?"
-        else:
-            pattern = ".*".join(re.escape(piece) for piece in spec.split("*"))
-        return re.fullmatch(pattern, part, re.S) is not None
-
-    return all(any(matches(r, part) for r in split_rules(allowed))
-               and not any(matches(r, part) for r in split_rules(denied)) for part in command.split(" && "))
-
-
-def test_inbox_triage_pushes_only_its_own_repo():
-    """Triage gets three exact git commands; every other push, remote or branch change stays refused."""
-    def rules(capability, **kw):
-        grant = cc.capability_tool_grant(capability, **kw)
-        return grant[grant.index("--allowedTools") + 1], grant[grant.index("--disallowedTools") + 1]
-
-    exact = ("git push", "git remote -v", "git branch -r")
-    refused = ("git push --force", "git push -f", "git push origin main", "git push origin +main",
-               "git push https://git.example.com/x.git", "git push --delete origin x",
-               "git remote add x https://git.example.com/x.git",
-               "git remote set-url origin https://git.example.com/x.git", "git remote rename origin x",
-               "git remote remove origin", "git remote rm origin", "git remote set-head origin x",
-               "git remote set-branches origin x", "git remote prune origin", "git remote update",
-               "git remote -v update", "git remote --verbose update", "git branch -D main", "git branch -rd origin/x",
-               "git branch -r -d origin/x", "git branch --delete x", "git branch -m x", "git branch -f main x")
-    allowed, denied = rules("inbox")
-    for command in exact + ("git commit -m x && git push",):
-        assert _cc_bash_verdict(allowed, denied, command), command
-    # Each of these hits a deny rule, not only a missing allow: it stays refused with all Bash allowed.
-    for command in refused + ("git push && git config x y", "git reset --hard", "git rebase x", "rm x", "ssh host",
-                              "curl x"):
-        assert not _cc_bash_verdict("Bash(*)", denied, command), command
-    for command in ("git branch x", "git -C /x push"):
-        assert not _cc_bash_verdict(allowed, denied, command), command
-    # Nothing else left the floor, and the other workers keep every push denied.
-    assert set(cc._INBOX_FLOOR) - set(cc._INBOX_DENIED) == set(cc._INBOX_PUSH_LIFTED)
-    for other in (rules("inbox", mail_event_only=True), rules("inbox-chat"), rules("write")):
-        for command in exact + refused:
-            assert not _cc_bash_verdict("Bash(*)", other[1], command), command
-    ok("inbox triage: bare git push, git remote -v and git branch -r only; inbox-chat, mail-event and write refuse "
-       "every push")
-
-
 @_needs("prompts/inbox/triage.md")
 def test_inbox_triage_prompt_is_signed():
     loader = PromptLoader(os.path.join(ROOT, "prompts"), os.path.join(ROOT, "approved-prompts.json"))
-    assert "no remote push except a bare `git push`" in loader.load("triage", domain="inbox")
+    assert "never push: the broker pushes this repo after the run" in loader.load("triage", domain="inbox")
     ok("inbox/triage: the push rule is in the prompt and the prompt matches its signed hash")
 
 
+class _InboxPush:
+    """A bare "GitLab" repo, an inbox checkout of it with one unpushed-commit helper, and runs through _run_worker."""
+
+    def __init__(self, d):
+        self.bare, self.home, self.other = (os.path.join(d, n) for n in ("remote.git", "home", "other"))
+        # --template=: a host's git template may link `hooks` to a folder every repo on the box shares.
+        subprocess.run(["git", "init", "-q", "--template=", "--bare", "-b", "main", self.bare], check=True)
+        self.git(self.bare, "config", "receive.advertisePushOptions", "true")
+        for clone in (self.home, self.other):
+            subprocess.run(["git", "init", "-q", "--template=", "-b", "main", clone], check=True)
+            self.git(clone, "remote", "add", "origin", self.bare)
+            self.git(clone, "config", "user.email", "t@example.test")
+            self.git(clone, "config", "user.name", "t")
+        for hooks in (os.path.join(self.bare, "hooks"), os.path.join(self.home, ".git", "hooks"),
+                      os.path.join(self.other, ".git", "hooks")):
+            assert not os.path.islink(hooks), f"{hooks} is a link to {os.path.realpath(hooks)}"
+        self.commit()
+        self.git(self.home, "push", "-q", "origin", "main")
+        self.git(self.home, "fetch", "-q", "origin")
+        self.alerts, self.results = [], []
+
+        def alert(msg, subject=None):
+            self.alerts.append(msg)
+            return True
+        self.adapter, _, self.route = _inbox_guardrail_setup(self.home, alert_ops=alert)
+        a = self.adapter
+        a.router = type("Router", (), {"route": lambda s, key, brief: self.route})()
+        a.prompt_loader = type("Loader", (), {"load": lambda s, *args: "SYS"})()
+        a._zulip_account = lambda bot, sender_id=None: "test"
+        a._post_envelope = lambda brief, run_id, env, worker: self.results.append(env)
+
+    @staticmethod
+    def git(repo, *args):
+        return subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, repo=None):
+        # A unique message: two clones committing in the same second would otherwise make the same commit.
+        self.git(repo or self.home, "commit", "-q", "--allow-empty", "-m", f"ledger {uuid.uuid4()}")
+
+    def remote_head(self):
+        return self.git(self.bare, "rev-parse", "main")
+
+    def run(self, commit=True, crash=False, key="gmail:test"):
+        """One worker run. Returns whether GitLab's main then is the checkout's HEAD."""
+        import inbox_accounts as IA
+        import worktree as W
+
+        def turn(worker, *args, **kwargs):
+            if commit:
+                self.commit()
+            if crash:
+                raise RuntimeError("made-up crash")
+            worker.done = True
+            return {"status": "done", "summary": "s", "wake": []}
+        self.adapter._turn = turn
+        facts = {"email": "a@example.test", "ledger": os.path.join(self.home, "seen.jsonl"), "posture": "p"}
+        with patch.dict(IA.ACCOUNTS, {"test": facts}, clear=True), \
+                patch.object(W, "_gitlab_push_url", return_value=self.bare):
+            self.adapter._run_worker(key, {"n_events": 1}, "run-9178")
+        return self.remote_head() == self.git(self.home, "rev-parse", "HEAD")
+
+    @staticmethod
+    def write_hook(git_dir, name, body):
+        """Write a hook inside the test's own repo only; refuse a hooks folder that leads anywhere else."""
+        hooks = pathlib.Path(git_dir, "hooks")
+        assert not hooks.is_symlink(), f"{hooks} is a link to {os.path.realpath(hooks)}"
+        hooks.mkdir(exist_ok=True)
+        assert hooks.resolve() == pathlib.Path(git_dir).resolve() / "hooks", hooks
+        hook = hooks / name
+        assert not hook.is_symlink(), hook
+        hook.write_text("#!/bin/sh\n" + body)
+        hook.chmod(0o755)
+        return hook
+
+    def refuse_pushes(self):
+        return self.write_hook(self.bare, "pre-receive", "echo made-up-remote-text >&2\nexit 1\n")
+
+
+@contextmanager
+def _inbox_push(enabled="1"):
+    with tempfile.TemporaryDirectory(dir=ROOT) as d, _Env(INBOX_PUSH_ENABLED=enabled):
+        yield _InboxPush(d)
+
+
+def test_inbox_push_after_triage_chat_and_failed_runs():
+    from dataclasses import replace
+    with _inbox_push() as p:
+        ran = pathlib.Path(p.home, "hook-ran")
+        p.write_hook(os.path.join(p.home, ".git"), "pre-push", f"touch '{ran}'\nexit 1\n")
+        p.git(p.home, "tag", "-a", "-m", "t", "v1")
+        p.git(p.home, "config", "push.followTags", "true")
+        assert p.run() and p.results[-1]["status"] == "done"
+        assert p.run(commit=False), "nothing to push"
+        assert not p.alerts, p.alerts
+        assert p.run(crash=True), "a failed run's commits are pushed too"
+        assert [m for m in p.alerts if "not pushed" in m] == [] and len(p.alerts) == 1, p.alerts
+        p.route = replace(p.route, capability="inbox-chat", prompt_class="chat")
+        assert p.run(key="zulip:mail-bot:9"), "a chat run pushes too"
+        assert not ran.exists(), "the checkout's own hooks never run"
+        assert p.git(p.bare, "for-each-ref", "--format=%(refname)") == "refs/heads/main", "one branch, no tags"
+    ok("inbox push: triage, chat and failed runs push main only, without repo hooks; nothing to push is silent")
+
+
+def test_inbox_push_leaves_other_branches_and_the_off_setting_alone():
+    for enabled in (None, "0"):
+        with _inbox_push(enabled=enabled) as p:
+            with patch.object(cc, "push_home_repo", side_effect=AssertionError("must not push")):
+                assert not p.run()
+            assert not p.alerts and p.results[-1]["status"] == "done"
+    with _inbox_push() as p:
+        before = p.remote_head()
+        p.git(p.home, "checkout", "-q", "-b", "side")
+        assert not p.run()
+        p.git(p.home, "checkout", "-q", "--detach")
+        assert not p.run()
+        assert p.remote_head() == before and not p.alerts, p.alerts
+        assert p.git(p.bare, "for-each-ref", "--format=%(refname)") == "refs/heads/main"
+    ok("inbox push: off by default; another branch or a detached HEAD is never pushed")
+
+
+def test_inbox_push_never_overwrites_a_remote_that_is_ahead():
+    with _inbox_push() as p:
+        p.git(p.other, "pull", "-q", "origin", "main")
+        p.commit(p.other)
+        p.git(p.other, "push", "-q", "origin", "main")
+        ahead = p.remote_head()
+        for commit in (False, True, True):               # only behind, then diverged
+            assert not p.run(commit=commit)
+            assert p.remote_head() == ahead and p.results[-1]["status"] == "done"
+        assert len(p.alerts) == 1 and "commits this clone lacks" in p.alerts[0], p.alerts
+        p.git(p.home, "fetch", "-q", "origin")           # the clone now knows the commit, but is still diverged
+        assert not p.run() and p.remote_head() == ahead and len(p.alerts) == 1, p.alerts
+    ok("inbox push: GitLab ahead -> nothing pushed, one alert")
+
+
+def test_inbox_push_failure_alerts_once_and_keeps_the_result():
+    with _inbox_push() as p:
+        hook = p.refuse_pushes()
+        for _ in range(2):
+            assert not p.run() and p.results[-1]["status"] == "done"
+        assert len(p.alerts) == 1 and "does not allow this push" in p.alerts[0], p.alerts
+        assert "made-up-remote-text" not in p.alerts[0], "git output never reaches the alert"
+        cause, at = p.adapter._inbox_push_alerts[p.home]
+        p.adapter._inbox_push_alerts[p.home] = (cause, at - cc.INBOX_PUSH_ALERT_REPEAT_S)
+        assert not p.run() and len(p.alerts) == 2, "the same cause again after a day"
+        hook.unlink()
+        assert p.run() and len(p.alerts) == 2
+        p.refuse_pushes()
+        assert not p.run() and len(p.alerts) == 3, "a success re-arms the alert"
+        # An undelivered or raising alert is tried again, and never reaches the run.
+        p.adapter._inbox_push_alerts.clear()
+        for sink in (lambda msg, subject=None: False, unittest.mock.Mock(side_effect=OSError("sink"))):
+            with patch.object(p.adapter, "_alert_ops", side_effect=sink):
+                assert not p.run() and p.results[-1]["status"] == "done"
+            assert p.adapter._inbox_push_alerts == {}
+        assert not p.run() and len(p.alerts) == 4, p.alerts
+    ok("inbox push: a repeated failure alerts once, again after a day or a success; the run's result never changes")
+
+
+def test_inbox_push_ignores_a_broken_tracking_ref():
+    for broken in ("not a commit\n", "1" * 40 + "\n"):
+        with _inbox_push() as p:
+            pathlib.Path(p.home, ".git", "refs", "remotes", "origin", "main").write_text(broken)
+            assert p.run() and not p.alerts, (broken, p.alerts)
+    ok("inbox push: a broken origin/main ref in the checkout does not matter")
+
+
+def test_inbox_push_refuses_a_host_that_is_not_allowed():
+    import worktree as W
+    with _inbox_push() as p:                             # the real URL check: this origin is a local path
+        p.commit()
+        try:
+            W.push_home_repo(p.home)
+            raise AssertionError("a local origin must be refused")
+        except W.PushTargetRefused:
+            pass
+        assert p.remote_head() != p.git(p.home, "rev-parse", "HEAD")
+    ok("inbox push: the BROKER_PUSH_HOSTS check applies")
+
+
 def test_inbox_chat_grant_repo_stewardship_ops_dm_only():
-    from adapters.cc import capability_tool_grant, _INBOX_CHAT_HOOK_SETTINGS, _INBOX_GIT, _INBOX_FLOOR
+    from adapters.cc import capability_tool_grant, _INBOX_CHAT_HOOK_SETTINGS, _INBOX_GIT, _INBOX_DENIED
     g = capability_tool_grant("inbox-chat")
     allowed = g[g.index("--allowedTools") + 1]
     denied = g[g.index("--disallowedTools") + 1]
     assert g[g.index("--permission-mode") + 1] == "acceptEdits"
     assert all(t in allowed for t in _INBOX_GIT)            # reuse triage's git stage/commit grant
-    assert all(t in denied for t in _INBOX_FLOOR)          # never drop the full inbox deny-floor
+    assert all(t in denied for t in _INBOX_DENIED)         # never drop triage's deny-floor
     for d in ("Bash(zbus say:*)", "Bash(*/zbus *)", "Bash(/opt/site/bin/zbus:*)", "Bash(git push:*)",
               "mcp__google-workspace__send_gmail_message", "mcp__*__send_gmail_message", "Bash(mcp.sh:*)"):
         assert d in denied, d
@@ -34014,7 +34141,7 @@ def test_mail_read_command_path_keeps_inbox_deny_floor():
     import inbox_accounts as IA
     from adapters.hermes_gate.gate import split_rules
     a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=None)
-    floor = cc._INBOX_FLOOR + ["mcp__*"]
+    floor = cc._INBOX_DENIED + ["mcp__*"]
     for must in ("mcp__*__send_gmail_message", "Bash(rm:*)", "Bash(sudo:*)", "Bash(curl:*)", "Bash(wget:*)",
                  "Bash(ssh:*)", "Bash(git push:*)", "WebFetch", "WebSearch"):
         assert must in floor, must

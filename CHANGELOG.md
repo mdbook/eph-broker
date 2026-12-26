@@ -95,9 +95,10 @@
   changes. **With the sandbox on, a granted Claude Code worker's wrapper calls now run in the broker's write relay**, as
   on Codex: in an empty directory and without standard input. With `WORKER_SANDBOX=off` they run as before. See
   [docs/security.md](docs/security.md#granted-writes-on-claude-code).
-- The inbox triage worker can push its own repo with a bare `git push`, and run `git remote -v` and `git branch -r`. A
-  push with any argument stays denied, and the inbox chat and mail-event workers still can't push. The triage prompt
-  changed, so `approved-prompts.json` carries its new hash.
+- The broker can push the mail workers' own repo after each run: one branch, fast-forward only, with one alert when it
+  fails. Off by default: `INBOX_PUSH_ENABLED`. The workers themselves only commit; the triage worker's short-lived
+  permission to run `git push` is gone again. The triage prompt changed, so `approved-prompts.json` carries its new
+  hash. See [docs/repo-push-cred.md](docs/repo-push-cred.md#pushing-the-mail-workers-own-repo).
 - The code worker's prompt says how to find a Python package without searching the whole disk.
 - fleetctl has a model table: which model and effort each agent gets in each mode, from a JSON file
   (`FLEETCTL_MODELS_PATH`) or a site command (`FLEETCTL_MODELS_CMD`). Off by default, and nothing in the broker asks it

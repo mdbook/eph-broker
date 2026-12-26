@@ -1309,6 +1309,267 @@ def test_live_tfa_session_regex_boundary():
     ok("_live_tfa_session: exact -task-<id> boundary (38 != 9315), collision-suffix live, None/absent/error -> False")
 
 
+# ---- LAUNCHER_BACKEND=fleet: the agent starts on another box ----
+FLEET_KEY = "vikunja:task:9410"
+FLEET_EVT = {"source": "vikunja", "task_id": 9410, "assignees": ["fleet"], "event_name": "task.updated", "doer": "owner"}
+
+
+class _FleetBox:
+    """The control plane of the other box, as its fleet_api.Client. `says` is the outcome of the next start; an exception
+    in `down` is raised instead of an answer. `loses`: a start is acted on, but its answer never arrives."""
+
+    def __init__(self):
+        self.agents, self.records, self.starts, self.says = {}, {}, [], ("ok", "started")
+        self.down = self.sweep = None
+        self.loses, self.deaf = False, False
+
+    def status(self):
+        if self.down:
+            raise self.down
+        return {"ok": True, "agents": self.agents,
+                "supervise": self.sweep or {"last_sweep_age_s": 3, "registry_error": False}}
+
+    def start(self, request_id, name, harness, folder, prompt):
+        from fleetctl.fleet_api import FleetApiError
+        if self.down:
+            raise self.down
+        self.starts.append((request_id, name, harness, folder, prompt))
+        if self.deaf:                       # the request is lost on its way
+            raise FleetApiError("no answer")
+        self.records.setdefault(request_id, "running")
+        if self.loses:
+            raise FleetApiError("no answer")
+        return self.request(request_id)
+
+    def request(self, request_id):
+        from fleetctl.fleet_api import FleetApiError
+        if self.down:
+            raise self.down
+        if request_id not in self.records:
+            raise FleetApiError("the server answered 404", 404)
+        if self.records[request_id] == "running":
+            self.records[request_id] = "over"
+            return {"outcome": "running", "reason": ""}
+        outcome, reason = self.says
+        return dict({"outcome": outcome, "reason": reason}, **({"bus_name": "pool-7"} if outcome == "ok" else {}))
+
+
+@contextmanager
+def _fleet_launch_rig():
+    """A broker with a journal and LAUNCHER_BACKEND=fleet, its box, and what it posted. rig.tick(s) lets `s` seconds
+    pass, then runs one tick to its end; rig.restart() is a new broker process on the same journal."""
+    import app as A
+    import fleet_launcher as F
+    from types import SimpleNamespace
+    rig = SimpleNamespace(A=A, box=_FleetBox(), comments=[], alerts=[], assigned=[], done=False, now=time.time())
+    clock = SimpleNamespace(time=lambda: rig.now)
+
+    def ticket(tid, *a, **k):
+        return (f"**id:** {tid}\n**title:** fix\n**description:** <p>TICKET-BODY</p>\n"
+                f"**done:** {str(rig.done).lower()}\n**assignees:** [\n  {{\n    \"id\": 1,\n    \"username\": \"fleet\"\n"
+                "  }\n]\n**hex_color:** \n**created_by:** {\n  \"id\": 6,\n  \"username\": \"owner\"\n}\n")
+
+    def broker():
+        b = rig.b = A.Broker(state_path=os.path.join(d, "state.sqlite3"))
+        b.config.data["pool-vikunja-ids"] = {"pool-7": 31}
+        b.adapter._ticket_fetcher = ticket
+        b.adapter._comment_poster = lambda tid, body, run_id: rig.comments.append((tid, body)) or True
+        b.adapter._alert_ops = lambda text, subject=None: rig.alerts.append(text) or True
+
+    def tick(seconds=0):
+        rig.now += seconds
+        rig.b.tick()
+        if rig.b.fleet_launches.thread is not None:
+            rig.b.fleet_launches.thread.join(10)
+
+    def restart():
+        rig.b.state.close()
+        broker()
+    rig.tick, rig.restart = tick, restart
+    with tempfile.TemporaryDirectory() as d, \
+            patch.dict(os.environ, {"LAUNCHER_BACKEND": "fleet", "LAUNCHER_FLEET_HOST": "box-b"}), \
+            patch.object(A.poster, "assign_user", lambda tid, uid: rig.assigned.append((tid, uid)) or True), \
+            patch.object(F.boxes, "client", lambda host: rig.box), patch.object(F, "time", clock), \
+            patch.object(A, "_live_tfa_session", side_effect=AssertionError("the local tmux was asked")), \
+            patch.object(A.subprocess, "Popen", side_effect=AssertionError("a local script was started")):
+        broker()
+        try:
+            yield rig
+        finally:
+            rig.b.state.close()
+
+
+def _fleet_due(b):
+    """The next read of a ticket or box is due now, whatever the delay after the last failed one."""
+    b._unread_tickets = {ref: (fails, 0) for ref, (fails, _at) in b._unread_tickets.items()}
+
+
+def test_fleet_launch_ok_refused_and_unclear():
+    with _fleet_launch_rig() as rig:
+        assert rig.b.ingest(dict(FLEET_EVT)) == FLEET_KEY
+        rig.b.ingest(dict(FLEET_EVT))                      # a create+update burst
+        rig.tick()
+        (request_id, name, harness, folder, prompt), = rig.box.starts
+        assert re.fullmatch(r"ticket-9410-[0-9a-f]{16}", request_id), request_id
+        assert (name, harness) == ("tfa-deepseek-task-9410", "claude-code") and "TICKET-BODY" in prompt
+        assert rig.comments == [] and rig.assigned == [], "nothing is said before the outcome is known"
+        rig.tick(1)
+        assert rig.comments == [], "asked again only after POLL_S"
+        rig.tick(5)
+        (tid, body), = rig.comments
+        assert tid == 9410 and "Started" in body and name in body and "box-b" in body and "pool-7" in body, body
+        assert rig.assigned == [(9410, 31)] and rig.b.fleet_launches.jobs == {} and rig.alerts == []
+        rig.tick(60)
+        assert len(rig.box.starts) == len(rig.comments) == 1
+    for outcome, text in (("refused", "did not start"), ("unclear", "It is unclear whether")):
+        with _fleet_launch_rig() as rig:
+            rig.box.says = (outcome, "made-up <reason>")
+            rig.b.ingest(dict(FLEET_EVT))
+            rig.tick()
+            rig.tick(6)
+            (_tid, body), = rig.comments
+            assert text in body and "made-up &lt;reason&gt;" in body and rig.assigned == [], body
+            assert len(rig.alerts) == 1 and FLEET_KEY in rig.alerts[0], rig.alerts
+            assert (FLEET_KEY in rig.b._tfa_launched) is (outcome == "unclear"), "only a refused one may start at once"
+            rig.b.ingest(dict(FLEET_EVT))
+            rig.tick(1)
+            ids = {s[0] for s in rig.box.starts}
+            assert len(ids) == len(rig.box.starts) == (2 if outcome == "refused" else 1), "a new event is a new request"
+    ok("fleet launch: ok comments the names and assigns the leased bot; refused and unclear say so and alert ops")
+
+
+def test_fleet_launch_unreachable_box_keeps_the_event():
+    from fleetctl.fleet_api import FleetApiError
+    with _fleet_launch_rig() as rig:
+        rig.box.down = FleetApiError("no answer")
+        rig.b.ingest(dict(FLEET_EVT))
+        for _ in range(2):
+            _fleet_due(rig.b)
+            rig.tick()
+        assert rig.b.state.status()["queued"] == 1 and rig.box.starts == [] and rig.comments == []
+        rig.box.down, rig.box.sweep = None, {"last_sweep_age_s": 900, "registry_error": False}
+        _fleet_due(rig.b)
+        rig.tick()
+        assert rig.b.state.status()["queued"] == 1, "an old sweep can't show that no agent runs"
+        rig.restart()
+        rig.box.sweep = None
+        for _ in range(3):
+            rig.tick(6)
+        assert len(rig.box.starts) == 1 and rig.b.state.status()["queued"] == 0
+        assert len(rig.comments) == 1 and "Started" in rig.comments[0][1]
+    with _fleet_launch_rig() as rig:                       # closed before the box is back
+        rig.box.down = FleetApiError("no answer")
+        rig.b.ingest(dict(FLEET_EVT))
+        rig.box.down, rig.done = None, True
+        _fleet_due(rig.b)
+        rig.tick()
+        rig.tick(6)
+        assert rig.box.starts == [] and rig.b.state.status()["queued"] == 0 and rig.comments == []
+    ok("fleet launch: a box that can't be asked keeps the event, also over a restart; a ticket closed meanwhile starts nothing")
+
+
+def test_fleet_launch_live_session_there():
+    for name in ("tfa-deepseek-task-9410", "tfa-other-task-9410-2"):
+        with _fleet_launch_rig() as rig:
+            rig.box.agents = {name: {"state": "unknown"}}
+            rig.b.ingest(dict(FLEET_EVT))
+            rig.tick()
+            assert rig.box.starts == [] and rig.b.fleet_launches.jobs == {} and rig.b.state.status()["queued"] == 0
+    with _fleet_launch_rig() as rig:
+        rig.box.agents = {"tfa-deepseek-task-9410" + "1": {"state": "alive"}, "tfa-deepseek-task-9410": {"state": "ended"}}
+        rig.b.ingest(dict(FLEET_EVT))
+        rig.tick()
+        assert len(rig.box.starts) == 1, "another ticket's agent and one that ended do not count"
+    ok("fleet launch: a live session of the ticket on the box starts no second agent")
+
+
+def test_fleet_launch_over_a_broker_restart():
+    with _fleet_launch_rig() as rig:                       # the box got the request, the broker never heard back
+        rig.box.loses = True
+        rig.b.ingest(dict(FLEET_EVT))
+        rig.tick()
+        rig.box.agents = {"tfa-deepseek-task-9410": {"state": "starting"}}
+        rig.restart()
+        for _ in range(3):
+            rig.tick(6)
+        assert len(rig.box.starts) == 1, "asked about, not sent again"
+        assert len(rig.comments) == 1 and rig.assigned == [(9410, 31)] and rig.b.state.get("fleet_launches") == {}
+    with _fleet_launch_rig() as rig:                       # it never arrived: the same request once more
+        rig.box.deaf = True
+        rig.b.ingest(dict(FLEET_EVT))
+        rig.tick()
+        rig.restart()
+        rig.box.deaf = False
+        for _ in range(3):
+            rig.tick(6)
+        assert len(rig.box.starts) == 2 and rig.box.starts[0] == rig.box.starts[1] and len(rig.comments) == 1
+    ok("fleet launch: a restart in between follows the same request id to its end, with one agent and one comment")
+
+
+def test_fleet_launch_ticket_closed_while_waiting():
+    with _fleet_launch_rig() as rig:                       # journaled, then the broker was down for a while
+        rig.b.ingest(dict(FLEET_EVT))
+        rig.restart()
+        rig.done = True
+        rig.tick(60)
+        assert rig.box.starts == [] and rig.b.fleet_launches.jobs == {} and rig.comments == []
+    with _fleet_launch_rig() as rig:                       # sent, lost on the way, closed before it is sent again
+        rig.box.deaf = True
+        rig.b.ingest(dict(FLEET_EVT))
+        rig.tick()
+        rig.box.deaf, rig.done = False, True
+        rig.tick(6)
+        assert FLEET_KEY in rig.b.fleet_launches.jobs, "the lost request could still arrive"
+        rig.tick(130)
+        assert len(rig.box.starts) == 1 and rig.b.fleet_launches.jobs == {}
+    ok("fleet launch: a ticket closed while its start waits gets no agent")
+
+
+def test_fleet_launch_answers_without_an_outcome():
+    from fleetctl.fleet_api import FleetApiError
+    with _fleet_launch_rig() as rig:
+        rig.b.ingest(dict(FLEET_EVT))
+        with patch.object(rig.box, "start", side_effect=FleetApiError("the server answered 403", 403)):
+            rig.tick()
+        assert "FLEETCTL_API_ACTIONS" in rig.comments[0][1] and "did not start" in rig.comments[0][1]
+    with _fleet_launch_rig() as rig:
+        rig.b.ingest(dict(FLEET_EVT))
+        rig.tick()
+        rig.box.down = FleetApiError("no answer")
+        for _ in range(6):
+            rig.tick(300)
+        assert rig.comments == [] and len(rig.alerts) == 1, "ops hears once that it can't be followed"
+        rig.tick(24 * 3600)
+        assert len(rig.comments) == 1 and "It is unclear whether" in rig.comments[0][1]
+    ok("fleet launch: a start the box turns down is refused at once, one it goes silent on ends as unclear")
+
+
+def test_launcher_backend_setting():
+    import app as A
+    for env in ({"LAUNCHER_BACKEND": "fleeet"}, {"LAUNCHER_BACKEND": "fleet", "LAUNCHER_FLEET_HOST": ""}):
+        with patch.dict(os.environ, env):
+            try:
+                A.Broker()
+                raise AssertionError(f"{env} was accepted")
+            except RuntimeError as e:
+                assert "LAUNCHER_" in str(e), e
+    for value in ("", "script"):                           # the script route itself: the _launch_tfa tests above
+        with patch.dict(os.environ, {"LAUNCHER_BACKEND": value, "LAUNCHER_FLEET_HOST": "box-b"}):
+            b = A.Broker()
+        posted = []
+        b.adapter._ticket_fetcher = lambda tid: f"TICKET-{tid}-BODY"
+        b.adapter._comment_poster = lambda tid, body, run_id: posted.append(body)
+        with patch.object(A, "_live_tfa_session", return_value=False) as live, \
+                patch.object(A, "_tfa_self_assign") as assign, patch.object(A.subprocess, "Popen") as launch:
+            b.ingest(dict(FLEET_EVT))
+            b.tick()
+        assert b.fleet_launches is None and live.call_count == launch.call_count == assign.call_count == 1
+        argv = launch.call_args.args[0]
+        assert argv[:2] == [A.SPAWN_SH, "--deepseek"] and argv[2].endswith("/task-9410"), argv
+        assert len(posted) == 1 and "Spawned a <b>temporary fleet agent</b> (backend: deepseek)" in posted[0], posted
+    ok("LAUNCHER_BACKEND: a typo or a missing host refuses startup; script starts, comments and assigns as before")
+
+
 # The CLI-version pin is REMOVED: there is no check_cli_version and no drift
 # alert, so the former test_cli_drift_warns is gone. A routine `claude` bump is now a non-event.
 

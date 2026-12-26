@@ -957,6 +957,12 @@ class Supervisor:
         """Whether the agent was restarted on request and has not been seen up again. Sweep thread only."""
         return name in self._awaited
 
+    def restarting(self, name):
+        """Whether a restart of the agent is queued or under way, or it was started and is not known to be up. From any
+        thread."""
+        state = (self._status.get("sessions", {}).get(name) or {}).get("state")
+        return name in self._requests or name in self._awaited or state in ("spawned", "starting")
+
     def page_once(self, subject, text, now):
         """Page `text` unless `subject` has been paged since the last page_over(). True once it is delivered. Sweep thread
         only."""

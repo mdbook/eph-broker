@@ -182,7 +182,7 @@ class Ids(Case):
         for actions in (self.actions, self.process(), self.process("clear")):
             code, answer = self.post("start", request_id="request-1", actions=actions)
             self.assertEqual((code, answer), (200, dict(ok=True, id="request-1", action="start", name="job-a", outcome="ok",
-                                                        reason="started")))
+                                                        reason="started", bus_name="spare-1")))
             self.assertEqual(self.post("start", request_id="request-1", actions=actions, prompt="other")[0], 409)
             self.assertEqual(self.post("stop", request_id="request-1", actions=actions)[0], 409)
         self.assertEqual((len(self.runtime.spawns), self.runtime.kills), (1, []))

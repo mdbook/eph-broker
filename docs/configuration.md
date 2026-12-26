@@ -351,6 +351,34 @@ Then the broker assigns the ticket to that name (ids in `config/pool-vikunja-ids
 as an agent's. Without the pattern those names count as people, whose edits start workers; startup warns about it.
 See [settings.md](settings.md#other-built-in-rows).
 
+### Interactive agents on another box
+
+With `LAUNCHER_BACKEND=fleet` the launcher row starts its agent on the box `LAUNCHER_FLEET_HOST`, through the
+[signed API](fleetctl.md#actions-from-another-box) of `python3 -m fleetctl serve` there. `SPAWN_SH` is then never run, also
+not when that box is down.
+
+```sh
+LAUNCHER_BACKEND=fleet
+LAUNCHER_FLEET_HOST=box-b
+FLEET_CONTROL_PLANES=[{"host": "box-b", "url": "https://box-b.example.com"}]
+TFA_CWD_BASE=/srv/agents/tickets
+```
+
+The broker needs `FLEETCTL_API_KEY_ENV` and the key. The other box needs `start` in `FLEETCTL_API_ACTIONS`, the supervise loop
+and a launch file with the harness `LAUNCHER_FLEET_HARNESS`. All agents share the folder `TFA_CWD_BASE`: it has to exist on
+that box, below one of the launch file's `roots`. That box also picks the model, so the broker's `model_denylist` does not
+apply there.
+
+- The agent is called `tfa-BACKEND-task-ID`, with `TFA_BACKEND` as the backend. No second one is started while the box has a
+  live agent for that ticket. When the box can't be asked, or its last sweep is more than 3 minutes old, the event is kept and
+  tried again for up to 24 hours.
+- The broker follows each start, also after its own restart, and comments on the ticket: started with the agent's name, not
+  started and why, or unclear. In the last two cases it also alerts ops. Set `BROKER_STATE_PATH` or `COMPLETED_PATH`: without
+  a journal a restart forgets starts that are under way.
+- The ticket is assigned to the bot name that the box leased, if `config/pool-vikunja-ids.json` has an id for it.
+- An agent that ended keeps its name until `fleetctl stop NAME` on its box. Until then a new start for the ticket is refused,
+  and the comment says so.
+
 ## The general worker
 
 The general worker gets the broadest grant: most tools, a fixed deny list, and Claude Code's auto permission

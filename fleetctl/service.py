@@ -1,7 +1,7 @@
 """fleetctl/service.py: start and stop the control plane's parts, inside the broker or as a process of their own.
 
-FLEETCTL_ROLE says which process runs the supervise loop, the clear driver and the context watcher: `embedded` (the
-default) is the broker, `separate` is `python3 -m fleetctl serve`, so that restarting the broker leaves them alone. The
+FLEETCTL_ROLE says which process runs the supervise loop, the clear driver, the context watcher and the heartbeat:
+`embedded` (the default) is the broker, `separate` is `python3 -m fleetctl serve`, so that restarting the broker leaves them alone. The
 other process refuses, and an unknown value makes both refuse.
 
 Two control planes on one box would start the same agent twice and type into the same pane, so whoever runs the parts
@@ -27,8 +27,8 @@ import signal
 import threading
 
 import site_env
-from fleetctl import (api_actions, bus, clear, context, fleet_api, mode_restarts, panes, registry, report, restarts, status,
-                      supervise, watchdog)
+from fleetctl import (api_actions, bus, clear, context, fleet_api, heartbeat_sender, mode_restarts, panes, registry, report,
+                      restarts, status, supervise, watchdog)
 
 log = logging.getLogger("eph-broker.fleetctl.service")
 
@@ -39,11 +39,12 @@ DEFAULT_STATE_DIR = "~/.local/state/fleetctl"
 LOCK_NAME = "control-plane.lock"
 REPORT_PERIOD_S = 30.0      # longest wait between two watchdog pings of a `serve` without a supervisor
 
-# In start order, which is also the argument order of fleetctl/status.py. None for a part that does not run.
-Parts = collections.namedtuple("Parts", "supervisor clear context")
+# In start order. The first STATUS_PARTS are the arguments of fleetctl/status.py. None for a part that does not run.
+Parts = collections.namedtuple("Parts", "supervisor clear context heartbeat", defaults=(None,))
+STATUS_PARTS = 3
 OFF = Parts(None, None, None)
-MODULES = Parts(supervise, clear, context)
-NAMES = Parts("supervise", "clear", "context")
+MODULES = Parts(supervise, clear, context, heartbeat_sender)
+NAMES = Parts("supervise", "clear", "context", "heartbeat")
 
 
 class LockHeld(ValueError):
@@ -59,7 +60,7 @@ def start_all():
     mode_restarts.connect(supervisor, state_dir())
     watcher = context.start_from_env(driver)
     report.connect(supervisor, watcher)
-    return Parts(supervisor, driver, watcher)
+    return Parts(supervisor, driver, watcher, heartbeat_sender.start_from_env(driver, supervisor, state_dir()))
 
 
 def stop_all(parts):
@@ -135,7 +136,7 @@ def _build():
     """New Parts from the current settings, not started. Raises ValueError naming everything that is wrong."""
     problems = [] if role() == SEPARATE else ["FLEETCTL_ROLE is no longer separate (restart to change the role)"]
     supervisor, driver = supervise.from_env(), clear.from_env()
-    parts = Parts(supervisor, driver, context.from_env(driver))
+    parts = Parts(supervisor, driver, context.from_env(driver), heartbeat_sender.from_env(driver))
     for name, module, part in zip(NAMES, MODULES, parts):
         if part is None:
             if module.enabled():
@@ -279,6 +280,7 @@ class Service:
         restarts.connect(new.supervisor, new.clear, self.folder)
         mode_restarts.connect(new.supervisor, self.folder, old.supervisor)
         report.connect(new.supervisor, new.context)
+        heartbeat_sender.connect(new.heartbeat, new.supervisor, self.folder, old.heartbeat)
         for part in new:
             if part is not None:
                 part.start()
@@ -301,13 +303,13 @@ class Service:
     def health(self):
         out = {"ok": True, "role": SEPARATE, "idle": all(state == "off" for state in self.states.values()),
                "parts": self.states, "last_reload_ok": self.last_reload_ok}
-        fleet = status.summary(*self.parts)
+        fleet = status.summary(*self.parts[:STATUS_PARTS])
         if fleet is not None:
             out["fleetctl"] = fleet
         return 200, out
 
     def fleet_status(self):
-        fleet = status.detail(*self.parts)
+        fleet = status.detail(*self.parts[:STATUS_PARTS])
         if fleet is None:
             return 404, {"ok": False, "error": "fleetctl is off"}
         return 200, {"ok": True, **fleet}

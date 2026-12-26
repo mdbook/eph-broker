@@ -28,7 +28,8 @@ Modules:
   leases    the IdentityLease interface (FileLease ships): lends bot identities from a pool. The launcher uses it.
   launcher  starts and stops an agent for one job from a short description (`fleetctl start` and `stop`).
   inflight_check  does an agent that looks idle still have something running, for the watcher and `inflight_cmd`.
-  heartbeat the heartbeat plan: who is due, who gets a reminder, who is escalated. It sends nothing and has no caller yet.
+  heartbeat the heartbeat plan: who is due, who gets a reminder, who is escalated. It sends nothing.
+  heartbeat_sender  sends what the plan says every minute, takes the answers and pages about an agent that stays silent.
   models    the ModelPolicy interface: an agent's model and effort per mode, from a JSON file or a site's command.
 
 The pieces are pluggable behind small interfaces. This file picks the session runtime from settings:

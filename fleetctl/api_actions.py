@@ -150,6 +150,8 @@ class Actions:
     @staticmethod
     def _answer(request_id, record):
         shown = {key: record.get(key) for key in ("action", "name", "outcome", "reason")}
+        if "bus_name" in record:
+            shown["bus_name"] = record["bus_name"]
         return 202 if record["outcome"] == RUNNING else 200, dict(shown, ok=True, id=request_id)
 
     # ---- the saved requests; hold the lock ----
@@ -186,7 +188,9 @@ class Actions:
             elif action == RESTART:
                 outcome, reason = self._restart(name)
             else:
-                outcome, reason = self._launch(action, name, request_id, body)
+                outcome, reason, *leased = self._launch(action, name, request_id, body)
+                if leased:
+                    record["bus_name"] = leased[0]
         except Exception as e:                  # its text can quote anything: type only
             outcome, reason = UNCLEAR, "internal error (%s)" % type(e).__name__
         self._finish(request_id, record, outcome, reason)
@@ -271,14 +275,14 @@ class Actions:
         except launcher.LaunchError as e:
             return REFUSED, str(e)
         try:
-            launch.start(launcher.SessionSpec(name=name, **dict(body, prompt=path)))
+            row = launch.start(launcher.SessionSpec(name=name, **dict(body, prompt=path)))
         except launcher.Unclear as e:
             return UNCLEAR, str(e)
         except (launcher.LaunchError, LeaseError, RegistryError, OSError) as e:     # the launch was not tried, or undone
             os.unlink(path)
             return REFUSED, str(e)
         self._drop_prompts(name, keep=path)             # of an earlier agent that was not stopped through here
-        return OK, "started"
+        return OK, "started", row["bus_name"]
 
     def _drop_prompts(self, name, keep=""):
         try:

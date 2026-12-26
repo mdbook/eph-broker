@@ -249,6 +249,21 @@ class Setting(Case):
         del os.environ["K"]
         self.assertEqual(self.boxes([dict(good, host="box-d")]), ([], 1))
 
+    def test_sessions_of_one_box(self):
+        os.environ["FLEET_CONTROL_PLANES"] = json.dumps([{"host": "box-b", "url": "https://box-b.example.com"}])
+        with patch.object(B.fleet_api, "Client", FakeClient):
+            box = B.client("box-b")
+            with self.assertRaisesRegex(ValueError, "no usable entry for box-c"):
+                B.client("box-c")
+        FakeClient.says = {"box-b": answer({"one": entry(), "two": entry("ended"), "three": entry("unknown")})}
+        self.assertEqual(B.sessions(box), ["one", "three"])
+        no_registry = {"last_sweep_age_s": 0, "registry_error": True}
+        for bad in (answer({}, age=B.MAX_SWEEP_AGE_S + 1), answer({}, supervise=None), answer({}, supervise=no_registry),
+                    answer([]), answer({}, ok=False), {}):
+            with self.subTest(str(bad)), self.assertRaises(ValueError):
+                FakeClient.says = {"box-b": bad}
+                B.sessions(box)
+
     def test_a_real_signed_request(self):
         checked, seen = [], fleet_api.SeenNonces()
 

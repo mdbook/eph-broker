@@ -81,7 +81,7 @@ A bare list of rows also works. Each row:
 | `hermes_context_window` | no | Positive integer: the model's context window in tokens. Unset means no context reading. |
 | `codex_context_window` | no | Positive integer window for the optional Codex pane-percent fallback. Unset disables the fallback. |
 | `codex_context_regex` | no | Optional fallback regex with a named `percent` group. Default: `·\s+Context\s+(?P<percent>\d+)%\s+used`. |
-| `heartbeat_interval_high`, `heartbeat_interval_normal`, `heartbeat_interval_lean` | no | Whole seconds between heartbeats in that mode, or `"off"`. No effect yet. See [The heartbeat plan](#the-heartbeat-plan). |
+| `heartbeat_interval_high`, `heartbeat_interval_normal`, `heartbeat_interval_lean` | no | Whole seconds between heartbeats in that mode, or `"off"`. See [The heartbeat plan](#the-heartbeat-plan). |
 
 Other keys are kept as they are. One bad row fails the whole read: the broker logs the row number and field
 and keeps using the last good copy. If the very first read fails, it has no sessions.
@@ -1405,13 +1405,15 @@ An agent asks the control plane for something by sending the control-plane bot a
 | `compact-request` | `FLEETCTL_COMPACT` and `FLEETCTL_CLEAR` are on | Its context replaced by a summary of it. See [Compacting instead of clearing](#compacting-instead-of-clearing). |
 | `context-check` | `FLEETCTL_CLEAR` is on and the [context watcher](#the-context-watcher) runs | A DM with its context size in tokens, its floor and its ceiling, or one saying that the size can't be read. At most one answer per agent every 30 seconds; a request before that is logged and ignored. |
 | `respawn-request` | `FLEETCTL_RESPAWN`, `FLEETCTL_CLEAR` and `FLEETCTL_SUPERVISE` are on | A fresh process, after a DM that warns about unsaved work. See [Restarts on request](#restarts-on-request). |
+| `TASKS_COMPLETE RUN_ID`, `TASKS_DEFERRED RUN_ID` | `FLEETCTL_HEARTBEAT` and `FLEETCTL_CLEAR` are on | Its [heartbeat](#sending-heartbeats) answered. Text after the id is ignored. |
 
 Case and surrounding spaces do not matter. Any other text is logged, without the text itself, and ignored. An agent can
 only ask about itself: the name comes from the bus, never from the message.
 
 The table is a `VerbRouter` (`fleetctl/verbs.py`), which the clear driver owns as `verbs`. To add a word, call
 `register(word, handler)` on it. The handler is called with the agent's registry name and never gets the message text.
-For a word with one argument, pass `pattern=`: the handler also gets the argument, and only when all of it matches.
+For a word with one argument, pass `pattern=`: the handler also gets the argument, and only when all of it matches. A
+pattern with a group passes on only what the group matched.
 `min_interval_s=` limits how often each agent can use the word. A handler that raises is logged.
 
 ### Codex clear requests
@@ -1908,8 +1910,8 @@ the row as if it had `"stood_down": true`. The registry file itself is never cha
 ## The heartbeat plan
 
 `fleetctl/heartbeat.py` holds the logic of a fleet heartbeat: a regular message that asks each agent to look at its
-work and answer. **Nothing calls it yet and it sends nothing.** `plan(rows, modes, store, now, settings)` returns what
-a sender should do: `fire`, `remind` or `escalate`, at most one per agent.
+work and answer. It only decides; [the sender](#sending-heartbeats) acts on it. `plan(rows, modes, store, now, settings)`
+returns what to do: `fire`, `remind` or `escalate`, at most one per agent.
 
 `modes` maps an agent's name to its mode, with `*` for the rest. The mode sets the time between heartbeats:
 
@@ -1935,6 +1937,45 @@ Each fire opens an episode, `hb-NAME-TIME`, with `TIME` in Unix seconds:
 if it cannot be read or saved there is no action. So a full disk causes a log line and no messages, not the same
 message again and again. A saved time in the future is set to the current time and logged once. A damaged file is
 logged once and replaced, and that agent gets a new heartbeat.
+
+### Sending heartbeats
+
+With `FLEETCTL_HEARTBEAT=1`, `fleetctl/heartbeat_sender.py` runs the plan every minute for this host's agents. It needs the
+[clear driver](#the-clear-driver) (`FLEETCTL_CLEAR` and `FLEETCTL_BUS`), which receives the answers; without it there are
+no heartbeats and an error is logged. Without `FLEETCTL_MODE_PATH` every agent counts as `normal`.
+
+**Start with the dry run.** Until `FLEETCTL_HEARTBEAT_LIVE=1` is set too, the log says what would be sent to whom, and
+nothing is sent, paged or saved. Nobody answers in a dry run, so it shows every reminder and page of a silent fleet.
+
+The message is `FLEETCTL_HEARTBEAT_TEXT_PATH`, a text file with `{name}`, `{run_id}` and `{mode}`, or a neutral default. The
+file is read for every message. One that can't be read or has no `{run_id}` is logged, and the default is used. A reminder
+is the same text with the same id. An agent answers with a DM to the control-plane bot:
+
+| Answer | Meaning |
+|---|---|
+| `TASKS_COMPLETE RUN_ID` | Done. Nothing more until the next heartbeat. |
+| `TASKS_DEFERRED RUN_ID` | Not now. One reminder follows after 30 minutes. |
+
+Anything after the id is ignored. An agent can only answer its own latest heartbeat: another agent's id or an old one is
+logged and changes nothing.
+
+- **Pause.** After each message the sender waits `FLEETCTL_HEARTBEAT_PAUSE_S`, so that the fleet doesn't wake at once.
+- **Silence.** 30 minutes after the last reminder one page with the agent's name and the age of the heartbeat goes to
+  `FLEETCTL_HEARTBEAT_PAGE_TO`. The agent is not restarted.
+- **Left alone:** [temporary agents](#temporary-agents), an agent whose mode can't be read, and, until it is over, one whose
+  clear, compact or restart is running.
+- **Failures.** A message that can't be sent is tried again after 1 minute, then at growing gaps up to 30 minutes, and does
+  not count as sent. That is paged once until every such message is through. A registry that can't be read is paged once
+  too, and nothing is sent until it can.
+- **Restarts of fleetctl.** Open heartbeats are in `heartbeats` in `FLEETCTL_STATE_DIR` and go on where they were.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FLEETCTL_HEARTBEAT` | unset (off) | Run the heartbeat. |
+| `FLEETCTL_HEARTBEAT_LIVE` | unset (dry run) | Really send. |
+| `FLEETCTL_HEARTBEAT_TEXT_PATH` | unset | The template file. |
+| `FLEETCTL_HEARTBEAT_PAUSE_S` | `5` | Seconds between two messages. |
+| `FLEETCTL_HEARTBEAT_PAGE_TO` | unset (log only) | Who is paged. |
 
 ## The model table
 
@@ -2020,13 +2061,13 @@ the broker log. Like the dashboard, both endpoints have no login ([security.md](
 
 ## Its own process
 
-By default the supervise loop, the clear driver and the context watcher run inside the broker, so restarting the broker
+By default the supervise loop, the clear driver, the context watcher and the heartbeat run inside the broker, so restarting it
 restarts them too. To keep them apart:
 
 1. If the broker's unit is `Type=notify` ([Watchdog](#watchdog-systemd)), set it back to `Type=simple` and take out
    `WatchdogSec` first (after editing a unit file by hand, run `systemctl daemon-reload`). A broker that does not run the supervise loop never reports ready and never pings, so systemd
-   would stop it. Then set `FLEETCTL_ROLE=separate` in the site config and restart the broker. It then starts none of the
-   three, and its `/health` has no `fleetctl` block any more. Check that before you go on.
+   would stop it. Then set `FLEETCTL_ROLE=separate` in the site config and restart the broker. It then starts none of
+   them, and its `/health` has no `fleetctl` block any more. Check that before you go on.
 2. Run `python3 -m fleetctl serve` from the installation directory, as the same account and with the same environment
    as the broker (`BROKER_CONFIG_DIR` in particular). It reads the same site config and starts nothing of the ticket
    side. It must not run inside a tmux server it supervises. The RPM has a unit for it, see
@@ -2038,7 +2079,7 @@ curl -s 127.0.0.1:8788/health
 
 ```json
 {"ok": true, "role": "separate", "idle": false, "last_reload_ok": null,
- "parts": {"supervise": "on", "clear": "refused", "context": "off"}, "fleetctl": {"...": "as in the broker"}}
+ "parts": {"supervise": "on", "clear": "refused", "context": "off", "heartbeat": "off"}, "fleetctl": {"...": "as in the broker"}}
 ```
 
 `refused` is a part that is turned on but could not start because of its settings; the log says why. With nothing turned
@@ -2088,7 +2129,8 @@ digits, `_` and `-`. The answer comes at once, with 202 while the work is under 
 {"ok": true, "id": "request-1", "action": "start", "name": "job-a", "outcome": "running", "reason": ""}
 ```
 
-`ok` only says that the request was understood. Ask for the `outcome` until it is no longer `running`:
+`ok` only says that the request was understood. Ask for the `outcome` until it is no longer `running`. A start that is `ok`
+also has a `bus_name`, the bot name the agent was lent.
 
 | Outcome | Meaning |
 |---|---|
@@ -2111,6 +2153,7 @@ digits, `_` and `-`. The answer comes at once, with 202 while the work is under 
   `account_argv` alone must lead to an account that can.
 
 `fleet_api.Client` in `fleetctl/fleet_api.py` has a method for each: `start()`, `act()` and `request()`.
+The broker's launcher row can [use it for tickets](configuration.md#interactive-agents-on-another-box).
 
 ### The packaged unit
 
@@ -2236,6 +2279,8 @@ covers preparing the command gate: its values, each refusal, the clean-up and `F
 `tests/test_fleetctl_usage.py` covers plan usage: the limits, unusable readings, loosening and two accounts.
 `tests/test_fleetctl_heartbeat.py` covers the heartbeat plan: each mode, row overrides, reminders up to the escalation,
 deferral, a stood-down row, a folder that cannot be written, a full disk, a damaged file and a time in the future.
+`tests/test_fleetctl_heartbeat_sender.py` covers sending them: the dry run, answers, silence up to the page, the pause, a
+failing bus and registry, the template and a restart in the middle of an episode.
 `tests/test_fleetctl_service.py` covers both roles, the lock, and the real `serve` command: idle, good and bad reloads,
 SIGTERM, a start with no ticket settings and systemd pings without a supervise loop. It also checks the packaged unit and
 the spec's lines for it, with `systemd-analyze verify` where that exists.

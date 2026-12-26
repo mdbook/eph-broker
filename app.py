@@ -54,6 +54,7 @@ import repo_catalog
 import mention_handoff   # a human @dev mention assigns dev (MENTION_HANDOFF_ENABLED)
 import actions          # dashboard write path, POST /actions/<verb> (BROKER_ACTIONS_ENABLED)
 import modhost          # optional UI subprocesses, isolated from worker dispatch
+import fleet_launcher    # interactive agents on another box (LAUNCHER_BACKEND=fleet)
 import zulip_wake        # Zulip DM wake and retired-agent auto-reply (ZULIP_WAKE_ENABLED / ZULIP_AUTOREPLY_ENABLED)
 from fleetctl import service as fleet_service       # supervise loop, clear driver, context watcher (each off by default)
 from fleetctl import status as fleet_status         # what those three report in /health and /fleetctl/status
@@ -242,8 +243,12 @@ def _live_tfa_session(task_id) -> bool:
     except Exception:   # CalledProcessError (no server/non-zero) / FileNotFoundError (tmux absent) / anything:
         return False    # fail-OPEN to "no live session": NEVER raise into the ingest thread (worst case: a
                         # redundant spawn, the pre-fix behavior; the TTL check still collapses the real burst)
+    return _has_ticket_session(task_id, out.splitlines())
+
+
+def _has_ticket_session(task_id, names):
     pat = re.compile(rf'-task-{task_id}(-\d+)?$')
-    return any(pat.search(name.strip()) for name in out.splitlines())
+    return any(pat.search(name.strip()) for name in names)
 
 
 # ---------------- launcher kickoff text ----------------
@@ -326,17 +331,22 @@ def _tfa_self_assign(proc, task_id, pool_ids, tracker=None):
         if not m:
             log.warning("TFA self-assign: no pool lease in spawn.sh output -> skip (task=%s)", task_id)
             return False
-        handle, uid = m.group(1), (pool_ids or {}).get(m.group(1))
-        if not uid:
-            log.warning("TFA self-assign: no Vikunja id for %s in pool-vikunja-ids config -> skip (task=%s)",
-                        handle, task_id)
-            return False
-        done = (tracker or VikunjaTracker()).assign(tickets.vikunja_ref(task_id), uid)
-        log.info("TFA self-assign task=%s -> %s (vikunja id %s): %s", task_id, handle, uid, "ok" if done else "FAILED")
-        return done
+        return _assign_leased(m.group(1), task_id, pool_ids, tracker)
     except Exception as e:   # TimeoutExpired / a proc without communicate / anything: log, never raise
         log.warning("TFA self-assign failed task=%s: %s", task_id, e)
         return False
+
+
+def _assign_leased(handle, task_id, pool_ids, tracker=None):
+    """Assign the ticket to the leased name `handle`. False when that name has no id or the assign failed."""
+    uid = (pool_ids or {}).get(handle)
+    if not uid:
+        log.warning("TFA self-assign: no Vikunja id for %s in pool-vikunja-ids config -> skip (task=%s)",
+                    handle, task_id)
+        return False
+    done = (tracker or VikunjaTracker()).assign(tickets.vikunja_ref(task_id), uid)
+    log.info("TFA self-assign task=%s -> %s (vikunja id %s): %s", task_id, handle, uid, "ok" if done else "FAILED")
+    return done
 
 
 # ---------------- config hot-reload ----------------
@@ -438,9 +448,11 @@ def _drain_on_new_journal():
 
 class Broker:
     _fetched_tickets = {}        # ref -> Ticket or None while one intake is handled; replaced, never written to
+    fleet_launches = None        # the FleetLauncher with LAUNCHER_BACKEND=fleet
 
     def __init__(self, state_path=None):
         C.reviews_first()  # validate dispatch configuration before opening state or starting any worker
+        fleet = fleet_launcher.settings()
         drain_on_create = _drain_on_new_journal()
         self.config = Config(CONFIG_DIR)
         self.run_registry = RunRegistry()
@@ -645,6 +657,11 @@ class Broker:
                             self.route_stamps[key] = row
                             break
             self.coalescer._checkpoint()
+        self._box_sessions = {}              # ref -> (Ticket, the box's session names or None), read together
+        if fleet is not None:
+            self.fleet_launches = fleet_launcher.FleetLauncher(
+                *fleet, self.coalescer.lock, self.state, self._fleet_unwanted, self._fleet_finished,
+                lambda text, subject: self.adapter._alert_ops(text, subject=subject))
         # R3: broker-owned island-liveness driver (couples the handshake to the worker turn-lifecycle +
         # force-closes wedged workers). Built here; started in main().
         self.liveness = LivenessDriver(
@@ -741,7 +758,8 @@ class Broker:
             if self._event_held(key, evt):
                 return None                       # stopped by its hold label, whatever the ticket says
             if evt.get("event_name") not in NON_TRIGGERING_EVENTS:
-                fresh = time.time() - self._tfa_launched.get(key, 0) >= TFA_DEDUP_S
+                fresh = (time.time() - self._tfa_launched.get(key, 0) >= TFA_DEDUP_S
+                         and not self._fleet_launching(key))
                 return ref if fresh and self.router.classify(key, evt) == "tfa" else None
             if key in self.coalescer.live and key in self.route_stamps:
                 return None                       # a comment on a running worker is only forwarded
@@ -784,8 +802,15 @@ class Broker:
             ticket = t.fetch(ref) if t is not None else None
         except Exception as e:
             log.warning("ticket fetch failed ref=%s: %s", ref, e)
+        # An event of the launcher's row also needs to know what runs on the other box, and waits like for a ticket.
+        ask_box = (self.fleet_launches is not None and ticket is not None and not self._closed_or_held(ticket)
+                   and not self.router.left_row(ref, "tfa", ticket))
+        names = self.fleet_launches.sessions() if ask_box else None
         with self.coalescer.lock:
-            if ticket is not None:
+            self._box_sessions.pop(ref, None)
+            if ask_box:
+                self._box_sessions[ref] = (ticket, names)
+            if ticket is not None and not (ask_box and names is None):
                 self._forget_unread(ref)
             else:
                 fails = self._unread_tickets.get(ref, (0, 0))[0] + 1
@@ -800,9 +825,14 @@ class Broker:
     def _keep_unread(self, kind, payload):
         """True when this intake needs a ticket that was just read without success: the caller keeps the intake for
         a later try and starts nothing. Ops hears of it once. After C.UNREAD_MAX_AGE without a good read, everything
-        kept for the ticket is dropped here instead. Caller holds coalescer.lock."""
+        kept for the ticket is dropped here instead. The same when it starts an agent on another box, and that box
+        could not be asked. Caller holds coalescer.lock."""
         ref = self._needs_ticket(kind, payload)
-        if ref is None or ref not in self._fetched_tickets or self._ticket(ref) is not None:
+        if ref is None or ref not in self._fetched_tickets:
+            return False
+        ticket = self._ticket(ref)
+        if ticket is not None and (kind != "event" or payload["event"].get("event_name") in NON_TRIGGERING_EVENTS
+                                   or not self._box_silent(ref, ticket)):
             return False
         now = time.time()
         if ref not in self._unread_since:
@@ -812,14 +842,23 @@ class Broker:
             log.warning("intake DROP: ticket %s was unreadable for %d hours, its events are dropped", ref,
                         C.UNREAD_MAX_AGE // 3600)
             self._drop_kept(ref, ("event", "rerun"))
+            if ticket is not None:
+                self._not_started(ref, "the box for it could not be asked for %d hours" % (C.UNREAD_MAX_AGE // 3600))
             return True
         fails, _at = self._unread_tickets.get(ref, (1, 0))
-        log.warning("intake: ticket %s could not be read (failed reads: %d) -> event kept, tried again in %ds",
-                    ref, fails, C.unread_delay(fails))
+        what = ref if ticket is None else f"the box that would run the agent for {ref}"
+        log.warning("intake: %s could not be read (failed reads: %d) -> event kept, tried again in %ds",
+                    f"ticket {ref}" if ticket is None else what, fails, C.unread_delay(fails))
         if ref not in self._unread_told:
             self._unread_told.add(ref)
-            threading.Thread(target=self._alert_unread, args=(ref,), name="unread-ticket-alert", daemon=True).start()
+            threading.Thread(target=self._alert_unread, args=(ref, what), name="unread-ticket-alert",
+                             daemon=True).start()
         return True
+
+    def _box_silent(self, ref, ticket):
+        """Was the other box asked together with this very read of the ticket, without an answer?"""
+        read, names = self._box_sessions.get(ref, (None, None))
+        return read is ticket and names is None
 
     def _save_unread_since(self):
         if self.state:
@@ -852,9 +891,9 @@ class Broker:
         self._forget_unread(key)
         return dropped
 
-    def _alert_unread(self, ref):
+    def _alert_unread(self, ref, what):
         try:
-            self.adapter._alert_ops(f"{ref} could not be read, so nothing was started for it. Its event is kept and "
+            self.adapter._alert_ops(f"{what} could not be read, so nothing was started for it. Its event is kept and "
                                     "tried again.", subject=f"abort:{ref}")
         except Exception as e:
             log.warning("unread ticket alert for %s failed: %s", ref, e)
@@ -1157,6 +1196,8 @@ class Broker:
         self.adapter._comment_respawn_queue = self.state.get("comment_respawn", {})
         self.adapter._model_choice = self.state.get("model_choice", {})
         self.mention_handoff.reload()
+        if self.fleet_launches is not None:
+            self.fleet_launches.reload()
 
     def _alert_stuck_intake(self):
         """Tell ops about each stuck intake row, once. An alert that was not delivered is repeated with a growing
@@ -1195,15 +1236,17 @@ class Broker:
     def _report_failure(self, ref, body, alert):
         """Comment a known failure on its ticket (journaled, retried) and alert ops. Runs in its own thread: the
         caller holds the scheduler lock and an open journal transaction."""
-        def send():
-            try:
-                if ref is not None:
-                    self.adapter._post_result(ref, body, uuid.uuid4().hex)
-                self.adapter._alert_ops(alert, subject=ref)
-            except Exception as e:
-                log.warning("failure notice for %s failed: %s", ref, e)
-        self.notice_thread = threading.Thread(target=send, name="failure-notice", daemon=True)
+        self.notice_thread = threading.Thread(target=self._send_failure, args=(ref, body, alert),
+                                              name="failure-notice", daemon=True)
         self.notice_thread.start()
+
+    def _send_failure(self, ref, body, alert):
+        try:
+            if ref is not None:
+                self.adapter._post_result(ref, body, uuid.uuid4().hex)
+            self.adapter._alert_ops(alert, subject=ref)
+        except Exception as e:
+            log.warning("failure notice for %s failed: %s", ref, e)
 
     def _note_handoff_failure(self, task_id):
         ref = tickets.vikunja_ref(task_id)
@@ -1214,6 +1257,8 @@ class Broker:
 
     def tick(self):
         self.adapter.results.tick()          # finished work: due in a drain or a held scheduler too
+        if self.fleet_launches is not None:
+            self.fleet_launches.tick()
         self._alert_stuck_intake()
         self._retry_kept_events()
         if self._schedule() is False:        # stopped at a row whose ticket wasn't fetched: once more, with it
@@ -2214,13 +2259,13 @@ class Broker:
             log.warning("TFA launch: non-numeric task id in key=%s -> ticket body not fetched", key)
         # TTL dedup: collapses the immediate create+update startup-race burst (the tmux session hasn't
         # appeared yet within the first couple seconds after Popen, so the liveness guard below can't see it).
-        if now - self._tfa_launched.get(key, 0) < TFA_DEDUP_S:
+        if now - self._tfa_launched.get(key, 0) < TFA_DEDUP_S or self._fleet_launching(key):
             log.info("TFA dedup: key=%s launched recently -> skip", key)
             return key
         # Limitation: tmux ls is the liveness source of truth; TTL above still collapses the sub-second startup-race burst.
         # Catches the >TTL re-event (re-assign / later update comment) that the fixed-TTL check alone lets respawn a
         # 2nd TFA onto a ticket whose FIRST TFA is still in-flight (seen live: task-42 got a "task-42-2").
-        if task_id and _live_tfa_session(task_id):
+        if self.fleet_launches is None and task_id and _live_tfa_session(task_id):
             log.info("TFA dupe-guard: live session for task=%s -> skip", task_id)
             return key
         # The event may have waited in the queue (a drain) while its ticket was closed or handed on, so the ticket
@@ -2233,8 +2278,7 @@ class Broker:
             except Exception as e:
                 log.warning("TFA ticket fetch failed key=%s: %s", key, e)
         if ticket is not None:
-            why = ("ticket is done" if ticket.done else
-                   "ticket has a hold label" if site_env.has_hold_label(ticket.labels) else None)
+            why = self._closed_or_held(ticket)
             if why is None and self.router.left_row(key, "tfa", ticket):
                 moved = self._moved_event(key, ticket)
                 row = self.router.signal_row(key, moved)
@@ -2250,12 +2294,14 @@ class Broker:
         elif task_id and tracker is not None:  # intake keeps such an event before it gets here (_keep_unread)
             log.warning("TFA launch refused key=%s: the ticket could not be read", key)
             return None
-        self._tfa_launched[key] = now
         # pull the tfa row TEMPLATE (repo/backend) straight from the router, with no with_model()/fleet-model.sh
         # (a tfa row has no CCAdapter model; its model/effort come from spawn.sh's own registry).
         tmpl = next((t for _ns, _rp, _cp, t in self.router.rows if t.domain == "tfa"), None)
         base = (tmpl.repo if tmpl else os.path.expanduser("~/.cache/eph-tfa"))
         backend = getattr(tmpl, "backend", "") if tmpl else ""
+        if self.fleet_launches is not None:
+            return self._launch_on_fleet(key, evt, task_id, ticket, backend, base)
+        self._tfa_launched[key] = now
         # per-ticket cwd so spawn.sh names the tmux session tfa-<backend>-task-<id> (identifiable when several
         # @fleet TFAs run at once); spawn.sh mkdir -p's it. A full TFA cd's out to any repo the ticket needs.
         cwd = os.path.join(base, f"task-{task_id}") if task_id else base
@@ -2309,6 +2355,87 @@ class Broker:
             except Exception as e:
                 log.warning("TFA launch comment post failed key=%s: %s", key, e)
         return key
+
+    # ---- LAUNCHER_BACKEND=fleet: the agent starts on another box (fleet_launcher.py) ----
+    @staticmethod
+    def _closed_or_held(ticket):
+        return ("ticket is done" if ticket.done else
+                "ticket has a hold label" if site_env.has_hold_label(ticket.labels) else None)
+
+    def _fleet_launching(self, key):
+        return self.fleet_launches is not None and key in self.fleet_launches.jobs
+
+    def _launch_on_fleet(self, key, evt, task_id, ticket, backend, folder):
+        """Journal a start for the other box; the next tick sends it. The ticket checks of _launch_tfa are done."""
+        if ticket is None:
+            log.warning("TFA launch refused key=%s: no ticket to read", key)
+            return None
+        read, names = self._box_sessions.pop(key, (None, None))
+        if read is not ticket or names is None:      # intake asks the box with the ticket, so only after a lost race
+            log.info("TFA launch key=%s: the box was not asked -> event kept", key)
+            self._requeue(evt)
+            return key
+        if _has_ticket_session(task_id, names):
+            log.info("TFA dupe-guard: live session for task=%s on %s -> skip", task_id, self.fleet_launches.host)
+            return key
+        name = "-".join(["tfa", *([backend] if backend else []), "task", str(task_id)])
+        request_id = self.fleet_launches.add(key, evt, name, folder, _launcher_kickoff(task_id, backend, ticket.text or ""))
+        self._set_tfa_launched(key, time.time())
+        log.info("TFA LAUNCH key=%s name=%s host=%s request=%s", key, name, self.fleet_launches.host, request_id)
+        return key
+
+    def _set_tfa_launched(self, key, at):
+        """Remember a launch for the dedup, or forget it (`at` None). Caller holds coalescer.lock."""
+        self._tfa_launched.pop(key, None)
+        if at is not None:
+            self._tfa_launched[key] = at
+        if self.state:
+            self.state.put("tfa_launched", {k: ts for k, ts in self._tfa_launched.items()
+                                           if time.time() - ts < TFA_DEDUP_S})
+
+    def _fleet_unwanted(self, key, names):
+        """Why a start that waited must not be sent any more, or None. Raises when the ticket can't be read."""
+        ticket = self.adapter.tracker(key).fetch(key)
+        if ticket is None:
+            raise ValueError("the ticket could not be read")
+        if _has_ticket_session(tickets.vikunja_id(key), names):
+            return "the ticket has a live session there"
+        return self._closed_or_held(ticket) or ("ticket is no longer assigned to this route"
+                                                if self.router.left_row(key, "tfa", ticket) else None)
+
+    def _fleet_finished(self, key, job, outcome, reason, bus_name):
+        """The end of a start, on the launcher's thread: comment, alert and assign. What the box sent is only text."""
+        name, host = job["request"]["name"], job["host"]
+        if outcome in (None, fleet_launcher.REFUSED):         # nothing runs, so a new assignment may start one at once
+            with self.coalescer.lock:
+                self._set_tfa_launched(key, None)
+        if outcome == fleet_launcher.OK:
+            bot = f" with the bot name <b>{html.escape(bus_name)}</b>" if bus_name else ""
+            self.adapter._post_result(
+                key, f"<p>🤖 Started the interactive agent <b>{html.escape(name)}</b> on {html.escape(host)}{bot} to work "
+                     "this ticket. It'll comment its result here when done.</p>", uuid.uuid4().hex)
+            if not bus_name:
+                log.warning("TFA self-assign: %s named no leased bot for %s -> skip", host, name)
+                return
+            try:
+                _assign_leased(bus_name, tickets.vikunja_id(key), self.config.data.get("pool-vikunja-ids", {}),
+                               self.adapter.tracker(key))
+            except Exception as e:
+                log.warning("TFA self-assign failed key=%s: %s", key, e)
+        elif outcome == fleet_launcher.REFUSED:
+            self._not_started(key, f"{host}: {reason}", self._send_failure)
+        elif outcome == fleet_launcher.UNCLEAR:
+            self._send_failure(
+                key, f"<p><b>It is unclear whether the agent {html.escape(name)} for this ticket started on "
+                     f"{html.escape(host)}:</b> <code>{html.escape(reason)}</code>. Look for it there before you assign the "
+                     "ticket again.</p>",
+                f"agent launch for {key}: unclear whether {name} started on {host}, look for it there: {reason}")
+
+    def _not_started(self, ref, why, send=None):
+        (send or self._report_failure)(
+            ref, f"<p><b>The agent for this ticket did not start:</b> <code>{html.escape(why)}</code>. "
+                 "Nothing ran. Assign the ticket again once this is fixed.</p>",
+            f"agent launch for {ref} failed, nothing started: {why}")
 
 
 def _is_zulip_event(evt):
@@ -2817,8 +2944,10 @@ def main():
     threading.Thread(target=_tick_loop, daemon=True).start()
     BROKER.liveness.start()                                           # broker-owned liveness sweep
     BROKER.zulip_wake.start()                                         # no-op unless a ZULIP_* flag is on
-    # Each None unless its FLEETCTL_* flag is on, and all None with FLEETCTL_ROLE=separate
-    BROKER.fleet_supervisor, BROKER.fleet_clear, BROKER.fleet_context = fleet_service.start_embedded()
+    # Each None unless its FLEETCTL_* flag is on, and all None with FLEETCTL_ROLE=separate. The heartbeat, the last part,
+    # runs on its own and has nothing to report here.
+    BROKER.fleet_supervisor, BROKER.fleet_clear, BROKER.fleet_context = (
+        fleet_service.start_embedded()[:fleet_service.STATUS_PARTS])
     if not site_env.push_hosts():   # fail closed, but say why every worker push will be refused
         log.warning("BROKER_PUSH_HOSTS unset (no %s): every worker branch push will be refused", site_env.SITE_ENV)
     if site_env.bad_push_hosts():   # e.g. "https://h" or "h/path" never matches a push URL, so it allows nothing

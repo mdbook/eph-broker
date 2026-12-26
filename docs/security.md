@@ -77,7 +77,7 @@ both boxes, and not the `/event` key: `serve` refuses that one when it can see i
 Neither side logs the key or a signature. `serve` takes the key out of its environment at startup, so the agents and
 commands it starts don't inherit it. Anyone with the key can read the status of every box that uses it.
 
-A broker that shows other boxes (`FLEET_CONTROL_PLANES`) needs the key too, and keeps it in its environment. Ticket workers
+A broker that shows other boxes (`FLEET_CONTROL_PLANES`) or starts agents there (`LAUNCHER_BACKEND=fleet`) needs the key too, and keeps it in its environment. Ticket workers
 don't get it, but `FLEET_STATUS_GEN` and agents started by a supervisor inside that broker do.
 
 ### Actions from another box

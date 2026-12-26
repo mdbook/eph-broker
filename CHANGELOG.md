@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- The launcher row can start a ticket's interactive agent on another box, through the signed API of `fleetctl serve`. The
+  broker follows the start, also after a restart, and comments on the ticket how it went. Off by default:
+  `LAUNCHER_BACKEND=fleet` and `LAUNCHER_FLEET_HOST`. See
+  [docs/configuration.md](docs/configuration.md#interactive-agents-on-another-box).
+- fleetctl can send every agent a regular heartbeat, remind the ones that don't answer and page once about an agent that
+  stays silent. Agents answer with the DMs `TASKS_COMPLETE RUN_ID` and `TASKS_DEFERRED RUN_ID`. Off by default:
+  `FLEETCTL_HEARTBEAT` turns it on and only logs until `FLEETCTL_HEARTBEAT_LIVE` is on too. See
+  [docs/fleetctl.md](docs/fleetctl.md#sending-heartbeats).
 - `python3 -m fleetctl serve` can start, stop, clear and restart agents for signed requests from another box. Each request
   has an id from its caller and is acted on once, also after a restart of `serve`. Off by default: `FLEETCTL_API_ACTIONS`
   lists the allowed actions. See [docs/fleetctl.md](docs/fleetctl.md#actions-from-another-box).

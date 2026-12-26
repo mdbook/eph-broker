@@ -6,6 +6,8 @@ off. The requests are signed (fleetctl/fleet_api.py), so FLEETCTL_API_KEY_ENV ha
 poll() never waits: it starts one background thread per box, at most every PERIOD_S and never two for one box, and
 returns what is known now. A box that fails keeps its last values and their time. Everything a box sends is untrusted:
 only named fields of the expected type and range get past _read(), and nothing it sent is logged.
+
+client() and sessions() are for fleet_launcher.py, which starts agents on such a box.
 """
 import collections
 import json
@@ -19,6 +21,7 @@ from fleetctl import fleet_api
 log = logging.getLogger("eph-broker.fleetctl.boxes")
 
 PERIOD_S = 15
+MAX_SWEEP_AGE_S = 180       # sessions() believes no older sweep
 MAX_AGENTS = 200
 MAX_NAME = 200
 MAX_COUNT = 10 ** 9
@@ -46,11 +49,8 @@ _state = {"raw": None, "boxes": []}
 
 def poll(now):
     """[Seen] in the order of the setting, [] when it is unset. Starts the requests that are due."""
-    raw = os.environ.get("FLEET_CONTROL_PLANES", "").strip()
     with _lock:
-        if raw != _state["raw"]:
-            _state.update(raw=raw, boxes=_configured(raw) if raw else [])
-        for box in _state["boxes"]:
+        for box in _current():
             if box.thread is not None and box.thread.is_alive():
                 continue
             if box.tried_at is not None and 0 <= now - box.tried_at < PERIOD_S:
@@ -60,6 +60,36 @@ def poll(now):
             thread.start()
             box.thread = thread
         return [box.seen for box in _state["boxes"]]
+
+
+def client(host):
+    """The fleet_api.Client for the box `host` of the setting. Raises ValueError when it has no usable entry."""
+    with _lock:
+        for box in _current():
+            if box.seen.host == host:
+                return box.client
+    raise ValueError("FLEET_CONTROL_PLANES has no usable entry for %s" % host)
+
+
+def sessions(box_client):
+    """The names of the agents that box looks after and has not seen end. Waits for the answer. Raises FleetApiError, or
+    ValueError when the answer can't show that an agent is missing."""
+    answer = box_client.status()
+    agents, sweep = answer.get("agents"), answer.get("supervise")
+    at = _swept_at(sweep, 0)
+    if answer.get("ok") is not True or not isinstance(agents, dict) or at is None or -at > MAX_SWEEP_AGE_S:
+        raise ValueError("no recent sweep of the supervise loop in the answer")
+    if sweep.get("registry_error") is not False:
+        raise ValueError("the box can't read its own registry")
+    return [name for name, entry in agents.items() if not isinstance(entry, dict) or entry.get("state") != "ended"]
+
+
+def _current():
+    """The boxes of the setting as it is now. Hold the lock."""
+    raw = os.environ.get("FLEET_CONTROL_PLANES", "").strip()
+    if raw != _state["raw"]:
+        _state.update(raw=raw, boxes=_configured(raw) if raw else [])
+    return _state["boxes"]
 
 
 def _configured(raw):

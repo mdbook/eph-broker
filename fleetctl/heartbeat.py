@@ -1,6 +1,6 @@
 """fleetctl/heartbeat.py: plan the fleet heartbeat. Who is due, who has not answered, who gets a reminder.
 
-plan() decides and remembers; it sends nothing. Nothing calls it yet. It returns Action tuples for a sender:
+plan() decides and remembers; it sends nothing. It returns Action tuples for a sender (fleetctl/heartbeat_sender.py):
 
   fire      the agent's interval is over: a new episode, with the id `hb-NAME-TIME` (TIME in whole Unix seconds)
   remind    the agent has not answered this episode, or deferred it a while ago
@@ -22,13 +22,13 @@ and zero, a stood-down row and "off" mean no heartbeat; an open episode is settl
 
 SAVE FIRST: an action is returned only after the state that says it happened is saved. If the state cannot be read or
 saved there is no action, so a full disk means silence and a log line, never the same message on every sweep. The
-cost: an action whose send then fails counts as sent.
+cost: an action whose send then fails counts as sent, unless the sender takes it back with put_back().
 
 A saved time in the future (the clock was set back) is invalid: it becomes `now`, reported once. The agent then waits
 a full interval, where firing at once would message the whole fleet after a clock change.
 
-Reports are error lines in the log. plan() and answer() read, change and save a record without a lock: call them for
-one store from one thread.
+Reports are error lines in the log. plan(), answer() and put_back() read, change and save a record without a lock: call
+them for one store from one thread, or with a lock of your own.
 """
 import abc
 import collections
@@ -143,6 +143,27 @@ def answer(store, name, episode_id, state, now):
         return False
     episode.update(state=state, last_at=now)
     return _save(store, name, record)
+
+
+def episode_of(store, name):
+    """The agent's saved episode, or None when it has none or it can't be read."""
+    try:
+        return (_load(store, name) or _new_record())["episode"]
+    except ValueError:
+        return None
+
+
+def put_back(store, action, episode):
+    """Undo an action that could not be sent, so that a later plan returns it again. `episode` is what episode_of() gave
+    before that plan. Nothing changes when the agent has answered meanwhile: then the message did arrive."""
+    try:
+        record = _load(store, action.name)
+    except ValueError:
+        return
+    now = record and record["episode"]
+    if now and now["id"] == action.episode and now["state"] in (PENDING, SETTLED):
+        record["episode"] = episode
+        _save(store, action.name, record)
 
 
 def _plan_row(row, mode, store, now, settings):

@@ -286,6 +286,11 @@ class ClearDriver:
         with self._lock:
             self._running.discard(name)
 
+    def busy(self, name):
+        """Whether a clear or compact of the agent runs, or a restart holds it."""
+        with self._lock:
+            return name in self._running
+
     def observe(self, name):
         """Use the row's busy gate, also for the context watcher's idle clock."""
         row = next((r for r in self.loader.load() if r.get("name") == name), None)

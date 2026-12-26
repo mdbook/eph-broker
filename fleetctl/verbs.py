@@ -6,7 +6,8 @@ the fleetctl bus; a `VerbRouter` maps each word to its handler.
 - The sender is the registry name the bus derived from the authenticated address (fleetctl.bus), never read from the
   text. A message without one is ignored.
 - A handler never gets the message body: it is called with the sender's name. A word that takes one argument is
-  registered with a fixed pattern; its handler also gets the argument, only when all of it matches the pattern.
+  registered with a fixed pattern; its handler also gets the argument, only when all of it matches the pattern. When the
+  pattern has a group, the handler gets what the group matched and nothing else.
 - A handler that raises is logged, and the bus listener keeps running.
 
 The clear driver (fleetctl/clear.py) owns the router and starts it, so there are no request words unless FLEETCTL_CLEAR
@@ -20,7 +21,7 @@ import time
 
 log = logging.getLogger("eph-broker.fleetctl.verbs")
 
-_WORD = re.compile(r"[a-z][a-z0-9-]*")
+_WORD = re.compile(r"[a-z][a-z0-9_-]*")
 _Verb = collections.namedtuple("_Verb", "handler pattern min_interval_s last")
 
 
@@ -36,8 +37,9 @@ class VerbRouter:
 
     def register(self, word, handler, pattern=None, min_interval_s=0):
         """Call handler(sender) for a DM that is exactly `word`. With `pattern` (a regex) the word takes one argument,
-        `word argument`, and handler(sender, argument) is called when the whole argument matches. With `min_interval_s`
-        one agent's requests that come sooner than that after its last accepted one are ignored."""
+        `word argument`, and handler(sender, argument) is called when the whole argument matches; a pattern with a group
+        passes on only the first group. With `min_interval_s` one agent's requests that come sooner than that after its
+        last accepted one are ignored."""
         if not _WORD.fullmatch(word):
             raise ValueError("fleetctl verbs: %r is not a request word" % word)
         verb = _Verb(handler, None if pattern is None else re.compile(pattern), float(min_interval_s), {})
@@ -71,6 +73,8 @@ class VerbRouter:
         if wait > 0:
             log.info("fleetctl verbs: ignored %s from %s, asked again too soon (%.0fs left)", word, sender, wait)
             return
+        if verb.pattern is not None and verb.pattern.groups:
+            arg = verb.pattern.fullmatch(arg).group(1)
         args = (sender,) if verb.pattern is None else (sender, arg)
         self.run(lambda: self._call(word, verb.handler, args))
 

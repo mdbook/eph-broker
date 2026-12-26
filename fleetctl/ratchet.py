@@ -11,8 +11,8 @@ MEMORY: one JSON file per axis in FLEETCTL_STATE_DIR with the mode to go back to
 Tightening twice keeps the first of them. A file that is missing, broken or about another mode than the current one means
 that nothing is loosened. A file about another mode is deleted, so that it can't come true again later.
 
-MESSAGES: one per change, and one when an account has had no usable reading for BLIND_S. One that can't be sent is tried
-again in every sweep, until this process ends.
+MESSAGES: one per change, and one when a window of an account has had no usable reading for BLIND_S. One that can't be sent
+is tried again in every sweep, until this process ends.
 
 It never sets `high` or `zero`. It tells no agent about a change and does not run FLEETCTL_MODE_AFTER_CMD.
 
@@ -48,8 +48,8 @@ class Ratchet:
         self.live, self.limits, self.period, self.clock = live, limits, float(period), clock
         self.folder = None
         self._messages = []         # (subject, text) still to be sent, oldest first
-        self._blind = {}            # axis -> {account without a usable reading: since when, None once paged}
-        self._said = {}             # axis -> key of the last thing logged about it
+        self._blind = {}            # axis -> {"window of account" without a usable reading: since when, None once paged}
+        self._said = {}             # axis, or (axis, "memory") for its file -> key of the last thing logged about it
         self._unsaved = set()       # axes whose last change could not be saved: their file is not about it
         self._stop = threading.Event()
         self._thread = None
@@ -134,16 +134,18 @@ class Ratchet:
             self._forget(axis)
 
     def _watch(self, axis, readings, now):
-        """Page once about accounts without any usable reading for BLIND_S, until they have one again."""
-        usable = {r.account for r in readings if usage.projected(r, now, self.limits) is not None}
-        blind = {r.account for r in readings} - usable if readings else {"every account"}
+        """Page once about each window of an account without a usable reading for BLIND_S, until it has one again. A window
+        that has just passed its reset has no usable reading either, but the next write gives it one well within BLIND_S."""
+        blind = {"%s of %s" % (r.window, r.account) for r in readings if usage.projected(r, now, self.limits) is None}
+        if not readings:
+            blind = {"every account"}
         before = self._blind.get(axis, {})
         known = {}
-        for account in blind:
-            since = before.get(account, now)
-            known[account] = since if since is None else min(since, now)        # the clock may have been set back
+        for name in blind:
+            since = before.get(name, now)
+            known[name] = since if since is None else min(since, now)           # the clock may have been set back
         self._blind[axis] = known
-        due = sorted(a for a, since in known.items() if since is not None and now - since >= BLIND_S)
+        due = sorted(name for name, since in known.items() if since is not None and now - since >= BLIND_S)
         if due:
             self._messages.append(("ratchet-usage:" + axis, "USAGE: no usable reading for %s for %d min (%s). The mode is not "
                                    "loosened until there is one" % (axis, BLIND_S // 60, ", ".join(due))))
@@ -184,12 +186,15 @@ class Ratchet:
             if (not isinstance(record, dict) or record.get("mode") not in usage.MODES
                     or record.get("set") not in usage.MODES or usage._number(record.get("set_at")) is None):
                 raise ValueError("not a record of a mode")
-            return record
         except FileNotFoundError:
-            return None
+            record = None
         except (OSError, ValueError, TypeError, RecursionError) as e:
-            log.error("fleetctl ratchet: cannot use %s, not loosening %s: %s", self._path(axis), axis, e)
+            # A slot of its own: _axis says something about the axis in the same sweep.
+            self._say((axis, "memory"), str(e), "cannot use %s, not loosening %s: %s" % (self._path(axis), axis, e),
+                      logging.ERROR)
             return None
+        self._said.pop((axis, "memory"), None)          # broken again later is worth a new line
+        return record
 
     def _remember(self, axis, record):
         try:

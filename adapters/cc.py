@@ -3057,7 +3057,7 @@ class CCAdapter(Adapter):
         # / _pop_comment_respawn above). Generalizes the `_repo_rerun` queue beyond the repo ladder.
         self._comment_respawn_lock = threading.Lock()
         self._comment_respawn_queue = {}
-        self._inbox_push_alerts = {}              # inbox repo -> (failure cause, time of its alert); _push_inbox_repo
+        self._inbox_push_alerts = {}              # inbox repo -> {failure cause: time of its last alert}; _push_inbox_repo
         self._review_refusals = {}                # MR review key -> refusal reason already on its ticket
         self._model_choice = {}                   # subject_key -> model for its next run (queue_model_choice)
         # The startup sweep used to run HERE (once per CCAdapter construction),
@@ -6021,25 +6021,25 @@ class CCAdapter(Adapter):
     def _push_inbox_repo(self, key, repo):
         """INBOX_PUSH_ENABLED: push the commits an inbox run left in its own repo. Called after every run, also a
         failed one. Never raises and never changes the run's result: a failure is logged, and alerted once per cause
-        until a push succeeds or a day passes. That memory is per process, so a restart may repeat the alert."""
+        until the remote has the repo's commits or a day passes. That memory is per process, so a restart may repeat
+        the alert."""
         if not _env_flag("INBOX_PUSH_ENABLED"):
             return
         try:
             # Several inbox workers share this checkout: one push at a time, which also guards the alert memory.
             with self._repo_operation(key, self._repo_lock(repo), cancellable=False):
                 try:
-                    push_home_repo(repo)
-                    self._inbox_push_alerts.pop(repo, None)
+                    if push_home_repo(repo):             # not when another branch is checked out
+                        self._inbox_push_alerts.pop(repo, None)
                     return
                 except Exception as e:
                     cause = str(e)
                 log.warning("inbox push key=%s repo=%s failed: %s", key, repo, cause)
-                last_cause, last_at = self._inbox_push_alerts.get(repo, (None, 0))
-                if cause == last_cause and time.time() - last_at < INBOX_PUSH_ALERT_REPEAT_S:
+                if time.time() - self._inbox_push_alerts.get(repo, {}).get(cause, 0) < INBOX_PUSH_ALERT_REPEAT_S:
                     return
                 if notify.delivered(self._alert_ops(f"inbox repo {repo} was not pushed: {cause}",
                                                     subject=f"inbox-push:{repo}")):
-                    self._inbox_push_alerts[repo] = (cause, time.time())
+                    self._inbox_push_alerts.setdefault(repo, {})[cause] = time.time()
         except Exception as e:                           # a broken lock or alert sink must not wedge the teardown
             log.warning("inbox push key=%s: %s", key, e)
 

@@ -773,6 +773,11 @@ reads the registry until both `BROKER_HOST` and `FLEETCTL_REGISTRY_PATH` are set
 | `FLEETCTL_RATCHET` | `off` | `on` tightens and loosens the mode by plan usage ([fleetctl.md](fleetctl.md#letting-usage-change-the-mode)), `log` only logs what it would do. Needs `FLEETCTL_MODE_PATH` and `FLEETCTL_USAGE_FILES`. Any other value logs an error and counts as off. |
 | `FLEETCTL_RATCHET_PERIOD_S` | `300` | Seconds between two looks at the usage (at least 1). |
 | `FLEETCTL_RATCHET_PAGE_TO` | unset | Name to DM about a mode change or usage that can't be read. Unset, or no bus: the broker log only. |
+| `FLEETCTL_METRICS` | unset (off) | `carbon` sends usage, modes and agent counts to a metrics server over Carbon's plaintext protocol ([fleetctl.md](fleetctl.md#sending-numbers-to-a-metrics-server)). `off` is off; any other value logs an error and counts as off. |
+| `FLEETCTL_METRICS_HOST` | unset | The metrics server's name or address. Needed with `FLEETCTL_METRICS`. |
+| `FLEETCTL_METRICS_PORT` | `2003` | Its port. An invalid one logs an error and nothing is sent. |
+| `FLEETCTL_METRICS_PREFIX` | `fleetctl` | What every path starts with. Dots separate levels, for example `fleet.box-a`. |
+| `FLEETCTL_METRICS_PERIOD_S` | `60` | Seconds between two deliveries (at least 1). |
 | `FLEETCTL_MODE_PATH` | unset (off) | Text file with the fleet's operating mode on a line like `FLEET_MODE: lean` ([fleetctl.md](fleetctl.md#the-fleet-mode)). Agents that list the mode in `stand_down_modes` are [not restarted](fleetctl.md#standing-an-agent-down-by-mode). |
 | `FLEETCTL_MODE_KEYS` | unset | Comma-separated `harness=KEY` pairs for harnesses with their own mode line, for example `codex=CHATGPT_MODE`. Every other harness uses `FLEET_MODE`. A bad entry is logged and left out. |
 | `FLEETCTL_MODE_AFTER_CMD` | unset | Command that `fleetctl mode set` runs after a change, without a shell or arguments, for example a script that commits the mode file ([fleetctl.md](fleetctl.md#changing-the-mode)). If it fails, the change stays. |

@@ -484,16 +484,18 @@ _REMOTE_FAILURES = (
     (("protected branch", "hook declined", "not allowed to push"), "the remote does not allow this push"),
     (("Could not resolve host", "Failed to connect", "Connection timed out", "Connection refused"),
      "the remote could not be reached"),
+    (("returned error: 403",), "the remote refused access (HTTP 403)"),     # last: a phrase above says more
 )
 
 
 def push_home_repo(path, remote="origin"):
     """Push the new commits of a worker's own persistent checkout to the remote's default branch, fast-forward only.
 
-    Returns True after a push. Returns False when there is nothing to push or another branch (or no branch) is checked
-    out. Raises PushTargetRefused or RuntimeError, with a text free of git output, when it could not push or the
-    remote has commits the clone lacks. Never forces, deletes, creates a branch, fetches or merges. The remote is
-    asked for its default branch and commit, because the clone's own refs/remotes can be stale or broken.
+    Returns True when the remote branch is at the clone's commit: after a push, or when there was nothing to push.
+    Returns False when another branch (or no branch) is checked out, so nothing was pushed. Raises PushTargetRefused or
+    RuntimeError, with a text free of git output, when it could not push or the remote has commits the clone lacks.
+    Never forces, deletes, creates a branch, fetches or merges. The remote is asked for its default branch and commit,
+    because the clone's own refs/remotes can be stale or broken.
     """
     env = _wt_env(path)
     env.update(GIT_TERMINAL_PROMPT="0", LC_ALL="C")
@@ -532,7 +534,7 @@ def push_home_repo(path, remote="origin"):
     if not _SHA_RE.fullmatch(head):
         raise RuntimeError("the clone's HEAD is not a readable commit")
     if head == remote_sha:
-        return False
+        return True
     # Fails too when the clone does not have remote_sha at all: the remote moved on without it.
     if run("merge-base", "--is-ancestor", remote_sha, head).returncode:
         raise RuntimeError("the remote branch has commits this clone lacks")

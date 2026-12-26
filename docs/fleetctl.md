@@ -1847,8 +1847,10 @@ FLEETCTL_RATCHET_PAGE_TO=operator
 - **Memory.** The mode to go back to is in `ratchet-KEY.json` in `FLEETCTL_STATE_DIR`, so a restart changes nothing.
   Without a usable file nothing is loosened: set the mode yourself.
 - **Messages.** One message per change goes to `FLEETCTL_RATCHET_PAGE_TO` with the old and new mode, the window, its
-  percentage and its reset time. An account without any usable reading for an hour is paged once. An unsent message is
-  tried again at every look.
+  percentage and its reset time. Each window of an account is watched on its own and paged once when it has had no usable
+  reading for an hour. That hour starts when the last reading gets too old, so with the default settings the page comes
+  about two hours after the last write. It starts earlier when the window's reset passes first. An unsent message is tried
+  again at every look.
 - It never sets `high` or `zero`. Unlike `mode set`, it doesn't tell the agents and doesn't run `FLEETCTL_MODE_AFTER_CMD`.
 - Run it on one box only when several share a mode file: the memory is per box.
 
@@ -1884,7 +1886,9 @@ The file is read on every call. Each read gives a mode and an error text:
 No last good mode is kept, so a mode never outlives the file. Each distinct problem is logged once, and again only if it
 comes back after a clean read.
 
-A mode source is a subclass of `fleetctl.mode.ModeSource` with one method, `read(axis)`, returning `(mode, error)`.
+A mode source is a subclass of `fleetctl.mode.ModeSource` with `read(axis)`, returning `(mode, error)`. For
+[the ratchet](#letting-usage-change-the-mode) it also needs `set_by(axis)`, returning who set the mode, or `None` when
+that can't be told. The inherited one always returns `None`, and then the ratchet leaves the mode alone.
 `for_row(row)` reads the axis of a registry row's harness, and `from_env()` builds the configured source, or returns
 `None` when no path is set.
 
@@ -2115,10 +2119,39 @@ clear driver on, they are the ones that asked for a clear.
 Error texts and refusal reasons are never in either answer, because they can hold a launcher's output. Read them in
 the broker log. Like the dashboard, both endpoints have no login ([security.md](security.md)).
 
+### Sending numbers to a metrics server
+
+`fleetctl/metrics.py` sends its numbers once a minute to a server that takes Carbon's plaintext protocol, one
+`path value time` line per number over TCP:
+
+```sh
+FLEETCTL_METRICS=carbon
+FLEETCTL_METRICS_HOST=metrics.example.com
+FLEETCTL_METRICS_PREFIX=fleetctl
+```
+
+| Path after the prefix | Value |
+|---|---|
+| `usage.KEY.ACCOUNT.WINDOW` | Percent used, for each account in `FLEETCTL_USAGE_FILES`. The window is `five_hour` or `seven_day`. |
+| `mode.KEY` | The mode of each [mode line](#the-fleet-mode): 0 high, 1 normal, 2 lean, 3 min, 4 zero. |
+| `agents.supervise.STATE`, `agents.context.STATE` | Number of agents in each state of the last sweep. A state that no agent is in any more is sent as 0. |
+| `tokens.AGENT` | The agent's context size. |
+| `sweep_age_s.supervise`, `sweep_age_s.context` | Seconds since the last finished sweep began. |
+
+- A number that is not known is left out: a usage reading that is [too old or malformed](#plan-usage), a mode line with
+  any problem, a part that is off or has not finished a sweep.
+- In names, everything but ASCII letters, digits, `-` and `_` becomes `_`, so `a.b` and `a_b` share a path.
+- Connecting and sending get 5 seconds together, on a thread of their own, so the server never delays a sweep. Values that
+  can't be delivered are dropped. The log says so once, and once more when it works again.
+- Give each box its own prefix, for example `fleet.box-a`. Otherwise their numbers land on the same paths.
+- The lines are not encrypted and hold agent and account names. Keep them on a network you trust.
+
+Another protocol is a new `MetricsSink` subclass with an entry in `SINKS`.
+
 ## Its own process
 
-By default the supervise loop, the clear driver, the context watcher, the heartbeat and the usage ratchet run inside the
-broker, so restarting it restarts them too. To keep them apart:
+By default the supervise loop, the clear driver, the context watcher, the heartbeat, the usage ratchet and the metrics run
+inside the broker, so restarting it restarts them too. To keep them apart:
 
 1. If the broker's unit is `Type=notify` ([Watchdog](#watchdog-systemd)), set it back to `Type=simple` and take out
    `WatchdogSec` first (after editing a unit file by hand, run `systemctl daemon-reload`). A broker that does not run the supervise loop never reports ready and never pings, so systemd
@@ -2135,7 +2168,7 @@ curl -s 127.0.0.1:8788/health
 
 ```json
 {"ok": true, "role": "separate", "idle": false, "last_reload_ok": null,
- "parts": {"supervise": "on", "clear": "refused", "context": "off", "heartbeat": "off", "ratchet": "off"}, "fleetctl": {"...": "as in the broker"}}
+ "parts": {"supervise": "on", "clear": "refused", "context": "off", "heartbeat": "off", "ratchet": "off", "metrics": "off"}, "fleetctl": {"...": "as in the broker"}}
 ```
 
 `refused` is a part that is turned on but could not start because of its settings; the log says why. With nothing turned
@@ -2339,6 +2372,8 @@ deferral, a stood-down row, a folder that cannot be written, a full disk, a dama
 failing bus and registry, the template and a restart in the middle of an episode.
 `tests/test_fleetctl_ratchet.py` covers the mode by plan usage: log mode, tightening once and twice, loosening, a person's
 change before and during a write, a restart, lost memory, old readings, two axes and two accounts.
+`tests/test_fleetctl_metrics.py` covers the metrics: the lines a fake server gets, a server that is down, one that hangs,
+odd characters in names, unknown numbers, the settings and the default off.
 `tests/test_fleetctl_service.py` covers both roles, the lock, and the real `serve` command: idle, good and bad reloads,
 SIGTERM, a start with no ticket settings and systemd pings without a supervise loop. It also checks the packaged unit and
 the spec's lines for it, with `systemd-analyze verify` where that exists.

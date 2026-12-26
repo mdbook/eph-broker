@@ -75,11 +75,11 @@ class Embedded(Tmp):
         return self.dir / ".local/state/fleetctl" / V.LOCK_NAME
 
     def test_default_role_starts_the_parts_in_order(self):
-        self.assertEqual(self.start(), (("S", "C", "X", None, None), ["supervise", "clear", "context:C"]))
+        self.assertEqual(self.start(), (("S", "C", "X", None, None, None), ["supervise", "clear", "context:C"]))
         self.assertFalse(self.lock_file().exists(), "nothing turned on: no lock and no folder")
 
     def test_a_part_that_is_on_takes_the_lock(self):
-        self.assertEqual(self.start(FLEETCTL_SUPERVISE="1")[0], ("S", "C", "X", None, None))
+        self.assertEqual(self.start(FLEETCTL_SUPERVISE="1")[0], ("S", "C", "X", None, None, None))
         self.assertEqual(self.lock_file().read_text().strip(), str(os.getpid()))
         with self.assertLogs(LOG, "ERROR") as logs:
             self.assertEqual(self.start(FLEETCTL_CLEAR="1"), (V.OFF, []))
@@ -101,7 +101,7 @@ class Embedded(Tmp):
         with self.assertLogs(LOG, "ERROR"):
             self.assertEqual(self.start(FLEETCTL_SUPERVISE="1", FLEETCTL_STATE_DIR="state"), (V.OFF, []))
         with patch.object(V, "DEFAULT_STATE_DIR", blocked), self.assertLogs(LOG, "WARNING"):
-            self.assertEqual(self.start(FLEETCTL_SUPERVISE="1")[0], ("S", "C", "X", None, None))    # as before the lock existed
+            self.assertEqual(self.start(FLEETCTL_SUPERVISE="1")[0], ("S", "C", "X", None, None, None))    # as before the lock existed
 
     def test_stop_all_stops_every_part(self):
         stopped = []
@@ -248,7 +248,7 @@ class Serve(Tmp):
         p = self.up()
         self.assertEqual(self.health(), {"ok": True, "role": "separate", "idle": True, "last_reload_ok": None,
                                          "parts": {"supervise": "off", "clear": "off", "context": "off", "heartbeat": "off",
-                                                   "ratchet": "off"}})
+                                                   "ratchet": "off", "metrics": "off"}})
         self.assertEqual(self.get("/fleetctl/status"), (404, {"ok": False, "error": "fleetctl is off"}))
         self.assertEqual(self.get("/dash")[0], 404)
         self.assertIn("no part is turned on", self.log.read_text())
@@ -279,7 +279,7 @@ class Serve(Tmp):
     def test_good_and_bad_reloads(self):
         self.configure(**self.all_on())
         p = self.up()
-        on = {"supervise": "on", "clear": "off", "context": "on", "heartbeat": "off", "ratchet": "off"}
+        on = {"supervise": "on", "clear": "off", "context": "on", "heartbeat": "off", "ratchet": "off", "metrics": "off"}
         self.assertEqual((self.health()["parts"], self.health()["idle"]), (on, False))
         wait_for(lambda: self.health()["fleetctl"]["supervise"]["last_sweep_age_s"] is not None, "the first sweep")
         code, body = self.get("/fleetctl/status")
@@ -316,7 +316,7 @@ class Serve(Tmp):
     def test_reload_with_the_clear_driver_and_the_heartbeat_on(self):
         self.configure(**self.all_on(FLEETCTL_CLEAR=1, FLEETCTL_HEARTBEAT=1))
         p = self.up()
-        on = dict(dict.fromkeys(("supervise", "clear", "context", "heartbeat"), "on"), ratchet="off")
+        on = dict(dict.fromkeys(("supervise", "clear", "context", "heartbeat"), "on"), ratchet="off", metrics="off")
         self.assertEqual(self.health()["parts"], on, self.log.read_text())
         for _ in range(2):
             self.assertIn("fleetctl reload: done", self.reload(p, ok=True))

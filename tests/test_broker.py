@@ -24493,8 +24493,8 @@ def test_inbox_push_failure_alerts_once_and_keeps_the_result():
             assert not p.run() and p.results[-1]["status"] == "done"
         assert len(p.alerts) == 1 and "does not allow this push" in p.alerts[0], p.alerts
         assert "made-up-remote-text" not in p.alerts[0], "git output never reaches the alert"
-        cause, at = p.adapter._inbox_push_alerts[p.home]
-        p.adapter._inbox_push_alerts[p.home] = (cause, at - cc.INBOX_PUSH_ALERT_REPEAT_S)
+        (cause, at), = p.adapter._inbox_push_alerts[p.home].items()
+        p.adapter._inbox_push_alerts[p.home][cause] = at - cc.INBOX_PUSH_ALERT_REPEAT_S
         assert not p.run() and len(p.alerts) == 2, "the same cause again after a day"
         hook.unlink()
         assert p.run() and len(p.alerts) == 2
@@ -24508,6 +24508,46 @@ def test_inbox_push_failure_alerts_once_and_keeps_the_result():
             assert p.adapter._inbox_push_alerts == {}
         assert not p.run() and len(p.alerts) == 4, p.alerts
     ok("inbox push: a repeated failure alerts once, again after a day or a success; the run's result never changes")
+
+
+def test_inbox_push_alert_memory_outlives_another_branch():
+    with _inbox_push() as p:
+        hook = p.refuse_pushes()
+        assert not p.run() and len(p.alerts) == 1, p.alerts
+        p.git(p.home, "checkout", "-q", "-b", "side")
+        assert not p.run() and len(p.alerts) == 1, p.alerts
+        p.git(p.home, "checkout", "-q", "main")
+        assert not p.run() and len(p.alerts) == 1, "nothing was pushed from the other branch, so no new alert"
+        hook.unlink()
+        p.git(p.home, "push", "-q", "origin", "main")    # by hand: the next run finds the clone up to date
+        assert p.run(commit=False)
+        p.refuse_pushes()
+        assert not p.run() and len(p.alerts) == 2, "an up-to-date clone re-arms the alert"
+    ok("inbox push: another branch keeps the alert memory, an up-to-date clone clears it")
+
+
+def test_inbox_push_causes_that_take_turns_alert_once_each():
+    with _inbox_push() as p:
+        with patch.object(cc, "push_home_repo", side_effect=[RuntimeError(c) for c in ("one", "two") * 3]):
+            for _ in range(6):
+                p.run()
+        assert [a.rpartition(": ")[2] for a in p.alerts] == ["one", "two"], p.alerts
+    ok("inbox push: two causes that take turns alert once each")
+
+
+def test_inbox_push_names_an_http_403():
+    import worktree as W
+    denied = "fatal: unable to access 'https://gitlab.example.com/g/r.git/': The requested URL returned error: 403\n"
+    with _inbox_push() as p, patch.object(W, "_gitlab_push_url", return_value=p.bare):
+        for stderr, why in ((denied, "the remote refused access (HTTP 403)"),
+                            ("remote: You are not allowed to push code.\n" + denied, "the remote does not allow this push")):
+            with patch.object(W.subprocess, "run", return_value=subprocess.CompletedProcess([], 128, "", stderr)):
+                try:
+                    W.push_home_repo(p.home)
+                    raise AssertionError("a 403 must raise")
+                except RuntimeError as e:
+                    assert str(e) == "git ls-remote failed: " + why, e
+    ok("inbox push: a bare HTTP 403 is named, and a clearer phrase wins over it")
 
 
 def test_inbox_push_ignores_a_broken_tracking_ref():

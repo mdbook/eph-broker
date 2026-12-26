@@ -33,6 +33,7 @@ Modules:
   models    the ModelPolicy interface: an agent's model and effort per mode, from a JSON file or a site's command.
   usage     reads plan usage and works out which mode it calls for. It changes nothing.
   ratchet   changes the mode to what usage calls for, and back after the reset.
+  metrics   the MetricsSink interface (CarbonSink ships): sends usage, modes and agent counts to a metrics server.
 
 The pieces are pluggable behind small interfaces. This file picks the session runtime from settings:
 

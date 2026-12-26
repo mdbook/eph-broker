@@ -156,6 +156,19 @@ class Ratchets(unittest.TestCase):
                 self.assertEqual(self.sweep(2, HOUR), ("lean", U.SET_BY))
         self.assertEqual(self.sweep(98)[0], "min", "it still tightens")
 
+    def test_a_broken_memory_is_logged_once_until_it_changes(self):
+        path = self.state / ("ratchet-%s.json" % FLEET)
+        self.sweep(91)
+        good = path.read_text()
+        with self.assertLogs(R.log, "INFO") as logs:
+            for text in ("[]", "{", good, "{"):
+                path.write_text(text)
+                for _ in range(3):
+                    self.sweep(91, MIN)
+        said = [line for line in logs.output if line.startswith("ERROR") and "cannot use" in line]
+        self.assertEqual(len(said), 3, logs.output)
+        self.assertIn("not a record of a mode", said[0])
+
     def test_memory_that_cannot_be_saved(self):
         self.sweep(91)
         with patch.object(R, "write_json", side_effect=OSError("disk full")), self.assertLogs(R.log, "ERROR"):
@@ -176,10 +189,25 @@ class Ratchets(unittest.TestCase):
         for _ in range(3):
             self.assertEqual(self.sweep(after=HOUR)[0], "lean")
         self.assertEqual([subject for subject, _ in self.pager.pages], ["ratchet-usage:" + FLEET, "ratchet-usage:" + OTHER])
-        self.assertIn("no usable reading for FLEET_MODE for 60 min (main)", self.pager.pages[0][1])
+        self.assertIn("no usable reading for FLEET_MODE for 60 min (five_hour of main, seven_day of main)", self.pager.pages[0][1])
         self.assertEqual(self.sweep(2)[0], "normal")
         self.sweep(after=2 * HOUR), self.sweep(after=HOUR)
         self.assertEqual(len(self.pager.pages), 5, "a change, and a new page per axis after it was readable again")
+
+    def test_one_missing_window_pages_once(self):
+        for _ in range(15):
+            self.use(None), self.use(10, "second")                      # only main's weekly window is missing
+            self.sweep(after=10 * MIN)
+        self.assertEqual([subject for subject, _ in self.pager.pages], ["ratchet-usage:" + FLEET])
+        self.assertIn("for 60 min (seven_day of main)", self.pager.pages[0][1])
+
+    def test_a_window_just_past_its_reset_is_no_fault(self):
+        for account in ("main", "second"):
+            self.use(10, account, left=5 * MIN)
+        self.sweep(after=6 * MIN), self.sweep(after=50 * MIN)           # no write since the reset
+        self.sweep(10, 5 * MIN)
+        self.sweep(10, HOUR)
+        self.assertEqual(self.pager.pages, [])
 
     def test_two_axes(self):
         self.use(99, "second")

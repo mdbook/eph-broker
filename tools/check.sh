@@ -75,6 +75,7 @@ run 2 python3 tests/test_fleetctl_usage.py
 run 2 python3 tests/test_fleetctl_heartbeat.py
 run 2 python3 tests/test_fleetctl_heartbeat_sender.py
 run 2 python3 tests/test_fleetctl_ratchet.py
+run 2 python3 tests/test_fleetctl_metrics.py
 run 2 python3 tests/test_fleetctl_status.py
 run 2 python3 tests/test_fleetctl_service.py
 run 2 python3 tests/test_fleetctl_api.py

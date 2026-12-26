@@ -2,8 +2,8 @@
 
 ## Push credential for a repo
 
-Workers never push. The broker pushes each worker's commit to a new branch, as the user it runs as, using
-git's credential store. It needs one line per repo:
+Ticket and mail workers never push. The broker pushes each ticket worker's commit to a new branch, as the user it
+runs as, using git's credential store. It needs one line per repo:
 
 ```text
 https://<user>:<token>@gitlab.example.com/group/app.git
@@ -36,9 +36,9 @@ run. The token's role must be allowed to push to the default branch.
   is on another branch, nothing is pushed and the log says so.
 - The push is fast-forward only and covers that one branch. If GitLab has commits the clone lacks, nothing is
   pushed; bring the clone up to date by hand.
-- A failed push doesn't change the run's result. The broker logs it and sends one alert to `OPS_HANDLE`. The same
-  cause is alerted again only after a push worked, after a day, or after a broker restart. An alert that could
-  not be delivered is tried again after the next run.
+- A failed push doesn't change the run's result. The broker logs it and sends one alert to `OPS_HANDLE`. Each
+  cause is alerted again only after a push worked or the clone was already up to date, after a day, or after a broker
+  restart. An alert that could not be delivered is tried again after the next run.
 - With `REPO_INFER_ENABLED=1` the `ci.skip` rule [below](#worker-ci-with-inference-enabled) applies to this push too.
 
 ## Repo inference (experimental)

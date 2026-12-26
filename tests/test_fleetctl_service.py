@@ -67,6 +67,7 @@ class Embedded(Tmp):
         with self.env(**settings), patch.object(V, "take_lock", lock), \
                 patch.object(V.supervise, "start_from_env", lambda: started.append("supervise") or "S"), \
                 patch.object(V.clear, "start_from_env", lambda: started.append("clear") or "C"), \
+                patch.object(V.restarts, "connect", lambda *parts: self.assertEqual(parts, ("S", "C", V.state_dir()))), \
                 patch.object(V.context, "start_from_env", lambda drv: started.append("context:" + drv) or "X"):
             return V.start_embedded(), started
 
@@ -134,8 +135,11 @@ class Swap(Tmp):
                 return True
 
         class NewPart:
+            def take_over(self, part):
+                events.append("took over" if part is old else "?")
+
             def start(self):
-                events.append("new started")
+                events.append("new started" if self.restarts else "no limits for its restarts")
 
         old = TS._sup([TS._row("agent-a")], SlowRuntime(alive=["agent-a"]))
         old.loader.pin = lambda: None       # the fake loader has no settings to pin
@@ -153,8 +157,18 @@ class Swap(Tmp):
             self.assertTrue(in_sweep.wait(30))
             with patch.object(V, "_build", lambda: V.Parts(NewPart(), None, None)):
                 service.reload()
-        self.assertEqual(events, ["old sweep over", "new started"])
+        self.assertEqual(events, ["old sweep over", "took over", "new started"])
         self.assertIs(service.last_reload_ok, True)
+
+    def test_a_reload_keeps_the_state_folder_of_the_lock(self):
+        folders = []
+        with self.env(FLEETCTL_ROLE="separate", FLEETCTL_STATE_DIR=str(self.dir / "old")):
+            service = V.Service(os.environ)
+            service.environ["FLEETCTL_STATE_DIR"] = str(self.dir / "new")
+            with patch.object(V, "_build", lambda: V.OFF), \
+                    patch.object(V.restarts, "connect", lambda *parts: folders.append((parts[2], V.state_dir()))):
+                service.reload()
+        self.assertEqual(folders, [(str(self.dir / "old"), str(self.dir / "new"))])
 
     def test_a_clear_under_way_keeps_its_agent_locked(self):
         old, new = TC.driver(TC.FakePane())[0], TC.driver(TC.FakePane())[0]

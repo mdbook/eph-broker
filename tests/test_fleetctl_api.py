@@ -208,7 +208,7 @@ class BadServers(unittest.TestCase):
                     error = str(self.failure(port, scheme, timeout_s=0.5))
                     self.assertLess(time.monotonic() - start, 15)
                     if (answer, scheme) != (trickle, "https"):      # that one is no TLS at all and fails sooner
-                        self.assertIn("0.5s", error)
+                        self.assertRegex(error, r"0\.5s|timed out")     # the socket can give up just before the deadline does
 
     def test_a_server_that_repeats_the_request_gets_nothing_into_the_error(self):
         with self.server(lambda c, request: c.sendall(request.replace(b"GET", b"no http"))) as (port, requests):

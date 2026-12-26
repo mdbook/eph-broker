@@ -77,6 +77,9 @@ it can see it in its own environment.
 Neither side logs the key or a signature. `serve` takes the key out of its environment at startup, so the agents and
 commands it starts don't inherit it. Anyone with the key can read the status of every box that uses it.
 
+A broker that shows other boxes (`FLEET_CONTROL_PLANES`) needs the key too, and keeps it in its environment. Ticket workers
+don't get it, but `FLEET_STATUS_GEN` and agents started by a supervisor inside that broker do.
+
 ### Granted writes on Codex
 
 `EPH_WRITE_GRANT_CODEX_ENABLED=1` (default off) lets a granted ticket run on the Codex row it is configured for.

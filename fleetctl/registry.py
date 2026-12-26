@@ -27,6 +27,8 @@ is one standing agent session. Schema, checked on every read (a session supervis
   tree_cmd    optional, argv string run in place of the context watcher's own git check for this row (a sudo wrapper
               into the agent's account, see fleetctl/tree_check.py)
   inflight_cmd  optional, the same for the watcher's check for something still running (fleetctl/inflight_check.py)
+  restart_cmd  optional, argv string that restarts the running agent, run (through sudo with run_as) instead of ending
+              its session. Without it hermes rows, and codex rows with run_as but no tmux_cmd, are never restarted
   heartbeat_interval_high, heartbeat_interval_normal, heartbeat_interval_lean
               optional, whole seconds or "off". Not checked here: fleetctl/heartbeat.py reports a bad value and uses
               its default
@@ -191,7 +193,7 @@ def validate(data):
             if not os.path.isabs(row.get("tmux_socket") or ""):
                 raise RegistryError("registry: row %d (%s): tmux_cmd requires an absolute tmux_socket path"
                                     % (i, name))
-        for key in ("inbox_cmd", "tree_cmd", "inflight_cmd"):
+        for key in ("inbox_cmd", "tree_cmd", "inflight_cmd", "restart_cmd"):
             if key in row and not _is_argv(row[key]):
                 raise RegistryError("registry: row %d (%s): %s must be an argv string" % (i, name, key))
         for key in ("codex_state_dir", "codex_socket"):

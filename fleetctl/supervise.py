@@ -67,6 +67,11 @@ and only on a clear no. It is never ended for this.
 DEAD PANES: with reap_dead (FLEETCTL_SUPERVISE_REAP_DEAD, off by default) a session in which every pane is dead is ended
 (SessionRuntime.reap_dead) and started again through _sweep_row. One that nobody here started is paged and left alone.
 
+RESTART ON REQUEST: request_restart() queues one, and the sweep thread carries it out through _restart, which the stall
+check uses too. Refused for a stood-down row, while a clear runs, and past the limits (fleetctl/restarts.py). A row with
+`restart_cmd` gets that command run instead of having its session ended. An agent that is not up again after
+restart_wait_s (FLEETCTL_RESTART_WAIT_S) is paged once.
+
 Off by default: from_env() returns None unless FLEETCTL_SUPERVISE is on, and even then a broker without
 BROKER_HOST and FLEETCTL_REGISTRY_PATH owns no rows, so it spawns nothing. Settings are in docs/fleetctl.md.
 """
@@ -99,6 +104,7 @@ DEFAULT_DIALOG_PAGE_S = 180.0
 DEFAULT_STALL_S = 0.0       # off
 DEFAULT_AUTOMODE_S = 0.0    # off
 DEFAULT_READY_S = 0.0       # off
+DEFAULT_RESTART_WAIT_S = 300.0
 WAKE_REPEAT_S = 1800.0      # at most one wake message per agent in this time; also the longest wait after a failure
 WAKE_RETRY_S = 60.0         # wait after the first failed wake message; doubles
 # The whole wake message. It must not start with the banner's words, or its echo in the pane would read as a new stop.
@@ -118,6 +124,12 @@ _HOSTS_BROKER = "hosts_broker"     # a row's own session server that this broker
 # could not be read. dead (is the active pane dead) and ready (the driver's answer) are None unless their check is on and
 # got an answer.
 _Reading = collections.namedtuple("_Reading", "state digest stopped dead ready", defaults=(False, None, None))
+
+
+# What _restart did: REFUSED (text says why) and CALLED_OFF (by the caller's last look) touched nothing; FAILED and
+# STARTED did, and text is how it ended.
+REFUSED, CALLED_OFF, FAILED, STARTED = "refused", "called off", "failed", "started"
+_Outcome = collections.namedtuple("_Outcome", "step text")
 
 
 class _LauncherError(SessionError):
@@ -187,8 +199,15 @@ class Supervisor:
                  backoff_s=DEFAULT_BACKOFF_S, backoff_max_s=DEFAULT_BACKOFF_MAX_S,
                  escalate_after=DEFAULT_ESCALATE_AFTER, host="", notifier=None, classifier=None,
                  dialog_page_s=DEFAULT_DIALOG_PAGE_S, stall_s=DEFAULT_STALL_S, stall_restart=False, bus=None,
-                 automode_s=DEFAULT_AUTOMODE_S, ready_s=DEFAULT_READY_S, reap_dead=False):
+                 automode_s=DEFAULT_AUTOMODE_S, ready_s=DEFAULT_READY_S, reap_dead=False,
+                 restart_wait_s=DEFAULT_RESTART_WAIT_S):
         self.loader = loader
+        self.restart_wait_s = float(restart_wait_s)
+        self.restarts = None        # fleetctl.restarts.RestartLog; without one every requested restart is refused
+        self.clears = None          # the ClearDriver whose clears a requested restart must not cross, or None
+        self._requests = {}         # name -> (reason, refused, failed) of a queued restart
+        self._requests_lock = threading.Lock()
+        self._awaited = {}          # name -> {"until", "reason", "paged"}: restarted on request, not seen up again
         self.ready_s = float(ready_s)       # page when a started agent is not up after this long; 0 = never look
         self.reap_dead = bool(reap_dead)
         self.bus = bus              # fleetctl.bus.Bus, or None: nobody is ever judged stalled or sent a wake message
@@ -214,7 +233,7 @@ class Supervisor:
         self._stalls = {}           # name -> {"digest", "active_at", "restarted", "settled"}: see _check_stall
         self._autostops = {}        # name -> {"since", "seconds", "seen_at"}: the auto-mode stop it is in
         self._wakes = {}            # name -> {"next_at", "wait"}: earliest next wake message; outlives the stop
-        self._restart_reports = {}  # name -> text of a stall restart's report that has not been delivered yet
+        self._restart_reports = {}  # escalation subject -> text of a restart's report that is not delivered yet
         self._status = {}
         self._status_error = ""
         self._stop = threading.Event()
@@ -232,6 +251,13 @@ class Supervisor:
             self._thread.join(timeout=5)
         if self.stall_s > 0:
             self.bus.watch_inboxes({})
+
+    def take_over(self, old):
+        """Replace a stopped supervisor, before start(): its queued restarts and the ones it still waits for go on. So does
+        the state of its rows, which holds launch_cmd back and says when an agent was started. The first sweep drops rows
+        that have left the registry. What was paged is not kept, so a problem that still stands is paged again."""
+        self._requests, self._requests_lock = old._requests, old._requests_lock
+        self._awaited, self._restart_reports, self._rows = old._awaited, old._restart_reports, old._rows
 
     def _loop(self):
         # Sweep once at start, then every period: a broker restart should not wait a period to notice.
@@ -365,7 +391,8 @@ class Supervisor:
         # Last, once every row has been checked and restarted, so a slow pane cannot hold any of that up.
         try:
             read = self._read_panes([r for r in rows if sessions[r["name"]]["state"] == "alive"
-                                     and (self._has_pane(r) or self._may_reap(r) or self._starting(r))])
+                                     and (self._has_pane(r) or self._may_reap(r) or self._starting(r)
+                                          or r["name"] in self._awaited)])
             for name, pane in read.items():
                 if pane.state:
                     sessions[name]["pane_state"] = pane.state
@@ -377,10 +404,12 @@ class Supervisor:
             if self.stall_s > 0:
                 # A slow launcher can hold a sweep up for a minute, so this pass needs the time it is now.
                 self._check_stalls(rows, sessions, read, lambda: now + time.monotonic() - began)
+            self._check_restarted(sessions, read, now)
             if self.ready_s > 0:                         # last: the checks above know such a session as alive
                 self._check_ready(rows, sessions, read, now)
         except Exception as e:                           # a pane bug must not cost the sweep its status
             log.error("fleetctl supervise: the pane pass failed: %s", type(e).__name__)
+        self._serve_requests(rows, sessions, lambda: now + time.monotonic() - began)
 
         self._status = {"updated_at": now, "host": self.host, "server": server_state,
                         "registry_error": reg_error, "sessions": sessions}
@@ -404,7 +433,9 @@ class Supervisor:
         """Whether the sweep handles this row without the broker's session servers."""
         return not self._driver(row).uses_session_server(row)
 
-    def _sweep_row(self, row, now, rt=None):
+    def _sweep_row(self, row, now, rt=None, ended=False):
+        """Check one row and start it when it is missing. `ended`: its session was just seen gone, so its driver is not
+        asked (a Codex status file stays fresh for minutes after its driver has ended)."""
         name = row["name"]
         rt = self.runtime if rt is None else rt
         if row.get("stood_down") is True:
@@ -418,15 +449,16 @@ class Supervisor:
         kind = driver.kind(row)
         unknown = "%s liveness unknown; not restarting" % kind
         try:
-            alive = driver.alive(row, now)
+            alive = False if ended else driver.alive(row, now)
         except SessionError as e:                         # an invalid session name for this runtime
             st["last_error"] = str(e)
             self._escalate("session:" + name, "cannot check session %s: %s" % (name, e), now)
             return self._entry("error", st)
         if alive is None:
             st["last_error"] = unknown
-            self._escalate("liveness:" + name, "cannot determine %s liveness for %s; not restarting" % (kind, name),
-                           now)
+            if name not in self._awaited:                # that one has a page of its own
+                self._escalate("liveness:" + name, "cannot determine %s liveness for %s; not restarting"
+                               % (kind, name), now)
             return self._entry("unknown", st)
         self._clear("liveness:" + name)
         if st["last_error"] == unknown:
@@ -522,7 +554,8 @@ class Supervisor:
         started = []
         for row in rows:
             if row["name"] not in self._reads:
-                at = self._rows[row["name"]]["last_spawn_at"] if self._starting(row) else None
+                started_here = self._starting(row) or row["name"] in self._awaited
+                at = self._rows[row["name"]]["last_spawn_at"] if started_here else None
                 self._reads[row["name"]] = _PaneRead(lambda row=row, at=at: self._read_row(row, at))
                 started.append(row["name"])
         deadline = time.monotonic() + PANE_WAIT_S
@@ -539,8 +572,9 @@ class Supervisor:
 
     # ---- did a started agent come up, and is its pane still alive ----
     def _starting(self, row):
-        """Whether the agent was started from here and has not been seen ready since."""
-        return (self._rows.get(row["name"]) or {}).get("starting") is True
+        """Whether the agent was started from here and has not been seen ready since. Never with the check off, which a
+        reload may have done after the start."""
+        return self.ready_s > 0 and (self._rows.get(row["name"]) or {}).get("starting") is True
 
     def _may_reap(self, row):
         return self.reap_dead and self._driver(row).kind(row) == "session"
@@ -567,7 +601,7 @@ class Supervisor:
                 continue
             entry["state"] = "starting"
             waited = now - st["last_spawn_at"]
-            if ready is False and waited >= self.ready_s:
+            if ready is False and waited >= self.ready_s and name not in self._awaited:
                 self._escalate("ready:" + name, "started %s %d min ago but it did not come up; not restarting it for "
                                "that" % (name, max(1, waited // 60)), now)
 
@@ -736,56 +770,197 @@ class Supervisor:
             self._escalate("stall:" + name, "STALLED: " + waiting, at, prefix="")
 
     def _restart_stalled(self, row, st, sessions, waiting, clock):
-        """End a stalled session and start it again through its row's usual launch path, at most once per episode.
-        Refused, and paged, when that could take down a server this process must not start, or while the row is in
-        backoff. The rule is checked again on a fresh pane read right before the kill; if it no longer holds, or
-        cannot be told, nothing happens this sweep."""
+        """Restart a stalled agent (_restart), at most once per episode. A refusal is paged. The rule is checked again on
+        a fresh pane read right before; if it no longer holds, or cannot be told, nothing happens this sweep."""
         name = row["name"]
-        rt = runtime_for(self.runtime, row)
-        refused = ""
+
+        def still_stalled():
+            # On its own thread and kept in _reads until it returns, like every other pane read.
+            read = self._reads[name] = _PaneRead(lambda: self._pane_state(row))
+            if not read.done.wait(PANE_WAIT_S):
+                return False
+            del self._reads[name]
+            waited = self.bus.waiting_dm(name, st["active_at"])
+            if read.state != _Reading(panes.IDLE, st["digest"]) or not waited or clock() - waited <= self.stall_s:
+                return False
+            st.update(restarted=True, settled=False)     # first, so no failure after this can lead to a second one
+            return True
+
         if name in self._autostops:                      # the message left waiting may be our own wake message
-            refused = "auto mode stopped it"
-        elif not row.get("run_as"):                      # a run_as launcher starts its own account's server
-            count = rt.session_count()
-            if count is None or count < 2:
-                refused = "it may be the only session on its server"
-        if not refused and clock() < (self._rows.get(name) or {}).get("next_at", 0):
-            refused = "still in restart backoff"
-        if refused:
-            self._escalate("stall:" + name, "STALLED: %s, not restarted: %s" % (waiting, refused), clock(), prefix="")
+            outcome = _Outcome(REFUSED, "auto mode stopped it")
+        else:
+            outcome = self._restart(row, sessions, clock, still_stalled)
+        if outcome.step == CALLED_OFF:
             return
-        # On its own thread and kept in _reads until it returns, like every other pane read.
-        read = self._reads[name] = _PaneRead(lambda: self._pane_state(row))
-        if not read.done.wait(PANE_WAIT_S):
+        if outcome.step == REFUSED:
+            self._escalate("stall:" + name, "STALLED: %s, not restarted: %s" % (waiting, outcome.text), clock(),
+                           prefix="")
             return
-        del self._reads[name]
-        waited = self.bus.waiting_dm(name, st["active_at"])
-        if read.state != _Reading(panes.IDLE, st["digest"]) or not waited or clock() - waited <= self.stall_s:
-            return
-        st.update(restarted=True, settled=False)         # first, so no failure below can lead to a second one
-        outcome = "restart failed, the session could not be ended"
-        try:
-            if rt.kill(name):
-                outcome = "ended the session, but it has not started again yet"
-                sessions[name] = self._entry("unchecked", self._rows.get(name))
-                sessions[name] = self._sweep_row(row, clock(), rt)
-                if sessions[name]["state"] == "spawned":
-                    outcome = "restarted"
-        except Exception as e:                           # the next sweep finds it missing and carries on
-            log.warning("fleetctl supervise: restarting stalled %s failed: %s", name, type(e).__name__)
         st.update(digest=None, active_at=clock())
         self._clear("stall:" + name)
-        self._restart_reports[name] = "STALLED: %s, %s" % (waiting, outcome)
+        self._restart_reports["stall-restart:" + name] = "STALLED: %s, %s" % (waiting, outcome.text)
         self._send_restart_reports(clock())
 
     def _send_restart_reports(self, now):
-        """A restart is always reported, so its text is kept until it is delivered, whatever the agent does next."""
-        for name, text in list(self._restart_reports.items()):
-            subject = "stall-restart:" + name
+        """A restart's report is kept until it is delivered, whatever the agent does next."""
+        for subject, text in list(self._restart_reports.items()):
             self._escalate(subject, text, now, prefix="")
             if subject in self._sent:
-                del self._restart_reports[name]
+                del self._restart_reports[subject]
                 self._clear(subject)
+
+    # ---- restarting an agent that runs ----
+    def _restart(self, row, sessions, clock, go):
+        """The one way to restart a running agent, on the sweep thread. Refused when ending its session could take down a
+        server this process must not start, and in backoff. `go()` is the caller's last look, right before anything is
+        touched: False calls it off. Then the session is ended and started through _sweep_row, or the row's restart_cmd
+        is run. Returns an _Outcome."""
+        name, rt = row["name"], None
+        if "restart_cmd" not in row:
+            rt = runtime_for(self.runtime, row)
+            refused = self._cannot_end(row, rt)
+            if refused:
+                return _Outcome(REFUSED, refused)
+        if clock() < (self._rows.get(name) or {}).get("next_at", 0):
+            return _Outcome(REFUSED, "still in restart backoff")
+        if not go():
+            return _Outcome(CALLED_OFF, "")
+        if rt is None:
+            return self._run_restart_cmd(row, sessions, clock)
+        outcome = _Outcome(FAILED, "restart failed, the session could not be ended")
+        try:
+            if rt.kill(name):
+                outcome = _Outcome(STARTED, "ended the session, but it has not started again yet")
+                sessions[name] = self._entry("unchecked", self._rows.get(name))
+                ended = rt.session_state(name) is False
+                sessions[name] = self._sweep_row(row, clock(), rt, ended=ended)
+                if sessions[name]["state"] == "spawned":
+                    outcome = _Outcome(STARTED, "restarted")
+        except Exception as e:                           # the next sweep finds it missing and carries on
+            log.warning("fleetctl supervise: restarting %s failed: %s", name, type(e).__name__)
+        return outcome
+
+    def _cannot_end(self, row, rt):
+        """Why this process must not end the row's session, or ""."""
+        if self._driver(row).kind(row) != "session" and (row.get("harness") == "hermes" or "tmux_cmd" not in row):
+            return "it has no session fleetctl can end, and its row has no restart_cmd"
+        if row.get("run_as"):                            # its launcher starts its own account's server
+            path, own = (getattr(r, "socket_path", None) for r in (rt, self.runtime))
+            same = path is not None and own is not None and os.path.realpath(path()) == os.path.realpath(own())
+            if rt is self.runtime or same or rt.hosts_current_process():
+                return "its row leads to the broker's own session server"
+            return ""
+        count = rt.session_count()
+        return "it may be the only session on its server" if count is None or count < 2 else ""
+
+    def _run_restart_cmd(self, row, sessions, clock):
+        """Run the row's restart_cmd. It counts as a start, and launch_cmd is held back for restart_wait_s, or the next
+        sweep could start a second copy of an agent that is still coming up."""
+        name, error = row["name"], ""
+        try:
+            prefix = ["sudo", "-n", "-u", row["run_as"], "--"] if row.get("run_as") else []
+            self._launch(row, prefix, "/" if prefix else row["cwd"], "restart command", key="restart_cmd")
+        except SessionError as e:
+            error = str(e)
+            log.warning("fleetctl supervise: restarting %s failed: %s", name, error)
+        st, now = self._rows[name], clock()
+        st["attempts"] += 1
+        st.update(last_spawn_at=now, next_at=now + max(self._delay(st["attempts"]), self.restart_wait_s),
+                  last_error=error, starting=self.ready_s > 0 and not error)
+        self._clear("ready:" + name)
+        sessions[name] = self._entry("spawn_failed" if error else "spawned", st)
+        return _Outcome(FAILED, "its restart command failed") if error else _Outcome(STARTED, "restarted")
+
+    # ---- restarts on request ----
+    def request_restart(self, name, reason, refused=None, failed=None):
+        """Queue a restart of the agent `name` for the sweep thread, from any thread. `reason` is a few fixed words for
+        the log and a page. `refused(why)` is called when nothing was touched, `failed(why)` when the restart was tried
+        and failed, which is paged too. Both run on the sweep thread and must return at once. False when one is already
+        queued for that agent."""
+        with self._requests_lock:
+            if name in self._requests:
+                return False
+            self._requests[name] = (reason, refused, failed)
+        return True
+
+    def _serve_requests(self, rows, sessions, clock):
+        """Carry out the queued restarts. At most one agent is touched per sweep, so that slow launchers cannot add up;
+        the others wait for the next one."""
+        by_name = {row["name"]: row for row in rows}
+        with self._requests_lock:
+            queued = list(self._requests.items())
+        for name, (reason, refused, failed) in queued:
+            try:
+                outcome = self._serve_request(name, by_name.get(name), sessions, clock)
+            except Exception as e:                       # one request's bug must not cost the sweep its status
+                log.exception("fleetctl supervise: the restart of %s (%s) failed: %s", name, reason, e)
+                outcome = _Outcome(REFUSED, "internal error (%s)" % type(e).__name__)
+            with self._requests_lock:
+                self._requests.pop(name, None)
+            log.info("fleetctl supervise: restart of %s (%s): %s: %s", name, reason, outcome.step, outcome.text)
+            tell = {REFUSED: refused, FAILED: failed}.get(outcome.step)
+            if tell is not None:
+                try:
+                    tell(outcome.text)
+                except Exception as e:
+                    log.warning("fleetctl supervise: telling %s of the outcome failed: %s", name, type(e).__name__)
+            if outcome.step == REFUSED:
+                continue
+            if outcome.step == STARTED:
+                self._awaited[name] = {"until": clock() + self.restart_wait_s, "reason": reason, "paged": False}
+            else:
+                self._restart_reports["restart:" + name] = "RESTART: %s (%s), %s" % (name, reason, outcome.text)
+            break
+        self._send_restart_reports(clock())
+
+    def _serve_request(self, name, row, sessions, clock):
+        if row is None:
+            return _Outcome(REFUSED, "not a session on this host")
+        if row.get("stood_down") is True:
+            return _Outcome(REFUSED, "the session is stood down")
+        if self.restarts is None:                        # no limits to keep: fail closed
+            return _Outcome(REFUSED, "restarts on request are not set up")
+        state = sessions[name]["state"]
+        # A command can also help an agent that no longer answers; ending a session needs a clear "it is there".
+        if state not in ("alive", "starting") and not (state == "unknown" and "restart_cmd" in row):
+            return _Outcome(REFUSED, "it can't be restarted while its state is " + state)
+        if self.clears is not None and not self.clears.hold(name):
+            return _Outcome(REFUSED, "a clear for this session is running")
+
+        def go():
+            if not self.restarts.add(name, clock()):
+                return False
+            # An older crash loop is not this restart's: left standing, its count and page would hide that this one failed.
+            self._rows[name]["attempts"] = 0
+            self._clear("session:" + name)
+            return True
+
+        try:
+            over = self.restarts.refusal(name, clock())
+            if over:
+                return _Outcome(REFUSED, over)
+            outcome = self._restart(row, sessions, clock, go)
+        finally:
+            if self.clears is not None:
+                self.clears.release(name)
+        if outcome.step == CALLED_OFF:
+            return _Outcome(REFUSED, "the record of restarts can't be saved")
+        return outcome
+
+    def _check_restarted(self, sessions, read, now):
+        """Page once for an agent restarted on request that is not up again in time. Alive is not enough while its driver
+        says it did not come up. When the driver cannot tell, alive counts once the time is over."""
+        for name, wait in list(self._awaited.items()):
+            state = (sessions.get(name) or {}).get("state", "stood_down")
+            ready = read[name].ready if name in read else None
+            late = now >= wait["until"]
+            if state == "stood_down" or (state == "alive" and (ready is True or (late and ready is None))):
+                del self._awaited[name]
+            elif late and not wait["paged"]:
+                wait["paged"] = True
+                if "session:" + name not in self._sent:  # a start that failed, or kept failing, has been paged
+                    self._restart_reports["restart:" + name] = "RESTART: %s (%s), not up again after %d min" % (
+                        name, wait["reason"], max(1, self.restart_wait_s // 60))
 
     def _end_stall(self, name):
         self._stalls.pop(name, None)
@@ -799,11 +974,11 @@ class Supervisor:
         self._launch(row, ["sudo", "-n", "-u", row["run_as"], "--"], "/", "account launcher")
 
     @staticmethod
-    def _launch(row, prefix, cwd, what):
-        """Run launch_cmd, which must return within LAUNCH_TIMEOUT_S. It is argv syntax, not shell syntax. `what`
-        names it in the error."""
+    def _launch(row, prefix, cwd, what, key="launch_cmd"):
+        """Run the row's launch_cmd (or the command in `key`), which must return within LAUNCH_TIMEOUT_S. It is argv
+        syntax, not shell syntax. `what` names it in the error."""
         try:
-            argv = prefix + shlex.split(row["launch_cmd"])
+            argv = prefix + shlex.split(row[key])
             env = dict(os.environ, **(row.get("env") or {}))
             raw, overflow = bytearray(), False
             with subprocess.Popen(argv, cwd=cwd, env=env, shell=False,
@@ -1037,6 +1212,7 @@ def from_env(runtime=None, escalation=None, notifier=None):
                       stall_restart=os.environ.get("FLEETCTL_SUPERVISE_STALL_RESTART", "").strip().lower() in _TRUE,
                       automode_s=automode_s, ready_s=_num("FLEETCTL_SUPERVISE_READY_S", DEFAULT_READY_S, 0),
                       reap_dead=os.environ.get("FLEETCTL_SUPERVISE_REAP_DEAD", "").strip().lower() in _TRUE,
+                      restart_wait_s=_num("FLEETCTL_RESTART_WAIT_S", DEFAULT_RESTART_WAIT_S, 1),
                       bus=_agent_bus(need_bus) if need_bus and classifier is not None else None)
 
 

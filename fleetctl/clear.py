@@ -220,7 +220,7 @@ class ClearDriver:
                     if retry:
                         self._retrying.add(name)
         if busy:
-            return self._refuse(name, "a clear for this session is already running", retry)
+            return self._refuse(name, "a clear for this session is already running, or it is being restarted", retry)
         if wait is not None:
             return self._refuse(name, "cooling down, the last clear was under %.0fs ago (%.0fs left)"
                                 % (self.cooldown_s, wait), retry, key="cooling down")
@@ -236,6 +236,19 @@ class ClearDriver:
             with self._lock:
                 self._retrying.discard(name)
                 self._running.discard(name)
+
+    # ---- keeping clears and restarts apart ----
+    def hold(self, name):
+        """Keep clears off an agent while it is restarted, until release(). False when a clear is running."""
+        with self._lock:
+            if name in self._running:
+                return False
+            self._running.add(name)
+            return True
+
+    def release(self, name):
+        with self._lock:
+            self._running.discard(name)
 
     def observe(self, name):
         """Use the row's busy gate, also for the context watcher's idle clock."""

@@ -69,6 +69,7 @@ A bare list of rows also works. Each row:
 | `inbox_cmd` | no | Argv string run as the stalled-session check's inbox listener for this row, usually a sudo wrapper into the agent's account. Used instead of `bot_env`, which the row then does not need. See [Watching an inbox as the agent's own account](#watching-an-inbox-as-the-agents-own-account). |
 | `tree_cmd` | no | Argv string run in place of the context watcher's own git check for this row, usually a sudo wrapper into the agent's account. See [Checking a tree as the agent's own account](#checking-a-tree-as-the-agents-own-account). |
 | `inflight_cmd` | no | Argv string run in place of the context watcher's own check for something still running, usually a sudo wrapper into the agent's account. See [Holding back while something is running](#holding-back-while-something-is-running). |
+| `restart_cmd` | no | Argv string that restarts the running agent, run instead of ending its session. Hermes rows need it to be restarted at all, and so do Codex rows with `run_as` but no `tmux_cmd`. See [Restarts on request](#restarts-on-request). |
 | `codex_state_dir` | no | Codex driver's state directory, containing `status.json` and, by default, `codex-driver.sock`. |
 | `codex_socket` | no | Override the Codex command socket path. A non-empty `<socket>.path` pointer takes precedence. |
 | `hermes_peer_uid` | no | Optional non-negative integer peer uid allowed in addition to the broker's uid for the command socket (Codex and Hermes). |
@@ -847,6 +848,71 @@ With tmux's `remain-on-exit` on, a session stays after its program has exited, a
 
 Both checks look at the agents on the threads that read the panes, so a slow answer does not hold up the sweep.
 
+### Restarts on request
+
+An agent can ask for a fresh process, for example after its tools have changed. It sends the control-plane bot a DM that
+is exactly `respawn-request`. This is off by default and needs the supervise loop and the clear driver:
+
+```sh
+FLEETCTL_SUPERVISE=1
+FLEETCTL_CLEAR=1
+FLEETCTL_RESPAWN=1
+```
+
+The agent is first told that work it has not saved will be lost. If that DM can't be sent, nothing happens. The next
+sweep then restarts it, even in the middle of a turn. At most one agent is restarted per sweep. An agent can only
+restart itself.
+
+How it is restarted depends on its row:
+
+| Row | Without `restart_cmd` | With `restart_cmd` |
+|---|---|---|
+| Claude Code, or Codex without `run_as` | Its session is ended and started again with `launch_cmd` | The command runs |
+| Claude Code or Codex with `run_as` and `tmux_cmd` | The same, through its `tmux_cmd` and its launcher | The command runs through sudo |
+| Codex with `run_as`, no `tmux_cmd` | Refused | The command runs through sudo |
+| Hermes | Refused | The command runs, through sudo with `run_as` |
+
+```json
+{"name": "concierge", "harness": "hermes", "run_as": "agent-concierge",
+ "restart_cmd": "/usr/local/libexec/restart-gateway concierge"}
+```
+
+(Shortened; the row needs its [other Hermes fields](#hermes) too.) `restart_cmd` follows the rules of a
+[launcher](#codex-under-a-separate-account): argv without a shell, 60 seconds, from `/` with `run_as` and an exact sudoers
+line. It must return only after the old process has ended, or the old one can pass for the new one. After it has run,
+`launch_cmd` is held back for `FLEETCTL_RESTART_WAIT_S`, so that a slow start does not get a second copy. A
+[stalled session](#restarting-a-stalled-session) with a `restart_cmd` is restarted with it too.
+
+A request is refused, and the agent gets a DM with the reason, when:
+
+- the agent is stood down, is not on this host, or its state is not clear,
+- a clear for it is running (and no clear starts while it is restarted),
+- its session may be the only one on a server that the broker must not start, or its row leads to the broker's own server,
+- it is still in [backoff](#backoff),
+- it was restarted on request in the last 30 minutes, or this box had three such restarts in the last hour.
+
+The times of the last restarts are in `restarts.json` in `FLEETCTL_STATE_DIR`, so restarting fleetctl does not reset the
+limits. If that file can't be read or saved, every request is refused. When it is damaged, look at it and delete it.
+Restarts of missing or stalled sessions do not count.
+
+An agent that is not up again in time is paged once, and so is a restart that failed:
+
+```
+RESTART: helper (respawn-request), not up again after 5 min
+```
+
+When its session could not be ended or its `restart_cmd` failed, the agent gets a DM too. A restart on request starts
+the [backoff](#backoff) count again.
+
+Other parts of fleetctl restart an agent with `Supervisor.request_restart(name, reason)`, with the same checks and limits.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FLEETCTL_RESPAWN` | unset (off) | `1`, `true`, `yes` or `on` turns the word `respawn-request` on. |
+| `FLEETCTL_RESTART_INTERVAL_S` | `1800` | Seconds between two restarts of the same agent. `0` is no limit. |
+| `FLEETCTL_RESTART_MAX_PER_HOUR` | `3` | Most restarts on this box in one hour. At least 1. |
+| `FLEETCTL_RESTART_WAIT_S` | `300` | Seconds until an agent that is not up again is paged. |
+
 ### Status file
 
 Set `FLEETCTL_SUPERVISE_STATUS_PATH` and every sweep replaces that file (atomically) with JSON like:
@@ -1138,6 +1204,7 @@ An agent asks the control plane for something by sending the control-plane bot a
 |---|---|---|
 | `clear-request` | `FLEETCTL_CLEAR` is on | Its context cleared, as described above. |
 | `context-check` | `FLEETCTL_CLEAR` is on and the [context watcher](#the-context-watcher) runs | A DM with its context size in tokens, its floor and its ceiling, or one saying that the size can't be read. At most one answer per agent every 30 seconds; a request before that is logged and ignored. |
+| `respawn-request` | `FLEETCTL_RESPAWN`, `FLEETCTL_CLEAR` and `FLEETCTL_SUPERVISE` are on | A fresh process, after a DM that warns about unsaved work. See [Restarts on request](#restarts-on-request). |
 
 Case and surrounding spaces do not matter. Any other text is logged, without the text itself, and ignored. An agent can
 only ask about itself: the name comes from the bus, never from the message.
@@ -1720,8 +1787,10 @@ to share a lock. A broker with no usable folder and no `FLEETCTL_STATE_DIR` logs
 part that is turned on is valid, and the registry and floors file can be read, does it stop the old ones, wait for their
 last sweep and start the new ones. Without a supervise loop no watchdog ping goes out during that wait, so a sweep that
 hangs past `WatchdogSec` makes systemd restart `serve`, which then reads the new config. Otherwise the old ones keep running, the log says why and `last_reload_ok` is
-`false`. The new parts start as after a restart, without the old backoff and nudge history, but clears that are running
-and their cooldowns carry over. The role, the lock folder, the listening address and settings without the `FLEETCTL_`
+`false`. The new parts start as after a restart, without the old nudge history, but clears that are running
+and their cooldowns carry over.
+A reload does not reset [backoff](#backoff), and restarts that are waiting or under way carry over too.
+The role, the lock folder, the listening address and settings without the `FLEETCTL_`
 prefix, except `BROKER_HOST`, need a restart, and so does the key for signed requests. The broker's own
 `SIGHUP` still does not rebuild its embedded parts.
 
@@ -1804,6 +1873,8 @@ message body.
 `tests/test_fleetctl_supervise.py` covers the supervise loop with a fake runtime: a dead session, a stood-down
 row, per-row backoff, a down or silent server, escalation and the status file. One case uses a real tmux on a
 throwaway socket to show that a down server is never started.
+`tests/test_fleetctl_restarts.py` covers restarts on request: each harness with and without `restart_cmd`, every
+refusal, the limits across a restart of fleetctl, an agent that stays away, and the word `respawn-request`.
 `tests/test_fleetctl_drivers.py` covers the harness drivers: which driver each harness gets, a harness without one, and
 that a liveness answer of `None` never starts anything.
 `tests/test_fleetctl_panes.py` classifies the Claude Code fixture panes in `tests/fixtures/panes/claude-code/`
@@ -1839,6 +1910,8 @@ SIGTERM, a start with no ticket settings and systemd pings without a supervise l
 the spec's lines for it, with `systemd-analyze verify` where that exists.
 `tests/test_fleetctl_api.py` covers the signed requests: what makes one invalid, the key, the client against bad servers
 and the endpoint on the real `serve` command.
+`tests/test_fleetctl_boxes.py` covers other boxes' agents in the Fleet view: the merge, two boxes with one agent, a box
+that doesn't answer, old values, bad answers, HTML in a name and the setting unset.
 `tests/test_fleetctl_status.py` covers `/health` and `/fleetctl/status` over HTTP: everything off, supervise only, all
 parts on, before the first sweep, and that no error text gets out.
 The Hermes cases sit in the registry, supervise, clear and context suites. They use a fake health server and a fake

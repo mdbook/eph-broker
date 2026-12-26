@@ -11,6 +11,7 @@ Modules:
   bus       the Bus interface: DMs to and from agents by registry name, with the sender taken from the
             authenticated address, never the message body (zulip_bus holds the shipped implementation).
   supervise the supervise loop: restarts this host's missing, not stood-down sessions with per-row backoff.
+  restarts  the limits on restarts on request, and the word `respawn-request` with which an agent asks for its own.
   watchdog  the Notifier interface: systemd READY/WATCHDOG pings (SdNotify).
   panes     the pane classifier (idle, busy, dialog, unsent text) and the gates that type only fixed commands.
   clear     the clear driver: a `clear-request` DM from an agent gets /clear and a boot nudge behind the gates.
@@ -20,6 +21,7 @@ Modules:
   service   starts and stops the parts, in the broker or as `python3 -m fleetctl serve`, behind one lock per box.
   status    what the running parts report in `GET /health` and `GET /fleetctl/status`, without error texts.
   fleet_api signed requests between two boxes: `GET /fleet/v1/status` on `serve`, and the client that asks.
+  boxes     asks the control planes on other boxes in the background, for the dashboard's Fleet view.
   tree_check  the watcher's clean-tree check as a command, for a row's `tree_cmd` to run as the agent's account.
   leases    the IdentityLease interface (FileLease ships): lends bot identities from a pool. No caller yet.
   inflight_check  does an agent that looks idle still have something running, for the watcher and `inflight_cmd`.

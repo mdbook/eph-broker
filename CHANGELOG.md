@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- An agent can ask fleetctl for a fresh process: it DMs `respawn-request` to the control-plane bot. Off by default
+  (`FLEETCTL_RESPAWN`), at most once per agent in 30 minutes and three times per box in an hour. Hermes rows, and Codex
+  rows under their own account without a `tmux_cmd`, need the new row key `restart_cmd`. See
+  [docs/fleetctl.md](docs/fleetctl.md#restarts-on-request).
+- The Fleet view can show agents that a control plane on another box looks after: state, flags, context size and the box
+  name. It warns when two boxes both say an agent is alive. Off by default: `FLEET_CONTROL_PLANES` lists the boxes. See
+  [docs/configuration.md](docs/configuration.md#agents-on-other-boxes).
 - The fleetctl context watcher can retry a refused force-clear (`FLEETCTL_CONTEXT_RETRY_S`), clear an agent far above
   its ceiling or above it for long without the idle wait (`FLEETCTL_CONTEXT_URGENT_TOKENS`, `FLEETCTL_CONTEXT_CHURN_S`),
   repeat its nudge (`FLEETCTL_CONTEXT_RENUDGE_TOKENS`) and only log what it would do (`FLEETCTL_CONTEXT_DRY_RUN`). All

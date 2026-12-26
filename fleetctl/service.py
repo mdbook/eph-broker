@@ -25,7 +25,7 @@ import signal
 import threading
 
 import site_env
-from fleetctl import bus, clear, context, fleet_api, panes, registry, status, supervise, watchdog
+from fleetctl import bus, clear, context, fleet_api, panes, registry, restarts, status, supervise, watchdog
 
 log = logging.getLogger("eph-broker.fleetctl.service")
 
@@ -52,6 +52,7 @@ def start_all():
     """Build and start every part that is turned on. Returns them as Parts."""
     supervisor = supervise.start_from_env()
     driver = clear.start_from_env()
+    restarts.connect(supervisor, driver, state_dir())
     return Parts(supervisor, driver, context.start_from_env(driver))
 
 
@@ -78,10 +79,14 @@ def role():
     return value
 
 
+def state_dir():
+    return os.path.expanduser(os.environ.get("FLEETCTL_STATE_DIR", "").strip() or DEFAULT_STATE_DIR)
+
+
 def take_lock():
     """Take the control plane's lock and return its file descriptor; closing it or exiting frees the lock. Raises
     LockHeld, or ValueError / OSError when the state folder can't be used."""
-    folder = os.path.expanduser(os.environ.get("FLEETCTL_STATE_DIR", "").strip() or DEFAULT_STATE_DIR)
+    folder = state_dir()
     if not os.path.isabs(folder):       # relative to each process's own folder, so it would not be one lock
         raise ValueError("FLEETCTL_STATE_DIR=%r is not an absolute path" % folder)
     os.makedirs(folder, mode=0o700, exist_ok=True)
@@ -170,6 +175,7 @@ class Service:
     def __init__(self, environ):
         self.environ = dict(environ)
         self.files = _config_files()
+        self.folder = state_dir()       # the one serve() takes the lock in; a reload does not change it
         self.parts = OFF
         self.states = {}                # part name -> "on", "off" or "refused"
         self.last_reload_ok = None
@@ -254,6 +260,9 @@ class Service:
             return
         if new.clear is not None and old.clear is not None:
             new.clear.take_over(old.clear)
+        if new.supervisor is not None and old.supervisor is not None:
+            new.supervisor.take_over(old.supervisor)
+        restarts.connect(new.supervisor, new.clear, self.folder)
         for part in new:
             if part is not None:
                 part.start()

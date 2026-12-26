@@ -33,6 +33,7 @@ import coalescer
 import site_env  # noqa: F401  config/site.conf carries the FLEET_*/SUPERVISOR_STATUS_PATH values
 import stream
 import tickets
+from fleetctl import boxes, registry
 
 log = logging.getLogger("eph-broker.dash")
 
@@ -552,31 +553,107 @@ def supervisor_flags(path, now):
         b = st.get("busy")
         if isinstance(b, bool) and st.get("alive") is True:
             live[str(name)] = (b, _ts(st.get("busy_since")) if b else None)
-        flags = []
-        n = st.get("attempts")
-        if st.get("escalated") is True:
-            flags.append({"t": "supervisor gave up resurrecting", "sev": "bad"})
-        elif st.get("start_failed") is True:
-            flags.append({"t": "supervisor can't start the session", "sev": "bad"})
-        elif st.get("alive") is False and isinstance(n, int) and not isinstance(n, bool) and n > 0:
-            flags.append({"t": "resurrecting, attempt %d" % n, "sev": "warn"})
-        # A person has to act in the pane: a harness dialog (permission prompt, menu) or text typed into the prompt
-        # and never sent. pane_state uses the pane classifier's names (fleetctl/panes.py); prompt_dialog is the older
-        # dialog-only field. A dead pane's last reading is not a reason to go to it.
-        pane = st.get("pane_state")
-        pane = "dialog" if st.get("prompt_dialog") is True or pane == "dialog" else "unsent" if pane == "unsent" else None
-        if pane and st.get("alive") is not False:
-            flags.append({"t": PANE_NEEDS, "sev": "warn", "pane": pane})
-        if st.get("probe_failed") is True:
-            flags.append({"t": "health probe unanswered", "sev": "warn"})
-        since = _ts(st.get("automode_stop_since"))
-        if since is not None:
-            flags.append({"t": "auto-mode stopped %dm ago" % (max(0.0, now - since) // 60), "sev": "warn"})
-        if st.get("beat_paged") is True:
-            flags.append({"t": "heartbeat stale", "sev": "warn"})
+        flags = _session_flags(st, now)
         if flags:
             out[str(name)] = flags
     return out, meta, live
+
+
+def _session_flags(st, now):
+    """The flags of one session row, in the fields _supervisor_session() returns."""
+    flags = []
+    n = st.get("attempts")
+    if st.get("escalated") is True:
+        flags.append({"t": "supervisor gave up resurrecting", "sev": "bad"})
+    elif st.get("start_failed") is True:
+        flags.append({"t": "supervisor can't start the session", "sev": "bad"})
+    elif st.get("alive") is False and isinstance(n, int) and not isinstance(n, bool) and n > 0:
+        flags.append({"t": "resurrecting, attempt %d" % n, "sev": "warn"})
+    # A person has to act in the pane: a harness dialog (permission prompt, menu) or text typed into the prompt
+    # and never sent. pane_state uses the pane classifier's names (fleetctl/panes.py); prompt_dialog is the older
+    # dialog-only field. A dead pane's last reading is not a reason to go to it.
+    pane = st.get("pane_state")
+    pane = "dialog" if st.get("prompt_dialog") is True or pane == "dialog" else "unsent" if pane == "unsent" else None
+    if pane and st.get("alive") is not False:
+        flags.append({"t": PANE_NEEDS, "sev": "warn", "pane": pane})
+    if st.get("probe_failed") is True:
+        flags.append({"t": "health probe unanswered", "sev": "warn"})
+    since = _ts(st.get("automode_stop_since"))
+    if since is not None:
+        flags.append({"t": "auto-mode stopped %dm ago" % (max(0.0, now - since) // 60), "sev": "warn"})
+    if st.get("beat_paged") is True:
+        flags.append({"t": "heartbeat stale", "sev": "warn"})
+    return flags
+
+
+# ---- agents on other boxes (FLEET_CONTROL_PLANES, fetched by fleetctl/boxes.py) ----
+def _merge_boxes(fleet, now):
+    """The fleet view with what other boxes say about their agents, merged by name. `fleet` is the cached value, so it
+    is never changed. Only rows that come from another box get `hosts` and `host_age`."""
+    seen = boxes.poll(now)
+    if not seen:
+        return fleet
+    claims = {}
+    for box in seen:
+        for name, entry in box.agents.items():
+            claims.setdefault(name, []).append((_claim_rank(box, entry, now), box, entry))
+    agents = []
+    for row in fleet.get("agents") or []:
+        agents.append(_box_row(row, claims.pop(row["name"]), fleet.get("stale"), now) if row["name"] in claims else row)
+    for name in sorted(claims):
+        agents.append(_box_row(None, claims[name], False, now, name))
+    return dict(fleet, agents=agents[:FLEET_MAX_AGENTS],
+                boxes=[{"host": b.host, "failed": b.failed,
+                        "age": None if b.at is None else _round(max(0.0, now - b.at))} for b in seen])
+
+
+def _claim_rank(box, entry, now):
+    """Which claim to one name wins, lowest first: recent before old, running before not running. The last rank is a
+    row stood down over there or without a known state, which says nothing about where the agent is."""
+    if entry["state"] in (None, "stood_down"):
+        return 4
+    return (0 if now - box.at <= SUPERVISOR_STALE_S else 2) + (entry["state"] != "alive")
+
+
+def _box_row(local, claims, local_stale, now, name=None):
+    """One agent's row out of the local row (or None) and the claims [(rank, Seen, entry)] of other boxes."""
+    rank, box, entry = min(claims, key=lambda c: c[0])
+    # A busy or idle reading comes from the fresh supervisor file. `alive` is only as good as the status file.
+    local_live = local is not None and (local.get("busy") is not None or (local["alive"] is True and not local_stale))
+    if local_live and not local["stood_down"] or local is not None and rank == 4:
+        row = dict(local)
+    else:
+        row = _overlay(local or dict(_agent_row(name, {}, now), flags=[], busy=None, busy_age=None, silent=False),
+                       box, entry, now)
+    up = [registry.broker_host() or "this box"] if local_live else []
+    up += [b.host for r, b, _ in claims if r == 0 and b.host not in up]
+    if len(up) > 1:
+        row["hosts"] = up
+        row["flags"] = [{"t": "Running on %d boxes" % len(up), "sev": "warn", "conflict": True}] + row["flags"]
+    return row
+
+
+def _overlay(row, box, entry, now):
+    """`row` with the live fields replaced by another box's. What this box last saw of the agent (running model, context,
+    flags) is about a session that is gone."""
+    st = _supervisor_session(entry)
+    age = max(0.0, now - box.at)
+    recent = age <= SUPERVISOR_STALE_S
+    old = box.failed or not recent
+    context_ok = recent and box.context_at is not None and now - box.context_at <= FLEET_STALE_S
+    alive = st.get("alive")
+    return dict(
+        row, hosts=[box.host], host_age=_round(age) if old else None,
+        alive=None if old and alive is False else alive,        # no answer is no evidence that it is down
+        stood_down=entry["state"] == "stood_down", flags=_session_flags(st, now) if recent else [],
+        busy=st.get("busy"), busy_age=None, silent=False,
+        ctx_tokens=entry["tokens"], context_tokens=entry["tokens"], context_floor=entry["floor"],
+        context_ceiling=entry["ceiling"], context_window=None, context_pct=None, context=None,
+        context_sampled_at=box.context_at,
+        context_age=None if box.context_at is None else _round(max(0.0, now - box.context_at)),
+        context_state="unknown" if entry["tokens"] is None else "ok" if context_ok else "stale",
+        runtime_model=None, runtime_model_label=None, runtime_model_at=None, runtime_model_age=None,
+        model_state="configured" if row["model"] else "unknown")
 
 
 _fleet_gen_lock = threading.Lock()
@@ -629,12 +706,23 @@ def _maybe_run_fleet_gen(now, status_path):
 
 
 def fleet_snapshot(now=None):
-    """Cached, fail-soft fleet view for /state. Paths are env-configurable (FLEET_STATUS_PATH,
+    """The fleet view for /state: this box's own (cached) and, with FLEET_CONTROL_PLANES set, the agents of other boxes.
+    Those are merged on every call, so an answer or a growing age shows on the next poll."""
+    now = time.time() if now is None else now
+    val = _local_fleet(now)
+    try:
+        return _merge_boxes(val, now)
+    except Exception as e:   # as in _local_fleet: never take /state down. The text could quote another box
+        log.error("fleet boxes: merge failed: %s", type(e).__name__)
+        return val
+
+
+def _local_fleet(now):
+    """Cached, fail-soft fleet view of this box. Paths are env-configurable (FLEET_STATUS_PATH,
     FLEET_MD_PATH); the cache is keyed on them so a path change takes effect immediately.
     Also the trigger point for FLEET_STATUS_GEN: every call (cache hit or miss) tries to dispatch a
     background refresh (passing FLEET_STATUS_PATH as the generator's argv[1]), so the file stays warm as
     long as something is polling /state, with no new timer or cron owning it."""
-    now = time.time() if now is None else now
     status_path = os.environ.get("FLEET_STATUS_PATH") or FLEET_STATUS_DEFAULT
     try:
         _maybe_run_fleet_gen(now, status_path)
@@ -1193,6 +1281,7 @@ PAGE = r"""<!DOCTYPE html>
      ledger line. Context bar: the tick is the clear floor; brand under it, amber past it, red past the ceiling. */
   .ag td{vertical-align:top}
   .ag .an b{font-weight:600}
+  .ag .an .tag{white-space:normal;overflow-wrap:anywhere} #f-gen{flex-wrap:wrap}   /* long box names */
   .ag .role{display:block;font-size:13px;color:var(--t2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:240px}
   .ag .mdl-c{white-space:nowrap;display:block}
   .ag .mst-l{display:block;font-size:13px;color:var(--t2)}
@@ -1686,8 +1775,8 @@ function ctxMeter(a){
       + esc(kTok(t) + (a.context_state === 'stale' ? ' (old)' : '')) + '</div>';
   const heat = t >= ceil ? 'hot' : soft != null && t >= soft ? 'warm' : '';
   const pos = v => (Math.min(v, ceil) / ceil * 100).toFixed(1) + '%';
-  return '<div class="meter" title="' + esc(fmtNum(t)) + ' tokens in context (' + esc(a.context_pct)
-      + '% of ' + esc(fmtNum(a.context_window)) + '). Ceiling ' + esc(kTok(ceil))
+  return '<div class="meter" title="' + esc(fmtNum(t)) + ' tokens in context'
+      + (a.context_window == null ? '' : ' (' + esc(a.context_pct) + '% of ' + esc(fmtNum(a.context_window)) + ')') + '. Ceiling ' + esc(kTok(ceil))
       + (soft == null ? '' : ', clear floor ' + esc(kTok(soft))) + '.">'
     + '<span class="track"><span class="fill ' + heat + '" style="width:' + pos(t) + '"></span>'
     + (soft == null ? '' : '<span class="tick" style="left:' + pos(soft) + '"></span>') + '</span>'
@@ -1706,6 +1795,8 @@ function needWhy(a){
   if(a.alive === false) return {sev: 'bad', head: 'Down', why: bad.length ? bad.map(x => x.t).join('; ')
     : 'Pane gone and the supervisor has not brought it back.'};
   if(bad.length) return {sev: 'bad', head: bad[0].t, why: bad.slice(1).map(x => x.t).join('; ')};
+  const twice = (a.flags || []).find(x => x.conflict);
+  if(twice) return {sev: 'warn', head: twice.t, why: 'Alive on ' + (a.hosts || []).join(' and ') + '. Only one should run it.'};
   // Wins over busy: an agent on a dialog or holding unsent text is waiting on a person, not working.
   const pane = (a.flags || []).find(x => x.pane);
   if(pane) return {sev: 'warn', head: pane.t, why: pane.pane === 'unsent'
@@ -1719,7 +1810,12 @@ function needWhy(a){
   return null;
 }
 // Status column: [icon, word]. Supervisor flags and needWhy() win over the busy/idle reading.
+// host_age: the agent's box stopped answering, so this is its last status and never a green dot.
 function agentStatus(a){
+  const [k, word] = lastStatus(a);
+  return a.host_age == null ? [k, word] : [k === 'run' || k === 'idle' ? 'off' : k, word + ', ' + ago(Math.max(60, a.host_age)) + ' old'];
+}
+function lastStatus(a){
   if(a.stood_down) return ['off', 'Stood down'];
   const n = needWhy(a), warn = (a.flags || [])[0];
   if(n) return [n.sev === 'bad' ? 'block' : 'wait', n.head];
@@ -1734,7 +1830,7 @@ function needCard(a, n){
   return '<div>' + stIcon(n.sev === 'bad' ? 'block' : 'wait') + '<div><div class="h"><b>' + esc(name) + '</b> ' + esc(n.head) + '</div>'
     + (n.why ? '<div class="s">' + esc(n.why) + '</div>' : '') + '</div>'
     + '<span class="when" title="STATE.md/TASKS.md last edited">' + esc(a.ledger_age == null ? '' : 'ledger ' + ago(a.ledger_age)) + '</span>'
-    + '<span class="acts">' + (a.runtime_kind !== 'container' && (a.busy === true || a.busy === false) && /^[A-Za-z0-9_.-]+$/.test(name)   // pane verdict + shell-safe name
+    + '<span class="acts">' + (a.runtime_kind !== 'container' && !a.hosts && (a.busy === true || a.busy === false) && /^[A-Za-z0-9_.-]+$/.test(name)   // pane verdict + shell-safe name
       ? '<code class="cmd" tabindex="0" title="click to copy">' + esc('fleetctl attach ' + name) + '</code>' : '') + '</span></div>';
 }
 function agentRow(a){
@@ -1744,6 +1840,7 @@ function agentRow(a){
   return '<tr class="ag pick' + (open ? ' open' : '') + '" data-agent="' + esc(name) + '">'
     + '<td><div class="an"><b role="button" tabindex="0" aria-expanded="' + open + '">' + esc(a.name ?? '?') + '</b>'
     + (a.agent_type === 'tfa' ? ' <span class="tag">' + esc(a.runtime_kind === 'container' ? 'container' : 'tmux') + '</span>' : '')
+    + (a.hosts || []).map(h => ' <span class="tag">' + esc(h) + '</span>').join('')
     + '<span class="role" title="' + esc(a.role || '') + '">' + esc(
       [a.agent_type === 'tfa' ? 'Temporary' : '', a.runtime && a.runtime !== 'claude' ? HARNESS[a.runtime] || a.runtime : '',
         a.pool_bot, a.age == null ? '' : 'age ' + ago(a.age), a.role]
@@ -1788,7 +1885,9 @@ function paintFleet(f){
   $('f-gen').innerHTML = esc(gen) + (f.stale ? ' <span class="pill bad">stale</span>' : '')
     + (sup && sup.error ? ' <span class="pill warn">' + esc(sup.error) + '</span>'
       : sup && sup.stale ? ' <span class="pill warn">supervisor ' + esc(ago(sup.age)) + ' old</span>'
-      : sup && sup.tmux_server_up === false ? ' <span class="pill bad">tmux server down</span>' : '');
+      : sup && sup.tmux_server_up === false ? ' <span class="pill bad">tmux server down</span>' : '')
+    + (f.boxes || []).filter(b => b.failed).map(b => ' <span class="pill warn">' + esc('no status from ' + b.host
+      + (b.age == null ? '' : ', last ' + agoT(b.age))) + '</span>').join('');
   $('f-err').hidden = !f.error && !f.container_error && !f.status_error && rows.length > 0;
   $('f-err').textContent = [f.error, f.container_error, f.status_error].filter(Boolean).join('; ') || 'No agents listed in fleet-status.json.';
   $('f-needs-w').hidden = true;   // Fleet is the agent table; attention is also visible in each row.
@@ -2662,7 +2761,7 @@ for(const m of viewerModules){
 liveRow = a => {
   if(!a.stood_down) return a;
   const s = [...viewerRuntime.values()].map(r => r.live.get(String(a.name))).find(Boolean);
-  return s ? {...a, stood_down: false, alive: true, busy: s === 'busy' ? true : s === 'idle' ? false : null, busy_age: null,
+  return s ? {...a, stood_down: false, host_age: null, alive: true, busy: s === 'busy' ? true : s === 'idle' ? false : null, busy_age: null,
     silent: false, flags: [], ctx_tokens: null, context_pct: null, context_state: 'unknown', runtime_model: null,
     runtime_model_label: null, runtime_model_age: null, model_state: a.model ? 'configured' : 'unknown'} : a;
 };

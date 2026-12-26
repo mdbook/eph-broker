@@ -1172,6 +1172,29 @@ presence poll and ignores a file older than 180 seconds. A session reported dead
 never shows it. The copy-to-attach chip copies
 `fleetctl attach <agent>`, which reaches the agent on its own tmux server.
 
+### Agents on other boxes
+
+The Fleet view can also show the agents that `python3 -m fleetctl serve` looks after on other boxes. Set up the
+[signed status requests](security.md#status-requests-from-another-box) first: the broker needs `FLEETCTL_API_KEY_ENV` and
+the key as well. Then list the boxes, each with its `BROKER_HOST` and the address of its control plane:
+
+```sh
+FLEET_CONTROL_PLANES=[{"host": "box-b", "url": "https://box-b.example.com"}]
+```
+
+While something polls `/state`, the broker asks each box in the background, at most every 15 seconds. The page never waits
+for a box, so another box's agents appear a few seconds after the first load. Rows are merged by agent name:
+
+- An agent another box looks after replaces a local row that is stood down, down or unknown. The role, configured model
+  and notes stay those of the local row. An agent alive here keeps its local row.
+- When two boxes both say an agent is alive, the row names both and warns **Running on 2 boxes**. Set `BROKER_HOST` here
+  too, or this box is called "this box".
+- When a box doesn't answer, or its last sweep is more than 3 minutes old, its agents keep their last values with their
+  age, such as "Working, 5m old". Flags go after 3 minutes. Such an agent is never shown as down.
+
+A bad entry is left out and logged as an error. Everything a box sends is treated as untrusted text. Changes to the setting
+or the key need a restart.
+
 ### Container TFAs
 
 Set `FLEET_CONTAINER_SOURCE` to a JSON file based on `config/fleet-containers.example.json` to add

@@ -313,6 +313,17 @@ class Serve(Tmp):
         p.send_signal(signal.SIGTERM)
         self.assertEqual(p.wait(30), 0)
 
+    def test_reload_with_the_clear_driver_and_the_heartbeat_on(self):
+        self.configure(**self.all_on(FLEETCTL_CLEAR=1, FLEETCTL_HEARTBEAT=1))
+        p = self.up()
+        on = dict(dict.fromkeys(("supervise", "clear", "context", "heartbeat"), "on"), ratchet="off")
+        self.assertEqual(self.health()["parts"], on, self.log.read_text())
+        for _ in range(2):
+            self.assertIn("fleetctl reload: done", self.reload(p, ok=True))
+            self.assertEqual(self.health()["parts"], on)
+        p.send_signal(signal.SIGTERM)
+        self.assertEqual(p.wait(30), 0, self.log.read_text())
+
     def test_reports_to_systemd_without_a_supervisor(self):
         path = str(self.dir / "notify")
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:

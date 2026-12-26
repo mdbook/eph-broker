@@ -424,7 +424,13 @@ The launch file has one template per harness. `config/fleet-launch.example.json`
   seconds. Everything else gets a session on its tmux server, which must be running. `slice` puts that session in the
   slice; a command that is run directly has to take `{slice}` itself.
 - When a step fails, the earlier ones are undone. When it is not clear whether the agent runs, its file and its bot name
-  are kept and someone is paged (`FLEETCTL_SUPERVISE_ESCALATE_TO`). Look at it, then run `fleetctl stop NAME`.
+  are kept and someone is paged (`FLEETCTL_SUPERVISE_ESCALATE_TO`). Look at it, then run `fleetctl stop NAME`. When the
+  undo fails, the error and the page give both reasons and say what to do once the cause is gone. Mostly that is
+  `fleetctl stop NAME`. When the start failed before it had saved its lease, for example because the name is in use or the
+  disk is full, `stop` can't free the bot name: [free it by hand](#identity-leases). Don't stop a name that is in use, that
+  would end the other agent.
+- When `stop` finds that the start never saved its whole lease and a bot name is still leased to that agent, it fails and
+  names the bot. Free it by hand, then run `stop` again.
 - `stop` only takes agents that `start` started, and keeps everything until the agent is clearly gone. Run it for an agent
   that ended by itself too: nothing else frees its bot name. A Codex driver counts as gone 5 minutes after the last
   update of its `status.json`, or at once when `stop_argv` removes that file.
@@ -446,11 +452,21 @@ agent's name, its harness, its account (the row's `run_as`, empty without one) a
   Values must be printable text. They show up in the process list, so pass the path of a secret and never the secret.
 - sudo drops them. With an `account_argv` it has to be told to keep them (`--preserve-env=GATE_DIR`), or the gate must find
   its folder by the agent's name.
-- A command that fails, takes longer than 30 seconds, prints something else or sets another name refuses the start.
+- fleetctl can't tell whether a variable reached the gate. A gate that needs one must itself refuse every call when it is
+  missing.
+- A command that fails, takes longer than 30 seconds, prints something else or sets another name refuses the start. After
+  30 seconds it is killed. One that runs as root can't be, and then the error says that it may still be running. A shell
+  script that calls `sudo` is different: the script is killed, but the root child it started can go on running, and the
+  error does not say so.
 - `EXEC_GATE_CLEANUP_COMMAND` gets the same arguments. It runs in `stop` once the agent is gone, and after a failed start,
-  even when the prepare command itself failed. It must succeed when there is nothing to clean up. When it fails in `stop`,
-  the bot name is free but the agent's name is not: run `stop` again. The start saves this command for `stop`, so a
-  changed setting counts from the next start.
+  even when the prepare command itself failed. When it fails, run `stop` again until it succeeds. After a failed `stop` the
+  bot name is free but the agent's name is not, after a failed start both are taken.
+- The start saves the clean-up command before it runs the prepare command, so `stop` can also clean up after a start that
+  was killed. A changed setting counts from the next start.
+- The clean-up must be harmless, and succeed, when the prepare command never ran or never finished, and when it runs a
+  second time. The prepare command can even still be running: it outlives a start that was killed, and one that runs as
+  root outlives the time limit. If yours can take long, let the clean-up end it or wait for it first, or it may finish
+  its set-up after the clean-up.
 - Both commands run in `/` with only `PATH`, `HOME` and the names in `EXEC_GATE_INHERIT_ENV`. Their stderr is shown.
 - With `FLEETCTL_REQUIRE_GATE=1` a start is refused when the gate is `none`, or any other that doesn't prepare sessions,
   `exec` without a prepare command included.
@@ -1413,7 +1429,8 @@ only ask about itself: the name comes from the bus, never from the message.
 The table is a `VerbRouter` (`fleetctl/verbs.py`), which the clear driver owns as `verbs`. To add a word, call
 `register(word, handler)` on it. The handler is called with the agent's registry name and never gets the message text.
 For a word with one argument, pass `pattern=`: the handler also gets the argument, and only when all of it matches. A
-pattern with a group passes on only what the group matched.
+pattern with a group passes on only what the group matched, and `{sender}` in a pattern stands for the agent's own name.
+`loose=True` also accepts the word in backticks or quotes and a colon or line break after it, as the heartbeat answers do.
 `min_interval_s=` limits how often each agent can use the word. A handler that raises is logged.
 
 ### Codex clear requests
@@ -1768,7 +1785,11 @@ The store passes `bot_env` paths on and never opens the files. Two rows with the
 - `acquire` returns a lease with a random token, which release and renew need. The state file holds only the token's
   hash, and the token is never logged.
 - An expired lease goes to someone else only when the `owner_gone` check the caller passed in returns `True`. If the
-  check says no, can't tell or fails, or there is none, the owner keeps the lease and may still renew it.
+  check says no, can't tell or fails, or there is none, the owner keeps the lease and may still renew it. `fleetctl start`
+  passes none, so waiting never frees a bot name.
+- To free an identity whose token is lost, make sure that no `fleetctl start` or `stop` runs and that no agent uses it. Then
+  delete its entry from `leases` in `leases.json` in the state folder. The entry's `owner` is the agent's name. Keep the
+  file, even when `leases` is then empty (`{}`).
 - A state file that is damaged, or gone after its first write, refuses every call. To start over, stop every agent
   that holds a lease, then delete the whole state folder.
 
@@ -1953,7 +1974,9 @@ used; it does not fail the registry read. A stood-down row gets no heartbeat.
 Each fire opens an episode, `hb-NAME-TIME`, with `TIME` in Unix seconds:
 
 - No answer: a reminder after 30 minutes, at most 3, then one escalation 30 minutes after the last. The next fire waits
-  until then, even when the interval is shorter.
+  until then, even when the interval is shorter. After an escalation the agent still gets its heartbeats, but there is no
+  other escalation until it has answered once, was stood down or had its heartbeats off. The sender reports a delivered
+  escalation with `escalation_sent()`; one without that report doesn't count, and the next silent episode escalates again.
 - Answered "complete": nothing until the next fire.
 - Answered "deferred": one reminder 30 minutes later, then nothing until the next fire.
 - Heartbeats turned off, or the row stood down: the episode ends without another message.
@@ -1981,18 +2004,26 @@ is the same text with the same id. An agent answers with a DM to the control-pla
 | `TASKS_COMPLETE RUN_ID` | Done. Nothing more until the next heartbeat. |
 | `TASKS_DEFERRED RUN_ID` | Not now. One reminder follows after 30 minutes. |
 
-Anything after the id is ignored. An agent can only answer its own latest heartbeat: another agent's id or an old one is
-logged and changes nothing.
+Anything after the id is ignored. Backticks around the message or the id, a colon or a line break before the id, and the
+agent's own name before it (`TASKS_COMPLETE NAME RUN_ID`) are fine too. An agent can only answer its own latest
+heartbeat: another agent's id or an old one is logged and changes nothing.
 
 - **Pause.** After each message the sender waits `FLEETCTL_HEARTBEAT_PAUSE_S`, so that the fleet doesn't wake at once.
 - **Silence.** 30 minutes after the last reminder one page with the agent's name and the age of the heartbeat goes to
-  `FLEETCTL_HEARTBEAT_PAGE_TO`. The agent is not restarted.
+  `FLEETCTL_HEARTBEAT_PAGE_TO`. The agent is not restarted, and not paged about again until it has answered once, was
+  stood down or had its heartbeats off.
 - **Left alone:** [temporary agents](#temporary-agents), an agent whose mode can't be read, and, until it is over, one whose
-  clear, compact or restart is running.
+  clear, compact, start or restart is running.
 - **Failures.** A message that can't be sent is tried again after 1 minute, then at growing gaps up to 30 minutes, and does
-  not count as sent. That is paged once until every such message is through. A registry that can't be read is paged once
-  too, and nothing is sent until it can.
-- **Restarts of fleetctl.** Open heartbeats are in `heartbeats` in `FLEETCTL_STATE_DIR` and go on where they were.
+  not count as sent. If it did arrive, an answer to it counts, and the next try has the same id. The failure is paged once
+  until every such message is through, and again when another agent joins the list. A state folder that can't be read or
+  written is paged in the same way: the agents named in the page get no heartbeat until it can. Two pages about the bus,
+  or two about the state folder, are at least 30 minutes apart, also when it worked in between. A registry that can't be
+  read is paged once, and nothing is sent until it can.
+- **Restarts of fleetctl.** Open heartbeats are in `heartbeats` in `FLEETCTL_STATE_DIR` and go on where they were. An
+  answer sent while fleetctl restarts or reloads is lost. That costs the agent one reminder, which it can answer. When
+  fleetctl ends in the middle of a page about a silent agent, the page comes after the agent's next heartbeat without an
+  answer. If the first one did get out, that is a second page.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -2161,7 +2192,7 @@ also has a `bus_name`, the bot name the agent was lent.
 |---|---|
 | `ok` | It was done. A restarted agent may still be coming up. |
 | `refused` | It was not done, and a failed start was undone. A clear can also be refused halfway, `reason` says where. |
-| `unclear` | It may have been done, for example when `serve` was stopped in the middle, or only half: a restart ended the session, but no start was seen. Look at the agent. |
+| `unclear` | It may have been done, for example when `serve` was stopped in the middle, or only half: a restart ended the session, but no start was seen. Look at the agent. Also when a failed start could not be undone, or a `stop` could not free the bot name or the command gate's clean-up failed: `reason` says what to do. Mostly another `stop` finishes it, but a bot name may have to be [freed by hand](#identity-leases). |
 
 - An id is saved before anything is done, in `api-requests` in `FLEETCTL_STATE_DIR`. The same request with the same id
   gets the first result and never acts again, also after a restart, so send it again when no answer came. Another request

@@ -7,8 +7,9 @@ actions in FLEETCTL_API_ACTIONS are taken, none by default.
   anything is done. The same id again only returns what is saved, also after a restart. The files are never deleted here,
   because a forgotten id could act twice.
 - post() answers at once and a thread does the work. The outcome is `running`, `ok`, `refused` (nothing was done, or a
-  failed start was undone; a clear says in its reason how far it got) or `unclear`. A saved `running` that no thread of
-  this process works on was cut off, so it reads `unclear`.
+  failed start was undone; a clear says in its reason how far it got) or `unclear` (it may have been done, or something
+  is left, and the reason says how to finish it). A saved `running` that no thread of this process works on was cut off,
+  so it reads `unclear`.
 - The work goes through the same calls as the request words and `fleetctl start`: ClearDriver.handle(),
   Supervisor.request_restart() and the Launcher, with all their checks and limits.
 - A start takes names, a folder and the prompt's text. Any other field refuses it, so no command and no variable can come
@@ -91,15 +92,16 @@ class Actions:
 
     def post(self, action, name, raw):
         """Answer a request whose signature is good. `raw` is its body."""
-        checked = []
+        checked = {}
         code, answer = self._post(action, name, raw, checked)
         if code >= 400:
-            log.warning("fleet api: %s asked for a %s%s, answered %d: %s", self.key_name, action,
-                        "".join(" of " + name for name in checked), code, answer["error"])
+            log.warning("fleet api: %s asked for a %s%s%s, answered %d: %s", self.key_name, action,
+                        " of " + checked["name"] if "name" in checked else "",
+                        " (request %s)" % checked["id"] if "id" in checked else "", code, answer["error"])
         return code, answer
 
     def _post(self, action, name, raw, checked):
-        """`checked` gets the agent's name once it is known to be one, and so safe to log."""
+        """`checked` gets the request's id and the agent's name once each is known to be one, and so safe to log."""
         try:
             body = json.loads(raw)
             if not isinstance(body, dict) or not all(isinstance(v, str) for v in body.values()):
@@ -108,17 +110,19 @@ class Actions:
                 value.encode("utf-8")               # half a surrogate pair can't be saved
         except (ValueError, RecursionError):
             return _error(400, "the body must be a JSON object with only strings in it")
+        if _ID.fullmatch(body.get("id", "")):
+            checked["id"] = body["id"]
         fields, required = (START_FIELDS, START_REQUIRED) if action == START else ({"id"}, {"id"})
         if set(body) - fields or required - set(body):
             return _error(400, "a %s needs %s and takes nothing but %s" % (
                 action, ", ".join(sorted(required)), ", ".join(sorted(fields))))
         request_id = body.pop("id")
         name = body.pop("name") if action == START else name
-        if not _ID.fullmatch(request_id):
+        if "id" not in checked:
             return _error(400, "id must be 8 to 64 letters, digits, '_' and '-'")
         if not (launcher._NAME if action in (START, STOP) else _AGENT).fullmatch(name):
             return _error(400, "that is not an agent name")
-        checked.append(name)
+        checked["name"] = name
         if action == START and not body["prompt"].strip():
             return _error(400, "the prompt is empty")
         digest = hashlib.sha256(json.dumps([action, name, body], sort_keys=True).encode("ascii")).hexdigest()
@@ -278,7 +282,8 @@ class Actions:
             row = launch.start(launcher.SessionSpec(name=name, **dict(body, prompt=path)))
         except launcher.Unclear as e:
             return UNCLEAR, str(e)
-        except (launcher.LaunchError, LeaseError, RegistryError, OSError) as e:     # the launch was not tried, or undone
+        # Nothing was started and nothing is left: start() makes an Unclear of any other end, also of an OSError.
+        except (launcher.LaunchError, LeaseError, RegistryError, OSError) as e:
             os.unlink(path)
             return REFUSED, str(e)
         self._drop_prompts(name, keep=path)             # of an earlier agent that was not stopped through here

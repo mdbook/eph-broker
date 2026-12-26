@@ -85,6 +85,10 @@ class IdentityLease(abc.ABC):
     def list(self):
         """Every current Lease, expired ones included, without tokens."""
 
+    def how_to_free(self, name, owner):
+        """What a person has to do to free an identity whose token is lost, as half a sentence for an error message."""
+        return "free %s, leased to %s, in the lease store by hand" % (name, owner)
+
 
 def _is_text(value):
     return isinstance(value, str) and bool(value.strip()) and value.isprintable()
@@ -202,6 +206,11 @@ class FileLease(IdentityLease):
     def list(self):
         with self._locked() as fd:
             return [self._public(name, rec) for name, rec in sorted(self._load(fd).items())]
+
+    def how_to_free(self, name, owner):
+        # The owner, because a release that failed late may have freed it, and then it can be someone else's by now.
+        return 'while no start or stop runs, delete the entry "%s" from "leases" in %s if its "owner" is still "%s"' % (
+            name, self.state_path, owner)
 
     # ---- rules ----
     @staticmethod

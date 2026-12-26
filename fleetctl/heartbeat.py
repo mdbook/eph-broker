@@ -22,13 +22,21 @@ and zero, a stood-down row and "off" mean no heartbeat; an open episode is settl
 
 SAVE FIRST: an action is returned only after the state that says it happened is saved. If the state cannot be read or
 saved there is no action, so a full disk means silence and a log line, never the same message on every sweep. The
-cost: an action whose send then fails counts as sent, unless the sender takes it back with put_back().
+cost: an action whose send then fails counts as sent, unless the sender takes it back with put_back(). The bus may have
+delivered such a message all the same, so the record keeps the episode of a fire that was taken back: an answer to it
+counts, and the next fire uses its id again.
+
+ONE ESCALATION PER SILENCE: after an escalation an agent still gets its heartbeats and reminders, but no other escalation
+until it has answered once, was stood down or had its heartbeats off. An escalation is the one action that does not
+count until the sender says it went out, with escalation_sent(). Without that (fleetctl ended before, or neither that nor
+put_back() could be saved) the next episode without an answer escalates again: a late page, or a second one, but never
+none.
 
 A saved time in the future (the clock was set back) is invalid: it becomes `now`, reported once. The agent then waits
 a full interval, where firing at once would message the whole fleet after a clock change.
 
-Reports are error lines in the log. plan(), answer() and put_back() read, change and save a record without a lock: call
-them for one store from one thread, or with a lock of your own.
+Reports are error lines in the log. plan(), answer(), put_back() and escalation_sent() read, change and save a record
+without a lock: call them for one store from one thread, or with a lock of your own.
 """
 import abc
 import collections
@@ -44,6 +52,8 @@ log = logging.getLogger("eph-broker.fleetctl.heartbeat")
 FIRE, REMIND, ESCALATE = "fire", "remind", "escalate"
 PENDING, COMPLETE, DEFERRED, SETTLED = "pending", "complete", "deferred", "settled"
 STATES = (PENDING, COMPLETE, DEFERRED, SETTLED)
+SENDING = "sending"                 # a record's `escalated` until the escalation went out; then True
+READ, SAVE = "read its state", "save its state"     # what a store's problem() is told about
 OFF = "off"
 QUIET_MODES = ("min", "zero")       # no heartbeat for anyone, whatever the row says
 DEFAULT_INTERVALS = {"high": 3600, "normal": 7200, "lean": 14400}
@@ -79,6 +89,10 @@ class HeartbeatStore(abc.ABC):
         if text and self._problems.get((name, what)) != text:
             log.error("fleetctl heartbeat: %s: cannot %s, no heartbeat: %s", name, what, text)
         self._problems[(name, what)] = text
+
+    def failing(self):
+        """name -> why, for every agent whose state could not be read or saved the last time."""
+        return {name: text for (name, what), text in self._problems.items() if text and what in (READ, SAVE)}
 
 
 class FileHeartbeatStore(HeartbeatStore):
@@ -136,10 +150,17 @@ def answer(store, name, episode_id, state, now):
         record = _load(store, name)
     except ValueError:                                   # damaged: plan() starts it over
         return False
-    episode = record and record["episode"]
+    if record is None:
+        return False
+    if (record.get("taken_back") or {}).get("id") == episode_id:      # it did arrive
+        record["episode"] = record.pop("taken_back")
+    episode = record["episode"]
     if not episode or episode["id"] != episode_id or episode["state"] == COMPLETE:
         return False
+    escalated = record.pop("escalated", False)
     if state == DEFERRED and episode["state"] != PENDING:
+        if escalated:                                    # too late to defer, but no longer silent
+            _save(store, name, record)
         return False
     episode.update(state=state, last_at=now)
     return _save(store, name, record)
@@ -162,8 +183,24 @@ def put_back(store, action, episode):
         return
     now = record and record["episode"]
     if now and now["id"] == action.episode and now["state"] in (PENDING, SETTLED):
+        if action.kind == ESCALATE and not record.pop("escalated", False):
+            return                                       # a late deferral: it is not silent any more
+        if action.kind == FIRE:
+            record["taken_back"] = now
         record["episode"] = episode
         _save(store, action.name, record)
+
+
+def escalation_sent(store, name):
+    """Record that the agent's escalation went out: no other until it has answered. Nothing changes when it has answered
+    meanwhile."""
+    try:
+        record = _load(store, name)
+    except ValueError:
+        return
+    if record and record.get("escalated") == SENDING:
+        record["escalated"] = True
+        _save(store, name, record)
 
 
 def _plan_row(row, mode, store, now, settings):
@@ -186,8 +223,10 @@ def _plan_row(row, mode, store, now, settings):
     action = None
     if interval != OFF:
         action = _step(name, record, now, interval, settings, reports)
-    elif record["episode"] and record["episode"]["state"] in (PENDING, DEFERRED):
-        record["episode"]["state"] = SETTLED
+    else:
+        record.pop("escalated", None)                    # the next agent under this name may be another one
+        if record["episode"] and record["episode"]["state"] in (PENDING, DEFERRED):
+            record["episode"]["state"] = SETTLED
     if record == before:
         return None
     if not _save(store, name, record):
@@ -226,10 +265,14 @@ def _step(name, record, now, interval, settings, reports):
             return None
         if episode["reminders"] >= settings.max_reminders:
             episode["state"] = SETTLED
+            if record.get("escalated") is True:
+                return None
+            record["escalated"] = SENDING
             return Action(ESCALATE, name, episode["id"], episode["reminders"])
     elif not episode or now - episode["fired_at"] >= interval:
-        record["episode"] = {"id": "hb-%s-%d" % (name, now), "state": PENDING, "fired_at": now, "last_at": now,
-                             "reminders": 0}
+        taken_back = record.pop("taken_back", None)
+        record["episode"] = {"id": taken_back["id"] if taken_back else "hb-%s-%d" % (name, now), "state": PENDING,
+                             "fired_at": now, "last_at": now, "reminders": 0}
         return Action(FIRE, name, record["episode"]["id"], 0)
     elif episode["state"] == DEFERRED and waited:
         episode["state"] = SETTLED                       # its one reminder
@@ -252,19 +295,19 @@ def _load(store, name):
     except ValueError:
         raise
     except Exception as e:                               # one agent's file must not cost the others their heartbeat
-        store.problem(name, "read its state", _cause(e))
+        store.problem(name, READ, _cause(e))
         return None
-    store.problem(name, "read its state", "")
+    store.problem(name, READ, "")
     if record is None:
         return _new_record()
     if not isinstance(record, dict) or not isinstance(record.get("reported"), dict) or "episode" not in record:
         raise ValueError("not a heartbeat record")
-    episode = record["episode"]
-    if episode is not None and not (
-            isinstance(episode, dict) and isinstance(episode.get("id"), str) and episode.get("state") in STATES
-            and _is_time(episode.get("fired_at")) and _is_time(episode.get("last_at"))
-            and type(episode.get("reminders")) is int and episode["reminders"] >= 0):
-        raise ValueError("not a heartbeat episode")
+    for episode in (record["episode"], record.get("taken_back")):
+        if episode is not None and not (
+                isinstance(episode, dict) and isinstance(episode.get("id"), str) and episode.get("state") in STATES
+                and _is_time(episode.get("fired_at")) and _is_time(episode.get("last_at"))
+                and type(episode.get("reminders")) is int and episode["reminders"] >= 0):
+            raise ValueError("not a heartbeat episode")
     return record
 
 
@@ -276,9 +319,9 @@ def _save(store, name, record):
     try:
         store.save(name, record)
     except Exception as e:                               # as in _load
-        store.problem(name, "save its state", _cause(e))
+        store.problem(name, SAVE, _cause(e))
         return False
-    store.problem(name, "save its state", "")
+    store.problem(name, SAVE, "")
     return True
 
 

@@ -297,7 +297,8 @@ class Service:
         """Stop the parts and wait until their last sweep is over, however long it takes: a second supervisor next to
         it could start an agent twice. False when told to stop meanwhile."""
         while True:
-            ended = not any(getattr(part, "_thread", None) is not None and part._thread.is_alive() for part in parts)
+            threads = [getattr(part, "_thread", None) for part in parts]     # on the clear driver that is a method
+            ended = not any(isinstance(thread, threading.Thread) and thread.is_alive() for thread in threads)
             stop_all(parts)             # again after the last sweep, which may have opened an inbox listener
             if ended or self.stopping:
                 return ended

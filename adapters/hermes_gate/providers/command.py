@@ -3,10 +3,11 @@
 The program gets a minimal env (PATH=/usr/bin:/bin, HOME, plus the names in EXEC_GATE_INHERIT_ENV), cwd /, no stdin and
 TIMEOUT_S seconds. Its stderr goes to ours, so whoever started the session can read why it refused.
 """
-import contextlib, os, signal, subprocess, tempfile
+import os, signal, subprocess, tempfile
 
 DEFAULT_INHERIT_ENV = ("TMPDIR", "LANG", "TZ")
 TIMEOUT_S = 30.0
+KILL_WAIT_S = 5.0           # how long a killed program may take to be gone
 MAX_OUTPUT = 65536
 
 
@@ -38,11 +39,21 @@ def run(argv, env):
         try:
             code = proc.wait(timeout=TIMEOUT_S)
         except BaseException as e:
-            with contextlib.suppress(ProcessLookupError):
+            ended = True
+            try:
                 os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
+            except ProcessLookupError:
+                pass
+            except PermissionError:         # it runs as another account, and waiting for it could take for ever
+                ended = False
+            if ended:
+                try:                        # killpg succeeds when it may signal only one process of the group
+                    proc.wait(timeout=KILL_WAIT_S)
+                except subprocess.TimeoutExpired:
+                    ended = False
             if isinstance(e, subprocess.TimeoutExpired):
-                raise ValueError("%s took longer than %gs" % (argv[0], TIMEOUT_S)) from None
+                raise ValueError("%s took longer than %gs%s" % (
+                    argv[0], TIMEOUT_S, "" if ended else " and could not be ended, so it may still be running")) from None
             raise
         if code != 0:
             raise ValueError("%s exited %s" % (argv[0], code))

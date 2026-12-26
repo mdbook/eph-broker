@@ -27,13 +27,15 @@ A provider module declares:
     NEEDS_AGENT           optional: True when the gate knows its callers by name. judge_config() then puts the
                           broker's name for this worker in cfg["agent"], through the provider's check_agent(name)
                           (ValueError on a missing or bad one)
-    prepare_session(spec, env)
+    prepare_session(spec, env, save)
                           optional, LAUNCHER side (`fleetctl start`): set the gate up for one agent before it starts.
                           spec = {name, harness, account ("" when its row has no run_as), folder}; env = the settings.
-                          Returns (extra env for the agent, clean-up), or None when it is not configured. The
-                          clean-up is an argument list for clean_up(), or None. It is saved as JSON, because another
-                          process may run it, and it can run twice. Raise ValueError to refuse the start, after undoing
-                          what was set up
+                          Returns the extra env for the agent, or None when it is not configured. When there is
+                          something to clean up later, call save(argv) once BEFORE setting anything up: an argument
+                          list for clean_up(), saved as JSON. Raise ValueError to refuse the start. From save() on the
+                          launcher runs the clean-up, also after a refusal. It may be run by another process, more than
+                          once, and for a set-up that never began, stopped halfway or is still running: all of that must
+                          be harmless
 
 Shared keys every provider gets in cfg: provider (NAME), timeout (EXEC_GATE_TIMEOUT, seconds as a string, default
 "5.0"), inherit_env (EXEC_GATE_INHERIT_ENV: env names a subprocess gate may inherit). EXEC_GATE_PROTECTED_TERMS adds
@@ -103,15 +105,16 @@ def floor(env=None):
     return {"files": list(prov.FLOOR_FILES), "terms": list(prov.FLOOR_TERMS) + literal}
 
 
-def prepare_session(spec, env=None):
-    """What the selected provider's prepare_session returns, None when it has no such hook. ValueError = do not start."""
+def prepare_session(spec, save, env=None):
+    """What the selected provider's prepare_session returns, None when it has no such hook. ValueError = do not start, and
+    run the clean-up if `save` got one."""
     env = os.environ if env is None else env
     fn = getattr(selected(env), "prepare_session", None)
-    return fn(spec, env) if fn else None
+    return fn(spec, env, save) if fn else None
 
 
 def clean_up(argv, env=None):
-    """Run the clean-up that prepare_session returned. ValueError when it fails."""
+    """Run the clean-up that prepare_session saved. ValueError when it fails."""
     command.run(argv, os.environ if env is None else env)
 
 

@@ -192,6 +192,22 @@ def test_stood_down_row():
         assert f.plan(31 * MIN) == [] and f.saved()["episode"]["state"] == H.SETTLED
 
 
+def test_standing_down_or_off_ends_the_silence():
+    for off, on in (({"stood_down": True}, {"stood_down": False}),
+                    ({"heartbeat_interval_high": "off"}, {"heartbeat_interval_high": 1000})):
+        with fleet("high") as f:
+            def escalations(start):
+                return [m for m in range(start, start + 130) if ("escalate", 3) in f.plan(m * MIN)]
+
+            assert escalations(0) == [120]
+            H.escalation_sent(H.FileHeartbeatStore(f.folder), "coder")
+            assert escalations(130) == [], "still the same silence"
+            f.row.update(off)
+            assert f.plan(260 * MIN) == []
+            f.row.update(on)
+            assert len(escalations(261)) == 1, "a new agent under this name"
+
+
 def _no_actions(f, at):
     with logged() as lines:
         assert f.plan(at) == f.plan(at + 1) == []

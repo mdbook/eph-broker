@@ -2,22 +2,28 @@
 
 Every PERIOD_S a sweep goes through this host's rows, one after the other: plan one agent, send its message, pause. So
 an agent's state is saved right before its message goes out, and a restart of fleetctl loses at most that one message;
-the next reminder makes up for it. The pause keeps the fleet from waking all at once.
+the next reminder or heartbeat makes up for it. A page about a silent agent counts only once it was delivered: if
+fleetctl ends before that is saved, the page comes (again) after the agent's next heartbeat without an answer. The pause
+keeps the fleet from waking all at once.
 
-ANSWERS are the request words `TASKS_COMPLETE RUN_ID` and `TASKS_DEFERRED RUN_ID` (fleetctl/verbs.py). Text after the id
-is ignored. The sender's name comes from the bus and only that agent's own episode is looked at, so nobody can answer for
-another agent, and an old id changes nothing.
+ANSWERS are the request words `TASKS_COMPLETE RUN_ID` and `TASKS_DEFERRED RUN_ID` (fleetctl/verbs.py), also in backticks,
+with a colon or a line break before the id, or with the agent's own name there. Text after the id is ignored. The
+sender's name comes from the bus and only that agent's own episode is looked at, so nobody can answer for another agent,
+and an old id changes nothing.
 
-SILENCE: after the last reminder one page goes out with the agent's name and the age of the heartbeat. Nobody is
-restarted for it.
+SILENCE: after the last reminder one page goes out with the agent's name and the age of the heartbeat, and no other about
+that agent until it has answered once, was stood down or had its heartbeats off. Nobody is restarted for it.
 
 LEFT ALONE: temporary agents, an agent whose clear or restart is running (it is planned again in the next sweep), and an
 agent whose mode can't be told.
 
 FAILURES: a message that can't be sent is taken back and tried again after RETRY_S, doubling up to RETRY_MAX_S, or an
 agent that never got one would be paged as silent. The sweep ends there, so a hanging bus costs one time-out per sweep.
-One page goes out until every such message is through. A registry that can't be read is paged once, and nothing is sent
-until it can: without it the bus knows no names, so no answer could come in either.
+One page goes out until every such message is through, and another when an agent joins that the last page did not name: in
+an outage they join one by one. State that can't be read or saved is paged in the same way; the agents it is about get no
+heartbeat until it can. Two pages about the bus, or two about the state, are at least REPAGE_S apart, also when all was
+well in between. A registry that can't be read is paged once, and nothing is sent until it can: without it the bus knows
+no names, so no answer could come in either.
 
 Off by default: from_env() returns None unless FLEETCTL_HEARTBEAT is on, and it needs the clear driver, whose bus and
 request words it uses. Without FLEETCTL_HEARTBEAT_LIVE it is a dry run: it logs what would be sent to whom, sends no
@@ -37,12 +43,14 @@ from fleetctl.registry import RegistryLoader
 log = logging.getLogger("eph-broker.fleetctl.heartbeat_sender")
 
 COMPLETE_VERB, DEFERRED_VERB = "tasks_complete", "tasks_deferred"
-ANSWER_PATTERN = r"(?s)(hb-\S+-[0-9]+)(?:[^\w-].*)?"        # the id, then whatever else the agent wrote
+# The agent's own name if it wrote that, the id, then whatever else it wrote.
+ANSWER_PATTERN = r"(?s)(?:{sender}[\s`*\"':,=<(-]+)?(hb-{sender}-[0-9]+)(?:[^\w-].*)?"
 PERIOD_S = 60.0
 DEFAULT_PAUSE_S = 5.0
 RETRY_S = 60.0
 RETRY_MAX_S = 1800.0
 PAGE_RETRY_S = 300.0
+REPAGE_S = 1800.0           # shortest time between two pages about the bus, or about the state
 FOLDER_NAME = "heartbeats"
 DEFAULT_TEXT = ("Heartbeat {run_id} (fleet mode: {mode}). Look at your open work and carry on with it. When you are done, or "
                 "if there is nothing to do, send me the DM `TASKS_COMPLETE {run_id}`. If you can't do it now, send me "
@@ -76,7 +84,8 @@ class HeartbeatSender:
         self.store = self.supervisor = None
         self._lock = threading.Lock()       # around every use of the store: answers come in on threads of their own
         self._unsent = {}                   # name -> (next try, wait) of an agent whose last message could not be sent
-        self._pages = {}                    # subject -> when it may be paged (again); infinity once it is delivered
+        self._pages = {}                    # subject -> when it may be paged (again); infinity: not until it is over
+        self._named = {}                    # subject -> the agents still affected that its last page has named
         self._text_error = ""
         self._stop = threading.Event()
         self._thread = None
@@ -85,7 +94,7 @@ class HeartbeatSender:
     def start(self):
         for word, state in ((COMPLETE_VERB, heartbeat.COMPLETE), (DEFERRED_VERB, heartbeat.DEFERRED)):
             self.driver.verbs.register(word, lambda name, run_id, state=state: self.answer(name, run_id, state),
-                                       pattern=ANSWER_PATTERN)
+                                       pattern=ANSWER_PATTERN, loose=True)
         self._thread = threading.Thread(target=self._loop, name="fleetctl-heartbeat", daemon=True)
         self._thread.start()
 
@@ -100,7 +109,7 @@ class HeartbeatSender:
         """Replace a stopped sender, before start(). An answer may still be on its way through the old one."""
         self._lock = old._lock
         if self.live == old.live:
-            self._unsent, self._pages = old._unsent, old._pages
+            self._unsent, self._pages, self._named = old._unsent, old._pages, old._named
 
     def _loop(self):
         while not self._stop.wait(PERIOD_S):
@@ -131,10 +140,13 @@ class HeartbeatSender:
                 break
             if sent and self._stop.wait(self.pause_s):
                 return
-        if self._unsent:
-            self._page("bus", "messages can't be sent, trying again: %s" % ", ".join(sorted(self._unsent)))
-        else:
-            self._pages.pop("bus", None)
+        self._page_agents("bus", set(self._unsent), "messages can't be sent, trying again: %s" % (
+            ", ".join(sorted(self._unsent))))
+        with self._lock:
+            failing = self.store.failing()
+        failing = {row["name"]: failing[row["name"]] for row in rows if row["name"] in failing}
+        self._page_agents("state", set(failing), "the saved state can't be used, no heartbeats until it can: %s (%s)" % (
+            ", ".join(sorted(failing)), "; ".join(sorted(set(failing.values())))))
 
     def _beat(self, row):
         """Plan one agent and send what is due. True when a message went out, False when it could not be sent, None when
@@ -159,17 +171,21 @@ class HeartbeatSender:
         if not self.live:
             log.info("fleetctl heartbeat: dry run: would send to %s: %s",
                      "the page target" if action.kind == heartbeat.ESCALATE else name, what)
-            return None
-        if self._deliver(action, mode, before, now):
+        elif not self._deliver(action, mode, before, now):
+            with self._lock:
+                heartbeat.put_back(self.store, action, before)
+            wait = min(wait * 2 or RETRY_S, RETRY_MAX_S)
+            self._unsent[name] = (now + wait, wait)
+            log.warning("fleetctl heartbeat: %s: could not send %s, next try in %.0fs", name, what, wait)
+            return False
+        if action.kind == heartbeat.ESCALATE:
+            with self._lock:
+                heartbeat.escalation_sent(self.store, name)
+        if self.live:
             self._unsent.pop(name, None)
             log.info("fleetctl heartbeat: %s: sent %s", name, what)
             return True
-        with self._lock:
-            heartbeat.put_back(self.store, action, before)
-        wait = min(wait * 2 or RETRY_S, RETRY_MAX_S)
-        self._unsent[name] = (now + wait, wait)
-        log.warning("fleetctl heartbeat: %s: could not send %s, next try in %.0fs", name, what, wait)
-        return False
+        return None
 
     def _interrupted(self, name):
         return self.driver.busy(name) or (self.supervisor is not None and self.supervisor.restarting(name))
@@ -212,11 +228,19 @@ class HeartbeatSender:
         self._text_error = error
         return DEFAULT_TEXT if error else text
 
-    def _page(self, subject, text):
-        """Page a problem once until it is over. An undelivered page is sent again after PAGE_RETRY_S."""
+    def _page_agents(self, subject, agents, text):
+        """Page a problem that `agents` (a set, empty when it is over) have: when one of them was not in the last page, and
+        at most every REPAGE_S. That time runs on when the problem is over, so one that comes and goes can't page more."""
+        named = self._named[subject] = self._named.get(subject, set()) & agents
+        if agents - named and self._page(subject, text, REPAGE_S):
+            self._named[subject] = agents
+
+    def _page(self, subject, text, again_s=math.inf):
+        """Page a problem once until it is over, or at most every `again_s`. True when it was delivered now. An
+        undelivered page is sent again after PAGE_RETRY_S."""
         now = self.clock()
-        if now < self._pages.get(subject, 0):
-            return
+        if now < self._pages.get(subject, 0) <= now + again_s:      # later than that: the clock was set back
+            return False
         text = "fleetctl heartbeat%s: %s" % (" on " + self.host if self.host else "", text)
         try:
             if self.live:
@@ -227,7 +251,8 @@ class HeartbeatSender:
         except Exception as e:
             log.warning("fleetctl heartbeat: the page about the %s raised: %s", subject, type(e).__name__)
             delivered = False
-        self._pages[subject] = math.inf if delivered else now + PAGE_RETRY_S
+        self._pages[subject] = now + (again_s if delivered else PAGE_RETRY_S)
+        return delivered
 
     # ---- the request words' handler ----
     def answer(self, name, run_id, state):

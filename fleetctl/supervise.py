@@ -225,6 +225,7 @@ class Supervisor:
         self.mode_restarts = None   # fleetctl.mode_restarts.ModeRestarts, or None: a mode change restarts nobody
         self._requests = {}         # name -> (reason, {step: callback}) of a queued restart
         self._requests_lock = threading.Lock()
+        self._restarting = set()    # names (re)started in the sweep that runs, whose _status is still the old one
         self._awaited = {}          # name -> {"until", "reason", "paged"}: restarted on request, not seen up again
         self.ready_s = float(ready_s)       # page when a started agent is not up after this long; 0 = never look
         self.reap_dead = bool(reap_dead)
@@ -442,6 +443,7 @@ class Supervisor:
                         "registry_error": reg_error, "sessions": sessions}
         if set(states) - {"default"}:                    # rows on their own servers: report each one
             self._status["servers"] = states
+        self._restarting.clear()                         # only now: restarting() reads the new states from here on
         self._write_status()
         if self.reports is not None:
             self.reports.tidy(now)
@@ -507,6 +509,7 @@ class Supervisor:
         st["last_spawn_at"] = now
         st["starting"] = False
         st["next_at"] = now + self._delay(st["attempts"])
+        self._restarting.add(name)
         try:
             if row.get("run_as"):
                 self._spawn_as(row)
@@ -891,6 +894,7 @@ class Supervisor:
                 return _Outcome(REFUSED, refused)
         if clock() < (self._rows.get(name) or {}).get("next_at", 0):
             return _Outcome(REFUSED, "still in restart backoff")
+        self._restarting.add(name)
         if not go():
             return _Outcome(CALLED_OFF, "")
         if rt is None:
@@ -960,8 +964,10 @@ class Supervisor:
     def restarting(self, name):
         """Whether a restart of the agent is queued or under way, or it was started and is not known to be up. From any
         thread."""
-        state = (self._status.get("sessions", {}).get(name) or {}).get("state")
-        return name in self._requests or name in self._awaited or state in ("spawned", "starting")
+        # In the order in which the sweep thread hands a name on, so that it can't slip through between two looks.
+        if name in self._requests or name in self._restarting or name in self._awaited:
+            return True
+        return (self._status.get("sessions", {}).get(name) or {}).get("state") in ("spawned", "starting")
 
     def page_once(self, subject, text, now):
         """Page `text` unless `subject` has been paged since the last page_over(). True once it is delivered. Sweep thread

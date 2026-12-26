@@ -10,14 +10,18 @@ format in docs/fleetctl.md). Placeholders are filled in argument by argument, an
   stay, someone is paged, and no other agent gets that bot name until stop() has seen the agent gone.
 - The agent gets an allowlisted environment plus the template's own, never that of this process or of the tmux server.
 - `.NAME.lease` next to the row (the registry skips it) holds the lease's token, and is locked while a start or stop runs.
-  A line with a JSON list is the gate's clean-up command, for stop(). From just before the launch the last line is `tried`,
-  so that a row file that went missing is not read as "never started".
+  A line with a JSON list is the gate's clean-up command, for stop(). It is there before the gate sets anything up. From
+  just before the launch the last line is `tried`, so that a row file that went missing is not read as "never started".
+- A failed start that can't be undone is Unclear too. Once the token was safely in the claim file, stop() can finish it.
+  Before that only a person can free the bot name, and the error says how (IdentityLease.how_to_free). stop() says the
+  same when it finds a claim file without a whole token while a bot name is still leased to that agent.
 - A gate that fails to prepare refuses the start. With FLEETCTL_REQUIRE_GATE so does one that has nothing to prepare.
 
 Off by default: from_env() returns None without FLEETCTL_LAUNCH_PATH.
 """
 import collections
 import contextlib
+import errno
 import fcntl
 import json
 import logging
@@ -55,11 +59,19 @@ _FIELD = re.compile(r"\{([a-z_]+)\}")
 
 
 class LaunchError(ValueError):
-    """The start or stop was refused or failed. After a failed start nothing is left behind."""
+    """The start or stop was refused or failed. Unless it is Unclear, a failed start left nothing behind."""
 
 
 class Unclear(LaunchError):
-    """The agent may be running, so its row and lease are kept."""
+    """Something is left, and the text says what to do. Either the agent may be running: its row and lease are kept, and
+    stop() finishes it. Or it is not running, but a failed start could not be undone or stop() could not finish. Then stop()
+    can be run (again), unless the lease's token was lost: a person has to free that bot name first."""
+
+
+def _why(error):
+    """The error's text, or only its type for one that is not known to be free of private values."""
+    return str(error) if isinstance(error, (LaunchError, leases.LeaseError, registry.RegistryError, OSError)) else (
+        type(error).__name__)
 
 
 def _read_json(path, what):
@@ -179,14 +191,17 @@ class Launcher:
     # ---- start ----
     def start(self, spec):
         """Start the agent and return its row once it is ready. Raises LaunchError, LeaseError, OSError or RegistryError when
-        nothing was started or all of it was undone, and Unclear when the agent may be running."""
+        nothing was started or all of it was undone, and Unclear when the agent may be running or the undo failed."""
         config = load_launch_file(self.path)
         tpl, folder = self._check(spec, config)
         with registry._open_folder(registry.sessions_dir()) as folder_fd, contextlib.ExitStack() as stack:
             lease = self.leases.acquire(spec.name)
-            undo, tried = [lambda: self.leases.release(lease.name, lease.token)], False
+            undo, claimed, tried = [lambda: self.leases.release(lease.name, lease.token)], False, False
             try:
-                claim = stack.enter_context(self._claim(folder_fd, spec.name, lease, undo))
+                self._check_unused(folder_fd, spec.name)
+                claim = self._claim(folder_fd, spec.name, lease, undo, stack)
+                claimed = True                          # from here on stop() has the token
+                stack.callback(self._close, claim)
                 row, env = self._prepare(spec, tpl, folder, lease)
                 env.update(self._prepare_gate(row, claim.fileno(), undo))
                 self._write_row(folder_fd, row, undo)
@@ -205,8 +220,15 @@ class Launcher:
                     while undo:
                         undo.pop()()
                 except Exception as failed:             # the steps before it stay, so nobody else gets the bot name
-                    self._page(spec.name, "the start of %s failed and could not be undone (%s). The bot name %s stays "
-                               "leased" % (spec.name, type(failed).__name__, lease.name))
+                    # Without the claim, stop() would find no token, or end another agent that has this name.
+                    what = ("may still be leased: run `fleetctl stop %s`" % spec.name if claimed else
+                            "may still be leased, and `fleetctl stop` can't free it. Once the cause is gone, %s"
+                            % self.leases.how_to_free(lease.name, spec.name))
+                    text = "the start of %s failed (%s) and could not be undone (%s). The bot name %s %s" % (
+                        spec.name, _why(e), _why(failed), lease.name, what)
+                    self._page(spec.name, text)
+                    if isinstance(e, Exception):        # not for a Ctrl-C
+                        raise Unclear(text) from e
                 raise
         log.info("fleetctl launcher: %s is up with the bot name %s", spec.name, lease.name)
         return row
@@ -237,62 +259,91 @@ class Launcher:
             raise LaunchError("spec: the launch file has no harness %r" % spec.harness)
         return config["harnesses"][spec.harness], folder
 
+    def _check_unused(self, folder_fd, name):
+        """Refuse a name that has a row already. Before the claim: with one, stop() would take that row for this start's."""
+        taken = any(row["name"] == name for row in self._load_rows())
+        with contextlib.suppress(FileNotFoundError):
+            os.stat(name + ".json", dir_fd=folder_fd, follow_symlinks=False)    # also one that the registry skips
+            taken = True
+        if taken:
+            raise LaunchError("%s exists already. Use another name" % name)
+
     @staticmethod
-    def _claim(folder_fd, name, lease, undo):
-        """Write `.NAME.lease` with the lease's token and return the open, locked file. It stays until stop()."""
+    def _claim(folder_fd, name, lease, undo, stack):
+        """Write `.NAME.lease` with the lease's token and return the open, locked file. It stays until stop(). When this
+        fails, `stack` closes the file, so that it is locked until the undo is over and not any longer."""
         file = ".%s.lease" % name
         try:
             f = os.fdopen(os.open(file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=folder_fd), "w")
         except FileExistsError:
-            raise LaunchError("%s exists already. Run `fleetctl stop %s` first" % (name, name)) from None
+            raise LaunchError("%s exists already. Use another name" % name) from None
         undo.insert(0, lambda: os.unlink(file, dir_fd=folder_fd))       # undone last: a failed release needs the token
-        fcntl.flock(f, fcntl.LOCK_EX)
-        if os.fstat(f.fileno()).st_nlink == 0:
-            undo.pop(0)
-            raise LaunchError("%s was stopped while it was starting" % name)
-        json.dump({"name": lease.name, "token": lease.token}, f)
-        f.flush()
-        os.fsync(f.fileno())
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            st = os.fstat(f.fileno())
+            if st.st_nlink == 0:
+                undo.pop(0)
+            if st.st_nlink == 0 or st.st_size:          # a stop() got the lock first: see _lost_token()
+                raise LaunchError("%s was stopped while it was starting" % name)
+            json.dump({"name": lease.name, "token": lease.token}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        except BaseException:
+            stack.callback(Launcher._close, f)
+            raise
         return f
 
     @staticmethod
-    def _prepare_gate(row, fd, undo):
-        """Let the command gate set itself up for this agent, and return the variables it wants the agent to have. Its
-        clean-up goes into the claim file, because stop() runs in another process."""
-        spec = {"name": row["name"], "harness": row["harness"], "account": row.get("run_as") or "", "folder": row["cwd"]}
+    def _close(claim):
+        """Close the claim file. An error here must not hide how the start went: what counts is on disk already."""
         try:
-            answer = providers.prepare_session(spec)
+            claim.close()
+        except OSError as e:
+            log.warning("fleetctl launcher: closing a claim file: %s", e.strerror)
+
+    @staticmethod
+    def _append(fd, line, undo):
+        """Add a line to the claim file, on disk when this returns."""
+        size, data = os.fstat(fd).st_size, b"\n" + line.encode()
+        undo.append(lambda: os.ftruncate(fd, size))
+        if os.write(fd, data) != len(data):
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        os.fsync(fd)
+
+    @classmethod
+    def _prepare_gate(cls, row, fd, undo):
+        """Let the command gate set itself up for this agent, and return the variables it wants the agent to have. Its
+        clean-up goes into the claim file first: this process may be killed, and stop() runs in another one."""
+        spec = {"name": row["name"], "harness": row["harness"], "account": row.get("run_as") or "", "folder": row["cwd"]}
+
+        def save(cleanup):
+            def clean():
+                try:
+                    providers.clean_up(cleanup)
+                except ValueError as e:
+                    raise LaunchError("the command gate's clean-up failed: %s" % e) from None
+            cls._append(fd, json.dumps(cleanup), undo)
+            undo.append(clean)                          # undone before the line is: one that fails is left for stop()
+        try:
+            env = providers.prepare_session(spec, save)
         except ValueError as e:
             raise LaunchError("the command gate did not prepare the session: %s" % e) from None
-        if answer is None:
+        if env is None:
             # Any word but a clear "off" counts as on: a typo must not start an agent without its gate.
             if os.environ.get("FLEETCTL_REQUIRE_GATE", "").strip().lower() not in ("", "0", "false", "no", "off"):
                 raise LaunchError("FLEETCTL_REQUIRE_GATE is on, and the gate EXEC_GATE=%s does not prepare sessions"
                                   % (os.environ.get("EXEC_GATE") or providers.DEFAULT))
             return {}
-        env, cleanup = answer
-        if cleanup:
-            size = os.fstat(fd).st_size
-
-            def clean():
-                providers.clean_up(cleanup)
-                os.ftruncate(fd, size)
-            undo.append(clean)
-            os.write(fd, b"\n" + json.dumps(cleanup).encode())
-            os.fsync(fd)
         for key, value in env.items():
             if not _ENV_NAME.fullmatch(key) or not isinstance(value, str) or not value.isprintable():
                 raise LaunchError("the command gate's value for %r is not printable text for a variable" % key)
         return env
 
-    @staticmethod
-    def _mark_tried(fd, undo):
+    @classmethod
+    def _mark_tried(cls, fd, undo):
         """Add the line to the claim file that says the launch was tried. Undone first: without the row, the mark would keep
         the bot name for good."""
-        size = os.fstat(fd).st_size
-        undo.append(lambda: os.ftruncate(fd, size))
-        os.write(fd, b"\ntried")
-        os.fsync(fd)
+        cls._append(fd, "tried", undo)
 
     def _pick_model(self, spec, bot_name):
         """(model, effort). The table is asked for the bot name: those are fixed, an agent's name is new for each job."""
@@ -406,8 +457,8 @@ class Launcher:
     # ---- stop ----
     def stop(self, name):
         """End a temporary agent, then remove its row and free its bot name. Raises Unclear, with everything kept, when the
-        agent is not clearly gone, or when it is gone but the gate's clean-up failed, and LaunchError when it was refused.
-        Can be run again."""
+        agent is not clearly gone, or when it is gone but the gate's clean-up failed or its bot name can't be freed, and
+        LaunchError when it was refused. Can be run again."""
         if not _NAME.fullmatch(name):
             raise LaunchError("not an agent name: %r" % name)
         if any(r["name"] == name and r.get("temporary") is not True for r in self._load_rows()):
@@ -447,11 +498,10 @@ class Launcher:
                 os.ftruncate(fd, len(saved) + (len(cleanup) + 1 if cleanup else 0))
                 os.fsync(fd)
                 os.unlink(file, dir_fd=folder_fd)
-            if not saved:
-                log.error("fleetctl launcher: the start of %s died before it saved its lease, so one bot name stays "
-                          "leased", name)
+            held = self._held(saved)
+            if held is None:
+                self._lost_token(fd, name)
             else:
-                held = json.loads(saved)
                 try:
                     self.leases.release(held["name"], held["token"])
                 except leases.LeaseRefused:             # an earlier stop got this far
@@ -464,6 +514,26 @@ class Launcher:
                                   "Run `fleetctl stop %s` again" % (name, e, name)) from None
             os.unlink(claim, dir_fd=folder_fd)
         log.info("fleetctl launcher: stopped %s", name)
+
+    @staticmethod
+    def _held(saved):
+        """The lease in the claim file's first line, or None when the start failed or died before all of it was there."""
+        try:
+            held = json.loads(saved)
+        except (ValueError, RecursionError):
+            return None
+        whole = isinstance(held, dict) and isinstance(held.get("name"), str) and isinstance(held.get("token"), str)
+        return held if whole else None
+
+    def _lost_token(self, fd, name):
+        """For a claim file without a whole token: raise Unclear while a bot name is still leased to this agent."""
+        if not os.fstat(fd).st_size:
+            os.ftruncate(fd, 1)     # tells a start that is just waiting for the lock to give up. Needs no disk space.
+        left = [lease.name for lease in self.leases.list() if lease.owner == name]
+        if left:
+            raise Unclear("no agent %s runs, but its start failed before it had saved its lease, and `fleetctl stop` can't "
+                          "free the bot name without that. To free it, %s. Then run `fleetctl stop %s` again"
+                          % (name, ", and ".join(self.leases.how_to_free(bot, name) for bot in left), name))
 
     def _gone(self, row):
         """True when the agent is clearly not there, in two looks: a gateway that restarts refuses one connection."""

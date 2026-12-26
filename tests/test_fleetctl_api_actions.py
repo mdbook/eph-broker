@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_fleetctl_restarts as TR     # first: it points the broker at the tests' own config
@@ -137,6 +137,64 @@ class StartStop(Case):
                 self.assertEqual((self.outcome("start")[0], len(self.prompts())), ("unclear", 1))
                 self.assertEqual((self.outcome("stop"), self.prompts()), (("ok", "stopped"), []))
 
+    def test_a_failed_start_that_cannot_be_undone(self):
+        for error in (OSError(28, "disk full"), X.launcher.LaunchError("disk full")):
+            with self.subTest(error), patch.object(X.launcher.Launcher, "_write_row", side_effect=error), \
+                    patch.object(TL.leases.FileLease, "release", side_effect=X.LeaseError("cannot write")):
+                outcome, reason = self.outcome("start")
+            self.assertEqual((outcome, len(self.prompts()), os.listdir(self.folder)), ("unclear", 1, [".job-a.lease"]))
+            for text in ("disk full", "cannot write", "run `fleetctl stop job-a`"):
+                self.assertIn(text, reason)
+                self.assertIn(text, self.sink.sent[-1][1])
+            self.assertEqual(self.outcome("stop"), ("ok", "stopped"))
+            self.assertEqual((self.prompts(), os.listdir(self.folder), self.store.list()), ([], [], []))
+        self.assertEqual(self.runtime.spawns, [])
+
+    def test_a_stop_that_cannot_free_the_bot_name(self):
+        with patch.object(X.launcher, "json", Mock(wraps=json, dump=Mock(side_effect=OSError(28, "disk full")))), \
+                patch.object(TL.leases.FileLease, "release", side_effect=X.LeaseError("cannot write")):
+            outcome, reason = self.outcome("start")
+        self.assertEqual(outcome, "unclear")
+        self.assertNotIn("stop job-a", reason)
+        outcome, reason = self.outcome("stop")
+        self.assertEqual(outcome, "unclear")
+        self.assertIn('delete the entry "spare-1"', reason)
+        self.write("leases/leases.json", {"version": 1, "leases": {}})
+        self.assertEqual((self.outcome("stop"), self.prompts(), os.listdir(self.folder)), (("ok", "stopped"), [], []))
+
+    def test_an_error_on_closing_the_claim_file_does_not_hide_how_the_start_went(self):
+        claim = X.launcher.Launcher._claim
+
+        class Claim:
+            def __init__(self, *args):
+                self.file = claim(*args)
+                self.fileno = self.file.fileno
+
+            def close(self):
+                self.file.close()
+                raise OSError(5, "disk")
+        with patch.object(X.launcher.Launcher, "_claim", staticmethod(Claim)):
+            for error, outcome in ((None, "ok"), (TL.SessionError("indeterminate"), "unclear")):
+                with self.subTest(outcome):
+                    self.runtime.error = error
+                    self.assertEqual((self.outcome("start")[0], len(self.prompts())), (outcome, 1))
+                    self.assertEqual(self.outcome("stop"), ("ok", "stopped"))
+
+    def test_a_stop_whose_clean_up_failed_is_finished_by_a_second_one(self):
+        cleaned = self.path("cleaned")
+        for name, body in (("prepare", "echo '{\"env\": {}}'"), ("cleanup", "exit 4")):
+            os.chmod(self.write(name, "#!/bin/sh\n%s\n" % body), 0o700)
+        with patch.dict(os.environ, EXEC_GATE="exec", EXEC_GATE_PREPARE_COMMAND=self.path("prepare"),
+                        EXEC_GATE_CLEANUP_COMMAND=self.path("cleanup")):
+            self.assertEqual(self.outcome("start"), ("ok", "started"))
+            outcome, reason = self.outcome("stop")
+            self.assertEqual((outcome, self.runtime.alive, os.listdir(self.folder)), ("unclear", set(), [".job-a.lease"]))
+            self.assertRegex(reason, "clean-up failed .*exited 4.*Run `fleetctl stop job-a` again")
+            self.write("cleanup", "#!/bin/sh\ntouch %s\n" % cleaned)
+            self.assertEqual(self.outcome("stop"), ("ok", "stopped"))
+        self.assertTrue(os.path.exists(cleaned))
+        self.assertEqual((os.listdir(self.folder), self.store.list(), self.prompts()), ([], [], []))
+
     def test_a_tmux_timeout_does_not_show_the_environment(self):
         value, commands = "made-up-template-value", []
         self.templates["claude-code"]["env"]["EXTRA"] = value
@@ -168,10 +226,13 @@ class StartStop(Case):
                 self.assertEqual(self.post("start", **change)[0], 400)
         for raw in (b"", b"[]", b"{", b"\xff", b"[" * 100000, b'{"id": "request-1"}'):
             self.assertEqual(self.actions.post("start", None, raw)[0], 400)
-        for name, extra, logged in (("a b", {}, "a clear, answered 400"), ("a@b", {"env": "x"}, "a clear, answered 400"),
-                                    ("a@b", {"request_id": "request-1"}, "a clear of a@b, answered 403")):
+        for name, extra, logged in (
+                ("a b", {}, "a clear (request request-9), answered 400"),
+                ("a@b", {"env": "x"}, "a clear (request request-9), answered 400"),
+                ("a@b", {}, "a clear of a@b (request request-9), answered 403"),
+                ("a@b", {"request_id": "bad\nrequest"}, "a clear, answered 400")):      # not an id, so not in the log
             with self.assertLogs(LOG, "WARNING") as logs:
-                self.post("clear", name, actions=self.process("stop"), **extra)
+                self.post("clear", name, actions=self.process("stop"), **dict({"request_id": "request-9"}, **extra))
             self.assertIn(logged, logs.output[0])
         self.assertEqual((self.runtime.spawns, os.path.exists(self.path("state"))), ([], False))
 

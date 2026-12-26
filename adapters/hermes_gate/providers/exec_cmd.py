@@ -10,7 +10,7 @@ EXEC_GATE_INHERIT_ENV), never the worker's own env.
 Optional, for agents that `fleetctl start` starts: EXEC_GATE_PREPARE_COMMAND runs before the start with four more
 arguments, name, harness, account and folder, and prints {"env": {...}}. Only names in EXEC_GATE_PREPARE_ENV are accepted.
 Anything else refuses the start. EXEC_GATE_CLEANUP_COMMAND gets the same arguments when the agent was stopped or its start
-failed (command.py runs both).
+failed (command.py runs both). It must be harmless when the prepare command never finished.
 """
 import json, os, shlex, subprocess
 
@@ -43,21 +43,15 @@ def config(env):
     return {"argv": argv}
 
 
-def prepare_session(spec, env):
+def prepare_session(spec, env, save):
     argv, after = _argv(env, "EXEC_GATE_PREPARE_COMMAND"), _argv(env, "EXEC_GATE_CLEANUP_COMMAND")
     if not argv:
         return None
+    command.inherit_env(env)            # a bad setting stops both commands, so refuse before there is anything to clean up
     args = [spec[k] for k in ("name", "harness", "account", "folder")]
-    cleanup = after + args if after else None
-    try:
-        return _session_env(command.run(argv + args, env), command.csv(env.get("EXEC_GATE_PREPARE_ENV"))), cleanup
-    except BaseException as e:          # it may have set up half of it
-        if cleanup:
-            try:
-                command.run(cleanup, env)
-            except ValueError as failed:
-                raise ValueError("%s, and the clean-up failed too: %s" % (str(e) or type(e).__name__, failed)) from None
-        raise
+    if after:
+        save(after + args)
+    return _session_env(command.run(argv + args, env), command.csv(env.get("EXEC_GATE_PREPARE_ENV")))
 
 
 def _session_env(text, allowed):

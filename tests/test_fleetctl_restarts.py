@@ -73,6 +73,44 @@ def test_a_request_only_queues_and_the_sweep_restarts():
     assert rig.rt.kills == ["agent-a"] and rig.refused == rig.pages() == [] and rig.sup._awaited == {}
 
 
+def test_restarting_has_no_gap():
+    rig, seen = Rig(), []
+    rig.sweep(970)
+    look = lambda *_: seen.append(rig.sup.restarting("agent-a"))
+    assert rig.sup.request_restart("agent-a", "asked", started=look)    # told between leaving the queue and being awaited
+    rig.sweep(1000)
+    assert seen == [True] and rig.sup._restarting == set()
+
+    s = TS.Stall(stall_restart=True)
+    s.run(300)
+    s.dm()
+    kill = s.rt.kill
+    s.rt.kill = lambda name: seen.append(s.sup.restarting(name)) or kill(name)
+    s.run(630)
+    assert seen == [True, True] and s.rt.kills == ["helper-b"]
+    s.say("up")
+    s.run(60)
+    assert not s.sup.restarting("helper-b"), "over once a sweep has seen it alive"
+
+
+def test_a_start_by_an_ordinary_sweep_counts_as_restarting():
+    rig, seen = Rig(TS._row("agent-a"), TS._row("agent-b")), []
+    rig.sweep(970)                                      # both up: what restarting() reads until the next sweep ends
+    rig.rt.alive.clear()
+    spawn = rig.rt.spawn
+
+    def look(name, *args, **kw):
+        seen.append((name, rig.sup.restarting("agent-a")))
+        return spawn(name, *args, **kw)
+
+    with patch.object(rig.rt, "spawn", look):
+        rig.sweep(1000)
+    assert seen == [("agent-a", True), ("agent-b", True)], "from its start to the end of the sweep"
+    assert rig.sup.restarting("agent-a") and rig.sup._restarting == set()
+    rig.sweep(1030)
+    assert not rig.sup.restarting("agent-a")
+
+
 def test_one_agent_is_touched_per_sweep():
     rig = Rig(*[TS._row("agent-" + x) for x in "abc"])
     for name in ("agent-a", "nobody", "agent-b"):

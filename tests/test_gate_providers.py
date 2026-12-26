@@ -480,18 +480,20 @@ def test_portcullis03_bad_config_refuses():
 SESSION = {"name": "job-a", "harness": "codex", "account": "", "folder": "/srv/a b"}
 
 
-def refused(**env):
+def refused(saved=None, **env):
     try:
-        P.prepare_session(SESSION, dict(env, EXEC_GATE=env.get("EXEC_GATE", "exec")))
+        P.prepare_session(SESSION, [].append if saved is None else saved.append,
+                          dict(env, EXEC_GATE=env.get("EXEC_GATE", "exec")))
     except ValueError as e:
         return str(e)
     raise AssertionError("%r must refuse the start" % env)
 
 
 def test_prepare_session_without_the_hook_or_its_setting():
+    saved = []
     for name in ("deny", "none", "portcullis", "portcullis03", "exec"):
-        assert P.prepare_session(SESSION, {"EXEC_GATE": name}) is None, name
-    assert P.prepare_session(SESSION, {}) is None
+        assert P.prepare_session(SESSION, saved.append, {"EXEC_GATE": name}) is None, name
+    assert P.prepare_session(SESSION, saved.append, {}) is None and saved == []
     assert "unknown exec gate" in refused(EXEC_GATE="exce")
     ok("prepare_session: None without a hook or its command; an unknown gate refuses")
 
@@ -506,23 +508,27 @@ print(json.dumps({"env": {"GATE_DIR": "/run/gate/" + sys.argv[2]}}))
 """ % seen) + " --new", "EXEC_GATE_CLEANUP_COMMAND": script(d, "cleanup", """import json, sys
 json.dump(sys.argv[1:], open(%r, "w"))
 """ % seen)}
-        extra, cleanup = P.prepare_session(SESSION, env)
+        saved = []
+
+        def save(cleanup):
+            assert not os.path.exists(seen), "the clean-up must be saved before the prepare command runs"
+            saved.append(cleanup)
+        extra = P.prepare_session(SESSION, save, env)
         assert extra == {"GATE_DIR": "/run/gate/job-a"}, extra
         argv, names, cwd = json.load(open(seen))
         assert argv == ["--new", "job-a", "codex", "", "/srv/a b"] and cwd == "/", (argv, cwd)
         assert "GATE_KEY" not in names and "EXEC_GATE" not in names and "TZ" in names, names
+        (cleanup,) = saved
         P.clean_up(json.loads(json.dumps(cleanup)), env)
         assert json.load(open(seen)) == ["job-a", "codex", "", "/srv/a b"]
         del env["EXEC_GATE_CLEANUP_COMMAND"]
-        assert P.prepare_session(SESSION, env)[1] is None
+        assert P.prepare_session(SESSION, saved.append, env) == extra and len(saved) == 1
     ok("exec prepare_session: arguments, minimal env and the listed names; the clean-up is a plain JSON list")
 
 
-def test_exec_prepare_session_refuses_and_cleans_up():
+def test_exec_prepare_session_refuses_and_leaves_a_clean_up():
     with tempfile.TemporaryDirectory() as d:
-        cleaned = os.path.join(d, "cleaned")
-        env = {"EXEC_GATE_PREPARE_ENV": "GATE_DIR",
-               "EXEC_GATE_CLEANUP_COMMAND": script(d, "cleanup", "open(%r, 'w').close()\n" % cleaned)}
+        env = {"EXEC_GATE_PREPARE_ENV": "GATE_DIR", "EXEC_GATE_CLEANUP_COMMAND": "/bin/true"}
         hang = "import subprocess, time\nsubprocess.Popen(['sleep', '30'])\ntime.sleep(30)\n"
         saved, P.command.TIMEOUT_S = P.command.TIMEOUT_S, 2.0
         try:
@@ -530,16 +536,47 @@ def test_exec_prepare_session_refuses_and_cleans_up():
                               ("print('[]')\n", "no JSON"), ("print('{}')\n", "no JSON"), ("", "no JSON"),
                               ("print('{\"env\": [\"GATE_DIR\"]}')\n", "no JSON"), ("print('x' * 70000)\n", "more than"),
                               ("print('{\"env\": {\"PATH\": \"made-up\"}}')\n", "'PATH', which EXEC_GATE_PREPARE_ENV")):
-                said = refused(EXEC_GATE_PREPARE_COMMAND=script(d, "prepare", body), **env)
+                cleanups = []
+                said = refused(cleanups, EXEC_GATE_PREPARE_COMMAND=script(d, "prepare", body), **env)
                 assert why in said and "made-up" not in said, (body, said)
-                os.unlink(cleaned)      # raises when the clean-up did not run
+                assert cleanups == [["/bin/true", "job-a", "codex", "", "/srv/a b"]], cleanups
         finally:
             P.command.TIMEOUT_S = saved
         assert "absolute path" in refused(EXEC_GATE_PREPARE_COMMAND="prepare")
         assert "did not run" in refused(EXEC_GATE_PREPARE_COMMAND=os.path.join(d, "missing"))
-        env["EXEC_GATE_CLEANUP_COMMAND"] = "/bin/false"
-        assert "clean-up failed too" in refused(EXEC_GATE_PREPARE_COMMAND="/bin/false", **env)
-    ok("exec prepare_session: a failure, a time-out, a wrong answer or a name not listed refuses, after a clean-up")
+        cleanups = []
+        assert "non-identifier" in refused(cleanups, EXEC_GATE_PREPARE_COMMAND="/bin/true", EXEC_GATE_INHERIT_ENV="A-B", **env)
+        assert cleanups == [], "neither command can run, so there must be nothing to clean up"
+    ok("exec prepare_session: a failure, a time-out, a wrong answer or a name not listed refuses, with its clean-up saved")
+
+
+def test_a_command_that_cannot_be_killed():
+    """As for one that runs as root: killpg is not permitted, or only reaches another process of its group. Waiting for its
+    end would take as long as it likes."""
+    popen, killpg = P.command.subprocess.Popen, os.killpg
+
+    def spy(*args, **kw):
+        started.append(popen(*args, **kw))
+        return started[-1]
+
+    def denied(*args):
+        raise PermissionError(1, "Operation not permitted")
+    limits = P.command.TIMEOUT_S, P.command.KILL_WAIT_S
+    for kill in (denied, lambda *args: None):
+        started = []
+        P.command.TIMEOUT_S, P.command.KILL_WAIT_S = 0.2, 0.2
+        P.command.subprocess.Popen, os.killpg = spy, kill
+        try:
+            said = refused(EXEC_GATE_PREPARE_COMMAND="/bin/sh -c 'exec sleep 20'", EXEC_GATE_CLEANUP_COMMAND="")
+            alive = started[0].poll() is None
+        finally:
+            P.command.TIMEOUT_S, P.command.KILL_WAIT_S = limits
+            P.command.subprocess.Popen, os.killpg = popen, killpg
+            for proc in started:
+                proc.kill()
+                proc.wait()
+        assert "took longer than 0.2s and could not be ended" in said and alive, said
+    ok("command.run: a command that can't be killed after its time limit gives a clear error, without an endless wait")
 
 
 if __name__ == "__main__":

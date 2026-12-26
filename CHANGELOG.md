@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- A `fleetctl start` or `stop` that goes half wrong now cleans up or says what is left. The gate's clean-up command is saved
+  before the prepare command runs, so `fleetctl stop` can finish a start that was killed. A failed start that can't be
+  undone reads `unclear` instead of `refused` and says what to do, and so does a `stop` that can't free the bot name.
+  A prepare command that can't be killed after its time limit gets a clear error, and the log of refused API requests has
+  the request id. Gate providers: `prepare_session` now takes a third argument, `save`. See
+  [docs/fleetctl.md](docs/fleetctl.md#preparing-the-command-gate).
+- fleetctl's heartbeats are safer to turn on. A reload no longer ends `python3 -m fleetctl serve` when the clear driver is
+  on. Answers in backticks, with a colon or with the agent's name count, and so does an answer to a message that the bus
+  reported as failed. A silent agent is paged about once until it answers, is stood down or has its heartbeats off, and a
+  restart of fleetctl doesn't lose that page. A bus or a state folder that fails is paged, and again when more agents are
+  affected, at most every 30 minutes. An agent that is being started gets no heartbeat until it is up. Heartbeats stay off
+  by default. See [docs/fleetctl.md](docs/fleetctl.md#sending-heartbeats).
 - Fixes for `LAUNCHER_BACKEND=fleet`: a start that the other box took always ends with a comment on its ticket, also when
   the box lost its record or reports `running` for 24 hours. A box that is down no longer delays every waiting ticket,
   what it sends is checked and escaped in the log, and startup warns about starts or a box that can't be followed.

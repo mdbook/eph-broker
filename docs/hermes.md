@@ -229,7 +229,7 @@ allow-once). Add a stdlib-only module to `adapters/hermes_gate/providers/` and r
 `PROVIDERS`. The package docstring is the full interface: `NAME`, `LABEL`, `FLOOR_FILES`, `FLOOR_TERMS`,
 `config(env)` (broker side, raise `ValueError` on a bad config) and `judge(request, cfg)` (runs inside the worker's
 harness, returns `{"decision", "reason", "token"}`), plus the optional `floor_terms(cfg)` (names your gate's own
-state, so the floor protects it with no extra site key), `override_hint(cfg)` and `prepare_session(spec, env)` (sets the
+state, so the floor protects it with no extra site key), `override_hint(cfg)` and `prepare_session(spec, env, save)` (sets the
 gate up before `fleetctl start` starts an agent, see [fleetctl.md](fleetctl.md#preparing-the-command-gate)).
 `providers/portcullis.py` is the worked example.
 

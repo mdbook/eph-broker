@@ -187,7 +187,7 @@ def test_a_failing_bus_is_paged_once_and_nobody_is_called_silent():
         r.bus.down = True
         for at in range(0, 400):
             assert r.sweep(at) == []
-        assert [s for s, _ in r.pager.pages] == ["heartbeat-bus"], r.pager.pages
+        assert [text.rsplit(": ", 1)[1] for _, text in r.pager.pages] == ["a", "a, b"], r.pager.pages
         r.bus.down = ()
         got = [name for at in range(400, 431) for name in r.names(at)]
         assert sorted(got) == ["a", "b"], got
@@ -195,7 +195,168 @@ def test_a_failing_bus_is_paged_once_and_nobody_is_called_silent():
         for at in range(431, 500):
             r.sweep(at)
         assert [name for name, _ in r.bus.dms].count("b") >= 2, "one agent out of reach does not stop the others"
-        assert [s for s, _ in r.pager.pages] == ["heartbeat-bus"] * 2, "a new failure is a new page"
+        assert [s for s, _ in r.pager.pages] == ["heartbeat-bus"] * 3, "a new failure is a new page"
+
+
+def test_common_spellings_of_an_answer():
+    for name in ("coder", "coder-2", "build box"):
+        run_id = "hb-%s-%d" % (name, T0)
+        for text in ("`TASKS_COMPLETE {id}`", "TASKS_COMPLETE `{id}`", "`TASKS_COMPLETE` {id}", "```\nTASKS_COMPLETE {id}\n```",
+                     "TASKS_COMPLETE: {id}", "TASKS_COMPLETE:\n`{id}`.", "TASKS_COMPLETE\n{id}", "TASKS_COMPLETE {id}, all done",
+                     "TASKS_COMPLETE {id},see-3", "TASKS_COMPLETE {name} {id}", "TASKS_COMPLETE `{name}`: {id} ok",
+                     "**TASKS_COMPLETE** {id}"):
+            with rig([name]) as r:
+                r.sweep(0)
+                r.bus.dm_from(name, text.replace("{id}", run_id).replace("{name}", name))
+                assert r.state(name.replace(" ", "%20")) == H.COMPLETE, (name, text)
+    with rig(["coder", "coder-2"]) as r:
+        r.sweep(0)
+        for sender, text in (("coder", "TASKS_COMPLETE coder-2 " + ID), ("coder", "`TASKS_COMPLETE hb-coder-2-%d`" % T0),
+                             ("coder-2", "TASKS_COMPLETE: " + ID), ("coder-2", "TASKS_COMPLETE coder " + ID),
+                             ("coder", "I am not at TASKS_COMPLETE " + ID), ("coder", "`clear-request`")):
+            r.bus.dm_from(sender, text)
+            assert r.state() == r.state("coder-2") == H.PENDING and r.driver.results == {}, (sender, text)
+
+
+def test_one_page_until_the_agent_answers():
+    def pages(r):
+        return [s for s, _ in r.pager.pages].count("heartbeat:coder")
+
+    for word, at in (("TASKS_COMPLETE", 605), ("TASKS_DEFERRED", 605), ("TASKS_DEFERRED", 727)):
+        with rig() as r:
+            sent = [(at, text) for at in range(0, 600) for _, text in r.sweep(at)]
+            assert pages(r) == 1 and len(sent) > 16, "still asked, not paged again"
+            r.restart()
+            for minute in range(600, at + 1):
+                sent += [(minute, text) for _, text in r.sweep(minute)]
+            r.bus.dm_from("coder", "%s %s" % (word, sent[-1][1].split()[1]))
+            for minute in range(at + 1, at + 400):
+                r.sweep(minute)
+            assert pages(r) == 2, "silent again after it had answered"
+
+
+def test_a_page_that_did_not_go_out_comes_later():
+    def killed(r, text, subject):
+        raise KeyboardInterrupt                         # not an Exception: nothing after the page runs
+
+    def failed(r, text, subject):
+        r.sender.store.save = full
+        return False
+
+    def full(name, record):
+        raise OSError("full")
+
+    for page in (killed, failed):
+        with rig() as r:
+            for at in (0, 30, 60, 90):
+                r.sweep(at)
+            with patch.object(r.pager, "escalate", lambda text, subject: page(r, text, subject)):
+                try:
+                    r.sweep(120)
+                    assert page is failed
+                except KeyboardInterrupt:
+                    r.restart()
+            r.sender.store.__dict__.pop("save", None)   # there is room again
+            for at in range(121, 1000):
+                r.sweep(at)
+            assert [s for s, _ in r.pager.pages] == ["heartbeat:coder"], (page.__name__, r.pager.pages)
+
+
+def test_a_dry_run_shows_one_page_per_silent_agent():
+    with rig(live=False) as r, logged() as lines:
+        for at in range(0, 600):
+            r.sweep(at)
+        assert len([x for x in lines if ": escalate " in x]) == 1, lines
+
+
+def test_a_flapping_bus_is_paged_at_most_every_half_hour():
+    with rig([TC.row("a", heartbeat_interval_normal=60)]) as r:
+        paged = []
+        for at in range(0, 100):                        # every other minute a message fails, and the next one gets through
+            r.bus.down = () if at % 2 else True
+            before = len(r.pager.pages)
+            for name, text in r.sweep(at):
+                r.bus.dm_from(name, "TASKS_COMPLETE " + text.split()[1])
+            assert bool(r.sender._unsent) == bool(r.bus.down)
+            paged += [at] * (len(r.pager.pages) - before)
+        assert paged == [0, 30, 60, 90], paged
+        r.bus.down = True
+        r.sweep(-600), r.sweep(-598)                    # the first one only resets the saved times
+        assert len(r.pager.pages) == 5, "a clock that was set back mutes nothing"
+
+
+def test_a_state_failure_that_spreads_is_paged_again():
+    with rig(["a", "b", "c"]) as r:
+        full, paged, save = {"a"}, [], r.sender.store.save
+
+        def save_some(name, record):
+            if name in full:
+                raise OSError("full")
+            save(name, record)
+
+        r.sender.store.save = save_some
+        for at in range(0, 200):
+            if at == 3:                                 # its answer can't be saved
+                full.add("b")
+                r.bus.dm_from("b", "TASKS_COMPLETE hb-b-%d" % T0)
+            if at == 40:
+                full.add("c")
+            before = len(r.pager.pages)
+            r.sweep(at)
+            paged += [(at, text.split("until it can: ")[1].split(" (")[0]) for _, text in r.pager.pages[before:]]
+        assert paged == [(0, "a"), (30, "a, b"), (60, "a, b, c")], paged
+
+
+def test_an_agent_out_of_reach_does_not_hide_an_outage():
+    with rig(["a", "b", "c"]) as r:
+        def named(down, start):
+            """Who each page about the bus names, in 5 hours from minute `start` with `down` out of reach."""
+            del r.pager.pages[:]
+            r.bus.down = down
+            for at in range(start, start + 300):
+                r.sweep(at)
+            return [text.rsplit(": ", 1)[1] for subject, text in r.pager.pages if subject == "heartbeat-bus"]
+
+        assert named(("a",), 0) == ["a"]
+        for start in (300, 900):                        # the second outage is news too
+            pages = named(True, start)
+            assert 1 <= len(pages) <= 2 and pages[-1] == "a, b, c", pages
+            assert named(("a",), start + 300) == []
+
+
+def test_a_state_folder_that_cannot_be_written_is_paged_once():
+    with rig(["a", "b"]) as r:
+        (Path(r.folder) / HS.FOLDER_NAME).write_text("a file, not a folder")
+        for at in range(0, 200):
+            assert r.sweep(at) == []
+        assert len(r.pager.pages) == 1 and "saved state can't be used" in r.pager.pages[0][1], r.pager.pages
+        assert ": a, b (" in r.pager.pages[0][1] and r.folder not in r.pager.pages[0][1], r.pager.pages
+        (Path(r.folder) / HS.FOLDER_NAME).unlink()
+        assert r.names(200) == ["a", "b"] and len(r.pager.pages) == 1
+        with patch.object(H.os, "replace", side_effect=OSError("full")):
+            r.sweep(230)
+        assert len(r.pager.pages) == 2, "a new failure is a new page"
+
+
+def test_an_answer_to_a_try_that_was_taken_back_counts():
+    def lost(name, text):
+        r.bus.dms.append((name, text))
+        return False
+
+    for word, state in (("TASKS_COMPLETE", H.COMPLETE), ("TASKS_DEFERRED", H.DEFERRED)):
+        for answered_at in (0, 1, 3):                   # before the next try, after a failed one, after one that worked
+            with rig() as r:
+                with patch.object(r.bus, "send_dm", lost):
+                    r.sweep(0)
+                    r.restart()
+                    if answered_at:
+                        r.sweep(1)
+                if answered_at == 3:
+                    assert len(r.sweep(3)) == 1
+                assert all(ID in text for _, text in r.bus.dms), r.bus.dms
+                r.bus.dm_from("coder", "%s %s" % (word, ID))
+                assert r.state() == state and r.names(4) == [], (word, answered_at)
+                assert r.names(34) == (["coder"] if state == H.DEFERRED else [])
 
 
 def test_an_answer_to_a_message_that_seemed_lost_counts():

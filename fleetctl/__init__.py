@@ -17,6 +17,7 @@ Modules:
             ceiling, one force-clear (through the clear driver) when idle with a clean tree above the floor.
   status    what the running parts report in `GET /health` and `GET /fleetctl/status`, without error texts.
   tree_check  the watcher's clean-tree check as a command, for a row's `tree_cmd` to run as the agent's account.
+  leases    the IdentityLease interface (FileLease ships): lends bot identities from a pool. No caller yet.
   heartbeat the heartbeat plan: who is due, who gets a reminder, who is escalated. It sends nothing and has no caller yet.
   models    the ModelPolicy interface: an agent's model and effort per mode, from a JSON file or a site's command.
 

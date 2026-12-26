@@ -284,13 +284,14 @@ def git_tree_clean(cwd, timeout_s=DEFAULT_GIT_TIMEOUT_S, untracked_s=DEFAULT_UNT
 
     Anything that cannot be told is not clean: a directory that is not a repo, a failed git, a folder git cannot
     look into, an untracked file that cannot be read, an untracked nested repo, or a check that takes longer than
-    `timeout_s` in all.
+    `timeout_s` in all. A linked worktree of the same repo that git lists as untracked is judged by its own status, as
+    a submodule is, with every untracked file counting and no ignored names.
 
     The repo may belong to another account, whose config this process must not obey: see _TreeGit."""
     if not cwd:
         return TreeCheck(False, "no cwd to check")
     try:
-        path = _unsaved_path(_repo_top(cwd), time.monotonic() + timeout_s, untracked_s, clock(), ignore)
+        path = _unsaved_path(_repo_top(cwd), time.monotonic() + timeout_s, untracked_s, clock(), set(), ignore)
     except (subprocess.TimeoutExpired, TimeoutError):
         return TreeCheck(False, "the git check timed out after %gs" % timeout_s)
     except (OSError, subprocess.SubprocessError, _GitFailed) as e:
@@ -343,6 +344,7 @@ class _TreeGit:
         self.env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_CEILING_DIRECTORIES=os.path.dirname(top),
                         GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="none", LC_ALL="C", EPH_GIT_EMPTY="")
         self.no_filters = self._no_repo_filters()
+        self._worktrees = None                          # has_worktree() reads the list when it first needs it
 
     def run(self, *args, ok=(0,)):
         r = subprocess.run(worktree._wt_argv(self.top, *args), env=self.env, stdin=subprocess.DEVNULL,
@@ -392,19 +394,45 @@ class _TreeGit:
         out = os.fsdecode(self.run("ls-files", "--stage", "-z").stdout)
         return [entry.partition("\t")[2] for entry in out.split("\0") if entry.startswith("160000 ")]
 
+    def has_worktree(self, path):
+        """True when the folder at the real path `path` is a linked worktree of this repo. This repo's own list must
+        name it, since anyone can write a `.git` file. The folder must also still be that worktree: a clone put in
+        its place stays listed, and a core.worktree of its own would have git look at another folder."""
+        if self._worktrees is None:
+            out = os.fsdecode(self.run("worktree", "list", "--porcelain", "-z").stdout)
+            self._worktrees = {os.path.realpath(field[len("worktree "):]) for field in out.split("\0")
+                               if field.startswith("worktree ")}
+        if path not in self._worktrees:
+            return False
+        common = os.fsdecode(self.run("rev-parse", "--git-common-dir").stdout)[:-1]
+        linked = _TreeGit(path, self.deadline)
+        git_dir = os.fsdecode(linked.run("rev-parse", "--absolute-git-dir").stdout)[:-1]
+        return (os.path.dirname(os.path.realpath(git_dir))
+                == os.path.join(os.path.realpath(os.path.join(self.top, common)), "worktrees")
+                and os.path.realpath(linked.root()) == path)
+
 
 def _lines(stderr):
     return [x.strip() for x in os.fsdecode(stderr).splitlines() if x.strip()]
 
 
-def _unsaved_path(top, deadline, untracked_s, now, ignore=()):
-    """The first path with unsaved work in the repo at `top` or its submodules, or None when there is none."""
+def _unsaved_path(top, deadline, untracked_s, now, seen, ignore=()):
+    """The first path with unsaved work in the repo at `top`, its submodules or the linked worktrees that its status
+    lists, or None when there is none. `seen` collects the folders looked at, so no worktree leads back to one."""
+    seen.add(top)
     git = _TreeGit(top, deadline)
     entries = [(xy, path) for xy, path in git.status() if not (path in ignore and xy in _CONTENT_CHANGES)]
     root = git.root()
     for xy, path in entries:
         if time.monotonic() >= deadline:
             raise TimeoutError()
+        if xy == "??" and path.endswith("/"):         # a nested repo: git lists every other file by itself
+            nested = os.path.realpath(os.path.join(root, path))
+            if nested not in seen and git.has_worktree(nested):
+                found = _unsaved_path(nested, deadline, 0, now, seen)
+                if found is None:
+                    continue
+                return os.path.join(path, found)
         if xy != "??" or untracked_s <= 0 or not _old_file(os.path.join(root, path), now, untracked_s):
             return path
     for path in git.submodules():
@@ -414,7 +442,7 @@ def _unsaved_path(top, deadline, untracked_s, now, ignore=()):
         except (FileNotFoundError, NotADirectoryError):
             continue                                    # not checked out: it holds no work
         # The untracked window and the ignored names are for the agent's own repo, not for the ones inside it.
-        found = _unsaved_path(os.path.realpath(sub), deadline, 0, now)
+        found = _unsaved_path(os.path.realpath(sub), deadline, 0, now, seen)
         if found is not None:
             return os.path.join(path, found)
     return None

@@ -62,6 +62,7 @@ run 2 python3 tests/test_fleetctl_context.py
 run 2 python3 tests/test_fleetctl_mode.py
 run 2 python3 tests/test_fleetctl_models.py
 run 2 python3 tests/test_fleetctl_watchdog.py
+run 2 python3 tests/test_fleetctl_leases.py
 run 2 python3 tests/test_fleetctl_usage.py
 run 2 python3 tests/test_fleetctl_heartbeat.py
 run 2 python3 tests/test_fleetctl_status.py

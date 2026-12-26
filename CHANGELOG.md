@@ -4,6 +4,8 @@
 
 - The broker no longer sends a `NO-FIRST-TURN` alert for a ticket that is waiting for a free turn slot or a repository
   lock. The five minutes to start count again from the end of the wait.
+- fleetctl has a store that lends bot identities from a pool to temporary agents, never one identity to two agents. It
+  is off by default and nothing uses it yet. See [docs/fleetctl.md](docs/fleetctl.md#identity-leases).
 - fleetctl can read plan usage files and work out which mode the usage calls for (`fleetctl/usage.py`). Nothing uses
   the answer yet. See [docs/fleetctl.md](docs/fleetctl.md#plan-usage).
 - The Fleet view reads fleetctl's own status file. With `SUPERVISOR_STATUS_PATH` set to the file at
@@ -53,6 +55,9 @@
   [docs/fleetctl.md](docs/fleetctl.md#harness-drivers).
 - New module `fleetctl/heartbeat.py` plans fleet heartbeats: who is due, who gets a reminder and who is escalated.
   Nothing calls it yet and it sends nothing. See [docs/fleetctl.md](docs/fleetctl.md#the-heartbeat-plan).
+- A clean linked git worktree inside an agent's repo no longer makes the fleetctl context watcher call that repo dirty.
+  Unsaved work in the worktree still holds back the force-clear, and so does any other nested repo. See
+  [docs/fleetctl.md](docs/fleetctl.md#the-context-watcher).
 - A fleetctl clear for a Hermes or Codex agent is no longer refused because one status reply was slow. The broker asks
   again until `FLEETCTL_IDLE_WAIT_S` is over, and still sends `/new` only after an idle answer. If the time runs out
   on a slow reply, the refusal says that the agent's gateway did not answer in time.

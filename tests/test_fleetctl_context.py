@@ -888,6 +888,98 @@ class ForeignTreeTests(unittest.TestCase):
             self.assertEqual(self.check(ignore=("new.txt",)), (False, "unsaved changes, first in module/new.txt"))
         self.assertFalse(os.path.exists(self.ran))
 
+    def add_worktree(self, rel="trees/a b", cwd=None):
+        path = os.path.join(self.dir, rel)
+        self.git("worktree", "add", "-q", "--detach", path, cwd=cwd)
+        return path
+
+    def test_a_clean_linked_worktree_is_clean_and_its_config_runs_nothing(self):
+        self.write(".gitattributes", "NOW.md filter=x\n")
+        self.commit()
+        tree = self.add_worktree()
+        self.add_worktree("trees/a b/inner", cwd=tree)          # one inside the other
+        self.git("config", "filter.x.clean", self.script)
+        self.git("config", "core.fsmonitor", self.script)
+        self.dirty_stat("NOW.md", cwd=tree)
+        with patch.dict(os.environ, GIT_TEST_ASSUME_DIFFERENT_OWNER="1"):
+            self.assertEqual(self.check(), (True, ""))
+            self.assertEqual(self.check(tree), (True, ""))      # from a worktree that holds another
+        self.assertFalse(os.path.exists(self.ran))
+        self.write("sub/work.txt", "two\n")                     # the check goes on after a clean worktree
+        self.write("zz.txt")
+        self.assertEqual(self.check(), (False, "unsaved changes, first in sub/work.txt"))
+        self.git("checkout", "-q", "sub/work.txt")
+        self.assertEqual(self.check(), (False, "unsaved changes, first in zz.txt"))
+
+    def test_work_in_a_linked_worktree_blocks(self):
+        tree = self.add_worktree()
+        self.write("trees/a b/new.txt")
+        # Neither the untracked window nor the ignored names reach into the worktree.
+        late = dict(untracked_s=3600, clock=lambda: time.time() + 7200)
+        self.assertEqual(self.check(ignore=("new.txt",), **late),
+                         (False, "unsaved changes, first in trees/a b/new.txt"))
+        os.unlink(os.path.join(tree, "new.txt"))
+        self.assertTrue(self.check())
+        self.write("trees/a b/NOW.md", "two\n")
+        self.assertEqual(self.check(ignore=("NOW.md",), **late),
+                         (False, "unsaved changes, first in trees/a b/NOW.md"))
+        self.git("add", "NOW.md", cwd=tree)
+        self.assertEqual(self.check().reason, "unsaved changes, first in trees/a b/NOW.md")
+
+    def test_an_ignored_worktree_is_not_looked_at(self):
+        self.write(".gitignore", "trees/\n")
+        self.commit()
+        self.add_worktree()
+        self.write("trees/a b/new.txt")
+        self.assertEqual(self.check(), (True, ""))
+
+    def test_other_nested_repos_still_block(self):
+        blocked = (False, "unsaved changes, first in nested/")
+        nested = os.path.join(self.dir, "nested")
+        self.git("clone", "-q", self.dir, nested)
+        self.assertEqual(self.check(), blocked)
+        shutil.rmtree(nested)
+        other = os.path.join(self.base, "other")
+        self.git("clone", "-q", self.dir, other)
+        self.add_worktree("nested", cwd=other)                  # a worktree of another repo
+        self.assertEqual(self.check(), blocked)
+        shutil.rmtree(nested)
+        self.add_worktree("nested")
+        self.assertTrue(self.check())
+        shutil.rmtree(nested)
+        self.git("clone", "-q", self.dir, nested)               # a clone where a listed worktree was
+        self.assertEqual(self.check(), blocked)
+
+    def test_a_forged_dot_git_file_still_blocks(self):
+        tree = self.add_worktree()
+        forged = os.path.join(self.dir, "forged")
+        shutil.copytree(tree, forged)                           # its .git file names a real worktree of this repo
+        self.assertEqual(self.check(), (False, "unsaved changes, first in forged/"))
+        shutil.rmtree(forged)
+        self.assertTrue(self.check())
+        Path(tree, ".git").write_text("gitdir: %s\n" % os.path.join(self.dir, ".git"))  # listed, but not a worktree
+        self.assertEqual(self.check(), (False, "unsaved changes, first in trees/a b/"))
+
+    def test_an_unreadable_worktree_is_a_failed_check(self):
+        self.add_worktree()
+        self.assertTrue(self.check())
+        admin, = Path(self.dir, ".git", "worktrees").iterdir()
+        (admin / "index").write_bytes(b"not an index")
+        self.assertRegex(self.check().reason, "^git failed: ")
+
+    def test_a_worktree_does_not_lead_back(self):
+        tree = self.add_worktree("tree")
+        self.git("config", "extensions.worktreeConfig", "true")
+        self.git("config", "--worktree", "core.worktree", self.dir, cwd=tree)
+        # Git shows the main folder for this worktree, so nothing has looked at the files in it.
+        for cwd in (self.dir, tree):
+            self.assertEqual(self.check(cwd), (False, "unsaved changes, first in tree/"))
+        # A folder already looked at is not looked at again, even when the list names it.
+        self.git("config", "--worktree", "--unset", "core.worktree", cwd=tree)
+        self.assertTrue(self.check())
+        deadline = time.monotonic() + 30
+        self.assertEqual(X._unsaved_path(self.dir, deadline, 0, time.time(), {tree}), "tree/")
+
     def test_ignored_file_changed(self):
         self.write("NOW.md", "two\n")
         self.assertEqual(self.check(), (False, "unsaved changes, first in NOW.md"))

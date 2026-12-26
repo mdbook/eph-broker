@@ -1129,8 +1129,17 @@ counts, so a file just copied or unpacked with an old date still blocks. These a
 - a change to a tracked file, staged or not, unless the file is in `FLEETCTL_CONTEXT_IGNORE_FILES` (below)
 - an untracked file that cannot be read
 - an untracked git repo inside the tree. Git lists it as one directory and does not look inside. Add it to
-  `.gitignore` or `.git/info/exclude` if it should not count.
+  `.gitignore` or `.git/info/exclude` if it should not count. A linked worktree of the same repo is the exception
+  (below).
 - any unsaved work inside a submodule, untracked files included, whatever its `ignore` setting in `.gitmodules`
+- any unsaved work inside a linked worktree that the repo does not ignore, untracked files included
+
+A linked worktree (`git worktree add`) inside the tree is checked by its own `git status`, within the same 10
+seconds. A clean one does not hold back the force-clear, and unsaved work in one is named with the worktree's folder in
+front. The repo's own `git worktree list` must name the folder: a `.git` file that only points at the repo is not
+enough, and a clone or a worktree of another repo still blocks. A worktree that cannot be read is a failed check. One
+that the repo ignores is not looked at. This needs git 2.36 or newer; with an older git, a linked worktree that is not
+ignored is a failed check.
 
 Some agents rewrite a small status file all the time without committing it. Name such files in
 `FLEETCTL_CONTEXT_IGNORE_FILES`, separated by commas and relative to the repo's top folder (not to `cwd`):
@@ -1263,6 +1272,34 @@ Hermes rows use `HermesContextSource`, which reads the gateway's state file: see
 | `FLEETCTL_CONTEXT_PANE_REGEX` | the claude-hud status line | The pane source's regex. One that does not compile or has no `used` group keeps the watcher off and logs an error. |
 
 A value that is not a number in range is logged and the default is used.
+
+## Identity leases
+
+`fleetctl/leases.py` lends bot identities from a pool to temporary agents, never one identity to two agents. It is
+only the store: nothing in the broker calls it yet. `IdentityLease` is the interface (`acquire(owner)`,
+`release(name, token)`, `renew(name, token)`, `list()`) and `FileLease` ships. The pool is a JSON file:
+
+```json
+{"identities": [
+  {"name": "helper-1", "bot_env": "/etc/eph-broker/bots/.helper-1-bot-env"},
+  {"name": "helper-2", "bot_env": "/etc/eph-broker/bots/.helper-2-bot-env"}
+]}
+```
+
+The store passes `bot_env` paths on and never opens the files. Two rows with the same name or file refuse the pool.
+
+- `acquire` returns a lease with a random token, which release and renew need. The state file holds only the token's
+  hash, and the token is never logged.
+- An expired lease goes to someone else only when the `owner_gone` check the caller passed in returns `True`. If the
+  check says no, can't tell or fails, or there is none, the owner keeps the lease and may still renew it.
+- A state file that is damaged, or gone after its first write, refuses every call. To start over, stop every agent
+  that holds a lease, then delete the whole state folder.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FLEETCTL_LEASE_POOL_PATH` | unset (off) | The pool file, an absolute path. |
+| `FLEETCTL_LEASE_STATE_DIR` | unset (off) | Absolute path of the private state folder, created with mode 0700 if its parent exists. Every process that lends from one pool must use the same folder and account. |
+| `FLEETCTL_LEASE_TTL_S` | `3600` | Seconds until a lease that is not renewed expires (at least 1). |
 
 ## Plan usage
 
@@ -1493,9 +1530,9 @@ host, stood down, cooldown, a clear already running, busy, dialog, wrong process
 not confirmed, a nudge never submitted), each paging exactly once, plus the settings and the off-by-default case.
 `tests/test_fleetctl_context.py` covers the context watcher: the floors file (default row, bad lines, last good
 copy), the claude-hud pane source, below the floor, one nudge at the ceiling, one force-clear when idle with a
-clean tree, a busy pane, a dirty tree, the idle clock restarting, a force-clear run through the real clear driver
-against a fake pane, a row's `tree_cmd` (a clean answer, each bad one, a child that cannot be killed), the settings
-and the off-by-default case.
+clean tree, a busy pane, a dirty tree, linked worktrees and other nested repos, the idle clock restarting, a
+force-clear run through the real clear driver against a fake pane, a row's `tree_cmd` (a clean answer, each bad one, a
+child that cannot be killed), the settings and the off-by-default case.
 `tests/test_fleetctl_mode.py` covers the fleet mode: every mode, a missing file or line, equal and conflicting
 duplicates, extra text on the line, two axes, logging once and the settings.
 `tests/test_fleetctl_models.py` covers the model table: the file and its last good copy, stand-down, an unknown agent,
@@ -1503,6 +1540,8 @@ the command with each bad answer and a hanging one, the settings and the off-by-
 `tests/test_fleetctl_watchdog.py` covers the watchdog: a sweep that stalls stops the pings and they resume when
 it returns, readiness goes out once, `SdNotify` against a real datagram socket, the settings, and the refusal to
 run inside the supervised tmux server.
+`tests/test_fleetctl_leases.py` covers the identity leases: two processes asking at once, a full pool, wrong tokens,
+expiry with the owner gone, alive and unknown, broken and lost state, and that no bot env file is opened.
 `tests/test_fleetctl_usage.py` covers plan usage: the limits, unusable readings, loosening and two accounts.
 `tests/test_fleetctl_heartbeat.py` covers the heartbeat plan: each mode, row overrides, reminders up to the escalation,
 deferral, a stood-down row, a folder that cannot be written, a full disk, a damaged file and a time in the future.

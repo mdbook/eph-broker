@@ -886,6 +886,38 @@ def test_stood_down_is_never_spawned():
     ok("a stood_down row is neither checked nor spawned; stood_down false is an ordinary row")
 
 
+def test_mode_stands_an_agent_down_without_ending_its_session():
+    from fleetctl.registry import RegistryLoader
+    reg, mode = os.path.join(_TMP.name, "mode-registry.json"), os.path.join(_TMP.name, "mode.md")
+
+    def write(path, text):
+        with open(path, "w") as f:
+            f.write(text)
+
+    write(reg, json.dumps([_row("flappy", stand_down_modes=["min"]), _row("steady", stand_down_modes=["min"])]))
+    write(mode, "FLEET_MODE: normal\n")
+    rt = FakeRuntime(alive={"steady"})
+    rt.die.add("flappy")
+    rt.kill = lambda name: (_ for _ in ()).throw(AssertionError("ended the running session of " + name))
+    with patch.dict(os.environ, {"FLEETCTL_MODE_PATH": mode, "FLEETCTL_MODE_KEYS": ""}):
+        sup = S.Supervisor(RegistryLoader(path=reg, host="box-a"), rt, escalation=FakeSink(), host="box-a",
+                           backoff_s=10, backoff_max_s=100)
+
+        def sweep(now):
+            return {n: (e["state"], e["attempts"]) for n, e in sup.sweep(now=now)["sessions"].items()}
+
+        assert sweep(1000) == {"flappy": ("spawned", 1), "steady": ("alive", 0)}
+        assert sweep(1010)["flappy"] == ("spawned", 2)              # the next try would wait until 1030
+        write(mode, "FLEET_MODE: min\n")
+        for now in (1011, 1500):
+            assert sweep(now) == {"flappy": ("stood_down", 0), "steady": ("stood_down", 0)}
+        assert len(rt.spawns) == 2 and "steady" in rt.alive
+        write(mode, "FLEET_MODE: normal\n")
+        assert sweep(1502) == {"flappy": ("spawned", 1), "steady": ("alive", 0)}
+        assert sweep(1511)["flappy"] == ("backoff", 1) and sweep(1512)["flappy"] == ("spawned", 2)
+    ok("in a listed mode an agent is not restarted and its session is left alone; after it, a fresh backoff")
+
+
 def test_codex_row_resurrects_with_its_configured_launch_command():
     rt = FakeRuntime()
     rows = [_row("codex-agent", harness="codex", launch_cmd="codex-driver --agent codex-agent",

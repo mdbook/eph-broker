@@ -6,7 +6,8 @@ a site sets its config (docs/fleetctl.md). Site specifics (host names, registry 
 Modules:
   registry  the standing-session registry: schema check, per-host filter, last-good cache.
   runtime   the SessionRuntime interface (tmux holds the shipped implementation).
-  drivers   the RuntimeDriver interface, one class per harness: is the agent alive, and what reads its context.
+  drivers   the RuntimeDriver interface, one class per harness: is the agent alive or busy, what reads its context,
+            and how it is cleared.
   bus       the Bus interface: DMs to and from agents by registry name, with the sender taken from the
             authenticated address, never the message body (zulip_bus holds the shipped implementation).
   supervise the supervise loop: restarts this host's missing, not stood-down sessions with per-row backoff.

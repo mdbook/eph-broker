@@ -5,14 +5,16 @@ import re
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from fleetctl import clear as C
 from fleetctl import context as X
 from fleetctl import drivers as D
 from fleetctl import supervise as S
+from fleetctl.panes import UNKNOWN, ClaudeCodeClassifier
 
 
 def row(**kw):
@@ -132,6 +134,29 @@ class UnknownHarnessTests(unittest.TestCase):
             sources = D.context_sources(loader, rt, X.DEFAULT_PANE_REGEX)
             self.assertEqual(sorted(sources), ["claude-code", "codex", "hermes"])
             self.assertEqual(X.RegistryContextSource(loader, sources).read("agent-a"), want)
+
+    def test_a_clear_types_nothing_and_calls_no_socket(self):
+        used = []
+
+        class Untouchable:
+            """Records every use, since the clear driver turns an exception into a refusal of its own."""
+            scope_cmd, timeout_s = "", 5.0      # settings RowRoutedRuntime copies when it is built
+
+            def __getattr__(self, attr):
+                used.append(attr)
+                raise AssertionError("used " + attr)
+
+        r = row(harness="other", codex_socket="/run/a.sock", hermes_socket="/run/a.sock")
+        page = Mock(**{"escalate.return_value": True})
+        with patch.object(D.control_socket, "call", side_effect=lambda *a, **kw: used.append("socket")):
+            drv = C.ClearDriver(FakeLoader(r), Untouchable(), ClaudeCodeClassifier(), bus=None, page=page)
+            self.assertEqual(drv.handle("agent-a"), C.ClearResult(False, "unsupported session harness"))
+            self.assertEqual(page.escalate.call_count, 1)
+            self.assertEqual(drv.observe("agent-a").state, UNKNOWN)
+            # The driver refuses on its own too, without the check in handle().
+            self.assertEqual(D.driver_for(r, Untouchable()).clear(r, Untouchable()),
+                             D.ClearOutcome(False, "unsupported session harness"))
+        self.assertEqual((used, drv._last), ([], {}))
 
 
 if __name__ == "__main__":

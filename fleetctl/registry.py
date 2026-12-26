@@ -7,6 +7,7 @@ is one standing agent session. Schema, checked on every read (a session supervis
   cwd         required, non-empty string
   launch_cmd  required, non-empty string
   stood_down  optional, bool (true: the session is retired here and must not be resurrected)
+  stand_down_modes  optional, list of fleet modes (fleetctl/mode.py) in which load() returns the row as stood down
   host        optional, non-empty string: the host that owns the session
   env         optional, object of string -> string
   harness     optional, non-empty string (default claude-code; codex uses its driver socket, hermes its gateway's
@@ -44,14 +45,36 @@ cannot flap every session. A failure before any good read yields [] (fail closed
 cache is keyed by (registry path, BROKER_HOST): rows loaded under another path or host are never returned,
 and an unconfigured load (path or host unset) drops the cache, so a re-enable starts fail closed again.
 
+MODE: with a mode source configured (FLEETCTL_MODE_PATH), load() returns a row whose `stand_down_modes` lists the
+current mode of its harness's axis with `stood_down` true, so every reader treats it like a retired row: it is not
+restarted, and a session that is running is left alone. A mode that cannot be told stands nobody down. Only the
+returned copies change, never the file or the last good set.
+
 The host predicates (host_matches, live_elsewhere) are shared with zulip_wake.py so the chat auto-reply and
 the supervisor agree on who owns a session.
 """
-import json, logging, os, re, shlex, urllib.parse
+import json, logging, os, re, shlex, threading, urllib.parse
+
+from fleetctl import mode as fleet_mode
 
 log = logging.getLogger("eph-broker.fleetctl.registry")
 
 REQUIRED_STR = ("name", "cwd", "launch_cmd")
+
+# Shared by every loader in the process (each fleetctl part has its own), so a change is logged once and not per part.
+_mode_lock = threading.Lock()       # guards the two below and every read of the mode source
+_mode_down = set()                  # (path, host, name) of the rows the mode stands down
+_mode_env = (None, None)            # (the settings it was built from, the ModeSource or None)
+
+
+def _mode_source():
+    """The configured ModeSource, or None. Kept until its settings change, since it remembers what it has logged. Call
+    with _mode_lock held."""
+    global _mode_env
+    settings = (os.getenv("FLEETCTL_MODE_PATH", ""), os.getenv("FLEETCTL_MODE_KEYS", ""))
+    if _mode_env[0] != settings:
+        _mode_env = (settings, fleet_mode.from_env())
+    return _mode_env[1]
 
 
 def _is_argv(text):
@@ -120,6 +143,11 @@ def validate(data):
         seen.add(name)
         if "stood_down" in row and not isinstance(row["stood_down"], bool):
             raise RegistryError("registry: row %d (%s): stood_down must be true or false" % (i, name))
+        if "stand_down_modes" in row:
+            modes = row["stand_down_modes"]
+            if not isinstance(modes, list) or not all(m in fleet_mode.MODES for m in modes):
+                raise RegistryError("registry: row %d (%s): stand_down_modes must be a list with values from %s"
+                                    % (i, name, ", ".join(fleet_mode.MODES)))
         if "host" in row and (not isinstance(row["host"], str) or not row["host"].strip()):
             raise RegistryError("registry: row %d (%s): host must be a non-empty string" % (i, name))
         for key in ("harness", "codex_context_regex"):
@@ -216,7 +244,8 @@ def named_row(name):
 
 class RegistryLoader:
     """Reads, checks and host-filters the registry on every load(). path/host default to the config read at
-    call time; tests pass both. load() never raises: on any failure it logs and returns the last good set."""
+    call time; tests pass both. load() never raises: on any failure it logs and returns the last good set, with the
+    current mode applied either way."""
 
     def __init__(self, path=None, host=None):
         self._path = path
@@ -249,8 +278,37 @@ class RegistryLoader:
             log.warning("fleetctl registry: read of %s failed (%s) - keeping last good set", path, self.error)
             if self._good_key != (path, host):
                 return []           # the last good set belongs to another path or host: fail closed
-            return [dict(r) for r in self._good or []]
+            return self._with_mode(self._good or [], path, host)
         self._good = [dict(r) for r in ours(rows, host)]
         self._good_key = (path, host)
         self.error = ""
-        return [dict(r) for r in self._good]
+        return self._with_mode(self._good, path, host)
+
+    def _with_mode(self, rows, path, host):
+        """Copies of `rows`, with stood_down true on those whose stand_down_modes lists the current mode."""
+        rows = [dict(r) for r in rows]
+        with _mode_lock:
+            source = _mode_source()
+            if source is None:
+                return rows
+            for row in rows:
+                key = (path, host, row["name"])
+                if row.get("stood_down") is True:       # retired in the file: the mode has no say
+                    _mode_down.discard(key)
+                    continue
+                mode, down = None, False
+                if row.get("stand_down_modes"):
+                    mode, error = source.for_row(row)
+                    # An unreadable mode comes back as the default with an error, so that pair stands nobody down.
+                    told = not (error and mode == fleet_mode.DEFAULT_MODE)
+                    down = told and mode in row["stand_down_modes"]
+                if down:
+                    row["stood_down"] = True
+                    if key not in _mode_down:
+                        _mode_down.add(key)
+                        log.info("fleetctl registry: %s is stood down by the mode (%s): not restarted, a running "
+                                 "session is left alone", row["name"], mode)
+                elif key in _mode_down:
+                    _mode_down.discard(key)
+                    log.info("fleetctl registry: %s is no longer stood down by the mode", row["name"])
+        return rows

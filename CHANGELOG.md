@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A fleetctl registry row can list the fleet modes in which its agent must not run (`stand_down_modes`). In those modes
+  the agent is not restarted, but a running session is not ended. Without the key or `FLEETCTL_MODE_PATH` nothing
+  changes. See [docs/fleetctl.md](docs/fleetctl.md#standing-an-agent-down-by-mode).
 - When a worker's run is over, the broker ends every process the worker started, including background commands in a
   session of their own, before it removes the worktree. When an earlier run's worktree folder can't be removed, the
   rejection now says so instead of blaming the fetch. See
@@ -66,6 +69,7 @@
 - fleetctl's liveness checks and context reading for Claude Code, Codex and Hermes sit behind one driver class per
   harness in `fleetctl/drivers.py`. Nothing behaves differently. To add a harness, see
   [docs/fleetctl.md](docs/fleetctl.md#harness-drivers).
+- fleetctl's clear and its busy check go through the same driver classes. Nothing behaves differently.
 - New module `fleetctl/heartbeat.py` plans fleet heartbeats: who is due, who gets a reminder and who is escalated.
   Nothing calls it yet and it sends nothing. See [docs/fleetctl.md](docs/fleetctl.md#the-heartbeat-plan).
 - A clean linked git worktree inside an agent's repo no longer makes the fleetctl context watcher call that repo dirty.

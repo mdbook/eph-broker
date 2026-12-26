@@ -3,7 +3,8 @@
 
 stdlib assert only, same runner shape as test_notify.py. Registry files are written to a temp dir; no network.
 """
-import json, os, sys, tempfile
+import contextlib, json, logging, os, sys, tempfile
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -89,6 +90,10 @@ def test_schema_rules():
         ([_row("a", cwd="")], "cwd"),
         ([_row("a"), _row("a")], "duplicate"),
         ([_row("a", stood_down="yes")], "stood_down"),
+        ([_row("a", stand_down_modes="min")], "stand_down_modes"),
+        ([_row("a", stand_down_modes=None)], "stand_down_modes"),
+        ([_row("a", stand_down_modes=["min", "off"])], "stand_down_modes"),
+        ([_row("a", stand_down_modes=[["min"]])], "stand_down_modes"),
         ([_row("a", host="")], "host"),
         ([_row("a", host=7)], "host"),
         ([_row("a", harness="")], "harness"),
@@ -310,6 +315,97 @@ def test_live_elsewhere_predicate():
     assert not R.live_elsewhere(_row("a", host="box-a"), "box-a")
     assert not R.live_elsewhere(_row("a"), "box-a") and not R.live_elsewhere("junk", "box-a")
     ok("live_elsewhere: a hosted, not stood-down row on another host; legacy rows claim nothing")
+
+
+@contextlib.contextmanager
+def _mode(registry, text, keys=""):
+    """A mode file holding `text`, configured with `registry` on box-a. Yields (set the file's text, or None to remove
+    it; the lines fleetctl.registry logs)."""
+    path = os.path.join(_TMP.name, "mode.md")
+
+    def set_mode(new):
+        if new is None:
+            os.remove(path)
+            return
+        with open(path, "w") as f:
+            f.write(new)
+
+    lines = []
+    handler = logging.Handler()
+    handler.emit = lambda r: lines.append(r.getMessage())
+    level = R.log.level
+    set_mode(text)
+    R.log.addHandler(handler)
+    R.log.setLevel(logging.INFO)
+    try:
+        with mock.patch.dict(os.environ, {"FLEETCTL_MODE_PATH": path, "FLEETCTL_MODE_KEYS": keys,
+                                          "FLEETCTL_REGISTRY_PATH": registry, "BROKER_HOST": "box-a"}):
+            yield set_mode, lines
+    finally:
+        R.log.removeHandler(handler)
+        R.log.setLevel(level)
+
+
+def _down(loader):
+    return [r["name"] for r in loader.load() if r.get("stood_down") is True]
+
+
+def test_mode_stands_rows_down_and_back():
+    p = _write([_row("alpha", host="box-a", stand_down_modes=["min", "zero"]), _row("beta", host="box-a"),
+                _row("retired", host="box-a", stood_down=True, stand_down_modes=["min"])], name="mode-a.json")
+    with open(p) as f:
+        before = f.read()
+    with _mode(p, "FLEET_MODE: lean\n") as (set_mode, lines):
+        loader, other = R.RegistryLoader(), R.RegistryLoader()      # each fleetctl part has its own
+        assert _down(loader) == ["retired"] and lines == []
+        for mode in ("min", "zero", "min"):
+            set_mode("FLEET_MODE: %s\n" % mode)
+            assert _down(loader) == _down(other) == ["alpha", "retired"], mode
+        assert len(lines) == 1 and "alpha is stood down by the mode (min)" in lines[0], lines
+        assert R.named_row("alpha")["name"] == "alpha"              # operator attach still finds it
+        with open(p) as f:
+            assert f.read() == before
+        _write(None, name="mode-a.json", raw="{not json")           # the last good set follows the mode too
+        assert _down(loader) == ["alpha", "retired"] and loader.error
+        set_mode("FLEET_MODE: normal\n")
+        assert _down(loader) == _down(other) == ["retired"] and loader.error
+        changes = [line for line in lines if "by the mode" in line]     # the rest are the failed registry reads
+        assert len(changes) == 2 and "alpha is no longer stood down" in changes[1], lines
+    ok("a listed mode stands a row down and leaving it undoes that, logged once each; the file is never changed")
+
+
+def test_mode_uses_the_axis_of_the_rows_harness():
+    both = {"host": "box-a", "stand_down_modes": ["zero"]}
+    p = _write([_row("alpha", **both), _row("coder", harness="codex", **both)], name="mode-b.json")
+    with _mode(p, "FLEET_MODE: normal\nCODEX_MODE: zero\n", keys="codex=CODEX_MODE") as (set_mode, _):
+        loader = R.RegistryLoader()
+        assert _down(loader) == ["coder"]
+        set_mode("FLEET_MODE: zero\nCODEX_MODE: high\n")
+        assert _down(loader) == ["alpha"]
+    ok("each row follows the mode axis of its own harness")
+
+
+def test_unreadable_mode_stands_nobody_down():
+    p = _write([_row("alpha", host="box-a", stand_down_modes=["normal", "zero"])], name="mode-c.json")
+    with _mode(p, "FLEET_MODE: zero\n") as (set_mode, _):
+        loader = R.RegistryLoader()
+        assert _down(loader) == ["alpha"]
+        for text in ("no mode here\n", "FLEET_MODE: zero until Monday\n", "FLEET_MODE: zero\nFLEET_MODE: min\n", None):
+            if text is not None:
+                set_mode("FLEET_MODE: normal\n")
+                assert _down(loader) == ["alpha"]                   # a real `normal` counts
+            set_mode(text)
+            assert _down(loader) == [], text                        # the fallback `normal` does not
+        set_mode("FLEET_MODE: zero\nFLEET_MODE: zero until Monday\n")
+        assert _down(loader) == ["alpha"]                           # told, with a warning
+    ok("a mode that cannot be told stands nobody down, also a row that lists normal")
+
+
+def test_stand_down_modes_without_a_mode_source():
+    p = _write([_row("alpha", host="box-a", stand_down_modes=["normal", "zero"])], name="mode-d.json")
+    with mock.patch.dict(os.environ, {"FLEETCTL_MODE_PATH": ""}):
+        assert _down(R.RegistryLoader(path=p, host="box-a")) == []
+    ok("without FLEETCTL_MODE_PATH the key changes nothing")
 
 
 if __name__ == "__main__":

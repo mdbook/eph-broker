@@ -58,6 +58,7 @@ A bare list of rows also works. Each row:
 | `cwd` | yes | Non-empty string: the session's working directory. |
 | `launch_cmd` | yes | Non-empty string: the command that starts the session. |
 | `stood_down` | no | `true` or `false`. `true` means the session is retired and must not be restarted. |
+| `stand_down_modes` | no | List of fleet modes (`high`, `normal`, `lean`, `min`, `zero`) in which the agent is treated as stood down, for example `["min", "zero"]`. Needs `FLEETCTL_MODE_PATH`. See [Standing an agent down by mode](#standing-an-agent-down-by-mode). |
 | `host` | no | Non-empty string: the host that owns the session. |
 | `env` | no | Object of string to string: extra environment for the session. |
 | `harness` | no | `claude-code` (default), `codex` or `hermes`. Selects the busy gate, clear path and context source per row. An unsupported name cannot clear or supply context. |
@@ -504,7 +505,7 @@ a fake transport; see `tests/test_fleetctl_bus.py`.
 ## Harness drivers
 
 `fleetctl/drivers.py` holds what fleetctl knows about each harness, one `RuntimeDriver` class per harness. The
-supervise loop and the context watcher look the driver up by the row's `harness` key (default `claude-code`):
+supervise loop, the context watcher and the clear driver look it up by the row's `harness` key (default `claude-code`):
 
 | Driver method | Answers |
 |---|---|
@@ -512,8 +513,15 @@ supervise loop and the context watcher look the driver up by the row's `harness`
 | `uses_session_server(row)` | Whether the row's session lives on a server the broker may only join. False for `run_as` rows and Hermes. |
 | `context_source(loader, pane_regex)` | The harness's [context source](#context-sources), or `None` when its context cannot be read. |
 | `kind(row)` | What `alive` asks, for log lines and pages: `session` unless overridden. Panes are read only for `session`. |
+| `observe(row, ctx)` | Whether the agent is idle or busy, as a `Classification`. Anything unclear is `unknown`, never idle. |
+| `clear(row, ctx)` | Resets the agent's context and sends the boot nudge. Returns a `ClearOutcome`. |
 
-A harness without a driver gets the existence check of its session and no context reading.
+`ctx` is a `ClearContext`: the pane gate, the nudge, the clock and the waits, plus `submitted()`, which starts the
+cooldown, and `cleared()`, which posts the compacting marker. The checks that are the same for every harness stay in
+[the clear driver](#the-clear-driver).
+
+A harness without a driver gets the existence check of its session and no context reading. A clear for it is refused,
+and nothing is typed or sent.
 
 To add a harness:
 
@@ -523,11 +531,13 @@ To add a harness:
 2. Return `False` from `alive` only when the agent is clearly gone. A timeout, a permission error or a reply you
    cannot read is `None`.
 3. For context reading, write a [context source](#context-sources) and return it from `context_source`.
-4. If the harness needs its own row keys, or should be allowed with `run_as`, extend `validate` in
+4. For clearing, write `observe` and `clear`. Call `ctx.submitted()` as soon as the reset may have run, and send only
+   fixed commands and `ctx.nudge`. Without them a `SessionDriver` subclass refuses every clear.
+5. If the harness needs its own row keys, or should be allowed with `run_as`, extend `validate` in
    `fleetctl/registry.py`.
-5. Add it to `tests/test_fleetctl_drivers.py`.
+6. Add it to `tests/test_fleetctl_drivers.py`.
 
-Clearing and the pane gates are not behind the driver: see [Pane classifier and gates](#pane-classifier-and-gates).
+The pane gates are not behind the driver: see [Pane classifier and gates](#pane-classifier-and-gates).
 
 ## The supervise loop
 
@@ -1027,8 +1037,8 @@ when `#{pane_in_mode}` is set.
 Codex does not infer idle from a captured pane. `ClearDriver.observe(name)` routes Codex rows to the command
 socket's `queue` operation. A missing socket, peer-uid mismatch, failed connection, or reply without `busy` is
 `unknown`, never idle. A busy driver or queued work is `busy`. The context watcher uses this same per-row
-observer, not the global Claude Code classifier. New backends can extend `ClearDriver.handlers` and
-`ClearDriver.observers`; context sources come from the [harness drivers](#harness-drivers).
+observer, not the global Claude Code classifier. Observers, clears and context sources come from the
+[harness drivers](#harness-drivers).
 
 ## The clear driver
 
@@ -1406,7 +1416,8 @@ The numbers are the `FLEETCTL_USAGE_` settings in [settings.md](settings.md#flee
 ## The fleet mode
 
 `fleetctl/mode.py` reads which operating mode the fleet is in: `high`, `normal`, `lean`, `min` or `zero`. It is off
-until `FLEETCTL_MODE_PATH` is set, and no other part of the broker uses it yet.
+until `FLEETCTL_MODE_PATH` is set. The registry uses it to
+[stand agents down](#standing-an-agent-down-by-mode); no other part of the broker uses it yet.
 
 The file can be any text file, such as a status page people also read. The mode is a line that starts with the key and
 holds nothing but the mode after it:
@@ -1441,6 +1452,26 @@ A mode source is a subclass of `fleetctl.mode.ModeSource` with one method, `read
 |---|---|---|
 | `FLEETCTL_MODE_PATH` | unset (off) | The mode file. |
 | `FLEETCTL_MODE_KEYS` | unset (`FLEET_MODE` for every harness) | Comma-separated `harness=KEY` pairs, for example `codex=CHATGPT_MODE`. A bad entry, or a second one for the same harness, is logged and left out. |
+
+### Standing an agent down by mode
+
+A registry row can list the modes in which its agent must not run:
+
+```json
+{"name": "helper", "host": "box-a", "cwd": "/srv/agents/helper", "launch_cmd": "run-agent helper",
+ "stand_down_modes": ["min", "zero"]}
+```
+
+While the mode of the row's harness is in the list, the supervise loop, the clear driver and the context watcher treat
+the row as if it had `"stood_down": true`. The registry file itself is never changed.
+
+- **A running session is not ended.** The agent is only not restarted once its session is gone. Until then it gets no
+  clears and no context nudges. To stop it at once, end its session yourself.
+- When the mode leaves the list, the next sweep restarts a missing agent, with its backoff starting from zero.
+- When the mode can't be read, nobody is stood down. That covers every row of the table above that gives `normal` with
+  an error text, also for an agent that lists `normal`.
+- Each change is logged once per agent, when the mode stands it down and when it no longer does.
+- `fleetctl attach` still finds the agent.
 
 ## The heartbeat plan
 
@@ -1583,7 +1614,8 @@ FLEETCTL_TMUX_TIMEOUT_S=10
 
 ## Tests
 
-`tests/test_fleetctl.py` covers the registry: host match, rows with no host, a bad file and the last-good copy.
+`tests/test_fleetctl.py` covers the registry: host match, rows with no host, a bad file, the last-good copy and
+standing an agent down by mode.
 `tests/test_fleetctl_runtime.py` covers command building, the slice refusal, timeout-as-alive and a real tmux
 server on a throwaway socket in a temp directory. The tmux cases skip on a host without tmux and never touch the
 default tmux server.

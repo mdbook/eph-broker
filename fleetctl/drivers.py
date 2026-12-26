@@ -1,17 +1,34 @@
 """fleetctl/drivers.py: what fleetctl knows about each harness, one RuntimeDriver class per harness.
 
 driver_for(row, runtime) picks the driver by the row's `harness` key (default claude-code). The supervise loop and the
-context watcher both ask it whether an agent is alive, and the watcher gets its context sources from it. A harness
-with no class here gets SessionDriver: its session's existence is checked, and its context is never read.
+context watcher both ask it whether an agent is alive, and the watcher gets its context sources from it. The clear
+driver (fleetctl/clear.py) asks it whether an agent is busy and has it do the clear. A harness with no class here gets
+SessionDriver: its session's existence is checked, its context is never read, and it is never cleared or typed into.
 
 A new harness is one class listed in DRIVERS. See docs/fleetctl.md, "Harness drivers".
 """
 import abc
+import collections
+import logging
 
-from fleetctl import codex, hermes
+from fleetctl import codex, control_socket, hermes
+from fleetctl.panes import BUSY, DIALOG, IDLE, TIMEOUT, UNKNOWN, UNSENT, Classification
 from fleetctl.runtime import RowRoutedRuntime, runtime_for
 
+log = logging.getLogger("eph-broker.fleetctl.clear")    # only the clear path logs here, under the clear driver's name
+
 DEFAULT_HARNESS = "claude-code"
+CLEAR_COMMAND = "/clear"
+UNSUPPORTED = "unsupported session harness"
+
+# What observe() and clear() need from the clear driver. gate is its PaneGate, nudge the fixed boot nudge, clock and
+# sleep drive every wait, confirm_s and submit_s bound the pane checks. submitted() starts the agent's cooldown: call
+# it as soon as the reset may have run. cleared() posts the compacting marker.
+ClearContext = collections.namedtuple("ClearContext", "gate nudge clock sleep confirm_s submit_s submitted cleared")
+
+# ok only when the clear was confirmed and the nudge submitted; reason is safe to log and page (no pane or server
+# text); paged is True when the gate has already paged this refusal.
+ClearOutcome = collections.namedtuple("ClearOutcome", "ok reason paged", defaults=(False,))
 
 
 class RuntimeDriver(abc.ABC):
@@ -39,6 +56,15 @@ class RuntimeDriver(abc.ABC):
         """A fleetctl.context.ContextSource for this harness's rows, or None when their context cannot be read.
         `loader` has load() (this host's rows), `pane_regex` is the configured status line pattern."""
 
+    @abc.abstractmethod
+    def observe(self, row, ctx):
+        """A panes.Classification of what the agent is doing. Anything unclear is UNKNOWN, never IDLE."""
+
+    @abc.abstractmethod
+    def clear(self, row, ctx):
+        """Reset the agent's context, then send the boot nudge. Returns a ClearOutcome. The clear driver has already
+        checked the sender, the cooldown and that no other clear runs. Send only fixed commands and ctx.nudge."""
+
     def kind(self, row):
         """What alive() asks, for messages: `session`, or another word when it is not the row's terminal session. The
         supervise loop reads a pane only for `session`."""
@@ -61,6 +87,32 @@ class SessionDriver(RuntimeDriver):
     def context_source(self, loader, pane_regex):
         return None
 
+    def observe(self, row, ctx):
+        return Classification(UNKNOWN, None, UNSUPPORTED)
+
+    def clear(self, row, ctx):
+        return ClearOutcome(False, UNSUPPORTED)
+
+
+def _poll_s(ctx):
+    return min(ctx.gate.poll_s, 0.5)
+
+
+def _await_idle(observe, ctx):
+    """None once `observe()` reads idle, else why /new must not be sent. A self-request arrives mid-turn: give
+    that turn time to finish, but never reset unknown state. A gateway too busy to answer one read in time is
+    asked again until the same deadline; any definite answer but busy ends the wait."""
+    deadline = ctx.clock() + ctx.gate.idle_wait_s
+    while True:
+        cur = observe()
+        if cur.state not in (BUSY, TIMEOUT):
+            break
+        left = deadline - ctx.clock()
+        if left <= 0:
+            return "/new refused: timed out waiting for idle (%s)" % cur.detail
+        ctx.sleep(min(_poll_s(ctx), left))
+    return None if cur.state == IDLE else "/new refused: %s (%s)" % (cur.state, cur.detail)
+
 
 class ClaudeCodeDriver(SessionDriver):
     harness = "claude-code"
@@ -69,6 +121,76 @@ class ClaudeCodeDriver(SessionDriver):
         from fleetctl import context                    # here, because context.py imports this module
         # The pane source only knows a name: route it to that row's own session server.
         return context.PaneRegexContextSource(RowRoutedRuntime(self.runtime, loader.load), pane_regex)
+
+    def observe(self, row, ctx):
+        return ctx.gate.observe(row["name"])
+
+    def clear(self, row, ctx):
+        name = row["name"]
+        sent = ctx.gate.deliver(name, CLEAR_COMMAND)
+        if not sent.ok:
+            return ClearOutcome(False, sent.reason, paged=True)
+        ctx.submitted()
+        cur = self._confirm_cleared(name, ctx)
+        if cur.state != IDLE:
+            return ClearOutcome(False, "/clear was submitted but the pane did not come back to an empty prompt "
+                                       "(%s: %s)" % (cur.state, cur.detail))
+        log.info("fleetctl clear: %s: /clear confirmed", name)
+        ctx.cleared()
+        nudged = ctx.gate.deliver(name, ctx.nudge)
+        if not nudged.ok:
+            return ClearOutcome(False, "boot nudge: " + nudged.reason, paged=True)
+        cur = self._submitted(name, ctx)
+        if cur is not None and self._may_retry_enter(cur, ctx):
+            # Enter did not take. Pressing it again is only safe on an idle prompt holding exactly the nudge.
+            log.warning("fleetctl clear: %s: boot nudge still in the prompt, pressing Enter once more", name)
+            cur = self._submitted(name, ctx) if ctx.gate.runtime.send_keys(name, "Enter") else cur
+        if cur is not None:
+            what = "it is still in the prompt" if self._holds_nudge(cur, ctx) else "the pane is %s (%s)" % (
+                cur.state, cur.detail)
+            return ClearOutcome(False, "the boot nudge was typed but not seen submitted: " + what)
+        log.info("fleetctl clear: %s: cleared and nudged", name)
+        return ClearOutcome(True, "cleared and nudged")
+
+    def _confirm_cleared(self, name, ctx):
+        """Wait up to confirm_s for two IDLE reads in a row and return the last read. A prompt still showing the
+        command right after Enter is waited through; a dialog seen twice ends the wait early (it will not go away
+        by itself)."""
+        deadline = ctx.clock() + ctx.confirm_s
+        prev = None
+        while True:
+            cur = ctx.gate.observe(name)
+            if prev is not None and cur.state == prev.state and cur.state in (IDLE, DIALOG):
+                return cur
+            if ctx.clock() >= deadline:
+                if cur.state == IDLE:
+                    return cur._replace(state=TIMEOUT, detail="only one idle read before the deadline")
+                return cur
+            prev = cur
+            ctx.sleep(_poll_s(ctx))
+
+    def _holds_nudge(self, cur, ctx):
+        # BUSY counts too: the classifier reports BUSY with text still queued in the prompt, which is not sent.
+        return cur.state in (UNSENT, BUSY) and cur.exact and cur.composer == ctx.nudge
+
+    def _may_retry_enter(self, cur, ctx):
+        # Narrower than _holds_nudge: a BUSY pane with the nudge queued is still not submitted, but an Enter
+        # there would land while the agent works, so it is refused and paged instead of retried. A dim part was
+        # drawn by the harness, not typed, so Enter would submit something else.
+        return cur.state == UNSENT and cur.exact and not cur.dim and cur.composer == ctx.nudge
+
+    def _submitted(self, name, ctx):
+        """None once the nudge has left the prompt: an empty prompt, idle or busy. A busy pane is not proof on its
+        own, since text typed while the agent works stays queued in the prompt. Otherwise the last read at the
+        deadline (still holding the nudge, or anything unclear)."""
+        deadline = ctx.clock() + ctx.submit_s
+        while True:
+            cur = ctx.gate.observe(name)
+            if cur.state == IDLE or (cur.state == BUSY and cur.composer == ""):
+                return None
+            if ctx.clock() >= deadline:
+                return cur
+            ctx.sleep(_poll_s(ctx))
 
 
 class CodexDriver(SessionDriver):
@@ -82,6 +204,40 @@ class CodexDriver(SessionDriver):
     def context_source(self, loader, pane_regex):
         from fleetctl import context
         return context.CodexContextSource(loader, self.runtime)
+
+    def observe(self, row, ctx):
+        return codex.observe(row)
+
+    def clear(self, row, ctx):
+        why = _await_idle(lambda: codex.observe(row), ctx)
+        if why:
+            return ClearOutcome(False, why)
+        tid0 = codex.thread_id(row)
+        lines, why = codex.call(row, {"op": "say", "text": "/new", "when": "idle", "boot": ctx.nudge},
+                                stop_on="held")
+        boot = any(d.get("type") == "boot" for d in lines or [])
+        accepted, err, reason = codex.verdict(lines)
+        if accepted or boot:
+            ctx.submitted()
+        if not boot:
+            if lines is not None and (err or reason not in ("finished", "held")):
+                # Driver errors may contain composer text. Page the verdict, never that text.
+                why = "/new %s (done=%s)" % ("busy refusal" if err and err.startswith("busy:")
+                                              else "not confirmed", reason)
+            if why and tid0:
+                tid1 = codex.thread_id(row)
+                if tid1 and tid1 != tid0:
+                    why = None                       # reset landed despite an odd or slow socket reply
+            if why:
+                return ClearOutcome(False, why + "; session reset was not confirmed")
+            ctx.submitted()
+            # No boot acknowledgement: the reset succeeded, but its nudge still needs submitting.
+            nudged, why = codex.call(row, {"op": "say", "text": ctx.nudge}, stop_on="accepted")
+            acc, error, _ = codex.verdict(nudged)
+            if not acc or error:
+                return ClearOutcome(False, "reset confirmed but boot nudge was not accepted")
+        ctx.cleared()
+        return ClearOutcome(True, "reset confirmed and boot nudge queued by codex-driver")
 
     def kind(self, row):
         return "driver" if row.get("run_as") else "session"
@@ -100,6 +256,34 @@ class HermesDriver(RuntimeDriver):
     def context_source(self, loader, pane_regex):
         from fleetctl import context
         return context.HermesContextSource(loader)
+
+    def observe(self, row, ctx):
+        return hermes.observe(row)
+
+    def clear(self, row, ctx):
+        why = _await_idle(lambda: hermes.observe(row), ctx)
+        if why:
+            return ClearOutcome(False, why)
+        lines, why = hermes.call(row, {"op": "say", "text": "/new", "when": "idle", "silent": True},
+                                 stop_on="held")
+        if lines is None:
+            return ClearOutcome(False, "/new refused: " + why)
+        _, err, reason = control_socket.verdict(lines)
+        if err and err.startswith("busy:"):
+            return ClearOutcome(False, "/new busy refusal; the session was not reset")
+        # The gateway took the request, so whatever it answered the reset may have run: cool down.
+        ctx.submitted()
+        # held: a turn started after the idle read, and /new runs when it ends.
+        if err or reason not in ("finished", "held"):
+            # The reason and the error are the server's text. Page only words from here.
+            known = reason if reason in ("finished", "held", "timeout", "closed", "oversize") else "other"
+            return ClearOutcome(False, "/new not confirmed (%s, done=%s)" % ("error" if err else "no error", known))
+        nudged, _ = hermes.call(row, {"op": "say", "text": ctx.nudge}, stop_on="accepted")
+        accepted, err, _ = control_socket.verdict(nudged)
+        if not accepted or err:
+            return ClearOutcome(False, "reset accepted but boot nudge was not accepted")
+        ctx.cleared()
+        return ClearOutcome(True, "reset accepted and boot nudge queued by the gateway")
 
     def kind(self, row):
         return "gateway"

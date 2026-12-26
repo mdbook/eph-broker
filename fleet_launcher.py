@@ -7,7 +7,9 @@ are signed (fleetctl/fleet_api.py). app.Broker decides whether a ticket gets an 
   so after a lost answer or a broker restart the same request can be asked about, and sent again if it never arrived.
 - tick() follows each start on a thread until it is ok, refused or unclear, and then calls `finished`. That call can come
   twice when the broker stops right after it.
-- A start that waited, or that has to be sent again, first asks `unwanted` whether the ticket still wants an agent.
+- A start that waited, or that has to be sent again, first asks `unwanted` whether the ticket still wants an agent. One
+  that the box took is never called off: when the box has the agent but no record of the request, it ends as unclear.
+- 24 hours of failures in a row end a start, and so do 24 hours of `running`.
 
 Nothing here runs the local launcher script: a box that doesn't answer is asked again.
 """
@@ -15,6 +17,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import threading
 import time
 
@@ -29,11 +32,14 @@ POLL_S = 5
 RECHECK_S = 30              # a start not sent by then asks for its ticket and the box's sessions again
 ARRIVES_S = 2 * fleet_api.MAX_AGE_S     # after this long the box refuses a request that is still on its way
 ALERT_AFTER = 5             # failed tries, a few minutes
+RUNNING_MAX_S = 24 * 3600   # a start that is still `running` by then ends as unclear
+BUS_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 # The box answers these before it does anything.
 NOT_DONE = {400: "the box did not accept the request", 403: "the box does not allow `start` (FLEETCTL_API_ACTIONS)",
-            404: "the box has no such address (is /fleet/v1/sessions forwarded?)",
+            404: "the box has no such address (are /fleet/v1/sessions and /fleet/v1/requests/ forwarded?)",
             409: "the box knows the request id already",
             413: "the ticket's text is too long for the box"}
+NO_RECORD = "it answers 404 for the request (is /fleet/v1/requests/ forwarded?)"
 
 
 def settings():
@@ -60,6 +66,11 @@ class FleetLauncher:
         self._unwanted, self._finished, self._alert = unwanted, finished, alert
         self.thread = None                  # the last pass (tests join it)
         self.reload()
+        for box in sorted({host, *(job["host"] for job in self.jobs.values())}):
+            try:
+                boxes.client(box)
+            except ValueError as e:
+                log.warning("fleet launcher: no agent can be started or followed on %s: %s", box, e)
 
     def reload(self):
         """Take the starts from the journal, at startup and after an intake was rolled back."""
@@ -111,6 +122,7 @@ class FleetLauncher:
                 job = dict(self.jobs.get(key) or {})
             if not job:                     # gone with a reload()
                 continue
+            since = [job.get(k) for k in ("failed_at", "running_at")]
             try:
                 try:
                     done = self._step(key, job)
@@ -118,11 +130,13 @@ class FleetLauncher:
                     known = isinstance(e, (fleet_api.FleetApiError, ValueError))
                     done = self._failed(key, job, str(e) if known else type(e).__name__)
                 if done is not None:
-                    log.info("fleet launcher: start of %s on %s: %s: %s", job["request"]["name"], job["host"],
-                             done[0] or "called off", done[1])
+                    log.info("fleet launcher: start of %s on %s: %s: %r", job["request"]["name"], job["host"],
+                             done[0] or "called off", done[1])      # %r: the box may have written the reason
                     self._finished(key, job, *done)
+                # The two 24 hour limits have to count on over a broker restart.
+                moved = since != [job.get(k) for k in ("failed_at", "running_at")]
                 with self.lock:
-                    self._put(key, None if done is not None else job, save=done is not None)
+                    self._put(key, None if done is not None else job, save=done is not None or moved)
             except Exception as e:          # the journal: the start is still in it
                 log.error("fleet launcher: %s stays as it was: %s", key, type(e).__name__)
 
@@ -138,11 +152,16 @@ class FleetLauncher:
                     raise
         if answer is None:                  # never sent, or it did not arrive
             if job["sends"] or now - job["at"] > RECHECK_S:
-                why = self._unwanted(key, boxes.sessions(client))
+                names = boxes.sessions(client)
+                if job["sends"] and request["name"] in names:
+                    return UNCLEAR, "the box lists the agent, but " + NO_RECORD, None
+                why = self._unwanted(key, names)
                 if why and now - job["sent_at"] > ARRIVES_S:
+                    if job.get("running_at"):       # it did arrive, so nobody can say that nothing runs
+                        return UNCLEAR, "%s, and %s" % (why, NO_RECORD), None
                     return None, why, None
                 if why:
-                    job["next_at"] = now + POLL_S
+                    job.update(fails=0, failed_at=0, next_at=now + POLL_S)
                     return None
             job.update(sends=job["sends"] + 1, sent_at=now)
             with self.lock:
@@ -156,22 +175,31 @@ class FleetLauncher:
                 raise
         outcome, reason, bus_name = (answer.get(k) for k in ("outcome", "reason", "bus_name"))
         if outcome in (OK, REFUSED, UNCLEAR):
-            return outcome, str(reason)[:500], bus_name if isinstance(bus_name, str) else None
+            if bus_name is not None and not (isinstance(bus_name, str) and BUS_NAME.fullmatch(bus_name)):
+                log.warning("fleet launcher: %s sent an unusable bus name for %s: %.200r", job["host"], request["name"],
+                            bus_name)
+                bus_name = None
+            return outcome, str(reason)[:500], bus_name
         if outcome != "running":
             raise ValueError("the box sent no outcome")
-        job.update(fails=0, next_at=now + POLL_S)
+        job.update(fails=0, failed_at=0, running_at=job.get("running_at") or now, next_at=now + POLL_S)
+        if now - job["running_at"] >= RUNNING_MAX_S:
+            return UNCLEAR, "still running after %d hours" % (RUNNING_MAX_S // 3600), None
         return None
 
     def _failed(self, key, job, why):
         now = time.time()
-        job["fails"] += 1
-        if now - job["at"] >= UNREAD_MAX_AGE:
+        job.update(fails=job["fails"] + 1, failed_at=job.get("failed_at") or now)
+        if now - job["failed_at"] >= UNREAD_MAX_AGE:
             return UNCLEAR if job["sends"] else REFUSED, "no usable answer for %d hours (%s)" % (
                 UNREAD_MAX_AGE // 3600, why), None
         job["next_at"] = now + unread_delay(job["fails"])
         log.warning("fleet launcher: start of %s on %s, failed try %d: %s", job["request"]["name"], job["host"],
                     job["fails"], why)
         if job["fails"] == ALERT_AFTER:
-            self._alert("the start of %s on %s can't be followed (%s). The broker keeps trying."
-                        % (job["request"]["name"], job["host"], why), subject="fleet-launch:" + key)
+            try:
+                self._alert("the start of %s on %s can't be followed (%s). The broker keeps trying."
+                            % (job["request"]["name"], job["host"], why), subject="fleet-launch:" + key)
+            except Exception as e:          # it must not undo the delay above
+                log.warning("fleet launcher: the alert for %s failed: %s", key, type(e).__name__)
         return None

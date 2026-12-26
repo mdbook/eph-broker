@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fixes for `LAUNCHER_BACKEND=fleet`: a start that the other box took always ends with a comment on its ticket, also when
+  the box lost its record or reports `running` for 24 hours. A box that is down no longer delays every waiting ticket,
+  what it sends is checked and escaped in the log, and startup warns about starts or a box that can't be followed.
 - fleetctl can switch the fleet to a cheaper mode when plan usage nears its limit, and back after the reset. It only goes
   back from a mode it set itself, and sends one message per change. Off by default: `FLEETCTL_RATCHET=log` only logs what
   it would do, `on` does it. It needs `FLEETCTL_MODE_PATH` and `FLEETCTL_USAGE_FILES`. See

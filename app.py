@@ -658,6 +658,11 @@ class Broker:
                             break
             self.coalescer._checkpoint()
         self._box_sessions = {}              # ref -> (Ticket, the box's session names or None), read together
+        self._pass = threading.local()       # .box_silent: did the other box fail to answer in this tick() already?
+        if fleet is None and self.state and self.state.get(fleet_launcher.STATE_KEY, {}):
+            log.warning("fleet launcher: LAUNCHER_BACKEND is script, but the journal still holds starts on another box "
+                        "that nobody follows now: %s. Set it back to fleet until they are over.",
+                        ", ".join(sorted(self.state.get(fleet_launcher.STATE_KEY))))
         if fleet is not None:
             self.fleet_launches = fleet_launcher.FleetLauncher(
                 *fleet, self.coalescer.lock, self.state, self._fleet_unwanted, self._fleet_finished,
@@ -805,7 +810,10 @@ class Broker:
         # An event of the launcher's row also needs to know what runs on the other box, and waits like for a ticket.
         ask_box = (self.fleet_launches is not None and ticket is not None and not self._closed_or_held(ticket)
                    and not self.router.left_row(ref, "tfa", ticket))
-        names = self.fleet_launches.sessions() if ask_box else None
+        silent = getattr(self._pass, "box_silent", None)       # None outside of tick()
+        names = self.fleet_launches.sessions() if ask_box and not silent else None
+        if ask_box and names is None and silent is False:
+            self._pass.box_silent = True
         with self.coalescer.lock:
             self._box_sessions.pop(ref, None)
             if ask_box:
@@ -1260,9 +1268,13 @@ class Broker:
         if self.fleet_launches is not None:
             self.fleet_launches.tick()
         self._alert_stuck_intake()
-        self._retry_kept_events()
-        if self._schedule() is False:        # stopped at a row whose ticket wasn't fetched: once more, with it
-            self._schedule()
+        self._pass.box_silent = False        # one failed question to the other box answers for every ticket below
+        try:
+            self._retry_kept_events()
+            if self._schedule() is False:    # stopped at a row whose ticket wasn't fetched: once more, with it
+                self._schedule()
+        finally:
+            self._pass.box_silent = None
         self._cd_retry_send_owed()
 
     def _schedule(self):
@@ -2410,6 +2422,8 @@ class Broker:
             with self.coalescer.lock:
                 self._set_tfa_launched(key, None)
         if outcome == fleet_launcher.OK:
+            with self.coalescer.lock:       # the start may have taken longer than TFA_DEDUP_S, and assigning is an event
+                self._set_tfa_launched(key, time.time())
             bot = f" with the bot name <b>{html.escape(bus_name)}</b>" if bus_name else ""
             self.adapter._post_result(
                 key, f"<p>🤖 Started the interactive agent <b>{html.escape(name)}</b> on {html.escape(host)}{bot} to work "

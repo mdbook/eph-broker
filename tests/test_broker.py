@@ -1544,6 +1544,164 @@ def test_fleet_launch_answers_without_an_outcome():
     ok("fleet launch: a start the box turns down is refused at once, one it goes silent on ends as unclear")
 
 
+def _fleet_logs():
+    return unittest.TestCase().assertLogs("eph-broker.fleet_launcher", "INFO")
+
+
+def test_fleet_launch_box_without_the_record():
+    name = "tfa-deepseek-task-9410"
+    for done, agents in ((False, [name]), (True, [name]), (True, [])):
+        with _fleet_launch_rig() as rig:
+            rig.b.ingest(dict(FLEET_EVT))
+            rig.tick()                                     # the box answers `running`, then forgets the request
+            rig.box.records, rig.box.agents, rig.done = {}, {n: {"state": "alive"} for n in agents}, done
+            rig.tick(6)
+            rig.tick(130)
+            (_tid, body), = rig.comments
+            assert "It is unclear whether" in body and "/fleet/v1/requests/" in body, body
+            assert len(rig.alerts) == len(rig.box.starts) == 1 and rig.b.fleet_launches.jobs == {}, rig.alerts
+    import fleet_launcher as F
+    assert "/fleet/v1/requests/" in F.NOT_DONE[404]
+    ok("fleet launch: a start the box took but has no record of ends as unclear, never without a word")
+
+
+def test_fleet_launch_slow_start_is_not_started_twice():
+    with _fleet_launch_rig() as rig:
+        rig.b.ingest(dict(FLEET_EVT))
+        rig.tick()
+        rig.b._tfa_launched[FLEET_KEY] -= 2 * rig.A.TFA_DEDUP_S      # the start took that long
+        seen = []
+        with patch.object(rig.A.poster, "assign_user",
+                          lambda tid, uid: seen.append(rig.b._tfa_launched.get(FLEET_KEY, 0)) or True):
+            rig.tick(6)
+        assert len(seen) == 1 and time.time() - seen[0] < 60, "renewed before the ticket is assigned"
+        assert rig.b.state.get("tfa_launched")[FLEET_KEY] == seen[0]
+        rig.b.ingest(dict(FLEET_EVT))                      # the event of that assignment
+        rig.tick(6)
+        assert len(rig.box.starts) == len(rig.comments) == 1
+    ok("fleet launch: the event of the assignment after a slow start starts no second agent")
+
+
+def test_fleet_launch_dead_box_is_asked_once_a_pass():
+    from fleetctl.fleet_api import FleetApiError
+    with _fleet_launch_rig() as rig:
+        kept = rig.A.Broker()                              # no journal: the events wait in memory
+        for part in ("_ticket_fetcher", "_comment_poster", "_alert_ops"):
+            setattr(kept.adapter, part, getattr(rig.b.adapter, part))
+        for b in (rig.b, kept):
+            rig.box.down = FleetApiError("no answer")
+            for tid in (9410, 9411, 9412):
+                b.ingest(dict(FLEET_EVT, task_id=tid))
+            _fleet_due(b)
+            with patch.object(rig.A.C, "reviews_first", return_value=True), \
+                    patch.object(rig.box, "status", side_effect=rig.box.down) as asked:
+                b.tick()
+                assert asked.call_count == 1, asked.call_count
+                assert len(b._unread_tickets) == 3, "the others count as not answered"
+                _fleet_due(b)
+                b.tick()
+                assert asked.call_count == 2, "the next pass asks again"
+            rig.box.down = None
+            _fleet_due(b)
+            with patch.object(rig.A.C, "reviews_first", return_value=True):
+                b.tick()
+            assert len(b.fleet_launches.jobs) == 3
+    ok("fleet launch: a dead box is asked once in a pass, whatever the number of waiting tickets")
+
+
+def test_fleet_launch_text_from_the_box():
+    for bad in ("pool-7\nforged: line", "pool 7", "p" * 65, "", 7):
+        with _fleet_launch_rig() as rig:
+            rig.b.config.data["pool-vikunja-ids"] = {bad: 31}
+            rig.b.ingest(dict(FLEET_EVT))
+            rig.tick()
+            with patch.object(rig.box, "request", return_value={"outcome": "ok", "reason": "a\nforged: line",
+                                                                "bus_name": bad}), _fleet_logs() as logs:
+                rig.tick(6)
+            lines = [r.getMessage() for r in logs.records]
+            assert not any("\n" in line for line in lines) and any("a\\nforged" in line for line in lines), lines
+            assert any("unusable bus name" in line for line in lines), lines
+            assert rig.assigned == [] and "Started" in rig.comments[0][1] and "forged" not in rig.comments[0][1]
+    ok("fleet launch: the box can't forge a log line, and only a plain bus name is used")
+
+
+def test_fleet_launch_running_without_an_end():
+    with _fleet_launch_rig() as rig:
+        rig.b.ingest(dict(FLEET_EVT))
+        with patch.object(rig.box, "request", return_value={"outcome": "running", "reason": ""}):
+            rig.now += 30 * 3600                           # journaled long before it could be sent
+            rig.tick()
+            rig.tick(23 * 3600)
+            assert rig.comments == [] and FLEET_KEY in rig.b.fleet_launches.jobs
+            rig.restart()
+            rig.tick(3600)
+        assert len(rig.comments) == len(rig.alerts) == 1 and rig.b.fleet_launches.jobs == {}
+        assert "It is unclear whether" in rig.comments[0][1] and "24 hours" in rig.comments[0][1]
+    ok("fleet launch: a start that is `running` for 24 hours ends as unclear, also over a broker restart")
+
+
+def test_fleet_launch_limit_counts_failures_in_a_row():
+    from fleetctl.fleet_api import FleetApiError
+    with _fleet_launch_rig() as rig:
+        def fails(seconds):
+            rig.box.down = FleetApiError("no answer")
+            rig.tick(seconds)
+        rig.b.ingest(dict(FLEET_EVT))
+        fails(30 * 3600)
+        assert rig.comments == [] and FLEET_KEY in rig.b.fleet_launches.jobs, "the first failure, however old the start"
+        rig.box.down = None
+        rig.tick(20 * 3600)                                # sent, a good answer
+        fails(10 * 3600)
+        assert rig.comments == [], "a good answer in between starts the count again"
+        rig.restart()
+        fails(23 * 3600)
+        assert rig.comments == []
+        fails(3600)
+        assert len(rig.comments) == 1 and "no usable answer for 24 hours" in rig.comments[0][1], rig.comments
+    ok("fleet launch: the 24 hour limit counts from the first failure in a row, also over a broker restart")
+
+
+def test_fleet_launch_startup_warnings():
+    import app as A
+    with _fleet_launch_rig() as rig:
+        rig.b.ingest(dict(FLEET_EVT))
+        for held in (True, False):
+            if not held:
+                rig.b.state.put("fleet_launches", {})
+            with patch.dict(os.environ, {"LAUNCHER_BACKEND": "script"}), patch.object(A.log, "warning") as warned:
+                rig.restart()
+            lines = [str(c.args) for c in warned.call_args_list if "LAUNCHER_BACKEND" in str(c.args)]
+            assert (len(lines) == 1 and FLEET_KEY in lines[0]) if held else lines == [], lines
+    for planes, warns in (("", True), ('[{"host": "box-c", "url": "https://box-c.example.com"}]', True),
+                          ('[{"host": "box-b", "url": "https://box-b.example.com"}]', False)):
+        with patch.dict(os.environ, {"LAUNCHER_BACKEND": "fleet", "LAUNCHER_FLEET_HOST": "box-b",
+                                     "FLEET_CONTROL_PLANES": planes, "FLEETCTL_API_KEY_ENV": "TEST_FLEET_KEY",
+                                     "TEST_FLEET_KEY": "k" * 32}), \
+                patch("fleet_launcher.log.warning") as warned:
+            A.Broker()
+        assert warned.called is warns and (not warns or "box-b" in str(warned.call_args)), (planes, warned.call_args)
+    ok("fleet launch: startup warns about journaled starts nobody follows and about a box without a usable entry")
+
+
+def test_fleet_launch_alert_that_raises():
+    from fleetctl.fleet_api import FleetApiError
+    with _fleet_launch_rig() as rig:
+        rig.b.ingest(dict(FLEET_EVT))
+        rig.tick()
+        rig.box.down, tries = FleetApiError("no answer"), []
+
+        def alert(text, subject=None):
+            tries.append(text)
+            raise OSError("the alert command is gone")
+        rig.b.adapter._alert_ops = alert
+        for _ in range(5):
+            rig.tick(300)
+        for _ in range(10):
+            rig.tick(1)
+        assert len(tries) == 1 and rig.b.fleet_launches.jobs[FLEET_KEY]["fails"] == 5, tries
+    ok("fleet launch: an alert function that raises is not called again every second")
+
+
 def test_launcher_backend_setting():
     import app as A
     for env in ({"LAUNCHER_BACKEND": "fleeet"}, {"LAUNCHER_BACKEND": "fleet", "LAUNCHER_FLEET_HOST": ""}):

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The broker no longer sends a `NO-FIRST-TURN` alert for a ticket that is waiting for a free turn slot or a repository
+  lock. The five minutes to start count again from the end of the wait.
 - fleetctl can read plan usage files and work out which mode the usage calls for (`fleetctl/usage.py`). Nothing uses
   the answer yet. See [docs/fleetctl.md](docs/fleetctl.md#plan-usage).
 - The Fleet view reads fleetctl's own status file. With `SUPERVISOR_STATUS_PATH` set to the file at

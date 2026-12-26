@@ -827,12 +827,8 @@ def _worker_view(key, wk, now):
 
 
 def _waiting_items(broker):
-    adapter = getattr(broker, "adapter", None)
-    lock = getattr(adapter, "_lock", None)
-    if lock is None:
-        return {}
-    with lock:
-        return dict(getattr(adapter, "_waiting", {}))
+    reasons = getattr(getattr(broker, "adapter", None), "waiting_reasons", None)
+    return reasons() if reasons else {}
 
 
 # What GET /runs/<subject_key> answers: the coalescer's view of one subject, newest phase first.

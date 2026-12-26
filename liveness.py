@@ -112,6 +112,9 @@ class LivenessDriver:
     def sweep(self, now=None):
         from coalescer import collapse                 # local import: avoid a module import cycle
         now = now if now is not None else time.time()
+        # Read before any coalescer.lock block: the adapter's lock is never taken while holding the coalescer's.
+        reasons = getattr(self.adapter, "waiting_reasons", None)
+        waiting = reasons() if reasons else {}
         # Reads of live[key]["state"] here are advisory; every COMMIT goes through a lock-guarded coalescer
         # helper that re-checks the phase, so `state` stays the sole (atomic) sync token.
         for key in list(self.coalescer.live):
@@ -121,18 +124,22 @@ class LivenessDriver:
             state = w["state"]
 
             if state == "open_running":
-                # Setup/admission can wedge before turn_age exists. Alert until delivered, independently of the
-                # hard-kill backstop; do not kill a legitimate concurrency/repository-lock waiter.
+                # Setup can wedge before turn_age exists. Alert until delivered, independently of the hard-kill
+                # backstop. A subject queued for a slot or a repository lock is not stalled: each sweep that
+                # sees it waiting restarts its clock, so it gets the full timeout once the wait ends.
                 started = getattr(self.adapter, "first_turn_started", None)
-                admitted = w.get("admitted_at", now)
-                if (started and now - admitted >= self.first_turn_timeout and not started(key)):
+                since = w.get("first_turn_clock_at", w.get("admitted_at", now))
+                if key in waiting:
+                    with self.coalescer.lock:
+                        w["first_turn_clock_at"] = now
+                elif (started and now - since >= self.first_turn_timeout and not started(key)):
                     with self.coalescer.lock:
                         if (self.coalescer.live.get(key) is w and w["state"] == "open_running" and
                                 not w.get("first_turn_alerted") and not w.get("first_turn_alert_inflight") and
                                 now >= w.get("first_turn_alert_retry_at", 0)):
                             w["first_turn_alert_inflight"] = True
                             msg = (f"NO-FIRST-TURN key={key}: no harness launch after "
-                                   f"{now - admitted:.0f}s; setup/admission may be stalled")
+                                   f"{now - since:.0f}s; setup/admission may be stalled")
                             log.info("liveness: %s", msg)
                             t = threading.Thread(target=self._alert_first_turn, args=(key, w, msg), daemon=True)
                             self._dispatch.append(t)

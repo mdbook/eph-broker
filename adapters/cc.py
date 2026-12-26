@@ -3041,7 +3041,7 @@ class CCAdapter(Adapter):
         # A route can opt into whole-run locking (wiki keeps its shared-branch behaviour).
         self._repo_locks = {}
         self._dispatch_followup = {}          # key -> review / validated continue-mr fix round
-        self._waiting = {}                    # key -> repo_lock / concurrency (dashboard only, not coalescer state)
+        self._waiting = {}                    # key -> repo_lock / concurrency (see waiting_reasons; not coalescer state)
         self._unstarted = set()               # setup threads not yet admitted to their first worker turn
         # Back-ref set by Coalescer.__init__ so the worker thread can advertise its turn
         # transitions (open_running <-> open_idle) through the coalescer's lock. `state` stays sole sync token.
@@ -6838,6 +6838,10 @@ class CCAdapter(Adapter):
         with self._lock:
             worker = self._workers.get(key)
             return bool(worker and (worker.model_at is not None or worker.turns))
+
+    def waiting_reasons(self):
+        with self._lock:
+            return dict(self._waiting)
 
     def turn_deadline_extra(self, key):
         """Seconds the CURRENT turn's per-capability wall-clock exceeds the global wall_clock_s (0 when

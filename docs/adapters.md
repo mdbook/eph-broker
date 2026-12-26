@@ -27,7 +27,7 @@ prompt gate, the caps, the retry, publishing and every escalation path, and `app
 
 ## The Adapter interface
 
-`adapters/base.py` defines four required methods and three optional ones; the coalescer also calls `steerable` if an adapter has it. `key` is the subject key, such as
+`adapters/base.py` defines four required methods and a few optional ones; the coalescer also calls `steerable` if an adapter has it. `key` is the subject key, such as
 `vikunja:task:42` or `gitlab:group/app#7`.
 
 | Method | Called by, and when | What it must do |
@@ -38,6 +38,7 @@ prompt gate, the caps, the retry, publishing and every escalation path, and `app
 | `teardown(key)` | The liveness driver, on a normal close or a force-close. Runs without the coalescer lock. | Kill any running process, then wait (bounded) for the worker thread to remove its worktree, since the next worker for the same subject may reuse the path. Safe to call twice. |
 | `turn_age(key)` | The liveness driver, on every sweep of a running worker. | Seconds the current turn has run, or `None` when idle or gone. Default `None`. |
 | `worker_alive(key)` | The same sweep, when `turn_age` is `None`. | Whether the worker's own thread is still running. Default `False`, so a running worker with no turn age gets force-closed. |
+| `waiting_reasons()` | The liveness driver, once per sweep, and the dashboard. Never called with the coalescer lock held. | A copy of `{key: reason}` for subjects queued for a turn slot (`concurrency`) or a repository lock (`repo_lock`). Those get no `NO-FIRST-TURN` alert. Default empty. |
 | `set_coalescer(c)` | The coalescer's constructor. | Keep the reference, so the worker can report turn start and end through the coalescer's lock. Default does nothing. |
 | `steerable(key)` | `coalescer.forward_message` when a dashboard message arrives mid-turn. | True if this worker's turns carry the `steer.py` `PostToolUse` hook, so the message can land after its next tool call. Default (missing) False: it waits for the turn boundary. |
 

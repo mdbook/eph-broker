@@ -3437,6 +3437,69 @@ def test_spawn_without_first_turn_alerts_once_before_wall_clock():
     ok("unlaunched spawns alert once after five minutes, without killing queued or long-running workers")
 
 
+@contextmanager
+def _first_turn_fixture(key):
+    """A real CCAdapter whose subject was admitted at 100 and never launches; yields a sweep(now) that joins sends."""
+    a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=None)
+    c = Coalescer(adapter=a, completed_path="")
+    c.live[key] = {"state": "open_running", "admitted_at": 100, "fwd_buffer": []}
+    alerts = []
+
+    def alert(msg):
+        alerts.append(msg)
+        return True
+    drv = LivenessDriver(c, a, alert_ops=alert, progress_timeout=10000)
+
+    def sweep(now):
+        drv.sweep(now=now)
+        for t in drv._dispatch:
+            t.join(5)
+    with patch.object(a, "worker_alive", return_value=True), patch.object(a, "turn_age", return_value=None):
+        yield a, sweep, alerts
+
+
+def test_first_turn_alert_skips_waiting_subjects():
+    for reason in ("concurrency", "repo_lock"):
+        with _first_turn_fixture("vikunja:task:9416") as (a, sweep, alerts):
+            a._waiting["vikunja:task:9416"] = reason
+            for now in (399, 400, 401, 2500):
+                sweep(now)
+            assert not alerts, (reason, alerts)
+    ok("a subject waiting for a turn slot or a repository lock never raises NO-FIRST-TURN")
+
+
+def test_first_turn_clock_restarts_when_wait_ends():
+    key = "vikunja:task:9417"
+    with _first_turn_fixture(key) as (a, sweep, alerts):
+        a._waiting[key] = "concurrency"
+        sweep(2500)                         # 40 minutes in line
+        a._waiting.pop(key)
+        sweep(2501)
+        sweep(2799)
+        assert not alerts, alerts
+        a._waiting[key] = "repo_lock"       # a second wait restarts the clock again
+        sweep(2800)
+        a._waiting.pop(key)
+        sweep(3099)
+        assert not alerts, alerts
+        sweep(3100)
+        sweep(4000)
+        assert len(alerts) == 1 and "after 300s" in alerts[0], alerts
+    ok("the first-turn clock restarts when a wait ends, then a real stall still alerts once")
+
+
+def test_first_turn_alert_without_wait_ignores_other_waiters():
+    key = "vikunja:task:9418"
+    with _first_turn_fixture(key) as (a, sweep, alerts):
+        a._waiting["vikunja:task:9419"] = "concurrency"
+        sweep(399)
+        assert not alerts, alerts
+        sweep(400)
+        sweep(1000)
+        assert alerts == [f"NO-FIRST-TURN key={key}: no harness launch after 300s; setup/admission may be stalled"], alerts
+    ok("a subject with no waiting reason still alerts once at the timeout while others wait")
+
+
 def test_first_turn_alert_retries_non_delivery_with_bounded_backoff():
     key = "vikunja:task:9407"
     a = _FakeAdapter()

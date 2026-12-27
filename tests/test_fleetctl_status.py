@@ -88,7 +88,7 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(never_set[0], 200)
         self.assertEqual(list(json.loads(never_set[1])),
                          ["ok", "drain", "pending", "live_workers", "echo_dropped", "allowlist_rejected", "deduped",
-                          "hmac", "events", "issue_author_allowlist"])
+                          "hmac", "events", "worker_sandbox", "issue_author_allowlist"])
         code, body = self.get(off, "/fleetctl/status")
         self.assertEqual((code, json.loads(body)), (404, {"ok": False, "error": "fleetctl is off"}))
 

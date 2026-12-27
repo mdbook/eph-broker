@@ -141,6 +141,7 @@ rejected by routing, deduplicated events, the HMAC mode with its pass and fail c
 counters ([events.md](events.md)). A `zulip` block with the listener counters is there only when
 `ZULIP_WAKE_ENABLED` or `ZULIP_AUTOREPLY_ENABLED` is on. A `fleetctl` block is there only while a part of the fleet
 control plane runs; `GET /fleetctl/status` has the state of each agent ([fleetctl.md](fleetctl.md#health-and-status)).
+`worker_sandbox` is the mode new worker launches use right now: `bwrap`, `off`, or `invalid` when the sandbox check fails.
 
 The dashboard is at `/dash.html` (a bare `/` redirects there). `/dash` and `/state` return the same data as
 JSON. It's read-only and has no login, so put it behind your proxy's auth.

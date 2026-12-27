@@ -2860,6 +2860,7 @@ class Handler(BaseHTTPRequestHandler):
                       "deduped": BROKER.coalescer.deduped,
                       "hmac": {"mode": hmac_mode(), **HMAC_STATS},
                       "events": events.stats(),
+                      "worker_sandbox": _worker_sandbox(),
                       # the EFFECTIVE allowlist this process enforces (usernames only; [] = issue intake off),
                       # so an external check can prove a given account is not admitted without trusting files
                       "issue_author_allowlist": sorted(routing.ISSUE_AUTHOR_ALLOWLIST)}
@@ -2899,6 +2900,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, *a):
         pass
+
+
+def _worker_sandbox():
+    """The mode new worker launches use, for /health. Never a path or an error text: /health has no login."""
+    try:
+        return "off" if sandbox.check() is None else "bwrap"
+    except Exception:       # a launch refuses and logs the reason; /health must still answer
+        return "invalid"
 
 
 def _fleet_parts():

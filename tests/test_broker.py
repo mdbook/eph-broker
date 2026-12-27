@@ -12203,6 +12203,37 @@ def test_health_reports_effective_issue_author_allowlist():
     ok("/health issue_author_allowlist: env 'Owner,ops' -> ['ops','owner'], unset -> []")
 
 
+def test_health_reports_the_worker_sandbox_mode():
+    """/health says bwrap, off or invalid: a wrong value neither breaks the answer nor leaks a path or error."""
+    import app, http.client
+    from http.server import ThreadingHTTPServer
+
+    class _FakeBroker:
+        coalescer = type("Co", (), {"pending": {}, "live": {}, "deduped": 0})()
+        echo_guard = type("Eg", (), {"dropped": 0})()
+        rejected = 0
+
+        def drain_status(self):
+            return {"error": None, "recovery_required": 0, "dispatching": 0, "live_workers": 0}
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        for value, expected in (("bwrap", "bwrap"), ("off", "off"), ("typo", "invalid")):
+            with patch.object(app, "BROKER", _FakeBroker()), patch.dict(os.environ, {"WORKER_SANDBOX": value}), \
+                    patch.object(app.sandbox.shutil, "which", lambda _: "/usr/bin/bwrap"):
+                c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+                c.request("GET", "/health")
+                r = c.getresponse()
+                body = json.loads(r.read())
+                c.close()
+            assert r.status == 200 and body["ok"] is True, body
+            assert body["worker_sandbox"] == expected, (value, body)
+    finally:
+        srv.shutdown(); srv.server_close()
+    ok("/health worker_sandbox: bwrap, off, and invalid for a wrong value")
+
+
 def test_root_redirects_to_dash_html_health_json_at_own_path():
     """Owner feedback: 'broker.example.test/ just takes me to a JSON.' GET / used to
     share the /health branch and return the bare status JSON; now it 302s to /dash.html (the human HTML

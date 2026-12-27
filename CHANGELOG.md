@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `GET /health` has a `worker_sandbox` field with the mode new worker launches use: `bwrap`, `off` or `invalid`.
 - Smaller fixes for `LAUNCHER_BACKEND=fleet`: a start that the box first turned down with a 503 and later refuses reads as not
   started, and one whose first answer was lost, also in a broker crash, reads `unclear`. Several webhooks at once ask a
   hanging box once, and a silent box gets one alert, not one per ticket.

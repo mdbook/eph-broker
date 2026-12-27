@@ -430,6 +430,36 @@ grants. The SSH files named above are put back one by one into the hidden `~/.ss
 config includes. A link named like a secret that leads to a directory is left alone unless the list names it as a
 directory.
 
+#### MCP configs and the files a server needs
+
+An MCP config file may stay in a hidden folder, where the default paths put it. For each sandboxed turn the broker
+copies the files that the launch passes with `--mcp-config` into the run's private temp folder (mode `0600`) and
+passes the copy's path. The hidden folder stays hidden, and the copy is removed with the run. The harness's
+secret-file rules keep the model's file tools away from the copy, and other workers don't see the run's folder.
+
+A local MCP server runs inside the worker's sandbox, so the same mounts hold for it: the disk is read-only, and files
+on the secret-file list are empty. A server that reads a client secret and saves refreshed logins needs both named in
+`WORKER_MCP_SERVER_PATHS`, by row:
+
+```sh
+WORKER_MCP_SERVER_PATHS={"inbox": {"read": ["/srv/mail-login/client.json"], "write": ["/srv/mail-login/accounts"]}}
+```
+
+- Use the paths that the server's own `env` names, `GOOGLE_CLIENT_SECRET_PATH` and `GOOGLE_MCP_CREDENTIALS_DIR` for
+  example. Name a folder that holds nothing else.
+- Hides win here too, so a path below `~/.config/eph-broker` is refused. Move the login out of it and change the
+  server's `env`.
+- The worker shares the server's sandbox. A command it is allowed to run can read these files as well, so list only
+  what the server needs.
+- The broker can't tell that a folder needs to be writable. If you leave it out, the server starts, but the login it
+  refreshes is not saved.
+
+When the broker starts, it checks for every enabled row that the harness binary, the MCP config files and the paths
+an MCP server's entry names are there and visible in the sandbox. Each problem is one log line that starts with
+`sandbox: row`, with the setting and the path. That row refuses its launches with the same text until it is fixed;
+the others keep working. A path in a server's `args` or `env` that doesn't exist is not reported, and neither is a
+missing or hidden chat identity file (`*_ZBUS_ENV`): the worker starts without it.
+
 #### What stays read-only in .git and ~/.claude
 
 A worker needs to commit, but anything it plants in the shared `.git` would later run as the broker. In the
@@ -476,8 +506,9 @@ What this does not cover:
 
 #### Turning the sandbox on: the canary
 
-If you ran with `WORKER_SANDBOX=off`, check one real worker of each harness you use before you remove it. The tests
-cover the mounts, not a model turn.
+If you ran with `WORKER_SANDBOX=off`, check one real worker of each harness you use before you remove it, and of the
+general and the mail row too, not just code: only those load an MCP config file. The tests cover the mounts, not a
+model turn or a real MCP server.
 
 **Granted Codex writes get the new masks as soon as you upgrade**, also with `WORKER_SANDBOX=off`, because those runs
 and their write relays always use the sandbox. If you use them, do step 2 right after the upgrade. On the broker's
@@ -488,21 +519,24 @@ host:
    ([how](#post-release-check-and-rollback)). If granted tickets run on Claude Code, do the same there after step 3:
    the sandbox moves those writes [into the relay](#granted-writes-on-claude-code). A wrapper that reads its login from a file on the secret-file list, in
    a searched place, now finds it empty. Move that file out of the searched places.
-3. While nothing else is running, restart the broker with `WORKER_SANDBOX=bwrap`. A launch that is refused names
-   the path to fix.
+3. While nothing else is running, restart the broker with `WORKER_SANDBOX=bwrap`. Look for log lines that start with
+   `sandbox: row` and fix what they name. A launch that is refused names the path too.
 4. Give it a small code ticket. Check that the worker logs in, runs its tests, commits, and that the merge request
    opens. Check that your hooks and exec gate recorded its calls.
-5. Comment on the ticket while the worker is still warm. It has to resume the same session.
-6. Stop a running worker and check that no process of it is left.
-7. Check that the Claude login still works after its next token refresh.
+5. Give the general row a small ticket whose answer needs a tool of its MCP server, if its config names one.
+6. If you use the mail rows, let one run on a test mail for each account. Check that it read the mailbox, and after
+   the login's next refresh that the file in the server's login folder is newer
+   ([settings](#mcp-configs-and-the-files-a-server-needs)).
+7. Comment on the ticket while the worker is still warm. It has to resume the same session.
+8. Stop a running worker and check that no process of it is left.
+9. Check that the Claude login still works after its next token refresh.
 
 Set `WORKER_SANDBOX=off` again to go back. That does not turn off the masks for granted Codex writes; for those, set
 `EPH_WRITE_GRANT_CODEX_ENABLED=0`.
 
 #### Hidden paths and deny lists
 
-Keep secret directories separate from code, runtime homes and required MCP configs: hiding a parent hides
-those children too. Knobs are trusted operator configuration, never ticket input; restart after changes.
+Keep secret directories separate from code and runtime homes: hiding a parent hides those children too. Knobs are trusted operator configuration, never ticket input; restart after changes.
 With `WORKER_SANDBOX=off`, only granted Codex runs and their write relays require this boundary. Ungranted
 workers and granted Claude Code workers remain unwrapped, running as the same user, and are not covered by
 the masks.

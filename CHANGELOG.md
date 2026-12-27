@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- General and mail workers start in the sandbox again: each run gets a private copy of its MCP config. The new
+  `WORKER_MCP_SERVER_PATHS` names the files and folders a row's MCP server may use, and the broker logs at startup which
+  row's files are missing or hidden. See [docs/security.md](docs/security.md#mcp-configs-and-the-files-a-server-needs).
 - `GET /health` has a `worker_sandbox` field with the mode new worker launches use: `bwrap`, `off` or `invalid`.
 - Smaller fixes for `LAUNCHER_BACKEND=fleet`: a start that the box first turned down with a 503 and later refuses reads as not
   started, and one whose first answer was lost, also in a broker crash, reads `unclear`. Several webhooks at once ask a

@@ -4,10 +4,12 @@ The root is readable, not writable; secrets are overmounted and /proc belongs to
 new PID namespace. Network access is deliberately unchanged. See docs/security.md.
 """
 import fnmatch
+import json
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 
 # What a commit, merge, cherry-pick or stash writes in the shared git directory. Data only: nothing here is run.
 _GIT_WRITABLE = ("objects", "refs", "logs", "reftable", "lfs", "rr-cache")
@@ -25,6 +27,7 @@ _RELAY_KNOBS = {"WORKER_SANDBOX_HIDE": "EPH_WRITE_RELAY_HIDE",
                 "WORKER_SANDBOX_SECRET_ROOTS": "EPH_WRITE_RELAY_SECRET_ROOTS",
                 "WORKER_MCP_SSH_CONFIG": "EPH_WRITE_RELAY_SSH_CONFIG",
                 "WORKER_MCP_SSH_FILES": "EPH_WRITE_RELAY_SSH_FILES"}
+MCP_SERVER_PATHS = "WORKER_MCP_SERVER_PATHS"     # row -> what its MCP servers may read and write (mcp_server_paths)
 # Resolved paths of the checkouts worktree.py has cut and not removed yet. The secret search stays out of them: they
 # come and go while it runs, and a mask on a path that is gone fails the launch.
 checkouts = set()
@@ -450,10 +453,105 @@ def check_readonly_paths(paths, relay=False):
                                "check EPH_WRITE_GRANT_DIR and sandbox read-only paths")
 
 
+def _broker_state():
+    """What no MCP server's folder may hold: the hidden paths, the broker's code, and where it keeps state and runs."""
+    import steer
+    import test_environment
+    import write_grant
+
+    files = [p for p in (os.getenv("EVENTS_LOG"), os.getenv("BROKER_STATE_PATH")) if p]
+    return [*hidden_paths(), *(os.path.realpath(os.path.expanduser(p)) for p in (
+        os.path.dirname(os.path.abspath(__file__)), os.path.dirname(test_environment.tmp_root()), steer.root(),
+        *write_grant.state_dirs(), write_grant.codex_home_root(),
+        os.getenv("HERMES_HOME_ROOT") or "~/.cache/eph-hermes-homes", *map(os.path.dirname, files)))]
+
+
+def mcp_server_rows():
+    """WORKER_MCP_SERVER_PATHS as {row: {"read": [files], "write": [folders]}}, only its shape checked."""
+    raw = os.getenv(MCP_SERVER_PATHS, "").strip()
+    try:
+        rows = json.loads(raw) if raw else {}
+    except ValueError:
+        rows = None
+    if not isinstance(rows, dict) or not all(
+            isinstance(entry, dict) and set(entry) <= {"read", "write"} and all(
+                isinstance(paths, list) and all(isinstance(p, str) for p in paths) for paths in entry.values())
+            for entry in rows.values()):
+        raise SandboxError(MCP_SERVER_PATHS + ' must be a JSON object like {"inbox": {"read": ["/path/file"], '
+                           '"write": ["/path/folder"]}}')
+    return rows
+
+
+def mcp_server_paths(row, launch=()):
+    """(files, folders) that the MCP servers of this row's launches may read and write, resolved.
+
+    `launch`: paths of this launch that no folder may hold, such as the worktree. A folder that holds one of those,
+    the home directory or the broker's state would open far more than one server's login, so it is refused. So is
+    anything under a hidden path: hides win over every bind, and the server would find nothing there.
+    """
+    entry = mcp_server_rows().get(row, {})
+    hidden = hidden_paths()
+    out = {"read": [], "write": []}
+    for kind, exists in (("read", os.path.isfile), ("write", os.path.isdir)):
+        for value in entry.get(kind, ()):
+            path = _named_path(MCP_SERVER_PATHS, value)
+            why = None
+            parent = next((p for p in hidden if _under(path, [p])), None)
+            if parent:
+                why = f"is in {parent}, which the sandbox always hides; move it out"
+            elif _under(path, ("/proc", "/dev")):
+                why = "is under /proc or /dev"
+            elif not exists(path):
+                why = "is not an existing file" if kind == "read" else "is not an existing folder"
+            elif kind == "write":
+                held = next((p for p in (os.path.realpath(os.path.expanduser("~")), *launch, *_broker_state())
+                             if p and _under(p, [path])), None)
+                why = held and f"holds {held}; name a folder of its own"
+            if why:
+                raise SandboxError(f"{MCP_SERVER_PATHS}: {value} {why}")
+            out[kind].append(path)
+    return tuple(out["read"]), tuple(out["write"])
+
+
+def mcp_config_files(argv):
+    """Positions in a harness's argv that hold the path of an MCP config file (inline JSON is no file)."""
+    return [i + 1 for i, arg in enumerate(argv[:-1])
+            if arg == "--mcp-config" and not argv[i + 1].lstrip().startswith("{")]
+
+
+def _copy_mcp_configs(argv, run_dir):
+    """argv with every MCP config file replaced by a copy in run_dir, the run's private directory.
+
+    The default place of these files is a hidden directory, and no mount may come back after a mask. A fresh
+    directory each turn: an earlier turn could have left a symlink under a name it knew. It ends like the broker's
+    own config directory, so the harness's secret-file rules keep the model from reading the copy.
+    """
+    argv = list(argv)
+    for i in mcp_config_files(argv):
+        try:
+            with open(argv[i], "rb") as f:
+                content = f.read()
+            directory = os.path.join(tempfile.mkdtemp(prefix="mcp-", dir=run_dir), ".config", "eph-broker")
+            os.makedirs(directory, mode=0o700)
+            copy = os.path.join(directory, os.path.basename(argv[i]))
+            with os.fdopen(os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+                f.write(content)
+        except OSError as e:
+            raise SandboxError(f"cannot copy the MCP config {argv[i]} into the run's directory: {e.strerror}") from e
+        argv[i] = copy
+    return argv
+
+
 def wrap(argv, worktree, base_repo_gitdir, *, worktree_gitdir=None, writable_paths=(), readonly_paths=(),
          visible=(), ssh_config=None, ssh_control_dir=None, masked=(), exposed=(), syslog=False, required=False,
-         relay=False):
-    """Return a launch argv (off: an unchanged copy), without mutating the host.
+         relay=False, run_dir=None, row=None):
+    """Return a launch argv (off: an unchanged copy). On the host it only writes into run_dir.
+
+    `run_dir` is a worker's private temp folder (test_environment.apply_tmpdir), removed with the run. It is bound
+    writable, the MCP config files in argv are copied into it, and other runs' folders next to it are hidden.
+    Never pass it for a write relay: a worker chooses that argv.
+    `row` is the route's row_key. A launch that passes an MCP config file also gets what WORKER_MCP_SERVER_PATHS
+    names for that row: the files read-only, the folders writable.
 
     base_repo_gitdir and worktree_gitdir come from prepare_git(); _git_mounts() says what of them stays writable.
     `visible` files stay readable although their name is on the secret-file list (_secret_masks): the harness's
@@ -476,13 +574,22 @@ def wrap(argv, worktree, base_repo_gitdir, *, worktree_gitdir=None, writable_pat
     out = [binary, "--die-with-parent", "--new-session", "--unshare-user", "--unshare-pid",
            "--cap-drop", "ALL", "--ro-bind", "/", "/", "--tmpfs", "/tmp"]
     worktree, common, own = (_path(p) if p else None for p in (worktree, base_repo_gitdir, worktree_gitdir))
-    writable = list(dict.fromkeys(_path(p) for p in (worktree, *writable_paths, ssh_control_dir) if p))
+    writable = list(dict.fromkeys(_path(p) for p in (worktree, *writable_paths, run_dir, ssh_control_dir) if p))
     if any(_under(p, ("/proc", "/dev")) for p in (*writable, common, own) if p):
         raise SandboxError("runtime paths must not be under /proc or /dev")
+    server_files = ()
+    if run_dir:
+        if row and mcp_config_files(argv):
+            server_files, folders = mcp_server_paths(row, (worktree, common, own, _path(run_dir)))
+            writable = list(dict.fromkeys((*writable, *folders)))
+        argv = _copy_mcp_configs(argv, run_dir)
+        runs = os.path.dirname(_path(run_dir))
+        if runs in checkouts:                   # the broker's own root of run folders, which hold such copies
+            out += ["--tmpfs", runs]
     for path in writable:
         out += ["--bind", path, path]
     out += _git_mounts(worktree, common, own)
-    readonly = [_path(p) for p in readonly_paths]
+    readonly = [*(_path(p) for p in readonly_paths), *server_files]
     for path in [*readonly, *_paths("WORKER_SANDBOX_EXTRA_RO")]:
         out += ["--ro-bind", path, path]
     # After every bind above, before the individual SSH files below: those come back out of a hidden ~/.ssh.

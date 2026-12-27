@@ -25,7 +25,8 @@ from contextlib import contextmanager
 from datetime import datetime
 from urllib.parse import urlsplit
 from .base import Adapter
-from .hermes_gate import providers as _gate_providers   # exec-gate label + override hint for deny alerts
+from . import launch_check             # the files a row's launch needs, checked before every sandboxed turn
+from .hermes_gate import providers as _gate_providers  # exec-gate label + override hint for deny alerts
 from envelope import parse_cli_json   # session-resume fix: recover the CLI wrapper's session_id on a parse-miss
 from envelope import wrap_untrusted   # fence worker-derived blocked reasons in the alert DM
 from envelope import reprompt_status_example   # capability-aware warm re-prompt example status
@@ -4539,13 +4540,19 @@ class CCAdapter(Adapter):
             self._unstarted.add(key)
         t.start()                                        # returns immediately -> tick() is never blocked
 
+    def harness_binary(self, harness):
+        """The command a harness's worker starts, or None for an unknown harness."""
+        if harness == "codex":
+            from .codex import CODEX_BIN
+            return getattr(self.codex, "codex_bin", None) or CODEX_BIN
+        if harness == "hermes":
+            from .hermes import HERMES_BIN
+            return getattr(self.hermes, "hermes_bin", None) or HERMES_BIN
+        return self.claude_bin if harness == "cc" else None
+
     def canary_version(self, harness):
         """Identify the installed CLI. Unknown versions can never count as proof."""
-        from .codex import CODEX_BIN
-        from .hermes import HERMES_BIN
-        binary = {"cc": self.claude_bin,
-                  "codex": getattr(self.codex, "codex_bin", None) or CODEX_BIN,
-                  "hermes": getattr(self.hermes, "hermes_bin", None) or HERMES_BIN}.get(harness)
+        binary = self.harness_binary(harness)
         if not binary:
             return None
         try:
@@ -6444,6 +6451,13 @@ class CCAdapter(Adapter):
             raise ValueError(
                 f"route {route.row_key!r} enables the browser (browser_mcp_config) but runs on the "
                 f"{harness!r} harness; the playwright grant is Claude Code only - refusing (fail-closed)")
+        if harness in routing.ADAPTERS:
+            try:                                     # the row's startup log line, as the reason on the ticket
+                launch_check.refuse(route, self.harness_binary(harness), account=getattr(worker, "inbox_account", None),
+                                    cwd=getattr(worker, "sandbox_cwd", worker.worktree),
+                                    gitdir=getattr(worker, "sandbox_gitdir", None))
+            except sandbox.SandboxError as e:
+                raise WorkerSpawnFailed(str(e)) from e
         if harness == "codex":
             if self.codex is None:
                 from .codex import CodexHarness       # lazy: a broker that never routes to codex never loads it
@@ -6666,7 +6680,8 @@ class CCAdapter(Adapter):
                                        readonly_paths=(worker.ssh_tmpdir, *sandbox.claude_config()),
                                        visible=("~/.claude/.credentials.json", *sandbox.granted_files(env)),
                                        ssh_config=worker.ssh_config, ssh_control_dir=worker.ssh_control_dir,
-                                       masked=masked, exposed=(relay.spool,) if relay else ())
+                                       masked=masked, exposed=(relay.spool,) if relay else (),
+                                       run_dir=worker.test_tmpdir, row=getattr(route, "row_key", None))
         except BaseException:
             if relay:
                 relay.close(0)

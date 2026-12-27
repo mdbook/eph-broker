@@ -3188,7 +3188,7 @@ def test_codex_granted_turn_relays_the_write_when_enabled():
 
 
 def test_codex_hides_write_state_while_only_other_harnesses_have_grants():
-    with tempfile.TemporaryDirectory() as d, _Codex(d), _Writes(d) as ws:
+    with tempfile.TemporaryDirectory(dir=ROOT) as d, _Codex(d), _Writes(d) as ws:  # a sandboxed launch refuses /tmp
         a = _adapter(d)
         root = os.path.join(d, "codex-homes")
         for grants_on, mode, hidden in (("1", "bwrap", True), ("0", "bwrap", False), ("1", "off", False)):

@@ -966,7 +966,7 @@ class HermesHarness:
             # visible, because a bind of the one file would outlive its revocation.
             masked = masked[1:]
         argv = _cc.sandbox.wrap(argv, getattr(worker, "sandbox_cwd", worker.worktree), worker.sandbox_gitdir,
-                                masked=masked, writable_paths=(home, worker.test_tmpdir),
+                                masked=masked, writable_paths=(home,), run_dir=worker.test_tmpdir,
                                 readonly_paths=(worker.ssh_tmpdir,), visible=_cc.sandbox.granted_files(env),
                                 worktree_gitdir=worker.sandbox_worktree_gitdir,
                                 ssh_config=worker.ssh_config, ssh_control_dir=worker.ssh_control_dir)

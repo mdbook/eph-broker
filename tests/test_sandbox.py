@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Sandbox argv contracts and real kernel canaries; no model calls or third-party deps."""
 import errno
+import fnmatch
 import json
 import os
 from pathlib import Path
@@ -22,9 +23,13 @@ for key, name in (("BROKER_SITE_ENV", "site.test.conf"), ("BROKER_CONFIG", "brok
     os.environ.setdefault(key, str(ROOT / "tests" / "fixtures" / name))
 os.environ.setdefault("WORKTREES_ROOT", "/tmp/eph-broker-test")   # run temp folders, never the live broker's root
 
+import inbox_accounts
+import routing                          # here, not in a test: its default paths are fixed at import, from this HOME
 import sandbox
 import site_env
 import steer
+
+REAL_HOME = os.path.expanduser("~")
 
 
 class SandboxTests(unittest.TestCase):
@@ -44,7 +49,8 @@ class SandboxTests(unittest.TestCase):
                     "WORKER_SANDBOX_SECRET_ROOTS", "WORKER_MCP_SSH_CONFIG", "WORKER_MCP_SSH_FILES",
                     "WORKER_MCP_RESOLVER_FILES", "WORKER_MCP_SSH_CONTROL_BASE", "EPH_WRITE_RELAY_HIDE",
                     "EPH_WRITE_RELAY_SECRET_ROOTS", "EPH_WRITE_RELAY_SSH_CONFIG", "EPH_WRITE_RELAY_SSH_FILES",
-                    "EPH_WRITE_GRANTS_ENABLED", "EPH_WRITE_DOCKER_SYNC_REPO", "EPH_WRITE_DOCKER_SYNC_WRAPPER"):
+                    "EPH_WRITE_GRANTS_ENABLED", "EPH_WRITE_DOCKER_SYNC_REPO", "EPH_WRITE_DOCKER_SYNC_WRAPPER",
+                    "WORKER_MCP_SERVER_PATHS"):
             os.environ.pop(key, None)
         # Keep the host-root canary outside bwrap's private /tmp, regardless of TMPDIR.
         directory = tempfile.TemporaryDirectory(prefix="sandbox-test-", dir=ROOT)
@@ -712,6 +718,385 @@ else:
 
     def test_bwrap_kernel_boundary_directory(self):
         self.kernel_boundary("directory")
+
+    # ---- every row's real launch, as shipped ----
+    # The stand-in for the model binary: opens every file its arguments name, then looks into the hidden directory.
+    STUB = '''#!%s
+import json, os, shlex, sys
+sys.stdin.read()
+seen, failed = {}, []
+
+def look(path):
+    try:
+        if os.path.isdir(path):
+            os.listdir(path)
+        else:
+            with open(path, "rb") as f:
+                seen[path] = f.read().decode("utf-8", "replace")
+    except OSError as e:
+        failed.append(path + ": " + str(e.strerror))
+
+def commands(value):
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if k == "command":
+                for word in shlex.split(v):
+                    if word.startswith("/") and word.endswith((".py", ".sh")):
+                        look(word)
+            else:
+                commands(v)
+    elif isinstance(value, list):
+        for v in value:
+            commands(v)
+
+for arg in sys.argv[1:]:
+    if arg.startswith("/") and "\\n" not in arg:
+        look(arg)
+    elif arg.startswith("{"):
+        commands(json.loads(arg))
+config = [sys.argv[i + 1] for i, a in enumerate(sys.argv) if a == "--mcp-config"]
+report = {"argv": sys.argv, "failed": failed, "config": config, "seen": {p: seen.get(p) for p in config}}
+if config and os.path.isfile(config[0]):
+    report["mode"] = oct(os.stat(config[0]).st_mode & 0o777)
+hidden = os.path.expanduser("~/.config/eph-broker")
+report["hidden"] = os.listdir(hidden)
+report["runs"] = os.listdir(os.path.dirname(os.environ["TMPDIR"]))
+%s
+print(json.dumps(report))
+'''
+    MCP_CONFIG = '{"mcpServers": {"google-workspace": {"type": "http", "url": "http://mcp.example.test/"}}}'
+
+    def default_row(self, name):
+        """The shipped row with its default settings, for a user whose home is self.home."""
+        import label_row  # noqa: F401 (skips a row this tree does not have)
+        row =getattr(routing, name).with_model()
+        for field in ("mcp_config_path", "mcp_config_dir"):
+            path = getattr(row, field)
+            if path:
+                path = self.home / Path(path).relative_to(REAL_HOME)
+                setattr(row, field, str(path))
+                (path if field == "mcp_config_dir" else path.parent).mkdir(parents=True, exist_ok=True)
+                for file in ([path] if field == "mcp_config_path" else
+                             [path / (a + ".json") for a in inbox_accounts.gmail_accounts()]):
+                    file.write_text(self.MCP_CONFIG)
+        (self.home / ".config" / "eph-broker").mkdir(parents=True, exist_ok=True)
+        (self.home / ".config" / "eph-broker" / "broker.env").write_text("made-up")
+        return row
+
+    def stub_adapter(self, extra="", **kw):
+        from adapters import cc
+        from envelope import EnvelopeParser
+        stub = self.root / "model-stub"
+        stub.write_text(self.STUB % (sys.executable, extra))
+        stub.chmod(0o700)
+        parser = Mock(spec=EnvelopeParser)
+        parser.try_parse_with_diagnostic.side_effect = lambda out, *a: (
+            {"status": "done", "summary": "ok", "wake": [], "report": json.loads(out)}, {})
+        rates = dict.fromkeys(cc._InboxUsage.TOKEN_FIELDS, 0)
+        return cc.CCAdapter(**{**dict(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=parser,
+                                      model_prices={"claude-sonnet-5": rates}, claude_bin=str(stub)), **kw})
+
+    def row_launch(self, name, key="vikunja:task:9521", account=None, extra=""):
+        """One real sandboxed turn of the row with the stub. -> (the stub's report, the worker)"""
+        from adapters import cc
+        self.require_bwrap()
+        row = self.default_row(name)
+        worker = cc.Worker(key, "run", str(self.wt))
+        worker.inbox_account = account
+        result = self.stub_adapter(extra)._one_turn(worker, row, "SYS", "P", resume=False)
+        report = result["report"]
+        self.assertEqual(report["failed"], [])
+        self.assertEqual(report["hidden"], [], "the broker's config directory must stay hidden")
+        self.assertEqual(report["runs"], [os.path.basename(worker.test_tmpdir)], "other runs' folders are hidden")
+        return report, worker
+
+    def check_config_copy(self, report, worker, original=None):
+        [path] = report["config"]
+        self.assertTrue(path.startswith(worker.test_tmpdir + os.sep), path)
+        self.assertEqual(report["mode"], "0o600")
+        if original:
+            self.assertEqual(report["seen"][path], original)
+        return path
+
+    def test_bwrap_default_code_row(self):
+        self.row_launch("_CODE_ROW")
+
+    def test_bwrap_default_infra_row(self):
+        self.row_launch("_INFRA_ROW")
+
+    def test_bwrap_default_review_row(self):
+        self.row_launch("_MR_REVIEW_ROW", key="mr:example!9521")
+
+    def test_bwrap_default_wiki_row(self):
+        self.row_launch("_WIKI_DOCS_ROW")
+
+    def test_bwrap_default_ansible_row(self):
+        self.row_launch("_ANSIBLE_ROW")
+
+    def test_bwrap_default_general_row(self):
+        report, worker = self.row_launch("_GENERAL_ROW")
+        self.check_config_copy(report, worker, self.MCP_CONFIG)
+
+    def test_bwrap_default_mail_row(self):
+        report, worker = self.row_launch("_INBOX_ROW", key="gmail:owner", account="owner")
+        self.check_config_copy(report, worker, self.MCP_CONFIG)
+
+    def test_bwrap_default_mail_chat_row(self):
+        report, worker = self.row_launch("_ZULIP_INBOX_ROW", key="zulip:mail-bot:99", account="owner")
+        path = self.check_config_copy(report, worker)
+        self.assertEqual(set(json.loads(report["seen"][path])["mcpServers"]),
+                         {"google-workspace-" + a for a in inbox_accounts.gmail_accounts()})
+
+    def test_bwrap_default_event_mail_row(self):
+        with patch.dict(inbox_accounts.ACCOUNTS, {"external": {
+                "email": "external@example.test", "ledger": "/unused", "posture": "p", "kind": "mail"}}):
+            report, _ = self.row_launch("_MAIL_ROW", key="mail:external", account="external")
+        self.assertEqual(report["config"], ['{"mcpServers":{}}'])
+
+    def test_bwrap_mcp_copy_is_fresh_every_turn_and_gone_after_the_run(self):
+        """A whole run of the general row: seed turn, one forward, teardown."""
+        from adapters import cc
+        self.require_bwrap()
+        row = self.default_row("_GENERAL_ROW")
+        # The worker replaces its copy with a link to a file it wants the broker to overwrite.
+        victim = self.home / "victim"
+        victim.write_text("untouched")
+        extra = f"os.unlink(config[0]); os.symlink({str(victim)!r}, config[0])"
+        adapter = self.stub_adapter(extra)
+        worker = cc.Worker("vikunja:task:9521", "run", str(self.wt))
+        copies = [adapter._one_turn(worker, row, "SYS", "P", resume=False)["report"]["config"][0] for _ in range(2)]
+        self.assertNotEqual(*copies)
+        self.assertEqual(victim.read_text(), "untouched")
+
+        workers, reports = [], []
+        real_turn = cc.CCAdapter._one_turn
+
+        def turn(self_, worker, *a, **kw):
+            workers.append(worker)
+            result = real_turn(self_, worker, *a, **kw)
+            reports.append(result["report"])
+            self.assertTrue(os.path.isfile(result["report"]["config"][0]), "the copy lives as long as the run")
+            return result
+        trees = Mock()
+        trees.make.return_value = str(self.wt)
+        trees.capped_commit_ready.return_value = False
+        trees.publish_mr.return_value = None
+        row.repo = "/srv/git/sample-app"
+        adapter = self.stub_adapter(router=Mock(route=Mock(return_value=row)), worktree_mgr=trees,
+                                    prompt_loader=Mock(load=Mock(return_value="SYS")), cmd_poll_s=0.01)
+        adapter.coalescer = None
+        with patch.object(cc.CCAdapter, "_one_turn", turn):
+            thread = threading.Thread(target=adapter._run_worker, args=("vikunja:task:9521", {"n_events": 1}, "run"))
+            thread.start()
+            deadline = time.monotonic() + 30
+            while not reports and thread.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            for worker in workers[:1]:
+                worker.cmdq.put(("close",))
+            thread.join(30)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(reports), 1)
+        self.assertEqual(reports[0]["failed"], [])
+        self.assertFalse(os.path.exists(reports[0]["config"][0]))
+        self.assertFalse(os.path.exists(workers[0].test_tmpdir))
+
+    def test_mcp_copy_is_denied_to_the_model_and_not_made_for_a_relay(self):
+        from adapters import cc
+        self.fake_bwrap()
+        config = self.home / "general-mcp.json"
+        config.write_text(self.MCP_CONFIG)
+        run = self.root / "run"
+        run.mkdir()
+        argv = ["claude", "--mcp-config", str(config), "--mcp-config", '{"mcpServers":{}}']
+        out = sandbox.wrap(argv, self.wt, self.git, run_dir=run)
+        copy = out[out.index("--mcp-config") + 1]
+        self.assertEqual(Path(copy).read_text(), self.MCP_CONFIG)
+        self.assertTrue(any(fnmatch.fnmatch("/" + copy, g) for g in cc._SECRET_FILE_GLOBS))
+        self.assertEqual(out[-1], '{"mcpServers":{}}')
+        self.assertEqual(argv[2], str(config))
+        self.assertEqual(sandbox.wrap(argv, self.wt, self.git)[-len(argv):], argv)
+        config.unlink()
+        with self.assertRaisesRegex(sandbox.SandboxError, "general-mcp.json"):
+            sandbox.wrap(argv, self.wt, self.git, run_dir=run)
+
+    def google_server(self):
+        """The mail rows' MCP server with its login in the home directory. -> (secret file, folder), made-up content"""
+        secret, folder = self.home / "google" / "client.env", self.home / "google" / "logins"
+        folder.mkdir(parents=True)
+        secret.write_text("made-up client")
+        (secret.parent / "other.env").write_text("made-up neighbour")
+        (folder / "owner.json").write_text("made-up login")
+        self.patched(type(self), "MCP_CONFIG", json.dumps({"mcpServers": {"google-workspace": {
+            "command": sys.executable, "args": ["-m", "example_server"],
+            "env": {"GOOGLE_CLIENT_SECRET_PATH": str(secret), "GOOGLE_MCP_CREDENTIALS_DIR": str(folder)}}}}))
+        return secret, folder
+
+    # What the server does at work: read the secret and its login, save a refreshed login, and nothing beyond that.
+    SERVER = '''
+home = os.path.expanduser("~/google/")
+def attempt(name, mode="r"):
+    try:
+        with open(home + name, mode) as f:
+            return f.read() if mode == "r" else f.write("refreshed") and "written"
+    except OSError:
+        return None
+report["server"] = [attempt("client.env"), attempt("logins/owner.json"), attempt("logins/owner.json", "w"),
+                    attempt("client.env", "a"), attempt("other.env") or None, attempt("new", "w")]
+'''
+
+    def test_bwrap_mcp_server_paths_open_exactly_those_for_that_row(self):
+        secret, folder = self.google_server()
+        os.environ[sandbox.MCP_SERVER_PATHS] = json.dumps({"inbox": {"read": [str(secret)], "write": [str(folder)]}})
+        for name, key in (("_INBOX_ROW", "gmail:owner"), ("_ZULIP_INBOX_ROW", "zulip:mail-bot:99")):
+            with self.subTest(row=name):
+                (folder / "owner.json").write_text("made-up login")
+                report, _ = self.row_launch(name, key=key, account="owner", extra=self.SERVER)
+                self.assertEqual(report["server"],
+                                 ["made-up client", "made-up login", "written", None, None, None])
+                self.assertEqual((folder / "owner.json").read_text(), "refreshed")
+                self.assertEqual(secret.read_text(), "made-up client")
+        (folder / "owner.json").write_text("made-up login")
+        # Another row gets nothing, and neither does a launch of this row that starts no MCP server.
+        self.patched(type(self), "MCP_CONFIG", '{"mcpServers": {}}')
+        report, _ = self.row_launch("_GENERAL_ROW", extra=self.SERVER)
+        self.assertEqual(report["server"][2:], [None] * 4)
+        self.assertFalse(report["server"][0])
+        with patch.dict(inbox_accounts.ACCOUNTS, {"external": {
+                "email": "external@example.test", "ledger": "/unused", "posture": "p", "kind": "mail"}}):
+            report, _ = self.row_launch("_MAIL_ROW", key="mail:external", account="external", extra=self.SERVER)
+        self.assertEqual(report["server"][2:], [None] * 4)
+        self.assertFalse(report["server"][0])
+
+    def test_mcp_server_paths_refuse_wide_hidden_and_missing_paths(self):
+        import routing_overrides
+        self.fake_bwrap()
+        for key in routing_overrides.templates():       # no row has any by default
+            self.assertEqual(sandbox.mcp_server_paths(key), ((), ()))
+        folder, state = self.home / "logins", self.root / "state" / "broker"
+        folder.mkdir()
+        state.mkdir(parents=True)
+        (folder / "file").write_text("made-up")
+        os.environ["EVENTS_LOG"] = str(state / "events.jsonl")
+        private = self.home / ".config" / "eph-broker" / "logins"
+        private.mkdir(parents=True)
+        link = self.root / "link"
+        link.symlink_to(self.root / "state")
+        argv = ["claude", "--mcp-config", str(folder / "file")]
+        run = self.root / "runs" / "r-1"
+        run.mkdir(parents=True)
+
+        def launch(row="inbox", **entry):
+            os.environ[sandbox.MCP_SERVER_PATHS] = json.dumps({"inbox": entry})
+            return sandbox.wrap(argv, self.wt, self.git, run_dir=run, row=row)
+        self.assertIn(("--bind", str(folder), str(folder)),
+                      list(zip(*(launch(write=[str(folder)])[i:] for i in range(3)))))
+        for bad, why in ((self.home, "holds"), (self.home.parent, "holds"), (self.wt, "holds"), (state, "holds"),
+                         (state.parent, "holds"), (link, "holds"), (run.parent, "holds"), (ROOT, "holds"),
+                         (self.config.parent, "holds"), (private, "always hides"), ("/", "root"), ("/proc", "/proc"),
+                         ("relative", "absolute"), (folder / "none", "not an existing folder"),
+                         (folder / "file", "not an existing folder")):
+            with self.subTest(write=bad), self.assertRaisesRegex(sandbox.SandboxError, sandbox.MCP_SERVER_PATHS) as e:
+                launch(write=[str(bad)])
+            self.assertIn(why, str(e.exception))
+        for bad in (folder, folder / "none", private.parent / "client.json"):
+            with self.subTest(read=bad), self.assertRaisesRegex(sandbox.SandboxError, sandbox.MCP_SERVER_PATHS):
+                launch(read=[str(bad)])
+        launch("general", write=[str(self.home)])       # another row's mistake
+        for raw in ("[]", "{", '{"inbox": []}', '{"inbox": {"all": []}}', '{"inbox": {"read": "/x"}}'):
+            os.environ[sandbox.MCP_SERVER_PATHS] = raw
+            with self.subTest(raw=raw), self.assertRaisesRegex(sandbox.SandboxError, sandbox.MCP_SERVER_PATHS):
+                sandbox.mcp_server_paths("inbox")
+
+    def startup_lines(self, rows, binary="/bin/true"):
+        from adapters import launch_check
+        with patch.object(launch_check.log, "error") as error:
+            launch_check.log_startup([("ns", None, None, row) for row in rows], lambda harness: binary)
+        return [call.args[1] for call in error.call_args_list]
+
+    def refusal(self, row, account=None, binary="/bin/true"):
+        """The text a launch of this row is refused with. No process may start."""
+        from adapters import cc
+        worker = cc.Worker("vikunja:task:9522", "run", str(self.wt))
+        worker.inbox_account = account
+        adapter = self.stub_adapter(claude_bin=binary)
+        with patch.object(subprocess, "Popen", side_effect=AssertionError("started")), \
+                self.assertRaises(cc.WorkerSpawnFailed) as caught:
+            adapter._one_turn(worker, row, "SYS", "P", resume=False)
+        return str(caught.exception)
+
+    def test_startup_check_and_launch_refusal_have_the_same_text(self):
+        self.fake_bwrap()
+        general, mail, code = (self.default_row(n) for n in ("_GENERAL_ROW", "_INBOX_ROW", "_CODE_ROW"))
+        self.assertEqual(self.startup_lines([general, mail, code]), [])
+        Path(general.mcp_config_path).unlink()
+        (Path(mail.mcp_config_dir) / "work.json").write_text("not json")
+        lines = self.startup_lines([general, mail, code])
+        self.assertEqual(lines, [
+            f"row general: GENERAL_MCP_CONFIG: {general.mcp_config_path} cannot be read (No such file or directory)",
+            f"row inbox: INBOX_MCP_CONFIG_DIR: {mail.mcp_config_dir}/work.json is not a JSON file with an "
+            "mcpServers object"])
+        self.assertEqual(self.refusal(general), lines[0])
+        self.assertEqual(self.refusal(mail, "work"), lines[1])
+        from adapters import launch_check
+        launch_check.refuse(mail, "/bin/true", account="owner")      # another account, and another row
+        launch_check.refuse(code, "/bin/true")
+        os.environ["WORKER_SANDBOX"] = "off"
+        self.assertEqual(self.startup_lines([general, mail]), [])
+
+    def test_startup_check_names_what_the_mail_server_would_not_see(self):
+        self.fake_bwrap()
+        secret, folder = self.google_server()
+        row = self.default_row("_INBOX_ROW")
+        with patch.dict(inbox_accounts.ACCOUNTS, {"owner": inbox_accounts.ACCOUNTS["owner"]}, clear=True):
+            [line] = self.startup_lines([row])
+            for part in ("row inbox: GOOGLE_CLIENT_SECRET_PATH in ", str(secret), sandbox.MCP_SERVER_PATHS):
+                self.assertIn(part, line)
+            self.assertEqual(self.refusal(row, "owner"), line)
+            os.environ[sandbox.MCP_SERVER_PATHS] = json.dumps(
+                {"inbox": {"read": [str(secret)], "write": [str(folder)]}, "typo": {}})
+            self.assertEqual(self.startup_lines([row]),
+                             [f"row typo: {sandbox.MCP_SERVER_PATHS}: no enabled row has this name"])
+            os.environ[sandbox.MCP_SERVER_PATHS] = json.dumps({"inbox": {"write": [str(self.home)]}})
+            [line] = self.startup_lines([row])
+            self.assertIn(f"row inbox: {sandbox.MCP_SERVER_PATHS}: {self.home} holds", line)
+            self.assertEqual(self.refusal(row, "owner"), line)
+            os.environ.pop(sandbox.MCP_SERVER_PATHS)
+            os.environ["WORKER_SANDBOX_HIDE"] = str(secret.parent)
+            lines = self.startup_lines([row])
+            self.assertEqual(len(lines), 2)
+            for line, path in zip(lines, (secret, folder)):
+                self.assertIn(f"{path} is in {secret.parent}, which the sandbox hides; move it out", line)
+
+    def test_startup_check_finds_missing_and_hidden_harness_files(self):
+        self.fake_bwrap()
+        code = self.default_row("_CODE_ROW")
+        self.assertEqual(self.startup_lines([code], "no-such-command"),
+                         ["row code: claude command: no-such-command is not an executable file"])
+        self.assertEqual(self.refusal(code, binary="no-such-command"),
+                         "row code: claude command: no-such-command is not an executable file")
+        hidden = self.home / ".config" / "eph-broker" / "claude"
+        hidden.write_text("#!/bin/sh\n")
+        hidden.chmod(0o700)
+        [line] = self.startup_lines([code], str(hidden))
+        self.assertIn(f"{hidden} is in {hidden.parent}, which the sandbox hides", line)
+        code.adapter = "codex"
+        login = self.home / "auth.json"
+        os.environ["CODEX_AUTH_FILE"] = str(login)
+        self.assertEqual(self.startup_lines([code]), [f"row code: CODEX_AUTH_FILE: {login} is not an existing file"])
+        login.write_text("made-up")
+        self.assertEqual(self.startup_lines([code]), [])
+
+    def test_startup_check_covers_every_enabled_row_and_cannot_stop_the_broker(self):
+        from adapters import launch_check
+        self.fake_bwrap()
+        rows = [r for _, _, _, r in routing.Router().rows]
+        with patch.object(launch_check, "problems", return_value=[]) as problems:
+            self.assertEqual(self.startup_lines(rows), [])
+        self.assertEqual({c.args[0].row_key for c in problems.call_args_list},
+                         {r.row_key for r in rows if r.domain != "tfa"})
+        with patch.object(launch_check, "problems", side_effect=RuntimeError("bug")), \
+                self.assertLogs("eph-broker.launch-check", level="ERROR"):
+            launch_check.log_startup(routing.Router().rows, lambda harness: "/bin/true")
 
     def linked_worktree(self):
         """A real repository with a worktree cut the way worktree.py does it, and a git that ignores host config."""

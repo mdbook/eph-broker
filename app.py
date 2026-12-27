@@ -35,6 +35,7 @@ from prompts import PromptLoader, warn_ignored_site_copies
 from runtime_settings import loosened_defaults
 from envelope import EnvelopeParser
 from worktree import WorktreeManager
+from adapters import launch_check
 from adapters.cc import (CCAdapter, scrub_worker_env, _sweep_stale_inbox_chat_mcp_configs,
                           _sweep_stale_thread_dirs)
 from trackers.vikunja import VikunjaTracker
@@ -2966,6 +2967,7 @@ def main():
     # Sweep once, here, at real process startup; best-effort, never fatal to startup.
     _sweep_stale_thread_dirs()
     test_environment.sweep_tmpdirs()        # the runs' temp folders, same posture
+    launch_check.log_startup(BROKER.router.rows, BROKER.adapter.harness_binary)
     signal.signal(signal.SIGHUP, lambda *a: _reload_on_hup())   # hot-reload
     threading.Thread(target=_tick_loop, daemon=True).start()
     BROKER.liveness.start()                                           # broker-owned liveness sweep

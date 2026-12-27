@@ -2090,7 +2090,7 @@ def _recs(p):
 
 def test_adapter_hides_write_state():
     """The same list as on the other harnesses. A granted worker keeps the grant directory: its wrapper reads it."""
-    with tempfile.TemporaryDirectory() as d, _Registry(d):
+    with tempfile.TemporaryDirectory(dir=ROOT) as d, _Registry(d):  # a sandboxed launch refuses /tmp
         a, wt, alerts = _setup(d)
         grants, codex = os.path.join(d, "grants"), os.path.join(d, "codex")
         relays = (grants + "-relay", codex + "-writes")

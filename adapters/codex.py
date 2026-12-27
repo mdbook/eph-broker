@@ -1204,7 +1204,7 @@ class CodexHarness:
         _cc.site_env.require_model_allowed(model)
         _cc.record_launch(worker, model, backend, "codex")   # dash Worker view: the model this process gets
         argv = _cc.sandbox.wrap(argv, getattr(worker, "sandbox_cwd", worker.worktree), worker.sandbox_gitdir,
-                                writable_paths=(home, worker.test_tmpdir, *steer.sandbox_paths(worker.key)),
+                                writable_paths=(home, *steer.sandbox_paths(worker.key)), run_dir=worker.test_tmpdir,
                                 readonly_paths=(worker.ssh_tmpdir,), visible=_cc.sandbox.granted_files(env),
                                 worktree_gitdir=worker.sandbox_worktree_gitdir,
                                 ssh_config=worker.ssh_config, ssh_control_dir=worker.ssh_control_dir,

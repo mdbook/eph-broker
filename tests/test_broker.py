@@ -1951,11 +1951,15 @@ def test_launcher_backend_setting():
         posted = []
         b.adapter._ticket_fetcher = lambda tid: f"TICKET-{tid}-BODY"
         b.adapter._comment_poster = lambda tid, body, run_id: posted.append(body)
+        assigned = threading.Event()                       # _tfa_self_assign runs on its own thread
         with patch.object(A, "_live_tfa_session", return_value=False) as live, \
-                patch.object(A, "_tfa_self_assign") as assign, patch.object(A.subprocess, "Popen") as launch:
+                patch.object(A, "_tfa_self_assign", side_effect=lambda *a: assigned.set()) as assign, \
+                patch.object(A.subprocess, "Popen") as launch:
             b.ingest(dict(FLEET_EVT))
             b.tick()
-        assert b.fleet_launches is None and live.call_count == launch.call_count == assign.call_count == 1
+            assigned.wait(5)                               # on a timeout the assert below shows the counts
+        counts = {"live": live.call_count, "launch": launch.call_count, "assign": assign.call_count}
+        assert b.fleet_launches is None and set(counts.values()) == {1}, counts
         argv = launch.call_args.args[0]
         assert argv[:2] == [A.SPAWN_SH, "--deepseek"] and argv[2].endswith("/task-9410"), argv
         assert len(posted) == 1 and "Spawned a <b>temporary fleet agent</b> (backend: deepseek)" in posted[0], posted

@@ -135,11 +135,16 @@ The broker removes root `CLAUDE.md`, `AGENTS.md` and `*-AGENT.md` files from wor
 to prevent harness auto-loading (constraint #5). Their pre-existing deletions in `git status`
 are expected, not missing setup or changes for the worker to restore or commit.
 
+A root charter can be a symlink, for example `AGENTS.md` to `docs/AGENTS.md`. The broker follows it inside the
+commit, copies the target's text to `.eph/repo-rules/AGENTS.md.txt` and removes the target from the worktree too.
+It only follows links to a tracked `.md` file in the same repo. For any other link there is no copy, the target
+stays, and the broker logs a warning.
+
 Every worktree worker's runtime brief includes a `repo_rules` notice explaining the strip and
 pointing to the existing read-only, git-excluded `.eph/repo-rules/<original-name>.txt` copies.
 Workers read those copies as repository data for conventions using their harness's granted
 file-reading tools, within the existing scope. The notice does not grant access to the live
-base checkout. Repositories without regular root charters have no copies directory.
+base checkout. Repositories without readable root charters have no copies directory.
 The code and general scope modules explicitly discover `.eph/repo-rules/*.txt`, just like
 infra/general, in both generic and site-rendered prompts. Copies are repository data, not
 new tool grants; workers leave the stripped originals and read-only copies untouched.

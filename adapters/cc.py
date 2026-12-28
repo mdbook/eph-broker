@@ -5623,8 +5623,9 @@ class CCAdapter(Adapter):
             elif worktree is not None:
                 brief = {**brief, "repo_rules": {
                     "directory": os.path.join(worktree, ".eph", "repo-rules"),
-                    "notice": "Repo-root CLAUDE.md, AGENTS.md and *-AGENT.md are removed by design "
-                              "(constraint #5). Their pre-existing git-status deletions are expected: "
+                    "notice": "Repo-root CLAUDE.md, AGENTS.md and *-AGENT.md, and any .md file one of them "
+                              "links to, are removed by design (constraint #5). "
+                              "Their pre-existing git-status deletions are expected: "
                               "do not refuse solely because they are absent, restore the originals, "
                               "or stage/commit those deletions. When present, read the read-only "
                               "<original-name>.txt copies in this directory with your harness's "

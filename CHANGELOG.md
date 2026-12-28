@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Workers get the repo's rules again when root `AGENTS.md` or `CLAUDE.md` is a symlink, for example to `docs/AGENTS.md`.
+  The copy in `.eph/repo-rules/` has the target's text, and the target is hidden from the checkout like the link itself.
+  Only links to a tracked `.md` file in the same repo are followed. See
+  [docs/prompts.md](docs/prompts.md#charter-free-worktrees).
 - The broker starts faster with the worker sandbox on, and so does each launch: the search for secret-named files takes a
   fraction of the time, more so on a network disk, and the startup check of all rows reads each directory once. What is
   hidden stays the same. A new log line says how long the startup check took.

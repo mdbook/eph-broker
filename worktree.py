@@ -5,6 +5,7 @@ The worker's cwd must carry no charter (CLAUDE.md / AGENTS.md / *-AGENT.md),
 so a stripped-charter worker (`--system-prompt` REPLACE + `--setting-sources ''`) doesn't
 silently re-inherit one from the working directory. This is belt and suspenders with the flags.
 Root charters remain readable as git-excluded, read-only .txt copies under .eph/repo-rules/.
+A root charter that is a symlink to a tracked .md file is copied from that file, and the file is stripped too.
 Their tracked paths are skip-worktree so broad worker staging cannot commit the hiding.
 Code publication also refuses committed root-charter deletions before opening an MR.
 WORKER_KEEP_REPO_INSTRUCTIONS=1 leaves the charters in place (no copies, and saves include edits to them).
@@ -69,16 +70,74 @@ WIP_UNTRACKED_MAX_BYTES_DEFAULT = 1024 * 1024
 WIP_SKIPPED_LIST_MAX = 50                # skipped paths named in a WIP message/escalation before "and N more"
 
 
-def _hidden_charter(path):
-    """True for a root charter the broker took out of the worktree, which a save must therefore leave out."""
-    return not KEEP_REPO_INSTRUCTIONS and "/" not in path and (
-        path in _CHARTER_NAMES or path.endswith(_CHARTER_SUFFIX))
+def _is_root_charter(path):
+    return "/" not in path and (path in _CHARTER_NAMES or path.endswith(_CHARTER_SUFFIX))
 
 
-def _saved_pathspecs():
+def _charter_targets(path, rev="HEAD"):
+    """{root charter name: tracked file} for the root charters that are symlinks in commit `rev`.
+
+    Links are resolved in the commit's tree, never on disk, so nothing outside the repo can be reached. A link
+    that is absolute, leaves the repo, loops, dangles or ends at anything but a regular .md file is left out: the
+    target is copied for the worker and stripped, which must not expose a secret file or hide source code."""
+    env = _wt_env(path)
+
+    def git(*args):
+        return subprocess.run(_wt_argv(path, *args), check=True, capture_output=True, text=True, env=env).stdout
+
+    def tree(*opts):
+        entries = (e.split("\t", 1) for e in git("ls-tree", *opts, "-z", "--full-tree", rev).split("\0") if e)
+        return {name: meta.split()[0] for meta, name in entries}
+    links = sorted(n for n, mode in tree().items() if mode == "120000" and _is_root_charter(n))
+    modes = tree("-r") if links else {}
+
+    def resolve(name):
+        todo, at, hops = [name], [], 0
+        while todo:
+            part = todo.pop(0)
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if not at:
+                    return None
+                at.pop()
+                continue
+            at.append(part)
+            here = "/".join(at)
+            if modes.get(here) == "120000":
+                hops += 1
+                dest = git("show", f"{rev}:{here}")
+                if hops > 40 or dest.startswith("/"):
+                    return None
+                at.pop()
+                todo = dest.split("/") + todo
+        here = "/".join(at)
+        return here if modes.get(here) in ("100644", "100755") and here.lower().endswith(".md") else None
+    targets = {}
+    for name in links:
+        target = resolve(name)
+        if target:
+            targets[name] = target
+        else:
+            log.warning("charter symlink %s in %s does not lead to a tracked .md file; not followed", name, path)
+    return targets
+
+
+def _hidden_targets(path, rev):
+    """The symlinked charters' target files that the broker took out of a worktree cut at `rev`."""
+    return set() if KEEP_REPO_INSTRUCTIONS else set(_charter_targets(path, rev or "HEAD").values())
+
+
+def _hidden_charter(path, targets=()):
+    """True for a charter the broker took out of the worktree, which a save must therefore leave out."""
+    return not KEEP_REPO_INSTRUCTIONS and (_is_root_charter(path) or path in targets)
+
+
+def _saved_pathspecs(targets=()):
     """The pathspecs of a save: everything but the hidden charters."""
     return (".",) if KEEP_REPO_INSTRUCTIONS else (
-        ".", ":(top,exclude)CLAUDE.md", ":(top,exclude)AGENTS.md", f":(top,exclude,glob)*{_CHARTER_SUFFIX}")
+        ".", ":(top,exclude)CLAUDE.md", ":(top,exclude)AGENTS.md", f":(top,exclude,glob)*{_CHARTER_SUFFIX}",
+        *(f":(top,exclude,literal){t}" for t in sorted(targets)))
 
 
 def _salvage_exclude_globs():
@@ -102,7 +161,7 @@ def _wip_untracked_max_bytes():
         return WIP_UNTRACKED_MAX_BYTES_DEFAULT
 
 
-def _wip_untracked_split(path, env):
+def _wip_untracked_split(path, env, targets=()):
     """Split the worktree's new, non-ignored files into (to_add, skipped[(path, reason)]).
 
     Gitignored files never appear (ls-files --exclude-standard), so they are neither added nor listed.
@@ -112,7 +171,7 @@ def _wip_untracked_split(path, env):
     globs, cap = _salvage_exclude_globs(), _wip_untracked_max_bytes()
     add, skipped = [], []
     for p in sorted(filter(None, out.split("\0"))):
-        if _hidden_charter(p) or p.startswith(".eph/"):
+        if _hidden_charter(p, targets) or p.startswith(".eph/"):
             continue
         if p.endswith("/"):                               # an embedded git repository, not a file
             skipped.append((p, "nested repository"))
@@ -548,13 +607,16 @@ def _copy_repo_rules(path):
     """Keep cut-commit root charters readable without a harness auto-loading them.
 
     The reserved directory is ignored by git and copies are read-only, non-charter names.
-    Never follow a repo-supplied symlink or overwrite an existing rules directory.
+    A symlinked charter is followed only inside the cut commit (_charter_targets), never on disk.
+    Never overwrite an existing rules directory.
     """
-    names = [name for name in os.listdir(path)
-             if (name in _CHARTER_NAMES or name.endswith(_CHARTER_SUFFIX))
-             and not os.path.islink(os.path.join(path, name))
-             and os.path.isfile(os.path.join(path, name))]
-    if not names:
+    charters = [name for name in os.listdir(path) if _is_root_charter(name)]
+    links = [name for name in charters if os.path.islink(os.path.join(path, name))]
+    sources = {name: name for name in charters
+               if name not in links and os.path.isfile(os.path.join(path, name))}
+    if links:
+        sources.update(_charter_targets(path))
+    if not sources:
         return
     parent = os.path.join(path, ".eph")
     if os.path.islink(parent):
@@ -571,9 +633,9 @@ def _copy_repo_rules(path):
         f.seek(0)
         if pattern not in f.read().splitlines():
             f.write(f"\n{pattern}\n")
-    for name in names:
-        # Read the git blob, not the live checkout, a checkout filter, or a symlink target.
-        blob = subprocess.run(_wt_argv(path, "show", f"HEAD:{name}"), check=True,
+    for name, source in sources.items():
+        # Read the git blob, not the live checkout, a checkout filter, or a symlink's target on disk.
+        blob = subprocess.run(_wt_argv(path, "show", f"HEAD:{source}"), check=True,
                               capture_output=True, env=_wt_env(path)).stdout
         copy = os.path.join(rules, name + ".txt")
         with open(copy, "xb") as f:
@@ -582,19 +644,21 @@ def _copy_repo_rules(path):
 
 
 def strip_charter(path):
-    """Remove root charters without making their hiding a stageable tracked deletion."""
-    removed = []
+    """Remove root charters, and the files symlinked ones lead to, without a stageable tracked deletion."""
+    removed, names = [], set()
     try:
-        for name in os.listdir(path):
-            if name in _CHARTER_NAMES or name.endswith(_CHARTER_SUFFIX):
-                fp = os.path.join(path, name)
-                try:
-                    os.remove(fp)
-                    removed.append(name)
-                except OSError as e:
-                    log.warning("could not strip charter %s: %s", fp, e)
+        names = {name for name in os.listdir(path) if _is_root_charter(name)}
     except OSError as e:
         log.warning("charter strip listdir failed for %s: %s", path, e)
+    if any(os.path.islink(os.path.join(path, name)) for name in names):
+        names.update(_charter_targets(path).values())
+    for name in sorted(names):
+        fp = os.path.join(path, name)
+        try:
+            os.remove(fp)
+            removed.append(name)
+        except OSError as e:
+            log.warning("could not strip charter %s: %s", fp, e)
     if removed:
         # Worktree-local index flags, not the shared base index. Fail the cut if protection fails:
         # exclusions on broker staging alone do not protect a worker's `commit -a` or `add -A`.
@@ -922,8 +986,8 @@ class WorktreeManager:
         for ref in refs:
             deleted = _git(path, "diff", *_NO_EXT_DIFF, "--no-renames", "--diff-filter=D",
                            "--name-only", "-z", f"{ref}...{head}", "--", env=env).split("\0")
-            charters = [name for name in deleted if "/" not in name and
-                        (name in _CHARTER_NAMES or name.endswith(_CHARTER_SUFFIX))]
+            targets = set(_charter_targets(path, ref).values())
+            charters = [name for name in deleted if _is_root_charter(name) or name in targets]
             if charters:
                 raise ValueError(f"code publish_mr key={key}: refusing root charter deletions: {charters!r}")
         if continue_branch:
@@ -963,7 +1027,7 @@ class WorktreeManager:
             head = _git(path, "rev-parse", "HEAD", env=env)
             if not cut_sha or not int(_git(path, "rev-list", "--count", f"{cut_sha}..{head}", env=env)):
                 return False
-            paths = _saved_pathspecs()
+            paths = _saved_pathspecs(_hidden_targets(path, cut_sha))
             st = subprocess.run(_wt_argv(path, "status", "--porcelain", "--untracked-files=no",
                                          "--ignore-submodules=none", "--", *paths),
                                 capture_output=True, text=True, env=env)
@@ -1064,7 +1128,8 @@ class WorktreeManager:
             tracked = names("ls-tree", "-r", "--name-only", "-z", "HEAD")
             candidates = tracked | names("ls-files", "-z", "--cached", "--others", "--exclude-standard")
             globs = _salvage_exclude_globs()
-            paths = sorted(p for p in candidates if not _hidden_charter(p)
+            targets = _hidden_targets(path, cut_sha)
+            paths = sorted(p for p in candidates if not _hidden_charter(p, targets)
                 and not p.startswith(".eph/")
                 and (p in tracked or (os.path.lexists(os.path.join(path, p))
                                      and not any(fnmatch.fnmatchcase(p, g) for g in globs))))
@@ -1120,10 +1185,11 @@ class WorktreeManager:
         env = _wt_env(path)                              # no global/system config in the worker worktree
         env.update(self._git_identities.get(key, {}))
         self._wip_skipped.pop(key, None)
-        _git(path, "add", "-u", "--", *_saved_pathspecs(), env=env)
+        targets = _hidden_targets(path, cut_sha)
+        _git(path, "add", "-u", "--", *_saved_pathspecs(targets), env=env)
         skipped = []
         if _wip_include_untracked():
-            add, skipped = _wip_untracked_split(path, env)
+            add, skipped = _wip_untracked_split(path, env, targets)
             for start in range(0, len(add), 100):
                 _git(path, "--literal-pathspecs", "add", "--", *add[start:start + 100], env=env)
         self._wip_skipped[key] = skipped
@@ -1163,7 +1229,7 @@ class WorktreeManager:
         no push, no commit. Raises on a git/IO failure (the caller logs it)."""
         repo, path, cut_sha = self._checked(key)        # fail closed on a repointed .git
         env = _wt_env(path)                              # no global/system config in the worker worktree
-        _git(path, "add", "-A", "--", *_saved_pathspecs(), env=env)
+        _git(path, "add", "-A", "--", *_saved_pathspecs(_hidden_targets(path, cut_sha)), env=env)
         diff = subprocess.run(_wt_argv(path, "diff", "--cached", "--binary", *_NO_EXT_DIFF),
                               check=True, capture_output=True, env=env).stdout   # bytes (non-UTF-8 files)
         if not diff.strip():

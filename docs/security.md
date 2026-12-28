@@ -377,8 +377,8 @@ MR receives a marked summary and a fresh review of the new SHA, not a new MR or 
 Every worker gets these, whichever harness runs it ([adapters.md](adapters.md)).
 
 - A fresh git worktree, with root `CLAUDE.md`, `AGENTS.md` and `*-AGENT.md` removed so repo instructions
-  can't steer it. Hidden tracked paths are marked skip-worktree in that worktree's index, so `git commit -a`
-  and `git add -A` do not record their removal. Code MR publication also refuses committed root-charter
+  can't steer it. If one is a symlink to a tracked `.md` file, that file is removed too.
+  Hidden tracked paths are marked skip-worktree in that worktree's index, so `git commit -a` and `git add -A` do not record their removal. Code MR publication also refuses committed root-charter
   deletions before pushing or opening the MR, including earlier fix-round changes when the target ref is
   available locally. This conservative guard does not infer permission from ticket prose: intentional charter
   deletions need a human-controlled publication path. `WORKER_KEEP_REPO_INSTRUCTIONS=1` leaves the files in place

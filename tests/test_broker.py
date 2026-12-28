@@ -3622,6 +3622,95 @@ def test_repo_rules_copy_refuses_symlink_or_tracked_directory():
     ok("rules copy fails closed on a repo-supplied .eph symlink or existing rules directory")
 
 
+def _symlinked_charter_repo(d, links, files):
+    repo = pathlib.Path(d, "repo"); repo.mkdir()
+    def git(path, *args):
+        return subprocess.run(["git", "-C", str(path), *args], check=True, capture_output=True, text=True).stdout
+    git(repo, "init", "-q")
+    git(repo, "config", "user.email", "t@t")
+    git(repo, "config", "user.name", "t")
+    for name, text in files.items():
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text(text)
+    for name, dest in links.items():
+        (repo / name).symlink_to(dest)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "init")
+    return repo, git
+
+
+def test_symlinked_charter_is_copied_and_its_target_stripped():
+    """A root charter symlink: the copy holds the target's committed text; link and target stay out of every save."""
+    import worktree as W
+    with tempfile.TemporaryDirectory() as d:
+        repo, git = _symlinked_charter_repo(
+            d, {"AGENTS.md": "docs/AGENTS.md", "CLAUDE.md": "AGENTS.md", "X-AGENT.md": "alias/x.md", "alias": "docs"},
+            {"docs/AGENTS.md": "rules\n", "docs/x.md": "x rules\n", "docs/other.md": "other\n", "f.txt": "a\n"})
+        (repo / "docs" / "AGENTS.md").write_text("uncommitted live rules\n")
+        wm, key = WorktreeManager(str(repo), os.path.join(d, "wt")), "vikunja:task:9343"
+        path = pathlib.Path(wm.make(key))
+        try:
+            copies = {p.name: p.read_text() for p in (path / ".eph" / "repo-rules").iterdir()}
+            assert copies == {"AGENTS.md.txt": "rules\n", "CLAUDE.md.txt": "rules\n",
+                              "X-AGENT.md.txt": "x rules\n"}, copies
+            for name in ("AGENTS.md", "CLAUDE.md", "X-AGENT.md", "docs/AGENTS.md", "docs/x.md"):
+                assert not os.path.lexists(path / name), name
+            assert (path / "docs" / "other.md").read_text() == "other\n"
+            assert git(path, "status", "--porcelain") == "", "hiding must not dirty the worktree"
+            assert wm.save_patch(key) is None
+
+            # A file the worker writes at the hidden path is not saved, like one at a root charter's path.
+            (path / "docs" / "AGENTS.md").write_text("planted\n")
+            (path / "f.txt").write_text("b\n")
+            saved = pathlib.Path(wm.save_patch(key)).read_text()
+            assert "f.txt" in saved and "docs/AGENTS.md" not in saved, saved
+            for save in (wm.save_wip, wm.salvage):
+                (path / "f.txt").write_text(save.__name__ + "\n")
+                with patch.object(W, "_gitlab_push_url", side_effect=RuntimeError("no push in this test")):
+                    try:
+                        save(key)
+                        raise AssertionError("push was not reached")
+                    except RuntimeError as e:
+                        assert "no push in this test" in str(e), e
+                assert git(path, "show", "HEAD:f.txt") == save.__name__ + "\n", "the edit must be committed"
+                assert git(path, "diff", "--name-only", wm.cut_sha(key), "HEAD").split() == ["f.txt"]
+            (path / "docs" / "AGENTS.md").unlink()
+            git(path, "add", "f.txt")                  # salvage commits through its own index
+            assert wm.capped_commit_ready(key)
+
+            # Deleting the target would delete the rules, so it can't be published either.
+            git(path, "update-index", "--no-skip-worktree", "--", "docs/AGENTS.md")
+            git(path, "commit", "-qam", "drop rules")
+            with patch.object(W, "_gitlab_push_url", side_effect=AssertionError("must not publish")):
+                try:
+                    wm.publish_mr(key)
+                    raise AssertionError("charter target deletion reached publication")
+                except ValueError as e:
+                    assert "refusing root charter deletions" in str(e) and "docs/AGENTS.md" in str(e), e
+        finally:
+            wm.remove(key)
+    ok("symlinked root charters: target text copied, link and target stripped, neither saved nor deletable")
+
+
+def test_symlinked_charter_is_not_followed_out_of_the_repo_or_to_other_files():
+    with tempfile.TemporaryDirectory() as d:
+        outside = pathlib.Path(d, "outside.md"); outside.write_text("outside\n")
+        repo, git = _symlinked_charter_repo(
+            d, {"AGENTS.md": "../outside.md", "CLAUDE.md": str(outside), "CODE-AGENT.md": "app.py",
+                "GONE-AGENT.md": "docs/gone.md", "LOOP-AGENT.md": "LOOP-AGENT.md", "DIR-AGENT.md": "docs"},
+            {"app.py": "code\n", "docs/a.md": "a\n"})
+        wm, key = WorktreeManager(str(repo), os.path.join(d, "wt")), "vikunja:task:9344"
+        path = pathlib.Path(wm.make(key))
+        try:
+            assert not (path / ".eph").exists(), "nothing to copy"
+            assert sorted(p.name for p in path.iterdir()) == [".git", "app.py", "docs"], "links go, targets stay"
+            assert (path / "docs" / "a.md").exists() and outside.read_text() == "outside\n"
+            assert git(path, "status", "--porcelain") == ""
+        finally:
+            wm.remove(key)
+    ok("a charter symlink that is absolute, escapes, dangles, loops or names a non-.md file is not followed")
+
+
 def test_worktree_cut_fetches_fresh_origin_not_stale_local():
     """The ansible-default worktree lane (no publish_ref) used to cut straight from the base repo's
     current LOCAL checked-out HEAD with no fetch, so a base repo nobody had pulled in a while handed the

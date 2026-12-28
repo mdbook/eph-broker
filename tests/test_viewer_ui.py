@@ -920,6 +920,104 @@ class Pages(BrowserTest):
         # The approved mockup at the same sizes, for a side-by-side review.
         self.shot_mockup('agent-view.html', 'mockup')
 
+    def test_fleet_quick_view_buttons_line_up(self):
+        # Every pair of rows has the same content, one with a Quick view and one without: the button must not change
+        # the height of the row or the place of the name, and nothing in the row may run under it.
+        import dash
+
+        class Coalescer:
+            lock = threading.Lock(); live = {}; pending = {}; deduped = 0
+            def pending_held_by(self): return {}
+
+        class Broker:
+            coalescer = Coalescer(); echo_guard = type('E', (), {'dropped': 0})(); rejected = 0
+        kinds = {'ada': {}, 'harbor-desk': {'role': 'Answers media requests'},
+                 'very-long-agent-name-that-has-to-wrap-somewhere-in-the-column': {'role': 'Long role line ' * 12},
+                 'verylongagentnamewithoutasingleplacetobreakitinthewholecolumn': {},
+                 'tagged': {'agent_type': 'tfa', 'runtime_kind': 'container', 'role': 'Builds',
+                            'hosts': ['box-one.example.test', 'box-two.example.test']}}
+        base = {'busy': True, 'busy_age': 720, 'alive': True, 'ledger': 'Working through the queue, one ticket at a time. ' * 4,
+                'ledger_source': 'now', 'ledger_age': 60, 'ctx_tokens': 90000, 'context_ceiling': 250000, 'context_state': 'ok'}
+        rows = [dict(base, name=kind + end, **more) for kind, more in kinds.items() for end in ('-1', '-2')]
+        with patch.object(dash, 'fleet_snapshot', return_value={'agents': rows}):
+            state = json.dumps(dash.snapshot(Broker()), default=str)
+        answers = {'/': (dash.module_page([{'name': 'agents', 'label': 'Agents'}]), 'text/html'),
+                   '/state': (state, 'application/json'),
+                   '/viewer-status': ('{"agents": {"state": "up", "version": "1", "restarts": 0, "since": 1}}',
+                                      'application/json'),
+                   '/viewer/agents/ui.js': ('export function mount(){} export function quickView(){}', 'text/javascript'),
+                   '/viewer/agents/fleet-index': (json.dumps([kind + '-1' for kind in kinds]), 'application/json')}
+
+        def answer(route):
+            from urllib.parse import urlsplit
+            body, kind = answers.get(urlsplit(route.request.url).path, ('{}', 'application/json'))
+            route.fulfill(body=body, content_type=kind)
+        for width, height in ((1280, 900), (390, 844)):
+            page = self.browser.new_page(viewport={'width': width, 'height': height})
+            page.route('**/*', answer)
+            page.goto('http://broker.example.test/#fleet')
+            page.wait_for_selector('#f-rows [data-quick-module]')
+            shot(page, 'fleet-%dx%d.png' % (width, height))
+            m = page.evaluate("""() => {
+              const out = {wide: document.documentElement.scrollWidth - innerWidth, rows: {}};
+              for (const tr of document.querySelectorAll('#f-rows .ag')) {
+                const box = tr.getBoundingClientRect(), b = tr.querySelector('[data-quick-module]');
+                const name = tr.querySelector('.an b'), line = name.getClientRects()[0];
+                // On a phone the first row of a group has no line above it: leave that line out.
+                const rule = parseFloat(getComputedStyle(tr).borderTopWidth);
+                const r = {height: box.height - rule, name: line.top - box.top - rule};
+                if (b) {
+                  const q = b.getBoundingClientRect(), cell = tr.cells[0].getBoundingClientRect();
+                  r.right = q.right; r.fromCell = cell.right - q.right; r.fromRow = box.right - q.right;
+                  r.off = (q.top + q.bottom) / 2 - (line.top + line.bottom) / 2;
+                  r.inside = q.top >= box.top && q.bottom <= box.bottom;
+                  // Text is measured where it is painted: a cut line ends at the box that cuts it.
+                  r.under = [...tr.querySelectorAll('.an b, .tag, .role, .stw, .meter, .led')].filter((e) => {
+                    const cut = getComputedStyle(e).overflow === 'hidden';
+                    const range = document.createRange(); range.selectNodeContents(e);
+                    return [...(cut ? e : range).getClientRects()].some((t) => t.width && t.right > q.left + .5 &&
+                      t.left < q.right - .5 && t.bottom > q.top + .5 && t.top < q.bottom - .5);
+                  }).map((e) => e.className || e.tagName);
+                  const hit = (x, y) => document.elementFromPoint(x, y) === b;
+                  tr.scrollIntoView({block: 'center'});
+                  const now = tr.getBoundingClientRect(), at = b.getBoundingClientRect();
+                  r.edge = hit(now.right - 3, now.bottom - 3) && hit(at.left + 3, at.top + 3);
+                }
+                out.rows[tr.dataset.agent] = r;
+              }
+              return out; }""")
+            print('fleet %s: %s' % (width, m))
+            assert len(m['rows']) == len(rows), m
+            assert m['wide'] <= 0, m
+            for kind in kinds:
+                quick, plain = m['rows'][kind + '-1'], m['rows'][kind + '-2']
+                assert 'right' in quick and 'right' not in plain, (width, kind)
+                # The last row of the table has no line under it, so it measures half a pixel less.
+                assert abs(quick['height'] - plain['height']) <= .5 and abs(quick['name'] - plain['name']) < .1, (width, kind, quick, plain)
+                assert quick['inside'] and not quick['under'], (width, kind, quick)
+                if width > 720:
+                    assert abs(quick['fromCell'] - 12) < .6 and abs(quick['off']) < 1.5, (width, kind, quick)
+                else:
+                    assert abs(quick['fromRow'] - 14) < .6 and quick['edge'], (width, kind, quick)
+            rights = [r['right'] for r in m['rows'].values() if 'right' in r]
+            assert max(rights) - min(rights) < .1, (width, rights)
+            # The button opens the Quick view and leaves the row alone; the rest of the row still opens the row.
+            row = page.locator('.ag[data-agent="ada-1"]')
+            opened = "document.querySelector('.ag[data-agent=\"ada-1\"]').classList.contains('open')"
+            row.locator('[data-quick-module]').click()
+            page.wait_for_selector('.detail-sheet.quick')
+            assert not page.evaluate(opened)
+            page.keyboard.press('Escape')
+            page.wait_for_selector('.detail-sheet', state='detached')
+            row.locator('[data-quick-module]').press('Enter')
+            page.wait_for_selector('.detail-sheet.quick')
+            assert not page.evaluate(opened)
+            page.keyboard.press('Escape')
+            page.wait_for_selector('.detail-sheet', state='detached')
+            row.locator('.led').click()
+            assert page.evaluate(opened)
+            page.close()
+
     def test_claude_code_transcript_in_browser(self):
         # A Claude Code agent's tail records paint through the same rows as hermes. Channel events read as
         # messages (sender, kind, channel and topic, held batches, attachments), never raw <channel> markup; edits

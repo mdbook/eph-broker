@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- On the Fleet page the Quick view buttons line up at the right edge of the Agent column, and at the right edge of the row
+  on a phone. A row with the button is as tall as one without it.
 - Workers get the repo's rules again when root `AGENTS.md` or `CLAUDE.md` is a symlink, for example to `docs/AGENTS.md`.
   The copy in `.eph/repo-rules/` has the target's text, and the target is hidden from the checkout like the link itself.
   Only links to a tracked `.md` file in the same repo are followed. See

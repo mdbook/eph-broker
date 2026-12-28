@@ -2722,13 +2722,24 @@ def module_page(modules):
         return PAGE
     config = json.dumps(modules).replace("<", "\\u003c").replace("&", "\\u0026")
     page = PAGE.replace("function route(){\n", "function route(){\n  if(moduleRoute()) return;\n")
-    # A compact button beside the agent name, so it does not crowd the name or push the role line down.
-    page = page.replace("</style>", ".ag .an [data-quick-module]{height:26px;min-width:0;padding:0 10px;margin-left:10px;"
-                        "font-size:12.5px;vertical-align:1px}\n.detail-sheet.quick .detail-head{gap:12px}"
+    # A compact button at the right edge of the Agent column, level with the name. It is out of the text flow and every
+    # row keeps its place free, so it never changes how a name wraps or how tall a row is.
+    page = page.replace("</style>", ".ag{--qv:96px}\n"
+                        ".ag .an{position:relative;min-width:240px;padding-right:calc(var(--qv) + 12px);overflow-wrap:anywhere}\n"
+                        # Tablet: the role line gives up the button's width, so the column can stay as narrow as without it.
+                        "@media (max-width:1100px){.ag .role{max-width:132px}}\n"
+                        ".ag .an [data-quick-module]{height:26px;width:var(--qv);min-width:0;padding:0;position:absolute;"
+                        "top:-2.5px;right:0;font-size:12.5px}\n.detail-sheet.quick .detail-head{gap:12px}"
                         ".detail-sheet.quick .detail-head h2{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}"
                         ".detail-sheet.quick .detail-head .lnk{display:inline-flex;align-items:center;white-space:nowrap}"
                         ".detail-sheet.quick .detail-head .btn{min-width:0;padding:0 14px}\n"
                         "@media (max-width:720px){.tbl td [data-quick-module]{display:inline-flex}"
+                        # Phone: the status has the right edge of the name line, so the button sits under it, beside the
+                        # context bar and the NOW line. Its tap area runs on to the edges of the row.
+                        ".tbl tr.ag{position:relative;grid-template-columns:minmax(0,1fr) minmax(var(--qv),auto)}"
+                        ".ag .an{position:static;min-width:0;padding-right:0}"
+                        ".ag .an [data-quick-module]{height:36px;min-height:0;top:auto;right:14px;bottom:10px}"
+                        ".ag .an [data-quick-module]::before{content:\"\";position:absolute;inset:0 -14px -10px 0}"
                         # Phone: the quick view rises from the bottom edge, where the thumb already is.
                         ".detail-sheet.quick{width:100%;max-width:100%;margin:auto 0 0;border-radius:16px 16px 0 0;"
                         "border-bottom:0;max-height:calc(100dvh - 48px)}}\n" + FILL_CSS + "</style>")

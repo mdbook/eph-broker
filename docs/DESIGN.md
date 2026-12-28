@@ -120,6 +120,7 @@ status color for chips and pills, 8% `--block` for the error banner, 16% for sta
 - **Table** (`.tbl`): 12px/500 `--t2` headers, 14px cells, numeric columns tabular and right-aligned (`.r`).
   A selected row gets the 7% brand tint and a 3px inset `--brand` bar on the left. On phones each row becomes
   a title line plus one muted detail line.
+- **Quick view button** (Fleet): at the right edge of the Agent column, level with the name; on phones at the right edge of the row, under the status. Every row keeps its place free, so it never changes a row's height.
 - **Side panel** (`.side`): ref, 18px title, key/value list (`.kv`, label left `--t2`, value right 600), then
   actions. Desktop run and agent previews stick below the header and scroll within the viewport.
 - **Detail sheet** (`.detail-sheet`): native modal dialog for Fleet quick views and explicit run previews,

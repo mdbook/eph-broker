@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The broker starts faster with the worker sandbox on, and so does each launch: the search for secret-named files takes a
+  fraction of the time, more so on a network disk, and the startup check of all rows reads each directory once. What is
+  hidden stays the same. A new log line says how long the startup check took.
 - The new `EPH_WRITE_RELAY_VISIBLE` names files, such as a write wrapper's own login file, that the write relay can read.
 - fleetctl can watch an agent that something else starts: with `watch_only` in its registry row it is checked and paged as
   down, but never started, and needs no `launch_cmd`. Clears and heartbeats work as before. See

@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import shutil
+import time
 
 import inbox_accounts
 import sandbox
@@ -46,7 +47,7 @@ def _in_hidden_folder(path):
     return parent and f"is in {parent}, which the sandbox hides; move it out"
 
 
-def _server_problems(setting, config, row, cwd, gitdir):
+def _server_problems(setting, config, row, cwd, gitdir, listings=None):
     """[(setting, path, why)] for one MCP config file and what its servers name."""
     try:
         with open(config, encoding="utf-8") as f:
@@ -73,7 +74,8 @@ def _server_problems(setting, config, row, cwd, gitdir):
             why = None if path != "/" and sandbox._under(path, shown) else _in_hidden_folder(path)
             if not why and path != "/":
                 if masks is None:                   # searches the home directory, so only when a server names a path
-                    masks = sandbox._secret_masks(cwd and os.path.realpath(cwd), gitdir, None, folders, files, ())
+                    masks = sandbox._secret_masks(cwd and os.path.realpath(cwd), gitdir, None, folders, files, (),
+                                                  listings=listings)
                 if sandbox._under(path, masks):
                     why = ("is on the secret-file list, so the sandbox hides it; add it to "
                            f"{sandbox.MCP_SERVER_PATHS} for this row")
@@ -82,7 +84,7 @@ def _server_problems(setting, config, row, cwd, gitdir):
     return problems
 
 
-def problems(route, binary, account=None, cwd=None, gitdir=None):
+def problems(route, binary, account=None, cwd=None, gitdir=None, listings=None):
     """One line for each thing that would stop this row's launches in the sandbox, naming row, setting and path.
 
     `binary`: the harness command. At startup there is no account and no cwd yet: every account counts, and a row
@@ -109,7 +111,7 @@ def problems(route, binary, account=None, cwd=None, gitdir=None):
             if cwd is None and route.capability not in _CUT:
                 cwd = route.repo or None
             for setting, path in _config_files(route, account):
-                found += _server_problems(setting, path, row, cwd, gitdir)
+                found += _server_problems(setting, path, row, cwd, gitdir, listings)
     except sandbox.SandboxError as e:                       # its text names the setting and the path
         found.append((None, None, str(e)))
     return list(dict.fromkeys(f"row {row}: " + (f"{setting}: {path} {why}" if setting else why)
@@ -127,13 +129,15 @@ def refuse(route, binary, **launch):
 
 def log_startup(rows, binary):
     """One error line per problem of every enabled row. `rows`: Router.rows, which has only enabled ones.
-    `binary`: harness name -> command. Never raises."""
+    `binary`: harness name -> command. Never raises. It runs before the HTTP listener opens, so its time is logged,
+    and the rows share one reading of the directories searched. A launch never uses that one: it reads them again."""
     try:
         if sandbox.check() is None:
             return
+        started, listings = time.monotonic(), {}
         templates = {id(route): route for *_, route in rows}.values()           # one row can have several triggers
         routes = [r.effective_template() for r in templates if r.domain != "tfa"]   # that row starts no worker here
-        lines = [line for route in routes for line in problems(route, binary(route.adapter))]
+        lines = [line for route in routes for line in problems(route, binary(route.adapter), listings=listings)]
         try:
             unknown = set(sandbox.mcp_server_rows()) - {r.row_key for r in routes}
             lines += [f"row {name}: {sandbox.MCP_SERVER_PATHS}: no enabled row has this name" for name in unknown]
@@ -141,5 +145,7 @@ def log_startup(rows, binary):
             lines.append(str(e))
         for line in dict.fromkeys(lines):
             log.error("sandbox: %s", line)
+        log.info("sandbox: startup check of %d rows took %.1f s, %d directories searched", len(routes),
+                 time.monotonic() - started, len(listings))
     except Exception:                                       # a failed check must not keep the broker down
         log.exception("sandbox: the check of the rows' files failed")

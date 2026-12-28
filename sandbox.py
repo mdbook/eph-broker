@@ -10,6 +10,8 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 # What a commit, merge, cherry-pick or stash writes in the shared git directory. Data only: nothing here is run.
 _GIT_WRITABLE = ("objects", "refs", "logs", "reftable", "lfs", "rr-cache")
@@ -22,6 +24,8 @@ _GIT_KEEP = "eph-broker-keep"
 _CLAUDE_FILES = ("settings.json", "settings.local.json")
 _CLAUDE_DIRS = ("hooks", "plugins", "skills", "agents", "commands")
 _SECRET_DEPTH = 4      # directory levels searched below each root for secret-named files, on every launch
+_SEARCH_THREADS = 16   # threads that read directories for it once the disk turns out to be slow
+_SEARCH_PATIENCE = 0.02     # seconds one search waits for the disk before it uses them
 # Worker setting -> the one that replaces it for a write relay (adapters/codex_write.py). Unset: the worker's counts.
 _RELAY_KNOBS = {"WORKER_SANDBOX_HIDE": "EPH_WRITE_RELAY_HIDE",
                 "WORKER_SANDBOX_SECRET_ROOTS": "EPH_WRITE_RELAY_SECRET_ROOTS",
@@ -346,7 +350,69 @@ def granted_files(env):
     return tuple(p for p in (env.get("ZBUS_ENV"),) if p)
 
 
-def _secret_masks(worktree, common, own, writable, readonly, visible, relay=False):
+def _secret_matcher(globs):
+    """path -> None, or whether a `/**` glob names it as a directory. None: on no glob of the list.
+
+    Nearly every path is on none, and trying each glob on each path took most of a search. So look first for a piece
+    of text that a glob's matches always hold, its longest one without a wildcard, and try the globs only then.
+    """
+    matches = [re.compile(fnmatch.translate(g)).match for g in globs]
+    directories = [re.compile(fnmatch.translate(g[:-3])).match for g in globs if g.endswith("/**")]
+    named = [(g[:-3] if g.endswith("/**") else g).lstrip("/") for g in globs]       # every path starts with //
+    pieces = {"" if "[" in g else max(re.split(r"[*?]", g), key=len) for g in named}
+
+    def match(path):
+        path = "/" + path
+        for piece in pieces:
+            if piece in path:
+                break
+        else:
+            return None
+        listed = any(m(path) for m in directories)
+        return listed if listed or any(m(path) for m in matches) else None
+    return match
+
+
+def _read_directories(directories, match, deeper):
+    """{directory: (deeper, [(path, match(path), is a directory)])}, only the entries a search has a use for.
+
+    Without `deeper` nobody goes further down, and asking for the type can cost a request per file on a network disk.
+    """
+    out = {}
+    for directory in directories:
+        try:
+            with os.scandir(directory) as found:
+                entries = list(found)
+        except OSError:                         # what we cannot read, a worker of the same user cannot either
+            entries = []
+        useful = []
+        for entry in entries:
+            listed, is_dir = match(entry.path), deeper and entry.is_dir(follow_symlinks=False)
+            if is_dir or listed is not None:
+                useful.append((entry.path, listed, is_dir))
+        out[directory] = (deeper, useful)
+    return out
+
+
+def _read_level(directories, match, deeper, pool, waited):
+    """(_read_directories() of them all, seconds the search has waited for the disk so far).
+
+    One after the other until the search has waited _SEARCH_PATIENCE seconds, then the rest at the same time. On a
+    network disk nearly all of the time is waiting. On a fast one threads only fight over the interpreter: slower.
+    """
+    out, done, size = {}, 0, 8
+    while done < len(directories) and waited < _SEARCH_PATIENCE:
+        wall, busy = time.monotonic(), time.thread_time()
+        out.update(_read_directories(directories[done:done + size], match, deeper))
+        waited += max(0, time.monotonic() - wall - (time.thread_time() - busy))
+        done += size
+    parts = [directories[i:i + size] for i in range(done, len(directories), size)]
+    for read in pool.map(lambda part: _read_directories(part, match, deeper), parts):
+        out.update(read)
+    return out, waited
+
+
+def _secret_masks(worktree, common, own, writable, readonly, visible, relay=False, listings=None):
     """Existing files and directories on the adapters' secret-file deny list, symlinks resolved.
 
     A `**` glob covers the whole disk, which nobody can search on every launch. Searched to _SECRET_DEPTH levels:
@@ -354,6 +420,9 @@ def _secret_masks(worktree, common, own, writable, readonly, visible, relay=Fals
     fixed directory (//srv/example-keys/**) is looked up there. Left alone: the worktree (its tracked files must
     stay as committed), other workers' checkouts, this launch's own mounted paths, and the `visible` files. The
     inside of a `readonly` directory is searched: ~/.claude/skills belongs to the user, not to this launch.
+
+    `listings`: a dict that keeps the directories read, for several searches in one go (launch_check.log_startup).
+    Never pass one for a launch: a secret file created since would stay readable.
     """
     from adapters.cc import _SECRET_FILE_GLOBS
 
@@ -385,8 +454,6 @@ def _secret_masks(worktree, common, own, writable, readonly, visible, relay=Fals
             path = "/" + "/".join(parts[:fixed])
             if parts[fixed:] not in ([], ["**"]) or not handled(path, True):
                 roots.append(os.path.realpath(path))
-    matches = [re.compile(fnmatch.translate(g)).match for g in _SECRET_FILE_GLOBS]
-    directories = [re.compile(fnmatch.translate(g[:-3])).match for g in _SECRET_FILE_GLOBS if g.endswith("/**")]
     # A login file in a mounted directory (~/.claude) stays visible, but not its secret-named neighbours.
     # Both the directory that names it and the one it lies in: the login file may be a symlink.
     kept = {os.path.dirname(p) for p in visible} | {os.path.realpath(os.path.dirname(p)) for p in named}
@@ -397,25 +464,26 @@ def _secret_masks(worktree, common, own, writable, readonly, visible, relay=Fals
     siblings = os.path.dirname(worktree) if worktree and (own or worktree in checkouts) else None
     if siblings and any(_under(root, [siblings]) for root in roots):
         siblings = None
-    for root in dict.fromkeys(roots):
-        if _under(root, unsearched):            # a live checkout listed as a root: its tracked files must stay
-            continue
-        pending = [(root, _SECRET_DEPTH)]
-        while pending:
-            directory, depth = pending.pop()
-            try:
-                with os.scandir(directory) as found:
-                    entries = list(found)
-            except OSError:                     # what we cannot read, a worker of the same user cannot either
-                continue
-            for entry in entries:
-                if entry.path in skip:
-                    continue
-                listed = any(match("/" + entry.path) for match in directories)
-                if (listed or any(match("/" + entry.path) for match in matches)) and handled(entry.path, listed):
-                    continue
-                if depth > 1 and directory != siblings and entry.is_dir(follow_symlinks=False):
-                    pending.append((entry.path, depth - 1))
+    match = _secret_matcher(_SECRET_FILE_GLOBS)
+    listings = {} if listings is None else listings
+    # A live checkout listed as a root is not searched: its tracked files must stay.
+    level = [root for root in roots if not _under(root, unsearched)]
+    waited = 0
+    # Level by level, so that the directories of one level can be read at the same time (_read_level).
+    with ThreadPoolExecutor(_SEARCH_THREADS) as pool:       # starts no thread before it is given work
+        for depth in range(_SECRET_DEPTH, 0, -1):
+            level, deeper = list(dict.fromkeys(level)), depth > 1
+            unread = [d for d in level if d not in listings or (deeper and not listings[d][0])]
+            read, waited = _read_level(unread, match, deeper, pool, waited)
+            listings.update(read)
+            below = []
+            for directory in level:
+                for path, listed, is_dir in listings[directory][1]:
+                    if path in skip or (listed is not None and handled(path, listed)):
+                        continue
+                    if is_dir and directory != siblings:
+                        below.append(path)
+            level = below
     return sorted(masks)
 
 

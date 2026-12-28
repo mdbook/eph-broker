@@ -2,6 +2,7 @@
 """Sandbox argv contracts and real kernel canaries; no model calls or third-party deps."""
 import errno
 import fnmatch
+import itertools
 import json
 import os
 from pathlib import Path
@@ -1852,6 +1853,87 @@ print(json.dumps([[n for n in hidden if read(n)], [n for n in shown if not read(
                                       visible=("~/.claude/.credentials.json",))
                 self.assertIn(str(secret), result)
                 self.assertNotIn(str(store / "login.json"), result)
+
+    def test_secret_search_finds_exactly_these_paths(self):
+        """The masks of a mixed tree, written out: a faster search must not hide less, or more."""
+        from adapters import cc
+        self.patched(sandbox, "checkouts", {str(self.home / "runs")})
+        roots, base, fixed = self.root / "bots", self.git.parent, self.root / "fixed"
+        self.patched(cc, "_SECRET_FILE_GLOBS", (*cc._SECRET_FILE_GLOBS, f"/{fixed}/**", "//**/token-?.txt",
+                                                "//**/keys/*.pem"))
+        os.environ["WORKER_SANDBOX_SECRET_ROOTS"] = f"{roots}:{self.home / 'a'}:{self.root / 'missing'}"
+        hidden = [self.home / ".bot-env", self.home / ".netrc", self.home / "a" / "b" / "c" / "prod.env",
+                  self.home / "a" / "b" / "c" / "d" / "from-the-second-root.env",
+                  self.home / "a" / "token-1.txt", self.home / "a" / "keys" / "x.pem",
+                  self.home / "a" / "keys" / "deep" / "y.pem",
+                  self.home / "a" / ".docker" / "config.json", self.home / "a" / "odd\nname.env",
+                  self.home / ".vault-password-old", self.home / "a" / "-env",
+                  roots / "one" / ".chat-env", roots / "one" / "bus-env", base / "app.env", self.root / "target"]
+        whole = [self.home / ".ssh", self.home / ".config" / "gh", self.home / "a" / ".pii-store", fixed,
+                 self.home / "a" / "team-env"]
+        shown = [self.home / "a" / "notes.txt", self.home / "a" / "token-12.txt", self.home / "a" / "config.json",
+                 self.home / "a" / "environment", self.home / "a" / "x.env.example", self.home / "ssh" / "key",
+                 self.home / "a" / "b" / "c" / "d" / "e" / "too-deep.env", self.home / "runs" / "r" / "other.env",
+                 self.home / "live" / "tracked.env", self.home / "given-env", self.wt / "sample.env"]
+        for path in hidden + shown + [d / "file" for d in whole]:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("made-up")
+        (self.home / "link.env").symlink_to(self.root / "target")       # a file: its target is hidden
+        (self.home / "tools-env").symlink_to(self.home / "ssh")         # a directory: left alone
+        (self.home / "gone.env").symlink_to(self.root / "nowhere")
+        (self.home / "a" / "loop").symlink_to(self.home)
+        search = (str(self.wt), str(self.git), None, [str(self.wt), str(self.home / "live")], [],
+                  (str(self.home / "given-env"),))
+        expected = sorted(map(str, hidden + whole))
+        for patience in (0, 1000):              # a slow disk: read by threads, and a fast one: one after the other
+            with self.subTest(patience=patience), patch.object(sandbox, "_SEARCH_PATIENCE", patience):
+                self.assertEqual(sandbox._secret_masks(*search), expected)
+        # Overlapping roots reach a directory at two depths, also when another search has read it before.
+        listings = {}
+        for _ in range(2):
+            self.assertEqual(sandbox._secret_masks(*search, listings=listings), expected)
+        os.environ["WORKER_SANDBOX_SECRET_ROOTS"] = str(roots)
+        shallow = sandbox._secret_masks(*search)
+        listings = {}
+        self.assertEqual(sandbox._secret_masks(*search, listings=listings), shallow)
+        os.environ["WORKER_SANDBOX_SECRET_ROOTS"] = f"{roots}:{self.home / 'a'}"
+        self.assertEqual(sandbox._secret_masks(*search, listings=listings), expected)
+
+    def test_secret_matcher_agrees_with_the_globs(self):
+        from adapters import cc
+        globs = (*cc._SECRET_FILE_GLOBS, "//srv/keys/**", "//**/token-?.txt", "//**/a*b", "//**/?", "//**/[ab].key")
+        names = ("home", ".ssh", "x-env", ".x-env", "p.env", ".env", ".config", "gh", "eph-broker", ".pii-store",
+                 "token-1.txt", "token-12.txt", "a", "acb", "b.key", "c.key", ".vault-password", "config.json", ".docker",
+                 "new\nline.env", "srv", "keys", "notes.txt")
+        paths = ["/" + "/".join(p) for n in (1, 2, 3) for p in itertools.product(names, repeat=n)]
+        # Without the one-letter glob too: it lets nearly every path through to the globs.
+        for some in (globs, tuple(g for g in globs if g != "//**/?")):
+            match = sandbox._secret_matcher(some)
+            for path in paths:
+                listed = any(fnmatch.fnmatchcase("/" + path, g[:-3]) for g in some if g.endswith("/**"))
+                named = listed or any(fnmatch.fnmatchcase("/" + path, g) for g in some)
+                self.assertEqual(match(path), listed if named else None, path)
+
+    def test_startup_check_reads_each_directory_once_and_a_launch_reads_again(self):
+        from adapters import launch_check
+        self.fake_bwrap()
+        self.google_server()
+        row = self.default_row("_INBOX_ROW")
+        self.assertGreater(len(inbox_accounts.gmail_accounts()), 1)     # each has a config, and each is searched for
+        read, scandir = [], os.scandir
+
+        def counted(path):
+            read.append(path)
+            return scandir(path)
+        with patch.object(os, "scandir", counted), self.assertLogs("eph-broker.launch-check", level="INFO") as logs:
+            launch_check.log_startup([("ns", None, None, row)], lambda harness: "/bin/true")
+        self.assertIn(str(self.home), read)
+        self.assertEqual(len(read), len(set(read)))
+        self.assertRegex(logs.output[-1], r"sandbox: startup check of 1 rows took \d+\.\d s, \d+ directories")
+        late = self.home / "google" / "late.env"
+        self.assertNotIn(str(late), sandbox.wrap(["worker"], self.wt, None))
+        late.write_text("made-up")
+        self.assertIn(str(late), sandbox.wrap(["worker"], self.wt, None))
 
     def test_other_workers_checkouts_are_not_searched(self):
         """For a worker in content/ and a workdir row too, whose own path says nothing about the others."""

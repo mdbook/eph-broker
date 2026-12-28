@@ -475,7 +475,10 @@ When the broker starts, it checks for every enabled row that the harness binary,
 an MCP server's entry names are there and visible in the sandbox. Each problem is one log line that starts with
 `sandbox: row`, with the setting and the path. That row refuses its launches with the same text until it is fixed;
 the others keep working. A path in a server's `args` or `env` that doesn't exist is not reported, and neither is a
-missing or hidden chat identity file (`*_ZBUS_ENV`): the worker starts without it.
+missing or hidden chat identity file (`*_ZBUS_ENV`): the worker starts without it. The check runs before the broker
+listens, and one more line says how long it took:
+`sandbox: startup check of 9 rows took 1.2 s, 5000 directories searched`. The rows share one
+search for secret-named files there. Every launch searches again, so a file created later is hidden as well.
 
 #### What stays read-only in .git and ~/.claude
 

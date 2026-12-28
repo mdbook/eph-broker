@@ -141,6 +141,80 @@ def test_register_refuses_a_duplicate_or_a_phrase():
     router.register("ping", print)
 
 
+MORE = "Nothing done: your message has more than the request word. Send only: clear-request"
+
+
+def test_a_near_miss_is_answered_and_not_acted_on():
+    for text in ("clear-request please", "`clear-request`", "agent-a: clear-request, context 63k", '"Clear-Request"',
+                 "_clear-request_", "**clear-request**", "clear-request.", "clear-request\nthanks",
+                 "clear-request, then context-check"):
+        pane = TC.FakePane()
+        drv, bus, pager, _ = TC.driver(pane)
+        bus.dm_from("agent-a", text)
+        assert bus.dms == [("agent-a", MORE)], (text, bus.dms)
+        assert (drv.results, pager.pages, pane.typed) == ({}, [], []), text
+        bus.dm_from("agent-a")                          # the exact word still clears, right after a near miss too
+        assert drv.results["agent-a"].ok and bus.dms == [("agent-a", MORE)], text
+
+
+def test_near_miss_answers_are_limited_per_sender_also_across_a_reload():
+    rows = [TC.row("agent-a"), TC.row("agent-b")]
+    drv, bus, _, clock = TC.driver(TC.FakePane(), rows=rows)
+    bus.dm_from("agent-a", "clear-request please")
+    clock.t += V.NEAR_MISS_S - 1
+    bus.dm_from("agent-a", "`clear-request`")
+    assert bus.dms == [("agent-a", MORE)], bus.dms
+    bus.dm_from("agent-b", "`clear-request`")
+    assert bus.dms == [("agent-a", MORE), ("agent-b", MORE)], bus.dms
+    new, new_bus, _, new_clock = TC.driver(TC.FakePane(), rows=rows)
+    new.take_over(drv)
+    new_clock.t = clock.t
+    new_bus.dm_from("agent-a", "clear-request please")
+    assert new_bus.dms == []
+    new_clock.t += 1
+    new_bus.dm_from("agent-a", "clear-request please")
+    assert new_bus.dms == [("agent-a", MORE)], new_bus.dms
+
+
+def test_no_answer_without_a_request_word_or_to_others():
+    drv, bus, pager, _ = TC.driver(TC.FakePane())
+    for text in ("hello", "", "clear-requests", "my-clear-request", "clear request", "compact-request please"):
+        bus.dm_from("agent-a", text)                    # compact-request is off here, so it is no request word
+    bus.dm_from("agent-b", "clear-request please")      # known to the registry, but not an agent of this host
+    bus.dm_from("", "clear-request please")             # not known to the bus at all
+    assert (bus.dms, drv.results, pager.pages) == ([], {}, [])
+
+
+def test_our_own_bot_gets_no_answer():
+    drv, bus, _, _ = TC.driver(TC.FakePane())
+    with patch.object(bus, "is_self", side_effect=lambda address: address == "agent-a-bot@chat.example.com"):
+        bus.dm_from("agent-a", MORE)
+    assert bus.dms == [] and drv.results == {}
+
+
+def test_a_near_miss_of_a_word_with_an_argument_shows_the_form():
+    clock, answers, calls = TC.FakeClock(), [], []
+    router = V.VerbRouter(clock=clock, near_miss=lambda msg, answer: answers.append((msg.sender, answer)))
+    router.register("wait", lambda *args: calls.append(args), pattern=r"\d+", min_interval_s=30)
+    router.register("answer", lambda *args: calls.append(args), pattern=r"\d+", usage="ANSWER RUN_ID")
+    router.on_message(_msg("wait a bit"))
+    router.on_message(_msg("answer", "agent-b"))
+    assert answers == [
+        ("agent-a", "Nothing done: the argument of wait was not understood. Send only: wait ARGUMENT"),
+        ("agent-b", "Nothing done: the argument of answer was not understood. Send only: ANSWER RUN_ID")], answers
+    assert calls == []
+    for sender in ("agent-c", "agent-c"):               # the second is too soon, which is no near miss
+        router.on_message(_msg("wait 5", sender))
+    assert calls == [("agent-c", "5")] and len(answers) == 2
+
+
+def test_a_failing_answer_is_logged():
+    _, bus, _, _ = TC.driver(TC.FakePane())
+    with patch.object(bus, "send_dm", side_effect=RuntimeError("bus bug")), patch.object(V.log, "exception") as logged:
+        bus.dm_from("agent-a", "clear-request please")
+    assert logged.call_count == 1 and logged.call_args[0][2] == "agent-a", logged.call_args
+
+
 def test_context_check_exists_only_while_the_watcher_runs():
     watcher, drv, bus, pager, clock = _watched({"agent-a": 120000})
     bus.dm_from("agent-a", "context-check")

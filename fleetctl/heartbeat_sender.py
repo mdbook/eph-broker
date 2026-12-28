@@ -99,7 +99,7 @@ class HeartbeatSender:
     def start(self):
         for word, state in ((COMPLETE_VERB, heartbeat.COMPLETE), (DEFERRED_VERB, heartbeat.DEFERRED)):
             self.driver.verbs.register(word, lambda name, run_id, state=state: self.answer(name, run_id, state),
-                                       pattern=ANSWER_PATTERN, loose=True)
+                                       pattern=ANSWER_PATTERN, loose=True, usage=word.upper() + " RUN_ID")
         self._thread = threading.Thread(target=self._loop, name="fleetctl-heartbeat", daemon=True)
         self._thread.start()
 

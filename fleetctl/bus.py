@@ -88,6 +88,11 @@ class Bus(abc.ABC):
     def stop(self):
         """Stop receiving. Safe to call more than once."""
 
+    def is_self(self, address):
+        """Whether `address` is the control-plane bot's own, which must never be answered. Optional: a bus that never
+        delivers its own messages can keep this default."""
+        return False
+
     # Optional: when did an agent last get a DM? The supervise loop's stall check asks (fleetctl/supervise.py).
     def watch_inboxes(self, inboxes):
         """Watch exactly these agents' own inboxes from now on: {registry name: source}. A source is the path of the

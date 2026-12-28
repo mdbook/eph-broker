@@ -535,6 +535,7 @@ def test_from_env_builds_real_transport_without_starting_it():
     with _Env(FLEETCTL_BUS="zulip", FLEETCTL_BUS_DOMAIN=DOMAIN, FLEETCTL_BUS_BOT_ENV="/nonexistent/.ctl-bot-env"):
         zb = B.from_env(lambda: NAMES, popen=lambda *a, **k: (_ for _ in ()).throw(AssertionError("spawned")))
     assert isinstance(zb.transport, Z.ZbusTransport) and zb.transport.handle == "ctl-bot"
+    assert zb.is_self("Ctl-Bot@" + DOMAIN) and not zb.is_self("builder-bot@" + DOMAIN) and not zb.is_self(None)
     assert zb.transport._listener is None                     # nothing runs until start()
     ok("from_env_builds_real_transport_without_starting_it")
 

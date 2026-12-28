@@ -204,6 +204,11 @@ class ZulipBus(Bus):
             log.warning("fleetctl bus: send to %s failed: %s", name, e)
             return False
 
+    def is_self(self, address):
+        """The listener skips the bot's own messages already. This is the second check, by the bot's handle."""
+        handle = getattr(self.transport, "handle", "")
+        return bool(handle) and str(address or "").strip().lower().split("@")[0] == handle.lower()
+
     def start(self, on_message):
         self._on_message = on_message
         self.transport.listen(self.handle)

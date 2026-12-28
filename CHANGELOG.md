@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- An agent whose DM to fleetctl has a request word such as `clear-request` in it, but also other text, is now told that
+  nothing was done and what to send. Before, the DM was dropped with only a log line. See
+  [docs/fleetctl.md](docs/fleetctl.md#request-words).
 - A Claude Code worker with a prompt over 64 KB, such as a review of a big diff, no longer hangs until its time limit.
   When the CLI was slow to start, the broker stopped sending the prompt after one second and never closed the input.
 - A review that is killed no longer posts a BLOCK. The MR and the ticket get "timed out, not reviewed", ops is told, and

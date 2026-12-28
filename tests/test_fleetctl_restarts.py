@@ -372,7 +372,10 @@ def test_the_word_warns_first_and_restarts_only_its_sender():
     rig.sup.request_restart = lambda name, *a, **kw: queued.append((name, list(bus.dms))) or ask(name, *a, **kw)
     for text in ("respawn-request agent-b", "respawn-request: agent-b", "please respawn-request"):
         bus.dm_from("agent-a", text)
-    assert queued == bus.dms == []
+    assert queued == []
+    assert bus.dms == [("agent-a", "Nothing done: your message has more than the request word. Send only: "
+                                   "respawn-request")], bus.dms
+    del bus.dms[:]
     bus.dm_from("agent-a", "respawn-request")
     assert queued == [("agent-a", [("agent-a", R.WARNING)])] and "not saved will be lost" in R.WARNING
     rig.sweep(1000)

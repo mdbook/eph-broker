@@ -592,6 +592,9 @@ names the agents whose own inboxes to watch (a source is the row's `bot_env` pat
 `waiting_dm(name, since)` answers when the oldest DM to that agent after `since` arrived: `0.0` for none, None when the
 bus cannot tell. A bus without them answers None, so nobody is judged stalled.
 
+`is_self(address)` is optional too: true for the control-plane bot's own address, which never gets an answer. A bus that
+can deliver the bot's own messages needs it.
+
 Callers only ever deal in registry names. The bus turns them into addresses and back.
 
 ### Who sent this?
@@ -1413,7 +1416,7 @@ For each request, in order:
 
 1. The requester is the registry name the bus took from the authenticated sender address. The text must be
    exactly `clear-request` (case and surrounding spaces are ignored). Any other text is logged and ignored, not
-   paged, so a chatty DM never turns into a clear.
+   paged, so a chatty DM never turns into a clear. One with the word in it [gets an answer](#request-words).
 2. The requester must be one of this host's registry rows and not stood down.
 3. No clear for that agent may already be running, and its last `/clear` must be more than
    `FLEETCTL_CLEAR_COOLDOWN_S` ago.
@@ -1463,12 +1466,18 @@ An agent asks the control plane for something by sending the control-plane bot a
 Case and surrounding spaces do not matter. Any other text is logged, without the text itself, and ignored. An agent can
 only ask about itself: the name comes from the bus, never from the message.
 
+A DM that is ignored but has one of the words in it, such as `clear-request please` or the word in backticks, does
+nothing either, but its sender is told so: `Nothing done: your message has more than the request word. Send only:
+clear-request`. For a word with an argument the answer shows the form. Only agents of this host get such an answer, each
+at most one every 10 minutes, and the control-plane bot never answers itself.
+
 The table is a `VerbRouter` (`fleetctl/verbs.py`), which the clear driver owns as `verbs`. To add a word, call
 `register(word, handler)` on it. The handler is called with the agent's registry name and never gets the message text.
 For a word with one argument, pass `pattern=`: the handler also gets the argument, and only when all of it matches. A
 pattern with a group passes on only what the group matched, and `{sender}` in a pattern stands for the agent's own name.
 `loose=True` also accepts the word in backticks or quotes and a colon or line break after it, as the heartbeat answers do.
-`min_interval_s=` limits how often each agent can use the word. A handler that raises is logged.
+`min_interval_s=` limits how often each agent can use the word. `usage=` is the form shown to an agent whose DM was not
+understood (default: the word, followed by `ARGUMENT` when it takes one). A handler that raises is logged.
 
 ### Codex clear requests
 
@@ -2386,7 +2395,8 @@ not confirmed, a nudge never submitted), each paging exactly once, plus the sett
 It also covers compacts: success and refusal for each harness, busy, a dialog, no reaction, a late finish, a clear asked
 for during a compact, the shared cooldown, and the gate refusing `/compact` while the setting is off.
 `tests/test_fleetctl_verbs.py` covers the request words: exact words, prose, an unknown sender, an argument, a handler
-that raises, the rate limit, and `context-check` with the watcher on, off and stopped.
+that raises, the rate limit, the answer to a DM with more than the word, and `context-check` with the watcher on, off and
+stopped.
 `tests/test_fleetctl_context.py` covers the context watcher: the floors file (default row, bad lines, last good
 copy), the claude-hud pane source, below the floor, one nudge at the ceiling, one force-clear when idle with a
 clean tree, a busy pane, a dirty tree, linked worktrees and other nested repos, the idle clock restarting, a

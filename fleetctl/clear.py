@@ -9,6 +9,7 @@ reason to the agent that asked, and stops:
 
 1. The driver's VerbRouter (fleetctl/verbs.py) matches the exact verb and passes on only the sender, the registry name
    the bus derived from the authenticated address. Other parts can register their own words on the same router.
+   A DM that only has a request word in it does nothing; an agent of this host is told what to send instead.
 2. The sender must be one of THIS host's registry rows (fleetctl.registry) and not stood down.
 3. No clear for that agent may be running already, and its last clear must be older than the cooldown.
 4. PaneGate.deliver(name, "/clear") (fleetctl.panes): copy mode left, idle wait, unsent text force-cleared, the
@@ -113,7 +114,8 @@ class ClearDriver:
         self.clock = clock
         self.sleep = sleep
         self.run = run or self._thread
-        self.verbs = VerbRouter(run=self.run, clock=clock)      # every request word, this driver's own first
+        # Every request word, this driver's own first.
+        self.verbs = VerbRouter(run=self.run, clock=clock, near_miss=self._answer_near_miss)
         self.verbs.register(CLEAR_VERB, self._handle_request)
         allowed = (CLEAR_COMMAND, nudge)
         if compact:
@@ -148,6 +150,7 @@ class ClearDriver:
         come along too, so watcher retries after a reload stay quiet. The first try of a new watcher still pages."""
         self._lock, self._running, self._last, self.results = old._lock, old._running, old._last, old.results
         self._paged, self.compact_results = old._paged, old.compact_results
+        self.verbs.take_over(old.verbs)
 
     @staticmethod
     def _thread(fn):
@@ -210,6 +213,15 @@ class ClearDriver:
                 log.warning("fleetctl clear: the refusal DM to %s was not delivered", name)
         except Exception as e:
             log.warning("fleetctl clear: the refusal DM to %s raised: %s", name, e)
+
+    def _answer_near_miss(self, msg, answer):
+        """Tell an agent of this host that its DM was not a request. Nobody else gets an answer, our own bot least of
+        all."""
+        name = msg.sender
+        if self.bus.is_self(msg.address) or not any(r.get("name") == name for r in self.loader.load()):
+            return
+        if self.bus.send_dm(name, answer) is not True:
+            log.warning("fleetctl clear: the answer to %s about its request word was not delivered", name)
 
     # ---- the context watcher's clears ----
     def force(self, name, retry=False):

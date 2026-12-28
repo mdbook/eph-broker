@@ -50,7 +50,7 @@ an older live reviewer to close rather than forwarding into it.
 | `ROUTE key=... decision=...` | what the coalescer did with an event: spawn, forward, collect or drop |
 | `SPAWN` | a worker is starting |
 | `DEDUP-DROP` / `DEDUP-CLEAR` | an event for an already-finished ticket was dropped, or a human re-armed it |
-| `TURN-CAP`, `HARD-KILL` | a worker hit its turn cap, or was killed for running too long |
+| `TURN-CAP`, `HARD-KILL` | a worker hit its turn cap, or was killed for running too long or showed no sign of life twice |
 | `SILENT-START` | a Claude Code worker showed no sign of life after its launch and is started once more (`WORKER_SILENT_START_S`) |
 | `COMMENT-RESPAWN` | a human comment restarted a ticket |
 | `OPS-RERUN` | a `/rerun` request, accepted or refused |

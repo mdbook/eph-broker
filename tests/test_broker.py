@@ -2698,6 +2698,37 @@ def test_killed_review_posts_timed_out_and_never_a_verdict():
     ok("a killed review posts 'timed out, not reviewed', tells ops once, stays re-armable and gives no verdict")
 
 
+def test_killed_forwarded_review_turn_alerts_ops_once():
+    import stream
+    key = "mr:owner/ops!30"
+    sink = {k: [] for k in ("notes", "alerts", "comments", "verdicts", "turns")}
+    with tempfile.TemporaryDirectory(dir=ROOT) as d, patch.object(cc, "WORKER_SILENT_START_S", 0), \
+            patch.object(stream, "PROJECTS_DIR", os.path.join(d, "projects")):
+        class _WT:
+            def make(self, k, **kw): return d
+            def mr_diff(self, k, target_ref, remote="origin"): return "DIFF"
+            def cut_sha(self, k): return "c" * 40
+            def remove(self, k): pass
+        a = _review_adapter(_WT(), sink)
+        del a._turn                                       # the real turn, not the helper's stub
+        a.claude_bin = _script_claude(d, "transcript()\nif launch == 2:\n    time.sleep(20)\nanswer('pass')\n")
+        a.wall_clock_s, a.wall_clock_by_capability = 2, {}
+        a.spawn(key, _BRIEF)
+        try:
+            deadline = time.time() + 30
+            while not a.forward(key, {"n_events": 1, "comments": ["one more thing"]}) and time.time() < deadline:
+                time.sleep(0.05)
+            while not a._workers[key].hard_killed and time.time() < deadline:
+                time.sleep(0.05)
+        finally:
+            a.teardown(key)                               # joins the worker, so every alert has been sent
+        assert _launches(d) == 2, _launches(d)
+    assert len(sink["verdicts"]) == 1 and len(sink["notes"]) == 1, sink      # the first turn's PASS, nothing more
+    killed = [m for m in sink["alerts"] if "hard-killed" in m or "TIMED OUT" in m]
+    assert len(killed) == 1 and "hard-killed" in killed[0] and key in killed[0], sink["alerts"]
+    ok("a killed forwarded review turn alerts ops once and posts no second note")
+
+
 def test_review_follow_up_without_a_session_gets_the_full_prompt():
     for session, want in ((None, ("FULL", False)), ("sess-1", ("_broker_reprompt", True))):
         a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=EnvelopeParser())

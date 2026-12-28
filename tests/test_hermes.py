@@ -540,6 +540,20 @@ def test_hermes_salvage_defers_kill_alert():
     ok("hermes salvage defers the kill alert to the combined recovery receipt without re-prompting")
 
 
+def test_hermes_killed_forwarded_review_turn_alerts_once():
+    for forwards in (0, 1):                                  # the first turn's alert comes with the timed-out note
+        with tempfile.TemporaryDirectory() as d, _Registry(d):
+            alerts = []
+            a = _adapter(d, envelope_parser=EnvelopeParser(), wall_clock_s=1,
+                         alert_ops=lambda text, **kwargs: alerts.append(text))
+            w = Worker("mr:owner/ops!9279", "killed", d)
+            w.forwards = forwards
+            assert a._turn(w, _route(FAKE_SLEEP="5"), "SYS", "P", resume=bool(forwards), run_id="killed") is None
+            assert w.hard_killed and w.turns == 1, (w.hard_killed, w.turns)
+            assert len(alerts) == forwards and all("hard-killed" in m for m in alerts), (forwards, alerts)
+    ok("hermes: a killed forwarded review turn alerts ops once; the first turn leaves it to the timed-out note")
+
+
 def test_hermes_refuses_ungrantable():
     with tempfile.TemporaryDirectory() as d, _Registry(d):
         rec = os.path.join(d, "rec.jsonl")

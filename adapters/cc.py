@@ -2549,10 +2549,11 @@ def _canary_tools_succeeded(worker):
     return succeeded == required
 
 
-def _kill_reported_later(capability):
-    """Does another message report this capability's wall-clock kill, so the kill itself sends no alert?
-    A review gets the "timed out, not reviewed" note; salvage reports the kill with what it recovered."""
-    return capability == "mr-review" or (
+def _kill_reported_later(worker, capability):
+    """Does another message report the kill of this worker's turn, so the kill itself sends no alert?
+    A review's first turn gets the "timed out, not reviewed" note, a forwarded one gets nothing else; salvage
+    reports the kill with what it recovered."""
+    return (capability == "mr-review" and not worker.forwards) or (
         capability == "code" and _env_flag("WORKER_AUTO_SALVAGE_ON_WALL_CLOCK", "0"))
 
 
@@ -6849,7 +6850,7 @@ class CCAdapter(Adapter):
             else:
                 worker.had_hard_kill = True
                 log.warning("HARD-KILL key=%s %s%s", worker.key, why, "" if silent else " exceeded")
-                if capability != "inbox" and not _kill_reported_later(capability):
+                if capability != "inbox" and not _kill_reported_later(worker, capability):
                     self._alert_ops(f"worker {worker.key} hard-killed: {why}", subject=f"worker:{worker.key}")
         finally:
             if replies is not None:

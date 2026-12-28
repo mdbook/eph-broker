@@ -6,6 +6,7 @@
   When the CLI was slow to start, the broker stopped sending the prompt after one second and never closed the input.
 - A review that is killed no longer posts a BLOCK. The MR and the ticket get "timed out, not reviewed", ops is told, and
   the review can be triggered again. A review follow-up without a session to resume gets the full prompt.
+- Ops gets an alert again when a later turn of a running review is killed, not only when its first turn is.
 - The new `WORKER_SILENT_START_S` (300) stops a Claude Code worker that shows no sign of life after its launch and starts
   it once more. See [docs/settings.md](docs/settings.md#batching-environment-settings).
 - On the Fleet page the Quick view buttons line up at the right edge of the Agent column, and at the right edge of the row

@@ -3572,6 +3572,21 @@ def test_codex_salvage_defers_kill_alert():
     ok("codex salvage defers the kill alert to the combined recovery receipt without re-prompting")
 
 
+def test_codex_killed_forwarded_review_turn_alerts_once():
+    for forwards in (0, 1):                                  # the first turn's alert comes with the timed-out note
+        with tempfile.TemporaryDirectory() as d, _Codex(d):
+            alerts = []
+            wt = _git_repo(os.path.join(d, "wt"))
+            a = _adapter(d, wall_clock_s=1, alert_ops=lambda text, **kwargs: alerts.append(text))
+            w = Worker("mr:owner/ops!9279", "killed", wt)
+            w.forwards = forwards
+            route = _route(capability="mr-review", FAKE_SLEEP="20")
+            assert a._turn(w, route, "SYS", "P", resume=bool(forwards), run_id="killed") is None
+            assert w.hard_killed and w.turns == 1, (w.hard_killed, w.turns)
+            assert len(alerts) == forwards and all("hard-killed" in m for m in alerts), (forwards, alerts)
+    ok("codex: a killed forwarded review turn alerts ops once; the first turn leaves it to the timed-out note")
+
+
 def test_codex_live_progress_before_exit():
     with tempfile.TemporaryDirectory() as d, _Codex(d), _Env(BROKER_STREAM_ENABLED="1"), \
             patch.object(X.stream, "PROJECTS_DIR", os.path.join(d, "transcripts")), \

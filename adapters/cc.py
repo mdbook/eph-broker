@@ -229,6 +229,10 @@ LOCAL_WALL_CLOCK_MULT = _float_env("LOCAL_WALL_CLOCK_MULT", 4.0)
 # the worker's normal turns) so a killed worker releases its slot promptly either way.
 HARDKILL_REPROMPT_CAP_S = _float_env("HARDKILL_REPROMPT_CAP_S", 60.0)
 
+# A Claude Code launch that has written neither a transcript line nor any output after this many seconds never
+# started working: stop it and launch it once more instead of holding the slot until the wall clock. 0 = off.
+WORKER_SILENT_START_S = _float_env("WORKER_SILENT_START_S", 300.0)
+
 
 # ============================================================================================
 # Usage-cap fallback chain. DEFAULT OFF; enable with USAGE_CAP_FALLBACK_ENABLED=1.
@@ -2545,6 +2549,42 @@ def _canary_tools_succeeded(worker):
     return succeeded == required
 
 
+def _kill_reported_later(capability):
+    """Does another message report this capability's wall-clock kill, so the kill itself sends no alert?
+    A review gets the "timed out, not reviewed" note; salvage reports the kill with what it recovered."""
+    return capability == "mr-review" or (
+        capability == "code" and _env_flag("WORKER_AUTO_SALVAGE_ON_WALL_CLOCK", "0"))
+
+
+def _review_killed(worker, route):
+    """A reviewer whose last turn was killed gives no verdict: no re-prompt, and _run_worker posts the timeout."""
+    return getattr(route, "capability", "") == "mr-review" and bool(getattr(worker, "hard_killed", False))
+
+
+def _feed_prompt(proc, text):
+    """Write the prompt to the process's stdin from a thread. Returns what communicate() still has to send.
+
+    The turn calls communicate() once a second. Python 3.9 stops writing stdin after the first call that times
+    out, and never closes it. A prompt over the 64 KB pipe buffer, not read within that second (a big review
+    diff), then left the CLI waiting for the rest until the wall clock.
+    """
+    pipe = getattr(proc, "stdin", None)
+    if pipe is None:                                     # a stand-in without pipes
+        return text
+    data = text.encode(pipe.encoding, pipe.errors)       # here, so a bad character fails the turn, not the thread
+
+    def write():
+        try:
+            with pipe:
+                pipe.buffer.write(data)
+        except OSError:                                  # the CLI exited first; communicate() ignores this too
+            pass
+
+    proc.stdin = None                                    # the thread owns it: communicate() would close it
+    threading.Thread(target=write, daemon=True).start()
+    return None
+
+
 class _SteerReplies:
     """Tail the same main-session transcript as the dashboard, even when no viewer is connected.
 
@@ -2558,6 +2598,11 @@ class _SteerReplies:
             self.offset = os.path.getsize(self.path) if self.path else 0
         except OSError:
             self.offset = 0
+        self.start = self.offset     # a resumed session's transcript already has lines from before this launch
+
+    def wrote(self):
+        """Has this launch added a transcript line, as of the last poll?"""
+        return self.offset > self.start
 
     def poll(self):
         self.path = self.path or stream.find_transcript(self.sid)
@@ -2718,6 +2763,7 @@ class Worker:
         self.hard_killed = False     # Set True iff the turn JUST ENDED was the wall-clock hard-kill path;
                                       # consumed (and reset) only by the warm-re-prompt cap in _turn_with_envelope
         self.had_hard_kill = False   # Run-sticky: an envelope-only recovery cannot make a dirty tree complete
+        self.silent_kill = False     # That kill came from WORKER_SILENT_START_S, not the wall clock
         self.inbox_input_tokens = 0  # Run-wide, not reset by session rotation or a warm forward
         self.inbox_cost_usd = 0.0
         self.inbox_limit_reason = None
@@ -3794,12 +3840,31 @@ class CCAdapter(Adapter):
         MR note, a ticket comment when there is a source ticket, and escalate by alert DM. No _notify_mr_verdict /
         on_mr_verdict (no verdict exists, so CD never acts). Never raises."""
         log.warning("mr-review key=%s run_id=%s: diff unavailable (%s) -> review skipped", key, run_id, reason)
+        self._note_no_verdict(mr, run_id, self.MR_REVIEW_SKIPPED_NOTE.format(reason=reason),
+                              "skipped: diff unavailable", f"SKIPPED (diff unavailable: {reason}", harness)
+
+    MR_REVIEW_TIMED_OUT_NOTE = (
+        "⏱️ **Review timed out, not reviewed.** The broker stopped the reviewer: {reason}. This is NOT a PASS or a "
+        "BLOCK. The review was left re-armable (not marked completed), so a fresh `mr.opened` event for this MR "
+        "re-runs it; the operator has been notified.")
+
+    def _note_review_timed_out(self, mr, run_id, worker, harness="cc"):
+        """The broker killed the reviewer, so nobody reviewed this MR. Same sinks as a skipped review: no verdict
+        and no CD hook. Never raises."""
+        reason = (f"it showed no sign of life for {WORKER_SILENT_START_S:g} s, twice" if worker.silent_kill
+                  else f"it ran past its {worker.turn_wall_clock or 0:g} s time limit")
+        log.warning("mr-review key=%s run_id=%s: timed out, not reviewed (%s)", worker.key, run_id, reason)
+        self._note_no_verdict(mr, run_id, self.MR_REVIEW_TIMED_OUT_NOTE.format(reason=reason),
+                              "timed out, not reviewed", f"TIMED OUT, not reviewed ({reason}", harness)
+
+    def _note_no_verdict(self, mr, run_id, note, outcome, alert, harness):
+        """Say on the MR, on its source ticket and to ops that a review ended without a verdict. `alert` opens a
+        bracket that is closed here. Never raises."""
         if mr.get("mr_iid"):
             try:
-                self._mr_note_poster(mr.get("project"), mr["mr_iid"],
-                                     self.MR_REVIEW_SKIPPED_NOTE.format(reason=reason), run_id, harness=harness)
+                self._mr_note_poster(mr.get("project"), mr["mr_iid"], note, run_id, harness=harness)
             except Exception as e:                         # never let a poster failure wedge the worker
-                log.warning("mr skipped-note post failed project=%s iid=%s run_id=%s: %s",
+                log.warning("mr no-verdict note post failed project=%s iid=%s run_id=%s: %s",
                             mr.get("project"), mr.get("mr_iid"), run_id, e)
         task_id = mr.get("task_id")
         web_url = mr.get("web_url")
@@ -3807,17 +3872,17 @@ class CCAdapter(Adapter):
         if task_id is not None:
             try:
                 self._tracker_comment(ref, (
-                    "<p><b>MR review skipped: diff unavailable</b> ("
+                    f"<p><b>MR review {outcome}</b> ("
                     f"<a href=\"{html.escape(web_url or '')}\">MR</a>, no verdict; the operator was notified)</p>"), run_id)
             except Exception as e:                         # never let a poster failure wedge the worker
-                log.warning("mr-skipped ticket comment failed task_id=%s run_id=%s: %s", task_id, run_id, e)
+                log.warning("mr no-verdict ticket comment failed task_id=%s run_id=%s: %s", task_id, run_id, e)
         ticket_link = self._ticket_link(ref)
         try:
-            self._alert_ops(f"MR review SKIPPED (diff unavailable: {reason}; no verdict, re-trigger needed)"
+            self._alert_ops(f"MR review {alert}; no verdict, re-trigger needed)"
                             f"{ticket_link} -> {web_url or mr.get('project')}!{mr.get('mr_iid')}",
                             subject=f"mr-verdict:{task_id if task_id is not None else mr.get('mr_iid')}")
         except Exception as e:                             # never let an alert failure wedge the worker
-            log.warning("mr-skipped ops DM failed task_id=%s run_id=%s: %s", task_id, run_id, e)
+            log.warning("mr no-verdict ops DM failed task_id=%s run_id=%s: %s", task_id, run_id, e)
 
     MR_REVIEW_TIER_SKIPPED_NOTE = (
         "ℹ️ **Review skipped: ledger/wiki-only change.** Every changed path in this MR is a ledger/anchor or "
@@ -5657,8 +5722,13 @@ class CCAdapter(Adapter):
                 worker.done = True
             if mr_review is not None:                     # MR-reviewer: broker posts the verdict as an
                 self._review_refusals.pop(key, None)      # it started: a later refusal is news again
-                self._post_mr_verdict(mr_review, run_id, env,   # MR note (reviewer is cred-free; seed only)
-                                      harness=getattr(route, "adapter", "cc"))   # From the route
+                if env is None and _review_killed(worker, route):
+                    review_skipped = True                 # no verdict -> re-armable
+                    worker.done = True                    # nothing to follow up on: settle now
+                    self._note_review_timed_out(mr_review, run_id, worker, harness=getattr(route, "adapter", "cc"))
+                else:
+                    self._post_mr_verdict(mr_review, run_id, env,   # MR note (reviewer is cred-free; seed only)
+                                          harness=getattr(route, "adapter", "cc"))   # From the route
             if not worker.api_overloaded and not worker.done:  # Retiring runs settle without accepting forwards
                 self._advertise_idle(key)                # seed turn-boundary: mark open_idle
             # Warm-worker command loop (one turn at a time; a single CC session can't run two turns).
@@ -6098,6 +6168,8 @@ class CCAdapter(Adapter):
             # Do not spend a warm envelope-only turn mutating a tree we are about to snapshot.
             worker.done = True
             return None
+        if _review_killed(worker, route):
+            return None
         if result is not None:
             return result
         # A turn killed by teardown() is a parse miss, but NEVER re-prompt it: the re-prompt
@@ -6128,6 +6200,8 @@ class CCAdapter(Adapter):
                     log.info("worker %s torn down during API-overload back-off -> no retry", worker.key)
                     return None
                 result = self._one_turn(worker, route, system_prompt, prompt_text, resume, **sticky)
+                if _review_killed(worker, route):
+                    return None
                 if result is not None:
                     return result
                 if not _detect_api_overload(getattr(worker, "last_output", None)):
@@ -6159,9 +6233,13 @@ class CCAdapter(Adapter):
         reprompt_kwargs = dict(sticky)
         if getattr(worker, "hard_killed", False) or getattr(route, "capability", "") == "inbox":
             reprompt_kwargs["wall_clock_override"] = HARDKILL_REPROMPT_CAP_S
+        warm = True
+        if getattr(route, "capability", "") == "mr-review" and not worker.session_id:
+            # No session to resume: a reviewer asked only for JSON has no diff and answers with a false BLOCK.
+            reprompt, warm = prompt_text, False
         turns = getattr(worker, "turns", None)
         try:
-            result = self._one_turn(worker, route, system_prompt, reprompt, resume=True, **reprompt_kwargs)
+            result = self._one_turn(worker, route, system_prompt, reprompt, resume=warm, **reprompt_kwargs)
         finally:
             # Harnesses count every CLI invocation; an envelope-only recovery is not a rotation turn.
             if turns is not None:
@@ -6169,6 +6247,8 @@ class CCAdapter(Adapter):
         failure = self._inbox_failure(worker, route, run_id)
         if failure is not None:
             return failure
+        if _review_killed(worker, route):
+            return None
         if result is None:
             escalate = getattr(self.envelope_parser, "escalate", None)
             if escalate is not None:
@@ -6338,11 +6418,12 @@ class CCAdapter(Adapter):
         log.error("usage-cap fallback exhausted key=%s run_id=%s tried=%s", worker.key, run_id, tried)
 
     def _one_turn(self, worker, route, system_prompt, prompt_text, resume, backend_override=_NO_OVERRIDE,
-                  wall_clock_override=None):
+                  wall_clock_override=None, relaunched=False):
         # All harnesses/rows share this preflight: a retired worker cannot launch again,
         # even when _inbox_failure has already consumed its terminal limit reason.
         if getattr(worker, "done", False):
             return None
+        turn_prompt = prompt_text                        # as passed in: a relaunch builds its own additions
         # Codex's per-exec sandbox has no usable syslog socket, so mcp-rw cannot record its required
         # intent audit. Unless the broker relays the write outside that sandbox
         # (EPH_WRITE_GRANT_CODEX_ENABLED), refuse before even constructing the harness, including
@@ -6710,12 +6791,14 @@ class CCAdapter(Adapter):
         inbox_usage = _InboxUsage() if capability == "inbox" else None
         fail_fast = getattr(route, "cc_fail_fast", True)
         upstream_error = None
+        silent = False
         try:
+            stdin = _feed_prompt(proc, prompt_text)
             if inbox_usage is None and not fail_fast and replies is None:
-                out, err = proc.communicate(prompt_text, timeout=wall_clock_s)
+                out, err = proc.communicate(stdin, timeout=wall_clock_s)
             else:
-                deadline = time.monotonic() + wall_clock_s
-                stdin = prompt_text
+                launched = time.monotonic()
+                deadline = launched + wall_clock_s
                 while True:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -6727,6 +6810,10 @@ class CCAdapter(Adapter):
                         stdin = None  # communicate must receive input only on its first call
                         if replies is not None:
                             replies.poll()
+                            silent = (0 < WORKER_SILENT_START_S <= time.monotonic() - launched
+                                      and not (e.output or e.stderr or replies.wrote()))
+                            if silent:
+                                raise
                         upstream_error = _cc_upstream_error(e.output, e.stderr) if fail_fast else None
                         used = inbox_usage.update(e.output) if inbox_usage is not None else 0
                         over_cost = (inbox_usage is not None and worker.inbox_cost_usd +
@@ -6754,13 +6841,16 @@ class CCAdapter(Adapter):
             # single sem slot is lost until process restart, not a stuck subject. No code change.
             out, err = proc.communicate()
             worker.hard_killed = True                    # _turn_with_envelope caps the warm re-prompt
-            worker.had_hard_kill = True
-            log.warning("HARD-KILL key=%s wall-clock %ss exceeded", worker.key, wall_clock_s)
-            if capability != "inbox" and not (capability == "code" and
-                    _env_flag("WORKER_AUTO_SALVAGE_ON_WALL_CLOCK", "0")):
-                # Salvage reports the kill and recovery outcome together after the snapshot.
-                self._alert_ops(f"worker {worker.key} hard-killed: wall-clock {wall_clock_s}s",
-                                subject=f"worker:{worker.key}")
+            worker.silent_kill = silent
+            why = (f"no transcript or output in {WORKER_SILENT_START_S:g}s" if silent
+                   else f"wall-clock {wall_clock_s}s")
+            if silent and not relaunched:                # it did no work, so the run is not marked as killed
+                log.warning("SILENT-START key=%s %s -> stopped, launching once more", worker.key, why)
+            else:
+                worker.had_hard_kill = True
+                log.warning("HARD-KILL key=%s %s%s", worker.key, why, "" if silent else " exceeded")
+                if capability != "inbox" and not _kill_reported_later(capability):
+                    self._alert_ops(f"worker {worker.key} hard-killed: {why}", subject=f"worker:{worker.key}")
         finally:
             if replies is not None:
                 replies.poll()
@@ -6770,6 +6860,9 @@ class CCAdapter(Adapter):
                 relay.close()
             worker.in_turn = False                       # turn complete: the signal fires here
             worker.turn_started = None                   # between turns
+        if silent and not relaunched:
+            return self._one_turn(worker, route, system_prompt, turn_prompt, resume, backend_override=backend_override,
+                                  wall_clock_override=wall_clock_override, relaunched=True)
         worker.turns += 1
         upstream_error = upstream_error or (_cc_upstream_error(out, err) if fail_fast else None)
         if inbox_usage is not None:
@@ -6831,6 +6924,9 @@ class CCAdapter(Adapter):
             # Gmail/ledger/classification context) instead of spawning a brand-new one: a fresh session
             # has no -p posture brief and an INBOX worker then fail-closes (constraint 12), so losing the
             # session_id here silently defeats the whole warm-re-prompt recovery net.
+            # A killed or crashed CLI prints no wrapper at all, but its transcript shows the session is there.
+            if replies is not None and replies.path:
+                worker.session_id = replies.sid
             try:
                 _, session_id, _ = parse_cli_json(out)
                 if session_id:

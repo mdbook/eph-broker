@@ -1230,7 +1230,7 @@ class CodexHarness:
                 worker.hard_killed = True
                 worker.had_hard_kill = True
                 log.warning("HARD-KILL key=%s wall-clock %ss exceeded (codex)", worker.key, wall_clock_s)
-                if not (capability == "code" and _cc._env_flag("WORKER_AUTO_SALVAGE_ON_WALL_CLOCK", "0")):
+                if not _cc._kill_reported_later(capability):
                     adapter._alert_ops(f"worker {worker.key} hard-killed: wall-clock {wall_clock_s}s (codex)",
                                        subject=f"worker:{worker.key}")
         finally:

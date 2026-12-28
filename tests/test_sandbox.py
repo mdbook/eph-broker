@@ -615,7 +615,7 @@ class SandboxTests(unittest.TestCase):
                             self.patched(codex, "_stream_process", lambda *a:
                                          ('{"type":"turn.completed"}', "", False))
                             turn = lambda: runner.one_turn(adapter, worker, route, "SYS", "P", None)
-                        proc = Mock(returncode=0)
+                        proc = Mock(returncode=0, stdin=None)
                         proc.communicate.return_value = ("{}", "")
                         launches = []
 

@@ -992,7 +992,7 @@ class HermesHarness:
                 worker.hard_killed = True                   # _turn_with_envelope caps the warm re-prompt
                 worker.had_hard_kill = True
                 log.warning("HARD-KILL key=%s wall-clock %ss exceeded (hermes)", worker.key, wall_clock_s)
-                if not (capability == "code" and _cc._env_flag("WORKER_AUTO_SALVAGE_ON_WALL_CLOCK", "0")):
+                if not _cc._kill_reported_later(capability):
                     adapter._alert_ops(f"worker {worker.key} hard-killed: wall-clock {wall_clock_s}s (hermes)",
                                        subject=f"worker:{worker.key}")
         finally:

@@ -2294,6 +2294,7 @@ def test_mr_review_reprompt_shows_pass_block_not_done():
     class _W:
         key = "gitlab:mr:10"
         run_id = "run-9353"
+        session_id = "sess-9353"       # a review without one gets the full prompt again, not the re-prompt
 
     def reprompt_for(route):
         prompts = []
@@ -2600,6 +2601,130 @@ def test_wall_clock_kill():
     assert any("hard-killed" in x for x in alerts), alerts
     assert w.in_turn is False                              # turn-completion signal fired even on kill
     ok(f"wall-clock hard-kill (#6): killed at ~{dt:.1f}s (< 4s), alert-ops fired")
+
+
+def _script_claude(d, body):
+    """A fake claude whose `body` sees `d` (writable), `sid` (its --session-id or --resume), `launch` (1, 2, ...)
+    and answer(status, session)."""
+    path = os.path.join(d, "script_claude.py")
+    with open(path, "w") as f:
+        f.write("#!/usr/bin/env python3\nimport json, os, sys, time\n"
+                f"d = {d!r}\n"
+                "sid = next((sys.argv[i + 1] for i, a in enumerate(sys.argv) if a in ('--session-id', '--resume')), '')\n"
+                "with open(os.path.join(d, 'launches'), 'a') as f: f.write('x')\n"
+                "launch = os.path.getsize(os.path.join(d, 'launches'))\n"
+                "def answer(status, summary='s'):\n"
+                "    print(json.dumps({'result': json.dumps({'status': status, 'summary': summary, 'wake': []}),\n"
+                "                      'session_id': sid, 'usage': {}}))\n"
+                "def transcript():\n"
+                "    os.makedirs(os.path.join(d, 'projects', 'p'), exist_ok=True)\n"
+                "    with open(os.path.join(d, 'projects', 'p', sid + '.jsonl'), 'a') as f: f.write('{}\\n')\n" + body)
+    os.chmod(path, 0o755)
+    return path
+
+
+def _launches(d):
+    return os.path.getsize(os.path.join(d, "launches"))
+
+
+def test_large_prompt_reaches_a_cli_that_reads_stdin_late():
+    """A prompt over the 64 KB pipe buffer, read only after the first 1 s poll, was cut off there and
+    stdin never closed, so the CLI hung until the wall clock."""
+    with tempfile.TemporaryDirectory(dir=ROOT) as d:
+        fake = _script_claude(d, "time.sleep(1.5)\nanswer('done', str(len(sys.stdin.read())))\n")
+        a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=EnvelopeParser(),
+                      wall_clock_s=10, claude_bin=fake)
+        w = Worker("vikunja:task:9274", "run-9274", d)
+        env = a._one_turn(w, _route(), "SYS", "x" * 300000, resume=False)
+    assert not w.hard_killed and env and env["summary"] == "300000", (w.hard_killed, env)
+    ok("a 300 KB prompt reaches a CLI that starts reading after the first poll")
+
+
+def test_silent_start_is_relaunched_once():
+    import stream
+    cases = (("first launch hangs", "time.sleep(20 if launch == 1 else 0)\nanswer('done')\n", 2, False),
+             ("both hang", "time.sleep(20)\n", 2, True),
+             ("a transcript is a sign of life", "transcript()\ntime.sleep(2.5)\nanswer('done')\n", 1, False),
+             ("output is a sign of life", "print('up', file=sys.stderr, flush=True)\ntime.sleep(2.5)\nanswer('done')\n",
+              1, False))
+    for name, body, launches, killed in cases:
+        with tempfile.TemporaryDirectory(dir=ROOT) as d, patch.object(cc, "WORKER_SILENT_START_S", 1), \
+                patch.object(stream, "PROJECTS_DIR", os.path.join(d, "projects")):
+            alerts = []
+            a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=EnvelopeParser(),
+                          wall_clock_s=15, claude_bin=_script_claude(d, body),
+                          alert_ops=lambda m, subject=None: alerts.append(m))
+            w = Worker("vikunja:task:9275", "run-9275", d)
+            t0 = time.time()
+            env = a._one_turn(w, _route(), "SYS", "P", resume=False)
+            assert _launches(d) == launches and time.time() - t0 < 10, (name, _launches(d))
+            assert (env is None) == killed == w.hard_killed == w.had_hard_kill == bool(alerts), (name, env, alerts)
+            assert w.turns == 1, (name, w.turns)
+    with tempfile.TemporaryDirectory(dir=ROOT) as d, patch.object(cc, "WORKER_SILENT_START_S", 0):
+        a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=EnvelopeParser(),
+                      wall_clock_s=2, claude_bin=_script_claude(d, "time.sleep(20)\n"))
+        w = Worker("vikunja:task:9275", "run-9275", d)
+        assert a._one_turn(w, _route(), "SYS", "P", resume=False) is None and _launches(d) == 1 and w.hard_killed
+    ok("a launch without transcript or output is stopped and started once more; 0 turns that off")
+
+
+def test_killed_review_posts_timed_out_and_never_a_verdict():
+    import stream
+    # The follow-up launch would answer BLOCK, as it did on the live MR.
+    slow = "if launch == 1:\n    transcript(); time.sleep(20)\nanswer('block')\n"
+    for body, silent_s, launches, why in ((slow, 0, 1, "2 s time limit"), ("time.sleep(20)\n", 1, 2, "no sign of life")):
+        sink = {k: [] for k in ("notes", "alerts", "comments", "verdicts", "turns")}
+        with tempfile.TemporaryDirectory(dir=ROOT) as d, patch.object(cc, "WORKER_SILENT_START_S", silent_s), \
+                patch.object(stream, "PROJECTS_DIR", os.path.join(d, "projects")):
+            class _WT:
+                def make(self, k, **kw): return d
+                def mr_diff(self, k, target_ref, remote="origin"): return "DIFF"
+                def cut_sha(self, k): return "c" * 40
+                def remove(self, k): pass
+            a = _review_adapter(_WT(), sink)
+            del a._turn                                   # the real turn, not the helper's stub
+            a.claude_bin, a.wall_clock_s, a.wall_clock_by_capability = _script_claude(d, body), 2, {}
+            settled = []
+            a._settle_self = lambda key, mark_completed=True: settled.append(mark_completed)
+            a.spawn("mr:owner/ops!30", _BRIEF)
+            a._join("mr:owner/ops!30", timeout=30)
+            assert _launches(d) == launches, (why, _launches(d))
+        assert sink["verdicts"] == [] and settled == [False], (sink, settled)
+        assert len(sink["notes"]) == 1, sink["notes"]
+        note = sink["notes"][0][2]
+        assert "timed out, not reviewed" in note and why in note and "**BLOCK**" not in note, note
+        assert len(sink["comments"]) == 1 and "timed out, not reviewed" in sink["comments"][0][1], sink["comments"]
+        assert len(sink["alerts"]) == 1 and "TIMED OUT, not reviewed" in sink["alerts"][0], sink["alerts"]
+    ok("a killed review posts 'timed out, not reviewed', tells ops once, stays re-armable and gives no verdict")
+
+
+def test_review_follow_up_without_a_session_gets_the_full_prompt():
+    for session, want in ((None, ("FULL", False)), ("sess-1", ("_broker_reprompt", True))):
+        a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=EnvelopeParser())
+        w = Worker("mr:owner/ops!31", "run-9276", "/tmp")
+        calls = []
+
+        def fake(worker, route, sp, pt, resume, **kw):
+            calls.append((pt, resume))
+            worker.session_id = session
+            return None if len(calls) == 1 else {"status": "pass"}
+        a._one_turn = fake
+        route = Route(domain="mr-review", repo="/srv/git/ops", prompt_class="agent", agent="mr-reviewer",
+                      read_only=True, capability="mr-review", env={}, model="m")
+        assert a._turn_with_envelope(w, route, "SYS", "FULL", resume=False, run_id="run-9276") == {"status": "pass"}
+        assert len(calls) == 2 and want[0] in calls[1][0] and calls[1][1] is want[1], calls
+    ok("a review follow-up resumes its session, or gets the full prompt when there is none")
+
+
+def test_killed_turn_keeps_the_session_its_transcript_shows():
+    import stream
+    with tempfile.TemporaryDirectory(dir=ROOT) as d, patch.object(stream, "PROJECTS_DIR", os.path.join(d, "projects")):
+        a = CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=EnvelopeParser(),
+                      wall_clock_s=2, claude_bin=_script_claude(d, "transcript()\ntime.sleep(20)\n"))
+        w = Worker("vikunja:task:9277", "run-9277", d)
+        assert a._one_turn(w, _route(), "SYS", "P", resume=False) is None
+        assert w.hard_killed and w.session_id and w.session_id == w.stream_session, w.session_id
+    ok("a killed turn without output is resumable when its transcript exists")
 
 
 def test_session_rotation():

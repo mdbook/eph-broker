@@ -511,7 +511,8 @@ def test_hermes_timeout_hard_kill_and_escalate():
         a = _adapter(d, envelope_parser=_P(), wall_clock_s=1, alert_ops=lambda m, subject=None: alerts.append(m))
         w = Worker("vikunja:task:55", "run-t", d)
         t0 = time.time()
-        env = a._turn(w, _route(FAKE_SLEEP="5", FAKE_CHILD=child), "SYS", "P", resume=False, run_id="run-t")
+        env = a._turn(w, _route(capability="write", FAKE_SLEEP="5", FAKE_CHILD=child), "SYS", "P", resume=False,
+                      run_id="run-t")                        # not a review: a killed one gets no re-prompt
         dt = time.time() - t0
         gpid = int(open(child).read())
         time.sleep(0.2)

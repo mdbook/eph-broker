@@ -110,6 +110,7 @@ GLOBALS = {
     "adapters.cc": {name: (name, parser) for name, parser in (
         ("TURN_CAPTURE_MAX_CHARS", integer), ("TURN_CAPTURE_KEEP", integer), ("TURN_CAPTURE_MAX_AGE_S", positive),
         ("LOCAL_WALL_CLOCK_MULT", positive), ("HARDKILL_REPROMPT_CAP_S", positive),
+        ("WORKER_SILENT_START_S", number),
         ("TURN_CAP_PUBLISH_CLEAN_COMMIT", flag), ("USAGE_CAP_FALLBACK_ENABLED", flag),
         ("USAGE_CAP_FALLBACK_CHAIN", text), ("USAGE_CAP_SEVEN_DAY_THRESHOLD", bounded(100)),
         ("USAGE_CAP_FIVE_HOUR_THRESHOLD", bounded(100)), ("MR_REVIEWER_OF_RECORD", text))},

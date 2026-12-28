@@ -79,7 +79,8 @@ The turn has to keep the `Worker` fields that the liveness layer and teardown re
   kills.
 - Before the process starts, set `in_turn = True`, `turn_started`, `turn_wall_clock` and `hard_killed = False`,
   and store the process in `worker.proc`. Clear `in_turn` and `turn_started` in a `finally`.
-- Set `hard_killed = True` when the time limit kills the process. That caps the re-prompt.
+- Set `hard_killed = True` when the time limit kills the process. That caps the re-prompt. A killed review gets no
+  re-prompt and no verdict, only a "timed out, not reviewed" note.
 - Add one to `worker.turns`, and store the raw output in `worker.last_output` (escalations quote it, fenced as
   untrusted).
 - Set `worker.session_id` whenever the output names one, even on a failed turn, so the re-prompt can resume it.
@@ -87,7 +88,8 @@ The turn has to keep the `Worker` fields that the liveness layer and teardown re
   Teardown uses hermes' `_kill_group` for that (Codex reuses it).
 
 It returns the parsed envelope, or `None` for a parse miss. A miss gets one warm re-prompt (a resumed turn asking
-for a clean envelope), then an escalation.
+for a clean envelope), then an escalation. A review with no session to resume gets its full prompt again instead,
+because a reviewer without the diff would answer with a false BLOCK.
 
 Before dispatch, `CCAdapter` re-seeds a forwarded turn that starts fresh: on rotation, a usage-cap fallback,
 or a forward with no learned session id. It merges the enriched seed brief and accumulated earlier forwarded

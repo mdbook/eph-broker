@@ -1398,6 +1398,9 @@ For each request, in order:
    the nudge in its prompt has only queued it and does not count. If the prompt still holds exactly the nudge, Enter is pressed once more and checked again. Enter is
    never pressed on anything else, a dialog included.
 
+A clear or compact that worked logs one line with the agent's name and the outcome, for every harness, such as
+`fleetctl clear: NAME: cleared and nudged`.
+
 Every refusal along the way pages once: a sender that is not this host's, a stood-down row, a clear already
 running, the cooldown, any gate refusal (busy, dialog, wrong process, dead pane, a garbled echo), a clear that is
 not confirmed, and a nudge that is not submitted. Pages go to `FLEETCTL_CLEAR_PAGE_TO` over the bus, or to the

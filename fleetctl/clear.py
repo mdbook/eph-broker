@@ -194,6 +194,8 @@ class ClearDriver:
 
     def _done(self, name, result, what):
         (self.compact_results if what == COMPACT else self.results)[name] = result
+        if result.ok:                               # here, not in the drivers: one line for every harness
+            log.info("fleetctl clear: %s: %s", name, result.reason)
         return result
 
     # ---- the request words' handler ----

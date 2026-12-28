@@ -203,7 +203,6 @@ class ClaudeCodeDriver(SessionDriver):
         failed = self._send_line(name, ctx.nudge, "boot nudge", ctx)
         if failed:
             return failed
-        log.info("fleetctl clear: %s: cleared and nudged", name)
         return ClearOutcome(True, "cleared and nudged")
 
     def compact(self, row, ctx):
@@ -227,7 +226,6 @@ class ClaudeCodeDriver(SessionDriver):
         failed = self._send_line(name, RESUME_LINE, "resume line", ctx)
         if failed:
             return failed
-        log.info("fleetctl clear: %s: compacted and resumed", name)
         return ClearOutcome(True, "compacted and resumed")
 
     def _await_busy(self, name, ctx):

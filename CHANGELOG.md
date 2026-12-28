@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- fleetctl logs one line for every clear or compact that worked, also for Hermes and Codex agents. Before, only Claude Code
+  agents got one.
 - General and mail workers start in the sandbox again: each run gets a private copy of its MCP config. The new
   `WORKER_MCP_SERVER_PATHS` names the files and folders a row's MCP server may use, and the broker logs at startup which
   row's files are missing or hidden. See [docs/security.md](docs/security.md#mcp-configs-and-the-files-a-server-needs).

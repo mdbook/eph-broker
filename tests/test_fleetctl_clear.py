@@ -1017,6 +1017,46 @@ class CompactTests(unittest.TestCase):
                     self.assertNotIn("SECRET", pager.pages[0][1])
 
 
+class SuccessLogTests(unittest.TestCase):
+    """A clear or compact that worked logs its outcome once, whatever the harness."""
+
+    def outcome(self, word, replies=None, pane=None, **fields):
+        """Run one request. Returns its ClearResult and how many log lines carry the outcome text."""
+        pane = pane or CompactPane()
+        with CodexSocket(replies or []) as server:
+            if fields:
+                fields[fields["harness"] + "_socket"] = server.path
+            drv, bus, _, pane.clock = driver(pane, rows=[row("agent-a", **fields)], compact=True)
+            with self.assertLogs("eph-broker.fleetctl", "INFO") as logs:
+                C.log.info("start")                 # assertLogs fails when nothing at all is logged
+                bus.dm_from("agent-a", word)
+        result = (drv.compact_results if word == "compact-request" else drv.results)["agent-a"]
+        lines = [r.getMessage() for r in logs.records if r.levelname == "INFO"]
+        return result, lines.count("fleetctl clear: agent-a: " + result.reason)
+
+    def test_one_line_per_success_for_every_harness(self):
+        idle, held = HermesTests.idle, HermesTests.held
+        for word, replies, fields in (
+                ("clear-request", None, {}),
+                ("clear-request", [idle, held, HermesTests.accepted], {"harness": "hermes"}),
+                ("clear-request", [CodexTests.idle, CodexTests.boot], {"harness": "codex"}),
+                ("compact-request", None, {}),
+                ("compact-request", [idle, held], {"harness": "hermes"}),
+                ("compact-request", [idle, held], {"harness": "codex"})):
+            with self.subTest(word=word, **fields):
+                result, count = self.outcome(word, replies, **fields)
+                self.assertTrue(result.ok, result)
+                self.assertEqual(count, 1)
+
+    def test_a_refusal_logs_no_success_line(self):
+        for replies, pane, fields in ((None, CompactPane(clear_breaks=True), {}),
+                                      ([HermesTests.idle, TIMED_OUT], None, {"harness": "hermes"})):
+            with self.subTest(**fields):
+                result, count = self.outcome("clear-request", replies, pane, **fields)
+                self.assertFalse(result.ok, result)
+                self.assertEqual(count, 0)
+
+
 _ENV = ("FLEETCTL_COMPACT", "FLEETCTL_COMPACT_WAIT_S",
         "FLEETCTL_CLEAR", "FLEETCTL_CLEAR_COOLDOWN_S", "FLEETCTL_CLEAR_CONFIRM_S", "FLEETCTL_CLEAR_SUBMIT_S",
         "FLEETCTL_CLEAR_NUDGE", "FLEETCTL_CLEAR_PAGE_TO", "FLEETCTL_CLEAR_MARKER_TO", "FLEETCTL_CLEAR_MARKER_TEXT",

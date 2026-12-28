@@ -56,7 +56,8 @@ A bare list of rows also works. Each row:
 |---|---|---|
 | `name` | yes | Non-empty string, unique in the file. |
 | `cwd` | yes | Non-empty string: the session's working directory. |
-| `launch_cmd` | yes | Non-empty string: the command that starts the session. |
+| `launch_cmd` | unless `watch_only` | Non-empty string: the command that starts the session. |
+| `watch_only` | no | `true` or `false`. `true` means something else starts the session: fleetctl checks it and pages when it stays down, but never starts it. See [Sessions that fleetctl does not start](#sessions-that-fleetctl-does-not-start). |
 | `stood_down` | no | `true` or `false`. `true` means the session is retired and must not be restarted. |
 | `stand_down_modes` | no | List of fleet modes (`high`, `normal`, `lean`, `min`, `zero`) in which the agent is treated as stood down, for example `["min", "zero"]`. Needs `FLEETCTL_MODE_PATH`. See [Standing an agent down by mode](#standing-an-agent-down-by-mode). |
 | `respawn_on_mode` | no | `true` or `false`. `true` lets a mode change that gives the agent another model restart it. Needs `FLEETCTL_RESPAWN_ON_MODE`. See [Restarts on a mode change](#restarts-on-a-mode-change). |
@@ -709,7 +710,8 @@ Each sweep:
    session ends, so a site that wants restarts to work after every agent has died should keep one placeholder
    session on that server.
 3. For each row: a `stood_down` row is skipped. A row whose session exists is fine. A row whose session is
-   missing is spawned with its `launch_cmd`, `cwd` and `env`, unless it is waiting out its backoff.
+   missing is spawned with its `launch_cmd`, `cwd` and `env`, unless it is waiting out its backoff or its row has
+   [`watch_only`](#sessions-that-fleetctl-does-not-start).
 
 For ordinary rows the only check is whether the session exists. The loop does not look for a heartbeat, and what
 a pane shows never causes a restart unless you turn on [restarts of stalled sessions](#stalled-sessions) or of
@@ -734,6 +736,7 @@ The loop reports what it cannot fix to an escalation sink:
 
 - a spawn that failed,
 - a session restarted `FLEETCTL_SUPERVISE_ESCALATE_AFTER` times without becoming stable,
+- a `watch_only` session that stays down ([below](#sessions-that-fleetctl-does-not-start)),
 - a session server that is not running (only when this host has rows),
 - a registry that failed to read,
 - a row the runtime refuses (for example a name tmux does not allow),
@@ -754,6 +757,32 @@ flattened to one line) in the spawn warning and `last_error`. Escalation pages k
 Stdout is discarded and no environment dump is recorded. Stderr is drained with a 64 KiB in-memory capture
 limit; larger output is omitted with a marker rather than redacting a cut input that could lose a secret's
 prefix. Raw stderr is never written to disk.
+
+### Sessions that fleetctl does not start
+
+Some agents are started by something else, such as a systemd unit or a container's restart policy, and are in the
+registry for clears and heartbeats. Give such a row `watch_only`. It then needs no `launch_cmd`, and one that is there
+never runs:
+
+```json
+{"name": "librarian", "host": "box-a", "cwd": "/srv/agents/librarian", "watch_only": true,
+ "harness": "hermes", "hermes_health_url": "http://127.0.0.1:8650/health",
+ "hermes_socket": "/run/librarian/control.sock"}
+```
+
+- A missing session reads `down` in the [status file](#status-file). It is paged once, after the time that
+  `FLEETCTL_SUPERVISE_ESCALATE_AFTER` starts with their [backoff](#backoff) would take: 90 seconds with the defaults.
+- The page clears as soon as the session is seen alive. The next outage is paged again.
+- An ordinary row is checked this way also while its session server is down, and does not count in the page about that
+  server.
+- Clears, heartbeats and the other checks work as for any row. That is the difference to `stood_down`.
+- fleetctl never ends such a session itself, since nothing here would start it again. With a `restart_cmd`,
+  [restarts](#restarts-on-request) run that command. Without one they are refused. A session with
+  [dead panes](#dead-panes) is paged and left alone.
+
+```
+fleetctl supervise on box-a: session librarian is down, for 2 min now. fleetctl only watches it and does not start it: look at what does
+```
 
 ### Stuck dialogs
 
@@ -1142,7 +1171,8 @@ Set `FLEETCTL_SUPERVISE_STATUS_PATH` and every sweep replaces that file (atomica
 servers it sums them up (`up` only when every server is up, `down` when any is down) and a `servers` map gives
 each server's state, keyed `default` for the configured one and by socket path for the rest. A session's `state` is one of
 `alive`, `spawned`, `starting` ([not up yet](#agents-that-start-but-do-not-come-up)), `backoff`, `spawn_failed`, `stood_down`, `error`, `unknown` (liveness cannot be
-determined, no restart), `unchecked` (the runtime server was not up, so an ordinary row was not looked at), or `ended` (a
+determined, no restart), `unchecked` (the runtime server was not up, so an ordinary row was not looked at), `down` (a missing
+[`watch_only`](#sessions-that-fleetctl-does-not-start) session), or `ended` (a
 [temporary agent](#temporary-agents) whose session is gone; the next sweep leaves it out).
 
 An `alive` session also has `pane_state` when its row's harness matches `FLEETCTL_PANE_CLASSIFIER` (Claude Code
@@ -1163,6 +1193,7 @@ With `SUPERVISOR_STATUS_PATH` set to this file, the dashboard's Fleet view shows
 | `alive` | Working or Idle from `pane_state` `busy` or `idle`, or **Needs you at the pane** |
 | `backoff`, `spawned`, `starting` | "resurrecting, attempt N", once there has been an attempt |
 | `spawn_failed`, `error` | "supervisor can't start the session" |
+| `down` | "down, not started by fleetctl" |
 | `unknown` | "health probe unanswered" |
 | `stood_down`, `unchecked`, `ended` | no flag |
 

@@ -506,10 +506,11 @@ def _supervisor_session(st):
     if not isinstance(state, str) or "alive" in st:
         return st
     pane = st.get("pane_state") if state == "alive" else None
-    return {"alive": True if state == "alive" else False if state in ("backoff", "spawned", "starting") else None,
+    return {"alive": True if state == "alive" else False if state in ("backoff", "spawned", "starting", "down") else None,
             "stood_down": state == "stood_down",
             "attempts": st.get("attempts"),
             "start_failed": state in ("spawn_failed", "error"),
+            "watched_down": state == "down",
             "probe_failed": state == "unknown",
             "pane_state": pane,
             "busy": st["busy"] if "busy" in st else True if pane == "busy" else False if pane == "idle" else None,
@@ -567,6 +568,8 @@ def _session_flags(st, now):
         flags.append({"t": "supervisor gave up resurrecting", "sev": "bad"})
     elif st.get("start_failed") is True:
         flags.append({"t": "supervisor can't start the session", "sev": "bad"})
+    elif st.get("watched_down") is True:
+        flags.append({"t": "down, not started by fleetctl", "sev": "bad"})
     elif st.get("alive") is False and isinstance(n, int) and not isinstance(n, bool) and n > 0:
         flags.append({"t": "resurrecting, attempt %d" % n, "sev": "warn"})
     # A person has to act in the pane: a harness dialog (permission prompt, menu) or text typed into the prompt

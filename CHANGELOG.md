@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- fleetctl can watch an agent that something else starts: with `watch_only` in its registry row it is checked and paged as
+  down, but never started, and needs no `launch_cmd`. Clears and heartbeats work as before. See
+  [docs/fleetctl.md](docs/fleetctl.md#sessions-that-fleetctl-does-not-start).
 - fleetctl logs one line for every clear or compact that worked, also for Hermes and Codex agents. Before, only Claude Code
   agents got one.
 - General and mail workers start in the sandbox again: each run gets a private copy of its MCP config. The new

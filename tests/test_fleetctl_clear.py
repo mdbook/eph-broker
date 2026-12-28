@@ -195,6 +195,17 @@ def driver(pane, rows=None, marker=None, pager=None, **kw):
     return drv, bus, pager, clock
 
 
+class WatchOnlyTests(unittest.TestCase):
+    def test_a_watch_only_row_without_launch_cmd_is_cleared(self):
+        watched = dict(row("agent-a"), watch_only=True)
+        watched.pop("launch_cmd", None)
+        pane = FakePane()
+        _, bus, pager, _ = driver(pane, rows=[watched])
+        bus.dm_from("agent-a")
+        self.assertIn("/clear", pane.submitted)
+        self.assertEqual(pager.pages, [])
+
+
 class CodexTests(unittest.TestCase):
     idle = [{"type": "queue", "busy": False, "items": []}, {"type": "done", "reason": "finished"}]
     busy = [{"type": "queue", "busy": True, "items": [{"id": 1}]}]

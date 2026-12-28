@@ -32,7 +32,7 @@ MAX_THREADS = 64            # with this many still running (hung reads, a hung d
 MAX_PROCESSES = 300
 
 # What a report is about, by the first part of the escalation subject. Other subjects get none.
-REASONS = {"session": "it cannot be checked or started, or it keeps dying",
+REASONS = {"session": "it cannot be checked or started, keeps dying or is down",
            "liveness": "whether it is alive cannot be told",
            "ready": "it was started but did not come up",
            "dead": "every pane of its session is dead",

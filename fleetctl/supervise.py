@@ -15,6 +15,7 @@ sweep(now=...) directly). Each sweep:
    than start a server. That row is reported, the rest of the sweep spawns nothing, and the server is escalated.
 3. For each row: a stood-down row is left alone. A row whose session exists is fine. A row whose session is
    missing is spawned through the SessionRuntime (launch_cmd, cwd, env), unless it is still in backoff.
+   A `watch_only` row is never spawned, see WATCH ONLY.
 
 Each row's harness driver (fleetctl/drivers.py) says whether it is alive and whether the server guard covers it.
 Rows with run_as bypass the server guard: sudo starts the configured launcher in the target account, and the
@@ -34,6 +35,11 @@ ESCALATION goes to a pluggable Escalation sink: a failed spawn, a crash loop (es
 becoming stable), a server that is down, and a registry that fails to read. Each subject is sent once and
 re-armed when it clears; a send that fails is retried after ESCALATE_RETRY_S. The shipped sinks log
 (LogEscalation, the default) or DM a configured name over the fleetctl bus (BusEscalation).
+
+WATCH ONLY: something else starts the session of a row with `watch_only`. It is checked like any other, also while its
+session server is down, but nothing here starts it, or ends it without a restart_cmd that brings it back. A missing one
+reads `down` and is paged once it has been down for as long as escalate_after starts would have taken (_down_page_s).
+The page clears as soon as it is seen alive.
 
 WATCHDOG: with a Notifier (fleetctl/watchdog.py, FLEETCTL_WATCHDOG), the sweep thread sends readiness after its first
 sweep and a watchdog ping after every sweep, and nothing else pings, so a hung sweep stops the pings. from_env()
@@ -98,7 +104,7 @@ import tempfile
 import threading
 import time
 
-from fleetctl.registry import RegistryLoader, bus_names
+from fleetctl.registry import RegistryLoader, bus_names, is_watch_only
 from fleetctl.runtime import FOREIGN, REAPED, ServerNotRunning, SessionError, runtime_for
 from fleetctl import codex, drivers, hermes, panes, report  # noqa: F401  (codex and hermes stay reachable here for tests)
 from transcript_redaction import _redact_secretish
@@ -161,6 +167,11 @@ def _launcher_stderr(raw, overflow):
 
 def _is_temporary(row):
     return row.get("temporary") is True
+
+
+def _never_started(row):
+    """Whether the sweep only checks the row. Then its session server need not be up: a down one means it is gone."""
+    return _is_temporary(row) or is_watch_only(row)
 
 
 class Escalation(abc.ABC):
@@ -244,7 +255,8 @@ class Supervisor:
         self.backoff_max_s = max(float(backoff_max_s), self.backoff_s)
         self.escalate_after = int(escalate_after)
         self.host = host
-        self._rows = {}             # name -> {"attempts", "next_at", "last_spawn_at", "last_error", "starting"}
+        self._rows = {}             # name -> {"attempts", "next_at", "last_spawn_at", "last_error", "starting"},
+                                    # and "down_since" while a watch_only row is missing
         self._sent = set()          # escalation subjects delivered and not yet cleared
         self._retry_at = {}         # escalation subject -> earliest retry after a failed send
         self._reads = {}            # name -> _PaneRead not consumed yet
@@ -336,8 +348,11 @@ class Supervisor:
                     servers[id(rt)] = [rt, _HOSTS_BROKER]
                 else:
                     servers[id(rt)] = [rt, rt.server_running()]
-            # Only the rows that need the server: with its last temporary agent gone, a server may exit.
-            counts[id(rt)] = counts.get(id(rt), 0) + (row is not None and not _is_temporary(row))
+            # Only the rows that need the server: with its last temporary agent gone, a server may exit. A watch_only
+            # row is checked without it and has a page of its own.
+            needs = row is not None and not _is_temporary(row) and not (
+                is_watch_only(row) and servers[id(rt)][1] is False)
+            counts[id(rt)] = counts.get(id(rt), 0) + needs
         names = set()
         sessions = {}
         self._now_rows, self._now_sessions = {row["name"]: row for row in rows}, sessions
@@ -347,7 +362,7 @@ class Supervisor:
             rt = runtimes.get(name)
             server = servers[id(rt)] if rt is not None else None
             if self._off_server(row) or (server is not None and (
-                    server[1] is True or (server[1] is False and _is_temporary(row)))):     # never spawned, only checked
+                    server[1] is True or (server[1] is False and _never_started(row)))):
                 try:
                     sessions[name] = self._sweep_row(row, now, rt)
                 except ServerNotRunning as e:            # died after the probe: nothing was started
@@ -497,12 +512,16 @@ class Supervisor:
         if st["last_error"] == unknown:
             st["last_error"] = ""
         if alive:
+            if st.pop("down_since", None) is not None:
+                self._clear("session:" + name)
             if st["attempts"] and (st["last_spawn_at"] is None or now - st["last_spawn_at"] >= self.backoff_max_s):
                 st.update(attempts=0, next_at=0.0, last_error="")
                 self._clear("session:" + name)
             return self._entry("alive", st)
         if now < st["next_at"]:
             return self._entry("backoff", st)
+        if is_watch_only(row):
+            return self._note_down(name, st, now)
 
         before = dict(st)
         st["attempts"] += 1
@@ -536,6 +555,17 @@ class Supervisor:
             self._escalate("session:" + name, "session %s keeps dying: restarted %d times without staying up "
                            "for %.0fs" % (name, st["attempts"], self.backoff_max_s), now, state="spawned")
         return self._entry("spawned", st)
+
+    def _note_down(self, name, st, now):
+        """A watch_only row's session is missing: page once it has been for _down_page_s()."""
+        if st.get("down_since") is None:
+            st["down_since"] = now
+            self._clear("session:" + name)               # an older page was about something else
+        down_s = now - st["down_since"]
+        if down_s >= self._down_page_s():
+            self._escalate("session:" + name, "session %s is down, for %d min now. fleetctl only watches it and does not "
+                           "start it: look at what does" % (name, max(1, down_s // 60)), now, state="down")
+        return self._entry("down", st)
 
     def _sweep_temporary(self, row, st, now):
         """Check a temporary agent, and mark it as ended when it is gone. It is never started from here."""
@@ -678,6 +708,11 @@ class Supervisor:
                 self._clear(subject)
                 continue
             if reading is None or not reading.dead:
+                continue
+            if is_watch_only(row):
+                sessions[name]["pane_dead"] = True
+                self._escalate(subject, "every pane of session %s is dead, left alone: fleetctl does not start it"
+                               % name, now)
                 continue
             try:
                 rt = runtime_for(self.runtime, row)
@@ -888,6 +923,8 @@ class Supervisor:
         if _is_temporary(row):
             return _Outcome(REFUSED, "a temporary agent is never restarted")
         if "restart_cmd" not in row:
+            if is_watch_only(row):                       # ended, it would stay away
+                return _Outcome(REFUSED, "fleetctl does not start it, and its row has no restart_cmd")
             rt = runtime_for(self.runtime, row)
             refused = self._cannot_end(row, rt)
             if refused:
@@ -939,6 +976,7 @@ class Supervisor:
         st["attempts"] += 1
         st.update(last_spawn_at=now, next_at=now + max(self._delay(st["attempts"]), self.restart_wait_s),
                   last_error=error, starting=self.ready_s > 0 and not error)
+        st.pop("down_since", None)                       # it has until next_at to come up
         self._clear("ready:" + name)
         sessions[name] = self._entry("spawn_failed" if error else "spawned", st)
         return _Outcome(FAILED, "its restart command failed") if error else _Outcome(STARTED, "restarted")
@@ -1123,6 +1161,17 @@ class Supervisor:
         if attempts - 1 >= math.log2(self.backoff_max_s / self.backoff_s):
             return self.backoff_max_s
         return self.backoff_s * 2 ** (attempts - 1)
+
+    def _down_page_s(self):
+        """How long a watch_only session may be down before it is paged: the time from the first to the escalate_after-th
+        start of a row that keeps dying, so both are paged about equally fast."""
+        total, waits = 0.0, max(0, self.escalate_after - 1)
+        for k in range(1, waits + 1):
+            delay = self._delay(k)
+            if delay == self._delay(k + 1):              # it no longer grows, so a huge setting needs no long loop
+                return total + delay * (waits - k + 1)
+            total += delay
+        return total
 
     @staticmethod
     def _entry(state, st):

@@ -185,6 +185,20 @@ def test_launch_cmd_is_held_back_while_a_restarted_gateway_comes_up():
         assert rig.sup._awaited == {} and rig.pages() == []
 
 
+def test_watch_only_restarts_only_with_a_command():
+    row = dict(TS._row("agent-a"), watch_only=True)
+    del row["launch_cmd"]
+    rig = Rig(row)
+    assert rig.restart() == "fleetctl does not start it, and its row has no restart_cmd" and rig.rt.kills == []
+    rig = Rig(dict(row, restart_cmd=COMMAND))
+    assert rig.restart() is None and len(rig.ran) == 1
+    rig.rt.alive.clear()
+    states = [rig.sweep(now)["agent-a"] for now in (1030, 1290, 1310, 1330)]
+    assert states == ["backoff", "backoff", "down", "down"], states
+    assert len(rig.ran) == 1 and rig.rt.spawns == rig.rt.kills == []
+    assert rig.pages()[0] == "RESTART: agent-a (asked), not up again after 5 min", rig.pages()
+
+
 def test_a_session_that_must_not_end_is_refused():
     for count in (1, None):
         rig = Rig(sessions=count)

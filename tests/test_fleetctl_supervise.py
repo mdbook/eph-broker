@@ -1491,6 +1491,95 @@ def test_crash_loop_escalates_after_n():
     ok("a session that keeps dying escalates once when it reaches escalate_after attempts")
 
 
+def _watched(name="alpha", **kw):
+    row = dict(_row(name, **kw), watch_only=True)
+    del row["launch_cmd"]
+    return row
+
+
+def test_watch_only_row_is_paged_as_down_and_never_started():
+    account = {"harness": "claude-code", "run_as": "agent-user", "tmux_cmd": "wrap", "tmux_socket": "/run/a.sock"}
+    gateway = dict(_hermes_row("http://127.0.0.1:1/health"), name="alpha", watch_only=True)     # keeps its launch_cmd
+    for row in (_watched(), _watched(**account), gateway):
+        rt, sink, up = FakeRuntime(), FakeSink(), [False]
+        rt.for_row = lambda row, rt=rt: rt
+        sup = _sup([row], rt, sink, backoff_s=30, backoff_max_s=900)
+
+        def sweep(now):
+            rt.alive = {"alpha"} if up[0] else set()
+            return sup.sweep(now=now)["sessions"]["alpha"]
+
+        with patch.object(S.hermes, "alive", side_effect=lambda row: up[0]), \
+                patch.object(S.subprocess, "Popen", side_effect=AssertionError("a command ran")):
+            for now in (1000, 1030, 1060):
+                assert sweep(now)["state"] == "down" and sink.sent == []
+            for now in (1090, 1120, 5000):                      # when the third start would have been
+                entry = sweep(now)
+            assert entry["state"] == "down" and entry["attempts"] == 0 and entry["last_spawn_at"] is None, entry
+            assert len(sink.sent) == 1 and sink.sent[0][0] == "session:alpha", sink.sent
+            text = sink.sent[0][1]
+            assert "alpha is down" in text and "does not start it" in text and "restarted" not in text, text
+            up[0] = True
+            assert sweep(5030)["state"] == "alive" and sup._sent == set()
+            up[0] = False
+            assert sweep(5060)["state"] == "down" and len(sink.sent) == 1, "a new outage has its own wait"
+            sweep(5150)
+            assert len(sink.sent) == 2 and rt.spawns == []
+    ok("a watch_only row is never started: paged once as down, cleared when it is back, paged again the next time")
+
+
+def test_watch_only_page_is_as_fast_as_a_crash_loop():
+    for after, backoff, top in ((1, 30, 900), (3, 30, 900), (5, 30, 900), (9, 30, 200), (4, 10, 10), (3, 0, 0)):
+        at = []
+        for row in (_row("alpha"), _watched()):
+            rt, sink, now = FakeRuntime(), FakeSink(), 1000
+            rt.die.add("alpha")
+            sup = _sup([row], rt, sink, backoff_s=backoff, backoff_max_s=top, escalate_after=after)
+            while not sink.sent:
+                sup.sweep(now=now)
+                now += 10
+            at.append(now)
+        assert (at[0] == at[1]) or backoff == 0, (after, backoff, top, at)
+    assert _sup([], FakeRuntime(), escalate_after=10 ** 12)._down_page_s() > 10 ** 12
+    ok("a watch_only row is paged when a crash loop would have been, whatever the backoff settings")
+
+
+def test_watch_only_row_with_its_server_down():
+    rt, sink = FakeRuntime(server=False), FakeSink()
+    sup = _sup([_watched()], rt, sink)
+    for now in (1000, 1030):
+        assert sup.sweep(now=now)["sessions"]["alpha"]["state"] == "down"
+    assert [s for s, _ in sink.sent] == ["session:alpha"] and "does not start it" in sink.sent[0][1], sink.sent
+    sup.loader.rows.append(_row("beta"))
+    assert sup.sweep(now=1060)["sessions"]["beta"]["state"] == "unchecked"
+    assert sink.sent[1][0] == "server" and "1 session(s)" in sink.sent[1][1], sink.sent
+    assert rt.spawns == [] and rt.servers_started == 0
+    rt.server = None
+    assert sup.sweep(now=1090)["sessions"]["alpha"]["state"] == "unchecked", "no answer is not a clear no"
+    ok("with its server down a watch_only row is down and has its own page; the server's page counts the other rows")
+
+
+def test_watch_only_session_is_never_ended_from_here():
+    rt, sink = UpRuntime({"helper-b": "unknown", "other": "idle"}), FakeSink()
+    rt.dead.add("helper-b")
+    sup = _dialog_sup([_watched("helper-b"), _row("other")], rt, sink, reap_dead=True)
+    assert [_state(sup, t) for t in (1000, 1030)] == ["alive"] * 2
+    assert rt.reaps == rt.kills == rt.spawns == []
+    assert [s for s, _ in sink.sent] == ["dead:helper-b"] and "does not start it" in sink.sent[0][1], sink.sent
+    ok("a watch_only session with dead panes is paged and left alone")
+
+
+def test_watch_only_state_reaches_the_dashboards():
+    import dash
+    from fleetctl import boxes
+    path = os.path.join(_TMP.name, "watch-status.json")
+    _sup([_watched()], FakeRuntime(), status_path=path).sweep(now=1000)
+    flags, _, live = dash.supervisor_flags(path, 1000)
+    assert flags == {"alpha": [{"t": "down, not started by fleetctl", "sev": "bad"}]} and live == {}, flags
+    assert "down" in boxes.STATES
+    ok("dashboard: a watch_only row that is down says so, and that fleetctl does not start it")
+
+
 def test_server_down_spawns_nothing_and_escalates():
     rt = FakeRuntime(server=False)
     sink = FakeSink()

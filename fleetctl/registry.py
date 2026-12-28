@@ -5,7 +5,9 @@ is one standing agent session. Schema, checked on every read (a session supervis
 
   name        required, non-empty string, unique across the file
   cwd         required, non-empty string
-  launch_cmd  required, non-empty string
+  launch_cmd  required, non-empty string; optional with watch_only
+  watch_only  optional, bool (true: something else starts this session. The supervise loop checks it and pages when it
+              stays down, but never starts it. Unlike stood_down, everything else works as for any row)
   stood_down  optional, bool (true: the session is retired here and must not be resurrected)
   stand_down_modes  optional, list of fleet modes (fleetctl/mode.py) in which load() returns the row as stood down
   respawn_on_mode  optional, bool (true: restarted once when a mode change gives it another model, see
@@ -72,7 +74,7 @@ from fleetctl.bus import NAME_RE
 
 log = logging.getLogger("eph-broker.fleetctl.registry")
 
-REQUIRED_STR = ("name", "cwd", "launch_cmd")
+REQUIRED_STR = ("name", "cwd")     # launch_cmd too, except with watch_only
 MAX_ROW_BYTES = 65536           # one temporary agent's file
 
 # Shared by every loader in the process (each fleetctl part has its own), so a change is logged once and not per part.
@@ -155,9 +157,12 @@ def validate(data):
         if name in seen:
             raise RegistryError("registry: row %d: duplicate name %r" % (i, name))
         seen.add(name)
-        for key in ("stood_down", "respawn_on_mode"):
+        for key in ("stood_down", "respawn_on_mode", "watch_only"):
             if key in row and not isinstance(row[key], bool):
                 raise RegistryError("registry: row %d (%s): %s must be true or false" % (i, name, key))
+        if "launch_cmd" in row or not is_watch_only(row):
+            if not isinstance(row.get("launch_cmd"), str) or not row["launch_cmd"].strip():
+                raise RegistryError("registry: row %d (%s): launch_cmd must be a non-empty string" % (i, name))
         if "stand_down_modes" in row:
             modes = row["stand_down_modes"]
             if not isinstance(modes, list) or not all(m in fleet_mode.MODES for m in modes):
@@ -183,7 +188,7 @@ def validate(data):
             if row["harness"] == "claude-code" and "tmux_cmd" not in row:
                 raise RegistryError("registry: row %d (%s): run_as with harness claude-code requires tmux_cmd and "
                                     "tmux_socket" % (i, name))
-            if not _is_argv(row["launch_cmd"]):
+            if "launch_cmd" in row and not _is_argv(row["launch_cmd"]):
                 raise RegistryError("registry: row %d (%s): run_as launch_cmd must be an argv string" % (i, name))
         if "hermes_health_url" in row and not _is_http_url(row["hermes_health_url"]):
             raise RegistryError("registry: row %d (%s): hermes_health_url must be an http or https URL without "
@@ -195,7 +200,8 @@ def validate(data):
             if "hermes_health_url" not in row or "hermes_socket" not in row:
                 raise RegistryError("registry: row %d (%s): harness hermes requires hermes_health_url and "
                                     "hermes_socket, with or without run_as" % (i, name))
-            if not _is_argv(row["launch_cmd"]):              # run directly, never through a shell or tmux
+            # Run directly, never through a shell or tmux.
+            if "launch_cmd" in row and not _is_argv(row["launch_cmd"]):
                 raise RegistryError("registry: row %d (%s): hermes launch_cmd must be an argv string" % (i, name))
         if "tmux_socket" in row:
             sock = row["tmux_socket"]
@@ -223,6 +229,11 @@ def validate(data):
                                 not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items())):
             raise RegistryError("registry: row %d (%s): env must map strings to strings" % (i, name))
     return rows
+
+
+def is_watch_only(row):
+    """Whether something other than fleetctl starts the row's session. Such a row may have no launch_cmd."""
+    return row.get("watch_only") is True
 
 
 def host_matches(row, host):

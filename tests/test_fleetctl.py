@@ -91,6 +91,11 @@ def test_schema_rules():
         ([_row("a"), _row("a")], "duplicate"),
         ([_row("a", stood_down="yes")], "stood_down"),
         ([_row("a", respawn_on_mode="yes")], "respawn_on_mode"),
+        ([_row("a", watch_only="yes")], "watch_only"),
+        ([_row("a", watch_only=1)], "watch_only"),
+        ([_row("a", watch_only=None)], "watch_only"),
+        ([{"name": "a", "cwd": "/x", "watch_only": False}], "launch_cmd"),
+        ([_row("a", watch_only=True, launch_cmd="")], "launch_cmd"),
         ([_row("a", stand_down_modes="min")], "stand_down_modes"),
         ([_row("a", stand_down_modes=None)], "stand_down_modes"),
         ([_row("a", stand_down_modes=["min", "off"])], "stand_down_modes"),
@@ -118,6 +123,22 @@ def test_schema_rules():
             _row("b", harness="codex", codex_state_dir="/srv/agents/b/state", codex_socket="", hermes_peer_uid=1000)]
     assert R.validate({"sessions": good}) == good and R.validate(good) == good
     ok("schema: name/cwd/launch_cmd required and unique name; stood_down bool, host string, env str->str")
+
+
+def test_watch_only_needs_no_launch_cmd():
+    hermes = {"harness": "hermes", "hermes_health_url": "http://127.0.0.1:1/health", "hermes_socket": "/run/a.sock"}
+    for extra in ({}, {"harness": "codex", "run_as": "agent-user"}, hermes, dict(hermes, run_as="agent-user"),
+                  {"harness": "claude-code", "run_as": "agent-user", "tmux_cmd": "wrap", "tmux_socket": "/run/a.sock"}):
+        row = dict({"name": "a", "cwd": "/x", "watch_only": True}, **extra)
+        assert R.validate([row]) == [row]
+        for bad in ({k: v for k, v in row.items() if k != "watch_only"}, dict(row, watch_only=False)):
+            try:
+                R.validate([bad])
+            except R.RegistryError as e:
+                assert "launch_cmd" in str(e), e
+            else:
+                raise AssertionError("accepted %r" % (bad,))
+    ok("watch_only: launch_cmd is optional for every harness, and still required without it")
 
 
 def test_last_good_survives_bad_read():

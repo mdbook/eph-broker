@@ -50,7 +50,7 @@ class SandboxTests(unittest.TestCase):
                     "WORKER_MCP_RESOLVER_FILES", "WORKER_MCP_SSH_CONTROL_BASE", "EPH_WRITE_RELAY_HIDE",
                     "EPH_WRITE_RELAY_SECRET_ROOTS", "EPH_WRITE_RELAY_SSH_CONFIG", "EPH_WRITE_RELAY_SSH_FILES",
                     "EPH_WRITE_GRANTS_ENABLED", "EPH_WRITE_DOCKER_SYNC_REPO", "EPH_WRITE_DOCKER_SYNC_WRAPPER",
-                    "WORKER_MCP_SERVER_PATHS"):
+                    "WORKER_MCP_SERVER_PATHS", "EPH_WRITE_RELAY_VISIBLE"):
             os.environ.pop(key, None)
         # Keep the host-root canary outside bwrap's private /tmp, regardless of TMPDIR.
         directory = tempfile.TemporaryDirectory(prefix="sandbox-test-", dir=ROOT)
@@ -1639,12 +1639,77 @@ print(json.dumps([[n for n in hidden if read(n)], [n for n in shown if not read(
         worker = cc.Worker("vikunja:task:9495", "run", str(self.wt))
         self.grant(worker)
         route = Route(domain="infra", repo=str(self.wt), prompt_class="p", agent="a", capability="code")
-        for knob in ("HIDE", "SECRET_ROOTS", "SSH_CONFIG", "SSH_FILES"):
+        for knob in ("HIDE", "SECRET_ROOTS", "SSH_CONFIG", "SSH_FILES", "VISIBLE"):
             for value in ("relative/path", "/"):
                 with self.subTest(knob=knob, value=value), \
                         patch.dict(os.environ, {"EPH_WRITE_RELAY_" + knob: value}), \
                         self.assertRaisesRegex(sandbox.SandboxError, "EPH_WRITE_RELAY_" + knob):
                     codex_write.WriteRelay(str(self.root / "relay"), worker, route)
+        # A visible file must exist, be a file, and not be hidden from relays, also not through a link.
+        hidden = self.root / "relay-hidden"
+        hidden.mkdir()
+        (hidden / "login.env").write_text("made-up")
+        (self.home / "link.env").symlink_to(hidden / "login.env")
+        (self.config / "own.env").write_text("made-up")
+        os.environ["EPH_WRITE_RELAY_HIDE"] = str(hidden)
+        for value, why in ((self.home, "not an existing file"), (self.home / "gone.env", "not an existing file"),
+                           (hidden / "login.env", "always hidden"), (self.home / "link.env", "always hidden"),
+                           (self.config / "own.env", "always hidden")):
+            with self.subTest(value=value), patch.dict(os.environ, {"EPH_WRITE_RELAY_VISIBLE": str(value)}), \
+                    self.assertRaisesRegex(sandbox.SandboxError, "EPH_WRITE_RELAY_VISIBLE.*" + why):
+                codex_write.WriteRelay(str(self.root / "relay"), worker, route)
+
+    def visible_login(self):
+        """(login, neighbour): two made-up secret-named files in one folder of the home directory."""
+        folder = self.home / ".config" / "example-wrapper"
+        folder.mkdir(parents=True)
+        login, neighbour = folder / "login.env", folder / "other.env"
+        for path in (login, neighbour):
+            path.write_text("made-up\n")
+        return login, neighbour
+
+    def visible_relay(self):
+        """A write relay whose mcp-rw.sh is the one from relay_fixture(), or what a test has put there since."""
+        cc = self.relay_fixture()
+        from adapters import codex_write
+        from routing import Route
+        worker = cc.Worker("vikunja:task:9495", "run", str(self.wt))
+        self.grant(worker)
+        route = Route(domain="infra", repo=str(self.wt), prompt_class="p", agent="a", capability="code")
+        return lambda: codex_write.WriteRelay(str(self.root / "relay"), worker, route)
+
+    def test_relay_visible_file_is_unmasked_in_the_relay_only(self):
+        self.fake_bwrap()
+        login, neighbour = self.visible_login()
+        create = self.visible_relay()
+
+        def launched():
+            with patch("adapters.codex_write.subprocess.Popen", side_effect=RuntimeError("not started")) as popen, \
+                    self.assertRaisesRegex(RuntimeError, "not started"):
+                create()._run("mcp-rw.sh", [])
+            return self.mounts(popen.call_args[0][0])
+        found = launched()
+        self.assertEqual([found.get(str(p)) for p in (login, neighbour)], ["empty", "empty"], "unset: as before")
+        os.environ["EPH_WRITE_RELAY_VISIBLE"] = "~/.config/example-wrapper/login.env"
+        found = launched()
+        self.assertEqual([found.get(str(p)) for p in (login, neighbour)], [None, "empty"])
+        found = self.mounts(sandbox.wrap(["worker"], self.wt, None))
+        self.assertEqual([found.get(str(p)) for p in (login, neighbour)], ["empty", "empty"], "a worker")
+
+    def test_bwrap_relay_visible_file_is_readonly_and_masked_for_workers(self):
+        self.require_bwrap()
+        login, neighbour = self.visible_login()
+        create = self.visible_relay()
+        script = (f'for f in {login} {neighbour}; do [ -f "$f" ] && cat "$f" || echo masked; done\n'
+                  f'(echo changed > {login}) 2>/dev/null || echo readonly\n')
+        (self.root / "tools" / "mcp-rw.sh").write_text("#!/bin/sh\n" + script)
+        os.environ["EPH_WRITE_RELAY_VISIBLE"] = str(login)
+        rc, out, err = create()._run("mcp-rw.sh", [])
+        self.assertEqual((rc, out.split()), (0, ["made-up", "masked", "readonly"]), err)
+        argv = sandbox.wrap(["/bin/sh", "-c", script], self.wt, None)
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.stdout.split()[:2], ["masked", "masked"], result.stderr)
+        self.assertEqual(login.read_text(), "made-up\n")
 
     def claude_turn(self, cc, worker, script=None):
         """One real sandboxed turn of a fake claude that runs `script`. By default it calls the wrapper, tries the

@@ -27,6 +27,7 @@ _RELAY_KNOBS = {"WORKER_SANDBOX_HIDE": "EPH_WRITE_RELAY_HIDE",
                 "WORKER_SANDBOX_SECRET_ROOTS": "EPH_WRITE_RELAY_SECRET_ROOTS",
                 "WORKER_MCP_SSH_CONFIG": "EPH_WRITE_RELAY_SSH_CONFIG",
                 "WORKER_MCP_SSH_FILES": "EPH_WRITE_RELAY_SSH_FILES"}
+RELAY_VISIBLE = "EPH_WRITE_RELAY_VISIBLE"        # files a write relay may read despite their name (relay_visible_files)
 MCP_SERVER_PATHS = "WORKER_MCP_SERVER_PATHS"     # row -> what its MCP servers may read and write (mcp_server_paths)
 # Resolved paths of the checkouts worktree.py has cut and not removed yet. The secret search stays out of them: they
 # come and go while it runs, and a mask on a path that is gone fails the launch.
@@ -437,8 +438,25 @@ def check_relay(paths, ssh_config):
     """Refuse a write relay whose settings are invalid or hide what it needs, before a worker asks for a write."""
     check_readonly_paths(paths, relay=True)
     _paths("WORKER_SANDBOX_SECRET_ROOTS", relay=True)
+    relay_visible_files()
     if ssh_config:
         list(_mcp_files(ssh_config, relay=True))
+
+
+def relay_visible_files():
+    """The files a write relay passes to wrap() as `visible`, such as a wrapper's own login file. Workers never get them.
+
+    Existing files only: a folder would open everything in it. Hides win over `visible`, so a hidden one is refused.
+    """
+    files = _paths(RELAY_VISIBLE)
+    hidden = hidden_paths(relay=True)
+    for path in files:
+        parent = next((p for p in hidden if _under(path, [p])), None)
+        if parent:
+            raise SandboxError(f"{RELAY_VISIBLE}: {path} is under {parent}, which is always hidden from a write relay")
+        if not os.path.isfile(path):
+            raise SandboxError(f"{RELAY_VISIBLE}: {path} is not an existing file")
+    return files
 
 
 def check_readonly_paths(paths, relay=False):
@@ -555,7 +573,7 @@ def wrap(argv, worktree, base_repo_gitdir, *, worktree_gitdir=None, writable_pat
 
     base_repo_gitdir and worktree_gitdir come from prepare_git(); _git_mounts() says what of them stays writable.
     `visible` files stay readable although their name is on the secret-file list (_secret_masks): the harness's
-    own login, an identity file the row grants.
+    own login, an identity file the row grants, what relay_visible_files() names for a write relay.
     writable_paths/readonly_paths are broker-created per-worker runtime state,
     not arbitrary operator/ticket grants. EXTRA_RO/HIDE are colon-separated paths.
     Hides always win, including over a worktree or an EXTRA_RO entry. Files are

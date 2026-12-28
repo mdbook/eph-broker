@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The new `EPH_WRITE_RELAY_VISIBLE` names files, such as a write wrapper's own login file, that the write relay can read.
 - fleetctl can watch an agent that something else starts: with `watch_only` in its registry row it is checked and paged as
   down, but never started, and needs no `launch_cmd`. Clears and heartbeats work as before. See
   [docs/fleetctl.md](docs/fleetctl.md#sessions-that-fleetctl-does-not-start).

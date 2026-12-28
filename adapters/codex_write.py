@@ -235,7 +235,7 @@ class WriteRelay:
         writable, masked = self._write_contract(name, args)
         argv = sandbox.wrap([self.wrappers[name], *args], self.cwd, None,
                             writable_paths=writable, masked=masked,
-                            readonly_paths=self._readonly_paths(),
+                            readonly_paths=self._readonly_paths(), visible=sandbox.relay_visible_files(),
                             ssh_config=self.holder.ssh_config, ssh_control_dir=self.holder.ssh_control_dir,
                             syslog=True, required=True, relay=True)
         with self._lock:

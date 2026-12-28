@@ -200,9 +200,26 @@ WORKER_SANDBOX_HIDE=/run/docker.sock:/srv/private
 EPH_WRITE_RELAY_HIDE=/srv/private
 ```
 
+A wrapper that calls `systemctl --user` needs the user manager's private socket, `/run/user/<uid>/systemd/private`, in
+`EPH_WRITE_RELAY_HIDE`. That socket doesn't answer from inside the relay. With it hidden, systemctl uses the session bus,
+which works.
+
 The broker's own config, env file and git credential file stay hidden from relays whatever these settings say, and so
 do secret-named files in the home directory. `WORKER_SANDBOX_EXTRA_RO` and `WORKER_MCP_RESOLVER_FILES` apply to both.
 An invalid path refuses the relay with the setting's name, never falls back to the worker's.
+
+A wrapper may need a secret-named file of its own, such as its login file. The relay puts `/dev/null` over that file
+too, so name it in `EPH_WRITE_RELAY_VISIBLE`, a colon-separated list of absolute files (`~` works):
+
+```sh
+EPH_WRITE_RELAY_VISIBLE=~/.config/example-wrapper/login.env
+```
+
+- Every wrapper the relay runs can read a listed file, but not write it. Sandboxed workers still see `/dev/null` there,
+  and other secret-named files stay masked in the relay.
+- A folder, a missing file, or a file under a path that is hidden from the relay refuses the relay: hides always win.
+- It lifts only the mask for secret-named files. The relay's `/tmp` is private, and the
+  [docker sync checkout](#docker-sync-relay-contract) keeps its own masks.
 
 #### Docker sync relay contract
 

@@ -267,8 +267,9 @@ const BASE_CSS = `
 .ov-rc.pend{color:var(--amber)}.ov-rc.ok{color:var(--agent)}.ov-rc.bad{color:var(--bad);white-space:normal;border-radius:12px}
 .ov-now{margin-left:.5rem;vertical-align:.1em;height:26px;padding:0 .7rem;border-radius:99px;cursor:pointer;font:600 .74rem/1 var(--sans);white-space:nowrap;
   background:color-mix(in srgb,var(--bad) 14%,transparent);color:var(--bad);border:1px solid color-mix(in srgb,var(--bad) 60%,transparent)}
+.ov-again{margin-left:.6rem;background:none;border:0;padding:0;color:var(--ink);font:600 .76rem var(--sans);cursor:pointer;text-decoration:underline;text-underline-offset:3px}
 .ov-now:hover{background:color-mix(in srgb,var(--bad) 22%,transparent)}
-@media (pointer:coarse),(max-width:720px){.ov-now{height:var(--ctl);padding:0 1rem}}
+@media (pointer:coarse),(max-width:720px){.ov-now{height:var(--ctl);padding:0 1rem}.ov-again{min-height:var(--ctl);padding:0 .6rem;margin-left:0}}
 /* system events (hooks, compaction, harness records): only with Everything on; errors always */
 .ov-sys .ov-gut{font-size:.68rem}
 .ov-sys .ov-who{font-size:.72rem;font-weight:500;color:var(--faint)}
@@ -522,13 +523,15 @@ export function steerState(state, reason) {
 }
 
 // An idle agent runs no hook. If its pane server takes messages, that server sends them, not the directory.
-const viaPane = (agent) => !!(agent && agent.status === 'idle' && agent.pane_url && agent.pane_messages);
+const takesPane = (agent) => !!(agent && agent.pane_url && agent.pane_messages);
+const viaPane = (agent) => takesPane(agent) && agent.status === 'idle';
 const paneBase = (agent) => agent.pane_url + '/' + encodeURIComponent(agent.name) + '/';
 
 export function steerHint(agent) {
   if (viaPane(agent)) return 'Goes out as a direct message, which wakes this agent.';
   return agent.status === 'idle' ? agent.wake ? 'Wakes this agent through its configured channel.'
     : agent.can_dm ? 'Sends as a DM to this agent\'s bot.'
+    : agent.can_interrupt ? 'Starts a new turn that reads this.'
       : 'Not delivered: agent idle, no wake channel' : 'Arrives at the next tool call.';
 }
 
@@ -641,6 +644,7 @@ function popMenu(button, items) {
 
 // What is typed and queued for one agent, kept for this browser tab, so a reload or a look at another agent loses
 // nothing. Queued items are written one by one: a composer the reader left may still be finishing a send.
+const SENT_KEPT = 32;   // as many as the directory reports on
 export function composeStore(name) {
   const key = 'agentdir.compose.' + name;
   const read = () => {
@@ -648,17 +652,20 @@ export function composeStore(name) {
     try { v = JSON.parse(sessionStorage.getItem(key)); } catch (e) { v = null; }
     const queue = v && Array.isArray(v.queue) ? v.queue : [];
     return {draft: v && typeof v.draft === 'string' ? v.draft : '',
-      queue: queue.filter((q) => q && typeof q.id === 'string' && typeof q.text === 'string')};
+      queue: queue.filter((q) => q && typeof q.id === 'string' && typeof q.text === 'string'),
+      sent: (v && Array.isArray(v.sent) ? v.sent : []).filter((m) => m && typeof m.id === 'string' && typeof m.text === 'string')};
   };
   const write = (v) => {
     try {
-      if (v.draft || v.queue.length) sessionStorage.setItem(key, JSON.stringify(v)); else sessionStorage.removeItem(key);
+      if (v.draft || v.queue.length || v.sent.length) sessionStorage.setItem(key, JSON.stringify(v)); else sessionStorage.removeItem(key);
     } catch (e) { /* storage full or blocked: the page still holds it */ }
   };
   return {key, read,
     draft(text) { write({...read(), draft: text}); },
     add(id, text) { const v = read(); write({...v, queue: [...v.queue, {id, text}]}); },
-    drop(id) { const v = read(); write({...v, queue: v.queue.filter((q) => q.id !== id)}); }};
+    drop(id) { const v = read(); write({...v, queue: v.queue.filter((q) => q.id !== id)}); },
+    // Messages the directory has: it reports their state by id, but never their text.
+    sent(list) { write({...read(), sent: list.slice(-SENT_KEPT)}); }};
 }
 // Sends on their way, by queue item id or (the typed text) store key: a composer opened meanwhile waits for the answer
 // instead of offering the same text again.
@@ -732,39 +739,54 @@ function composer(opts) {
   }
   // A message that waits for the next tool call can be pushed through while the agent works.
   const urgent = (rec) => !!(opts.now && canSend && working && rec.state === 'queued' && rec.via !== 'wake' && rec.interrupt !== 'asked' && rec.interrupt !== 'done');
-  async function doNow(id) {
-    const rec = mine.get(id);
+  // A row keeps the id it was first painted with; a message sent again has a new one.
+  const byRow = (row) => [...mine].find(([id, rec]) => (rec.row || id) === row) || [];
+  async function doNow(row) {
+    const [id, rec] = byRow(row);
     if (!rec || !urgent(rec)) return;
     Object.assign(rec, {interrupt: 'asked', note: ''}); receipt(id, rec);
     try { await opts.now(id); }
     catch (err) { if (rec.state === 'queued') { Object.assign(rec, {interrupt: 'failed', note: err.message}); receipt(id, rec); } }
   }
+  // Not delivered: the same row goes out again, by whichever way reaches the agent now.
+  const failed = (rec) => canSend && rec.state === 'not_delivered';
+  async function doRetry(row) {
+    const [id, rec] = byRow(row);
+    if (!rec || !failed(rec) || busy) return;
+    await submit(rec.text, async (text) => {
+      const sent = await opts.send(text);
+      mine.delete(id);
+      return sent;
+    }, {row, li: rec.li});
+  }
   function receipt(id, rec) {
-    const sink = opts.sink && opts.sink();
-    rec.urgent = urgent(rec);
-    if (sink) sink({type: 'broker', subtype: 'web_message', id, state: rec.state, via: rec.via || 'tool',
-      reason: rec.reason, interrupt: rec.interrupt, note: rec.note, urgent: rec.urgent, text: rec.text, timestamp: rec.at});
+    const sink = opts.sink && opts.sink(), row = rec.row || id;
+    rec.urgent = urgent(rec); rec.retry = failed(rec);
+    if (sink) sink({type: 'broker', subtype: 'web_message', id: row, state: rec.state, via: rec.via || 'tool',
+      reason: rec.reason, interrupt: rec.interrupt, note: rec.note, urgent: rec.urgent, retry: rec.retry, text: rec.text, timestamp: rec.at});
     if (rec.li) {
-      const state = rec.li.querySelector('.ov-qs'), now = rec.li.querySelector('.ov-now');
+      const state = rec.li.querySelector('.ov-qs'), now = rec.li.querySelector('.ov-now, .ov-again');
       state.textContent = rec.state === 'queued' && interruptState(rec.interrupt, rec.note) || steerState(rec.state, rec.reason);
       state.className = 'ov-qs' + (rec.state === 'delivered' || (rec.state === 'dm_sent' && !rec.reason) ? ' ok' : '');
       if (now) now.remove();
-      if (rec.urgent) rec.li.append(nowButton(() => doNow(id)));
+      if (rec.urgent) rec.li.append(nowButton(() => doNow(row)));
+      if (rec.retry) rec.li.append(retryButton(() => doRetry(row)));
     }
   }
   // The buttons on waiting messages come and go with the agent's turn.
-  function offers() { for (const [id, rec] of mine) if (!!rec.urgent !== urgent(rec)) receipt(id, rec); }
-  async function submit(text, via) {
+  function offers() { for (const [id, rec] of mine) if (!!rec.urgent !== urgent(rec) || !!rec.retry !== failed(rec)) receipt(id, rec); }
+  async function submit(text, via, again) {
     if (!canSend || busy || !text.trim()) return false;
     busy = true; why = ''; paint();
     try {
       const result = await (via || opts.send)(text);
       const id = typeof result === 'string' ? result : result && result.id;
       if (typeof id === 'string') {
-        const rec = {text, state: 'queued', li: null, at: new Date().toISOString(), ...(typeof result === 'object' ? result : {})};
+        const rec = {text, state: 'queued', li: null, at: new Date().toISOString(), ...(typeof result === 'object' ? result : {}), ...again};
         mine.set(id, rec);
+        keepSent();
         const sink = opts.sink && opts.sink();
-        if (!sink) {
+        if (!sink && !rec.li) {
           rec.li = el('li'); rec.li.append(el('span', 'ov-qt', text), el('span', 'ov-qs'));
           queue.append(rec.li);
           while (queue.children.length > 3 + held.length) queue.firstChild.remove();
@@ -774,6 +796,19 @@ function composer(opts) {
       return true;
     } catch (err) { why = 'Could not send: ' + err.message; return false; }
     finally { busy = false; paint(); }
+  }
+  // The pane server's receipts stay out: nobody reports on them, and the agent's copy is in the transcript.
+  function keepSent() {
+    store.sent([...mine].filter(([id]) => !id.startsWith('pane-')).map(([id, rec]) => ({id, row: rec.row, text: rec.text, at: rec.at})));
+  }
+  // After a reload: what this tab sent before, as far as the directory still knows it. Needs the transcript to paint in.
+  function recall(states) {
+    const known = new Map((states || []).map((m) => [m.id, m]));
+    for (const {id, row, text, at} of store.read().sent) {
+      if (mine.has(id) || !known.has(id)) continue;
+      const m = known.get(id), rec = {li: null, ...m, row, text, at, state: m.state === 'pending' ? 'queued' : m.state};
+      mine.set(id, rec); receipt(id, rec);
+    }
   }
   function hold(text, id) {
     const li = el('li'), state = el('span', 'ov-qs', 'Queued'), remove = el('button', 'ov-hb', 'Remove');
@@ -896,7 +931,7 @@ function composer(opts) {
       working = !!flag; paint(); offers();
       if (!working) flush();
     },
-    now: doNow,
+    now: doNow, retry: doRetry, recall,
   };
 }
 
@@ -912,16 +947,19 @@ async function paneMessage(agent, text) {
   return {id: 'pane-' + Date.now() + '-' + ++paneSent, state: 'dm_sent', via: 'dm'};
 }
 
-// current() is the agent as last polled: whether it is idle decides the way the message goes. No send or stop is tied to
+// current() is the agent as last polled: whether it is idle decides the way the message goes. That can be seconds old, so
+// the directory answers "idle" when the turn has ended since, and the message goes the other way. No send or stop is tied to
 // the page: leaving halfway through an interrupt would stop the turn and lose the message.
 function steerSend(base, name, current, interrupt = false) {
   return async (text) => {
-    if (viaPane(current())) return paneMessage(current(), text);
+    const agent = current(), or_pane = takesPane(agent);
+    if (viaPane(agent)) return paneMessage(agent, text);
     const response = await viewFetch(base + 'api/agents/' + encodeURIComponent(name) + '/steer', {
-      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(interrupt ? {text, interrupt} : {text}),
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({text, ...(interrupt && {interrupt}), ...(or_pane && {or_pane})}),
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || 'HTTP ' + response.status);
+    if (data.state === 'idle') return paneMessage(agent, text);
     return {...data, state: data.state === 'pending' ? 'queued' : data.state};
   };
 }
@@ -950,6 +988,13 @@ export function interruptState(state, note) {
 function nowButton(run) {
   const b = el('button', 'ov-now', 'Interrupt now');
   b.type = 'button'; b.title = 'End the current turn and deliver this message now';
+  b.onclick = run;
+  return b;
+}
+
+function retryButton(run) {
+  const b = el('button', 'ov-again', 'Retry');
+  b.type = 'button'; b.title = 'Send this message again';
   b.onclick = run;
   return b;
 }
@@ -1075,12 +1120,12 @@ export function attachResults(items, toolRows) {
 export function stepsParts(steps, start, end) {
   const list = steps || [];
   const times = [start, ...list.map((s) => s.ts), end].filter(Number.isFinite);
-  return {calls: list.filter((s) => s.verb !== 'Thought').length, failed: list.filter((s) => s.failed).length,
+  return {calls: list.filter((s) => s.verb !== 'Thought').length, failed: list.filter((s) => s.failed).length, stopped: list.filter((s) => s.stopped).length,
     span: times.length > 1 ? Math.max(...times) - Math.min(...times) : 0};
 }
 function partsText(p, withFailed) {
   return [p.calls ? p.calls + (p.calls === 1 ? ' tool call' : ' tool calls') : 'Thinking', p.span >= 1000 ? dur(p.span) : '',
-    withFailed && p.failed ? p.failed + ' failed' : ''].filter(Boolean).join(', ');
+    p.stopped ? p.stopped + ' interrupted' : '', withFailed && p.failed ? p.failed + ' failed' : ''].filter(Boolean).join(', ');
 }
 export function stepsSummary(steps, start, end) {
   return partsText(stepsParts(steps, start, end), true);
@@ -1274,6 +1319,7 @@ function messageRows(g, o = {}) {
     const what = g.n + (g.n === 1 ? ' message' : ' messages') + ' held while ' + (o.name || 'the agent') + ' was idle';
     return [rowEl('ov-bh', null, el('div', 'ov-bd', what + (Number.isFinite(g.ts) ? ' · ' + clock(g.ts) : '')))];
   }
+  if (g.kind === 'note') return [rowEl('ov-bh', null, el('div', 'ov-bd', g.text + (Number.isFinite(g.ts) ? ', ' + clock(g.ts) : '')))];
   if (g.kind === 'sys') {
     const bd = el('div', 'ov-bd');
     bd.append(el('b', null, g.label || 'system'), g.text ? ' · ' + g.text : '');
@@ -1296,6 +1342,10 @@ function messageRows(g, o = {}) {
       if (g.urgent && o.onNow) {
         marks.push(nowButton(() => o.onNow(g.webId)));
         marks[1].dataset.now = g.webId;
+      }
+      if (g.retry && o.onRetry) {
+        marks.push(retryButton(() => o.onRetry(g.webId)));
+        marks[marks.length - 1].dataset.now = g.webId;
       }
       if (bd.lastChild && bd.lastChild.classList.contains('ov-tgl')) bd.lastChild.before(...marks);
       else bd.append(...marks);
@@ -1367,6 +1417,7 @@ function stepNode(s) {
   const meta = el('div', 'ov-meta');
   if (s.exit != null) meta.append(el('span', s.exit ? 'bad' : null, 'exit ' + s.exit));
   else if (s.failed) meta.append(el('span', 'bad', 'failed'));
+  else if (s.stopped) meta.append(el('span', null, 'interrupted'));
   if (s.ms != null) meta.append(el('span', null, secs(s.ms)));
   if (meta.children.length) t.append(meta);
   return t;
@@ -1549,13 +1600,24 @@ function newest(items, n) {
   return items;
 }
 
+// Messages sent from this page go where their time puts them: after a reload they are here before the transcript is.
+export function inTime(items) {
+  const sent = items.filter((it) => it.web && !it.arrived && Number.isFinite(it.ts)), rest = items.filter((it) => !sent.includes(it));
+  for (const it of sent.sort((a, b) => a.ts - b.ts)) {
+    let at = rest.length;
+    while (at > 0 && !(rest[at - 1].ts <= it.ts)) at--;
+    rest.splice(at, 0, it);
+  }
+  return rest;
+}
+
 // A Claude Code or Codex agent, live: tail records from the broker's transcript stream painted into `log` with the
 // same rows as a hermes session. Records are keyed by their stream id, so a reconnect that replays them merges
 // instead of doubling. System events (hooks, compaction, harness records) show only under Everything; errors always.
-// o: {name, url, limit, scroll, empty, onNote(text), onPaint(), onCount(hidden), onNow(id)}.
+// o: {name, url, limit, scroll, empty, onNote(text), onPaint(), onCount(hidden), onNow(id), onRetry(id)}.
 const TAIL_CAP = 1000;
 function tailView(log, o) {
-  const items = new Map(), twins = new Map(), openKeys = new Set(), openText = new Set();
+  const items = new Map(), twins = new Map(), notes = new Map(), openKeys = new Set(), openText = new Set();
   let es = null, retry = null, stopped = false, follow = true, allOpen = false, every = false, seq = 0, frame = 0;
   const lw = el('div', 'ov-lw'), latest = latestButton(log, () => { follow = true; });
   log.replaceChildren(lw);
@@ -1569,16 +1631,16 @@ function tailView(log, o) {
   }
   function paint() {
     frame = 0;
-    let list = foldResults([...items.values()]);
+    let list = foldResults(inTime([...items.values()]));
     const hidden = list.filter((it) => it.kind === 'sys' && !it.err).length;
     if (!every) list = list.filter((it) => it.kind !== 'sys' || it.err);
     if (o.limit) list = newest(list, o.limit);
-    const nodes = turnNodes(groupTurns(list), openKeys, allOpen, {name: o.name, open: openText, onNow: o.onNow});
+    const nodes = turnNodes(groupTurns(list), openKeys, allOpen, {name: o.name, open: openText, onNow: o.onNow, onRetry: o.onRetry});
     if (!nodes.length) nodes.push(el('p', 'ov-empty', o.empty || 'Nothing said yet.'));
-    const at = document.activeElement, held = at && at.classList.contains('ov-now') ? at.dataset.now : null;
+    const at = document.activeElement, held = at && at.dataset.now;
     lw.replaceChildren(...nodes, latest);
     // New rows replace the old ones: a focused button keeps the keyboard.
-    if (held) for (const b of lw.querySelectorAll('.ov-now')) if (b.dataset.now === held) b.focus({preventScroll: true});
+    if (held) for (const b of lw.querySelectorAll('[data-now]')) if (b.dataset.now === held) b.focus({preventScroll: true});
     if (follow && o.scroll !== false) log.scrollTop = log.scrollHeight;
     if (o.onCount) o.onCount(hidden);
     if (o.onPaint) o.onPaint();
@@ -1595,7 +1657,11 @@ function tailView(log, o) {
       put(recordItems(r, o.name, 'k' + (m.lastEventId || 'n' + seq++)));
       schedule();
     };
-    current.addEventListener('reset', () => { items.clear(); twins.clear(); schedule(); });
+    current.addEventListener('reset', () => {
+      items.clear(); twins.clear();
+      for (const rec of notes.values()) put(recordItems(rec, o.name));   // the stream does not bring these back
+      schedule();
+    });
     current.addEventListener('end', () => {
       current.close();
       if (o.onNote) o.onNote(o.name + ' is not sharing its transcript right now. Retrying…');
@@ -1617,7 +1683,7 @@ function tailView(log, o) {
     destroy() { stopped = true; clearTimeout(retry); cancelAnimationFrame(frame); if (es) es.close(); },
     seek() {},
     // A web message this page just sent (the composer's receipt), shown at once and updated by the stream.
-    note(rec) { put(recordItems(rec, o.name)); schedule(); },
+    note(rec) { notes.set(rec.id, rec); put(recordItems(rec, o.name)); schedule(); },
     toggleSteps() { allOpen = !allOpen; openKeys.clear(); paint(); return allOpen; },
     toggleEvery() { every = !every; paint(); return every; },
   };
@@ -1948,8 +2014,9 @@ export function mount(el0, ctx = {}) {
       updateHead(agent);
       if (comp) shell.ov.append(comp.form);
       view = tailView(shell.log, {name: agent.name, from: agent.pane_from,
-        url: base + 'api/agents/' + encodeURIComponent(agent.name) + '/transcript', onNow: (id) => comp && comp.now(id),
+        url: base + 'api/agents/' + encodeURIComponent(agent.name) + '/transcript', onNow: (id) => comp && comp.now(id), onRetry: (id) => comp && comp.retry(id),
         onNote: (text) => shell.setNote(text), onPaint: () => shell.refind(), onCount: (n) => shell.setHidden(n)});
+      if (comp) comp.recall(agent.steer_messages);
       return;
     }
     if (!agent.can_view) {
@@ -2176,7 +2243,7 @@ function webItem(o, ts) {
   const cut = state === 'queued' ? interruptState(o.interrupt, o.note) : '';
   const label = cut || (WEB_STATE[state] || WEB_STATE.queued)(o.via, o.reason);
   const item = {kind: 'user', key: 'w' + o.id, web: true, webId: String(o.id), who: 'you', source: 'web', ts, state,
-    urgent: !!o.urgent, stateLabel: label, stateCls: state === 'not_delivered' || (cut && o.interrupt === 'failed') ? 'bad' : state === 'queued' || (state === 'dm_sent' && o.reason) ? 'pend' : 'ok'};
+    urgent: !!o.urgent, retry: !!o.retry, stateLabel: label, stateCls: state === 'not_delivered' || (cut && o.interrupt === 'failed') ? 'bad' : state === 'queued' || (state === 'dm_sent' && o.reason) ? 'pend' : 'ok'};
   if (state === 'reply') item.reply = String(o.text || '');
   else if (o.text) item.text = String(o.text);
   return item;
@@ -2279,6 +2346,22 @@ function codexItems(ev, key, ts, agentName) {
   return [step];
 }
 
+// Who wrote a prompt in a Claude Code transcript? Never "you" by default: a prompt typed in the pane may come from a
+// launcher or another tool just as well. Only what was sent from this page is yours.
+const TYPED = {who: 'pane', source: 'typed'};
+// viewer/clients/tmux_turn.py types this line to start a turn for a waiting message (PROMPT there). Limit: a line changed
+// with --prompt shows as typed in the pane.
+const RESUME_LINE = 'New message from the Agents tab: read it first.';
+// null: a prompt. Otherwise the item for a line the harness or our own client wrote.
+function madeUp(o, text, key, ts) {
+  if (/^\[Request interrupted by user[^\]]*\]$/.test(text)) return {kind: 'note', key, text: 'Interrupted', ts};
+  const origin = o.origin && o.origin.kind;
+  if (o.isMeta || o.isCompactSummary || o.promptSource === 'system' || (origin ? origin !== 'human' : /^</.test(text)) || text === RESUME_LINE) {
+    return {kind: 'sys', key, label: o.isCompactSummary ? 'summary' : 'harness', text: clipText(text, 400), ts};
+  }
+  return null;
+}
+
 // One tail record (a Claude Code jsonl line, a projected Codex event, or a broker web message) as items. key
 // prefixes the items' keys; the view passes the record's position.
 export function recordItems(o, agentName, key = 'k') {
@@ -2295,7 +2378,10 @@ export function recordItems(o, agentName, key = 'k') {
     const origin = att.origin && att.origin.kind;
     const inbound = origin === 'channel' || /^\s*<channel\s/.test(att.prompt) ? channelItems(att.prompt, ts, key) : [];
     if (origin === 'channel' || inbound.length) return inbound;   // some runners queue one without naming its origin
-    if (origin === 'human' || att.commandMode === 'prompt') return [{kind: 'user', key, who: 'you', text: att.prompt.trim(), ts}];
+    if (origin === 'human' || att.commandMode === 'prompt') {
+      const text = att.prompt.trim();
+      return [madeUp({origin: {kind: 'human'}}, text, key, ts) || {kind: 'user', key, ...TYPED, text, ts}];
+    }
   }
   if (type === 'user' || type === 'assistant') {
     const m = o.message && typeof o.message === 'object' ? o.message : {};
@@ -2307,12 +2393,12 @@ export function recordItems(o, agentName, key = 'k') {
       if (b.type === 'text' && text) {
         if (type === 'assistant') out.push({kind: 'agent', key: k, who: agentName || 'agent', text, ts, err});
         else if (/^<channel\s/.test(text) || (o.origin && o.origin.kind === 'channel')) out.push(...channelItems(text, ts, k));
-        else if (o.isMeta || /^</.test(text)) out.push({kind: 'sys', key: k, label: 'harness', text: clipText(text, 400), ts});
-        else out.push({kind: 'user', key: k, who: 'you', text, ts});
+        else out.push(madeUp(o, text, k, ts) || {kind: 'user', key: k, ...TYPED, text, ts});
       } else if (b.type === 'tool_use') out.push(useStep(b, k, ts));
       else if (b.type === 'tool_result') {
         out.push({kind: 'result', key: k, callId: b.tool_use_id != null ? String(b.tool_use_id) : null, ts,
-          ...toolResult({content: blockText(b.content), is_error: b.is_error === true})});
+          ...toolResult({content: blockText(b.content), is_error: b.is_error === true}),
+          ...(/^(user-rejected|interrupted)$/.test(o.toolDenialKind || '') && {stopped: true, failed: false})});
       } else if (b.type === 'thinking' || b.type === 'redacted_thinking') {
         out.push({kind: 'step', key: k, verb: 'Thought', text: String(b.thinking || ''), ts});
       } else if (b.type !== 'text') out.push({kind: 'sys', key: k, label: type + ' · ' + String(b.type || '?'), text: '', ts});
@@ -2337,7 +2423,7 @@ export function foldResults(items) {
     if (it.kind === 'step' && it.callId) calls.set(it.callId, it);
     if (it.kind !== 'result') { out.push(it); continue; }
     const step = it.callId && calls.get(it.callId);
-    const res = {out: it.out, exit: it.exit, failed: it.failed};
+    const res = {out: it.out, exit: it.exit, failed: it.failed, stopped: it.stopped};
     if (step) Object.assign(step, res, {ms: Number.isFinite(it.ts) && Number.isFinite(step.ts) ? Math.max(0, it.ts - step.ts) : null});
     else out.push({kind: 'step', key: it.key, verb: 'Tool result', code: '', ts: it.ts, ...res});
   }
@@ -2387,7 +2473,7 @@ export function quickView(el0, agentName, ctx = {}) {
     mode = 'tail';
     feed = tailView(shell.log, {name: agentName, from: agent.pane_from,
       url: base + 'api/agents/' + encodeURIComponent(agentName) + '/transcript',
-      limit: QUICK_ROWS, onNow: (id) => comp && comp.now(id),
+      limit: QUICK_ROWS, onNow: (id) => comp && comp.now(id), onRetry: (id) => comp && comp.retry(id),
       onNote: (text) => shell.setNote(text), onPaint: () => shell.refind(), onCount: (n) => shell.setHidden(n)});
   }
 
@@ -2430,6 +2516,7 @@ export function quickView(el0, agentName, ctx = {}) {
       if (agent.can_steer_pull && mode === 'tail') {
         comp = composer({name: agentName, signal: controller.signal, sink: () => feed && feed.note,
           ...steerOpts(base, agentName, () => agent)});
+        comp.recall(agent.steer_messages);
       } else if (mode === 'view') {
         comp = composer({name: agentName, max: 8000, slash: true, signal: controller.signal,
           send: acts.say, interrupt: acts.interrupt, stop: acts.stop});

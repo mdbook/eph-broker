@@ -295,10 +295,12 @@ class Directory:
                                       last_beat=self.clock(), messages=messages, wake=self.wake_channels.get(name))
         return {'ok': True}
 
-    def queue_message(self, name, text, doer, interrupt=False):
+    def queue_message(self, name, text, doer, interrupt=False, or_pane=False):
         """Called only by the action-gated module listener. IDs belong to this registration, not the browser.
 
-        interrupt: also end the turn a busy agent is in, so that it reads this now. An idle agent has none."""
+        interrupt: also end the turn a busy agent is in, so that it reads this now. An idle agent has none.
+        or_pane: the page can also send through the agent's pane server. It chose this way on a status that may be
+        seconds old: when the turn has ended since and nothing here wakes the agent, state "idle" sends it there."""
         from . import steer
         with self.lock:
             self.reap()
@@ -322,13 +324,14 @@ class Directory:
             channel = entry['wake'] if idle else None
             # When the wake cannot be sent, the text goes as a plain DM to the agent's bot.
             fallback = (self.dm_channels.get(name) or channel) if idle else None
-            if idle:
-                message['via'] = 'wake'
-                if channel or fallback:
-                    # Persist before sending; a fast consumption receipt can race the transport reply.
-                    message['state'] = 'waking'
-                else:
-                    message.update(state='not_delivered', reason='agent idle, no wake channel')
+            if idle and not (channel or fallback):
+                if or_pane:
+                    return dict(ok=True, state='idle')
+                if 'interrupt' not in entry['caps']:   # else its client starts a turn for it (_beat_messages)
+                    message.update(state='not_delivered', via='wake', reason='agent idle, no wake channel')
+            elif idle:
+                # Persist before sending; a fast consumption receipt can race the transport reply.
+                message.update(state='waking', via='wake')
             elif interrupt:
                 message.update(interrupt='asked', asked=self.clock())
             messages.append(message)
@@ -447,7 +450,10 @@ class Directory:
         got (pending: every beat names those it has) goes out now. One in the hook's inbox (queued) is asked back
         with steer_withdraw on every idle beat, until the client says it took the file away (steer_withdrawn) or the
         hook had it first. It then counts as pending again: the wake takes it, or the hook if the agent is busy by
-        then. Clients from before this ignore steer_withdraw and keep their messages for the hook."""
+        then. Clients from before this ignore steer_withdraw and keep their messages for the hook.
+
+        Without a way to wake it, a client that can start a turn (cap interrupt) is asked to with steer_resume, on every
+        idle beat while something waits: the turn a message was queued for may have ended without a tool call."""
         if 'steer-pull' not in entry['caps']:
             return {'ok': True}
         reports = {}
@@ -503,6 +509,9 @@ class Directory:
             reply['steer_interrupt'] = asked
         if withdraw:
             reply['steer_withdraw'] = withdraw
+        if (entry['status'] == 'idle' and not (channel or fallback) and 'interrupt' in entry['caps'] and
+                any(m['state'] in ('pending', 'queued') for m in messages)):
+            reply['steer_resume'] = True
         return reply
 
     def _events(self, kid, name, data):

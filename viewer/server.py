@@ -237,7 +237,7 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
                             return self.send(200, directory.interrupt(name, data.get('id')))
                         return self.send(200, directory.queue_message(
                             name, data.get('text'), auth.user(self.headers, self.peer()),
-                            interrupt=data.get('interrupt') is True))
+                            interrupt=data.get('interrupt') is True, or_pane=data.get('or_pane') is True))
                     except (ValueError, RecursionError) as exc:
                         return self.send(getattr(exc, 'status', 400), {'ok': False, 'error': str(exc)})
                     except OSError:

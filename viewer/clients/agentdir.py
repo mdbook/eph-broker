@@ -18,6 +18,7 @@ from .errors import APIError
 
 
 INTERRUPT_TIMEOUT_S = 20   # for each of the two calls of the interrupt command
+RESUME_RETRY_S = 15        # after the command could not start a turn for a waiting message
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -30,6 +31,7 @@ class Client:
         self.path, self.server, self.clock = state, server.rstrip('/'), clock
         self.transport = transport or self.http
         self.seen = None
+        self.resume_at = 0
         self.load()
 
     def identity(self):
@@ -106,11 +108,35 @@ class Client:
 
     def interrupts(self, reply):
         """Act on the interrupts in a beat's reply. Only for the one long-running process: hooks beat too, and must not."""
+        if not (self.state.get('interrupt_command') and self.state.get('steer_dir')):
+            return False
         asked = reply.get('steer_interrupt', [])
-        if asked and self.state.get('interrupt_command') and self.state.get('steer_dir'):
+        if asked:
             self.interrupt(asked)
             return True
-        return False
+        return bool(reply.get('steer_resume')) and self.resume()
+
+    def resume(self):
+        """Start a turn for messages that wait on an idle agent. The command refuses on a pane that is not free, so
+        that is tried again after a pause. Once started, a message is not tried again: without the hook that hands
+        it over, every beat would type the line once more."""
+        if time.monotonic() < self.resume_at:
+            return False
+        with self.locked():
+            waiting = [mid for mid, m in self.state.get('steer_pending', {}).items()
+                       if m['state'] == 'queued' and not m.get('resumed')]
+        if not waiting:
+            return False
+        ok, _ = self.run_interrupt('resume')
+        if not ok:
+            self.resume_at = time.monotonic() + RESUME_RETRY_S
+            return False
+        with self.locked():
+            for mid in waiting:
+                if mid in self.state.get('steer_pending', {}):
+                    self.state['steer_pending'][mid]['resumed'] = True
+            self.save()
+        return True
 
     def interrupt(self, asked):
         """End the agent's turn and start a new one that reads its waiting messages.

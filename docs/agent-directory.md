@@ -111,7 +111,12 @@ compaction) and says how many are hidden; errors always show. File edits show as
 tool well. The log follows the newest line until you scroll up; **Latest** jumps back. A message
 box is docked at the bottom for a Hermes view and for agents that take messages at their next tool call
 ([below](#mid-turn-steering-posttooluse)); sent messages appear in the
-transcript as queued, then delivered.
+transcript as queued, then delivered. They stay there after a reload in the same browser tab, for as long as the directory
+reports on them (the newest 32 per agent).
+
+Only messages sent from the page are marked "you". A prompt typed in the agent's pane shows as "pane, typed", because a
+launcher types there too. Lines the harness writes in the user's name are system events under **Everything**. An interrupt
+shows as one quiet line with its time, and the call it stopped counts as interrupted, not failed.
 
 On the Fleet page, **Quick view** on a listed agent opens a card (a bottom sheet on a phone). The
 card's own header names the agent; under it sit the view's compact header row (status, kind,
@@ -179,8 +184,8 @@ state file or steer directory between agents or runs.
 In the Agents tab, pick the registered agent and use the message box or a quick reply.
 The composer accepts up to 4000 characters. Busy agents show **Queued**, then **Delivered**
 after the hook's log record reaches the directory on a beat. Idle agents use their configured
-wake channel instead, as described below; without one (and without a [DM fallback](#dm-fallback))
-the UI says **Not delivered: agent idle, no wake channel**. There is no Stop-hook injection. To deliver sooner, see
+wake channel instead, as described below; without one (and without a [DM fallback](#dm-fallback) or an interrupt command)
+the UI says **Not delivered: agent idle, no wake channel** and offers **Retry**. There is no Stop-hook injection. To deliver sooner, see
 [Interrupt now](#interrupt-now).
 The hook labels each message as operator feedback sent via the Agents tab, with the sender
 and UTC queue time, separately from the tool's output. Existing permissions and constraints
@@ -232,6 +237,11 @@ Protocol and recovery:
   in the inbox. The client takes those files out, unless the hook claimed them first, and names them once in
   `steer_withdrawn: [id]` on its next beat. The directory then sends them as a wake, or offers them to the hook again if
   the agent is busy by then. Older clients ignore the field and keep the messages for the hook.
+* While the agent is idle without either channel but with an [interrupt command](#interrupt-now), beat responses include
+  `steer_resume: true` as long as messages wait. The client runs that command with `resume`, once per message; when the
+  command refuses, it tries again after 15 seconds.
+* `POST /api/agents/NAME/steer` with `or_pane: true` answers `{ok: true, state: "idle"}`, without keeping the message, when
+  the turn has ended and nothing here wakes the agent. The page then sends it through the agent's pane server.
 * Pending local state and the server's private `steering.json` survive restarts. Reaping
   presence hides the agent but retains its queue for re-registration with the same kid.
   Explicit deregistration clears that registration's server queue; finish outstanding
@@ -315,8 +325,9 @@ ends, using the agent's existing busy/idle hooks. Only an explicit directory `id
 selects wake delivery. Busy or unknown (`live`) status keeps the existing PostToolUse path.
 When the agent goes idle with messages its hook has not taken, the directory withdraws them from the
 inbox first and then wakes the agent once with all of them (more than one DM only when they do not
-fit in one). A message the hook already claimed is not sent again. Without a wake or DM channel the
-messages stay in the inbox for the next tool call, until they expire.
+fit in one). A message the hook already claimed is not sent again. Without a wake or DM channel, an agent with an
+[interrupt command](#interrupt-now) gets a new turn that reads them. Any other agent keeps them in the inbox for its next
+tool call, until they expire.
 
 An idle send goes directly to the channel, without waiting for a heartbeat. The DM uses the
 same capped, delimiter-neutralised forwarding frame, with sender, queue time, dashboard ID
@@ -625,7 +636,8 @@ rest is exactly what they typed.
 
 Then add `"messages": true` to that server's entry in `AGENTDIR_PANE_HOSTS`. The message box in the Agents tab sends
 through it whenever the agent is idle, instead of the directory's own [wake channel](#idle-agent-delivery), and shows
-"Sent as DM". While the agent works, messages still arrive at its next tool call. The agent needs `steer-pull` to
+"Sent as DM". A message sent just as the turn ends goes this way too. While the agent works, messages still arrive at its
+next tool call. The agent needs `steer-pull` to
 have a message box at all. List every agent the entry matches in `to`: the others get an error when you send.
 
 The agent gets your message as a direct message, so it comes back in the transcript. Tell the page what it looks like,

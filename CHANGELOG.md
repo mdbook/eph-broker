@@ -5,6 +5,14 @@
 - The Agents page can interrupt a busy Claude Code agent: **Interrupt now** on a waiting message, or **Interrupt** next to
   Send, ends its turn and delivers the message right away. Off until the agent registers with `--interrupt-command`.
   Upgrade the directory before the clients. See [docs/agent-directory.md](docs/agent-directory.md#interrupt-now).
+- A message sent from the Agents page just as the agent's turn ends is no longer dropped with "agent idle, no wake channel".
+  It goes out through the pane server, or starts a new turn when the agent has an interrupt command. The same new turn picks
+  up messages whose turn ended before another tool call. A message that really was not delivered has a **Retry** button.
+- On the Agents page only messages sent from the page carry "you". A prompt typed in the agent's pane says "pane, typed",
+  since a launcher types there too, and lines from the harness moved to **Everything**. An interrupt leaves one line,
+  "Interrupted, 1:34 PM", and the call it stopped counts as interrupted, not failed.
+- Messages sent from the Agents page, and their **Interrupt now** button, are still there after a page reload in the same
+  browser tab.
 - On the Agents page a short message is centered next to its colored bar. It used to sit at the top.
 - The new `SESSION_ARCHIVE_DIR` names a folder where the broker saves each Codex and Hermes worker's session before it
   deletes the worker's private home. Off by default. See [docs/worker-runtime.md](docs/worker-runtime.md#saved-sessions).

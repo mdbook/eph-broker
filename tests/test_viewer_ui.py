@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 
 from viewer.directory import Directory
 from viewer.server import AgentServer, PAGE, UIAuth, handler
+from viewer.clients.tmux_turn import PROMPT
 from viewer_support import KEY, BrowserTest, ViewerTest, enrolled, shot, signed
 
 
@@ -417,7 +418,7 @@ console.log('ok');
         if not node:
             self.skipTest('node unavailable')
         script = """
-import {parseRoute, makeRoute, viewFetch, rowSummary, tailRows, plainText, splitNow, describe, paneNeeds, toolLine, steerState, steerHint,
+import {inTime, parseRoute, makeRoute, viewFetch, rowSummary, tailRows, plainText, splitNow, describe, paneNeeds, toolLine, steerState, steerHint,
   recordItems, channelItems, foldResults, attrTime, rowItems, groupTurns, stepsSummary, workState, sessionList, dur, attachResults, toolResult, dayLabel,
   mmss, secs, liveState, joinSent, composeStore} from %s;
 const assert = (c, m) => { if (!c) { console.error('FAIL', m); process.exit(1); } };
@@ -528,16 +529,35 @@ assert(forged.length === 2 && forged[1].text === 'no header\\nto trust', 'never 
 // What is typed and queued is kept per agent; a blocked store breaks nothing.
 const kept = new Map(), mine = composeStore('atlas');
 mine.draft('lost'); mine.add('x', 'lost');
-assert(JSON.stringify(mine.read()) === '{"draft":"","queue":[]}', 'no storage');
+assert(JSON.stringify(mine.read()) === '{"draft":"","queue":[],"sent":[]}', 'no storage');
 globalThis.sessionStorage = {getItem: (k) => kept.has(k) ? kept.get(k) : null, setItem: (k, v) => kept.set(k, v), removeItem: (k) => kept.delete(k)};
 mine.draft('half a tho'); mine.add('a', 'one'); mine.add('b', 'two');
 composeStore('atlas').drop('a');
-assert(JSON.stringify(mine.read()) === '{"draft":"half a tho","queue":[{"id":"b","text":"two"}]}', JSON.stringify(mine.read()));
+assert(JSON.stringify(mine.read()) === '{"draft":"half a tho","queue":[{"id":"b","text":"two"}],"sent":[]}', JSON.stringify(mine.read()));
 assert(composeStore('birch').read().queue.length === 0, 'per agent');
 mine.draft(''); mine.drop('b');
 assert(kept.size === 0, 'nothing left behind');
 kept.set(mine.key, '{"draft":7,"queue":[null,{"id":1}]}');
-assert(JSON.stringify(mine.read()) === '{"draft":"","queue":[]}', 'odd content');
+assert(JSON.stringify(mine.read()) === '{"draft":"","queue":[],"sent":[]}', 'odd content');
+// Only what was sent from the page is "you". The harness's own lines are system events, an interrupt is one quiet line,
+// and a prompt typed in the pane says so: a launcher types there too.
+const typed = (text, extra) => recordItems({...rec('user', text), ...extra})[0], human = {origin: {kind: 'human'}, promptSource: 'typed'};
+for (const text of ['[Request interrupted by user]', '[Request interrupted by user for tool use]']) {
+  assert(typed([{type: 'text', text}], {interruptedMessageId: 'm'}).kind === 'note', text);
+}
+assert(typed('New message from the Agents tab: read it first.', human).kind === 'sys', 'the line our client types');
+assert(typed('This session is being continued', {isCompactSummary: true}).label === 'summary', 'summary');
+assert(typed('A job ended', {origin: {kind: 'task-notification'}}).kind === 'sys' && typed('Nudge', {promptSource: 'system'}).kind === 'sys', 'not typed');
+assert(typed('Look at this', human).who === 'pane' && typed('Look at this').who === 'pane' && typed('<b> is a tag', human).kind === 'user', 'typed');
+// A call somebody stopped did not fail.
+const cutCall = foldResults([...recordItems(rec('assistant', [{type: 'tool_use', id: 'c', name: 'Bash', input: {command: 'sleep 9'}}])),
+  typed([{type: 'tool_result', tool_use_id: 'c', is_error: true, content: "The user doesn't want to proceed"}], {toolDenialKind: 'user-rejected'})]);
+assert(!cutCall[0].failed && stepsSummary(cutCall) === '1 tool call, 1 interrupted', stepsSummary(cutCall));
+assert(foldResults(typed([{type: 'tool_result', tool_use_id: 'c', is_error: true, content: 'no'}], {toolDenialKind: 'permission-rule'}) &&
+  [typed([{type: 'tool_result', tool_use_id: 'c', is_error: true, content: 'no'}], {toolDenialKind: 'permission-rule'})])[0].failed, 'a denied call failed');
+// Messages from this page stand where their time puts them.
+const line = (key, ts, web) => ({key, ts, web});
+assert(inTime([line('w', 5, true), line('a', 1), line('b', null), line('c', 9), line('v', 20, true)]).map((i) => i.key).join('') === 'abwcv', 'order');
 // Broker web messages: one item per id whose state chip moves.
 const web = (state, extra = {}) => recordItems({type: 'broker', subtype: 'web_message', id: 'm1', state, via: 'tool', text: 'stop', ...extra})[0];
 assert(web('queued').stateCls === 'pend' && web('delivered').stateLabel === 'Read mid-turn' && web('reply').reply === 'stop', 'web states');
@@ -1193,6 +1213,61 @@ class Pages(BrowserTest):
                 assert rows[3]['over'] <= 12, rows[3]
             page.close()
 
+    def test_message_sent_as_the_turn_ends_goes_the_other_way(self):
+        # The page last heard "busy", but the turn is over: the directory hands the message back and the pane server
+        # takes it. Not delivered at all: Retry sends the same row again.
+        import re
+        import dash
+        css = re.search(r'<style>(.*?)</style>', dash.PAGE, re.S).group(1)
+        script = (Path(__file__).parent.parent / 'viewer' / 'ui.js').read_text()
+        agent = {'name': 'kestrel', 'kind': 'claude-code', 'status': 'busy', 'age': 4, 'can_tail': True, 'can_steer_pull': True}
+        posts, steer = [], []
+
+        def answer(route):
+            path = route.request.url.split('?')[0]
+            if route.request.method == 'POST':
+                posts.append((path.split('.test')[1], json.loads(route.request.post_data)))
+                return route.fulfill(body=json.dumps(steer.pop(0) if path.endswith('/steer') else {'ok': True}), content_type='application/json')
+            body, kind = ((script, 'text/javascript') if path.endswith('/ui.js') else
+                          (json.dumps({'quick_replies': [], 'agents': [agent]}), 'application/json')
+                          if path.endswith('/api/agents') else ('{}', 'application/json') if '/api/' in path else
+                          ('<!doctype html><meta name="viewport" content="width=device-width"><style>' + css + '</style><main></main>', 'text/html'))
+            route.fulfill(body=body, content_type=kind)
+        for width, height in ((1440, 900), (390, 844)):
+            for pane in (True, False):
+                posts.clear()
+                agent.update(pane_url='/pane/box' if pane else None, pane_messages=pane)
+                page = self.browser.new_page(viewport={'width': width, 'height': height})
+                page.add_init_script('window.EventSource = class { addEventListener() {} close() {} };')
+                page.route('**/*', answer)
+                page.goto('http://view.example.test/#kestrel')
+                page.evaluate("""async () => { (await import('/ui.js')).mount(document.querySelector('main'), {canAct: true}); }""")
+                page.wait_for_selector('.ov-msg')
+
+                def send(text):
+                    page.fill('.ov-msg', text)
+                    page.click('.ov-send')
+                    page.wait_for_function("document.querySelector('.ov-msg').value === ''")
+                chips = page.locator('.ov-in .ov-rc')
+                if pane:
+                    steer[:] = [{'ok': True, 'state': 'idle'}]
+                    send('third')
+                    assert posts == [('/api/agents/kestrel/steer', {'text': 'third', 'or_pane': True}),
+                                     ('/pane/box/kestrel/message', {'text': 'third'})], posts
+                    chips.get_by_text('Sent as DM').wait_for()
+                else:
+                    steer[:] = [{'ok': True, 'id': 'm1', 'state': 'not_delivered', 'reason': 'agent idle, no wake channel'},
+                                {'ok': True, 'id': 'm2', 'state': 'pending'}]
+                    send('third')
+                    again = page.get_by_role('button', name='Retry')
+                    again.wait_for()
+                    shot(page, 'retry-%dx%d.png' % (width, height))
+                    again.click()
+                    chips.get_by_text('Queued for the next tool call').wait_for()
+                    assert posts == [('/api/agents/kestrel/steer', {'text': 'third'})] * 2 and again.count() == 0
+                assert chips.count() == 1 and page.locator('.ov-in').count() == 1, 'one message, one row'
+                page.close()
+
     def test_interrupt_now_on_a_waiting_message(self):
         # Sent to a busy Claude Code agent: the row offers Interrupt now until the message is read, and says what came
         # of it. The composer has Interrupt beside Send, on a phone in its menu.
@@ -1282,6 +1357,35 @@ class Pages(BrowserTest):
             poll({'id': 'm1', 'state': 'delivered'}, {'id': 'm%d' % len(posts), 'state': 'queued', 'interrupt': 'failed', 'note': 'x'},
                  status='idle')
             assert now.count() == 0 and page.locator('.ov-force').is_hidden()
+            # A reload keeps the page's own messages, under what the transcript has from before, and the button.
+            agent.update(status='busy', steer_messages=[{'id': 'm1', 'state': 'delivered', 'interrupt': 'done'},
+                                                        {'id': 'm%d' % len(posts), 'state': 'queued'}])
+            page.reload()
+            page.evaluate("""async () => { (await import('/ui.js')).mount(document.querySelector('main'), {canAct: true}); }""")
+            page.wait_for_selector('.ov-in')
+            page.evaluate("""stream.onmessage({lastEventId: 'e:1', data: JSON.stringify({type: 'assistant',
+              timestamp: '2026-12-01T14:00:00Z', message: {content: [{type: 'text', text: 'Still going.'}]}})})""")
+            page.clock.run_for(5200)
+            assert chip.all_inner_texts() == ['Read mid-turn', 'Queued for the next tool call'] and now.count() == 1
+            assert page.locator('.ov-row.ov-in, .ov-row.ov-ag').first.inner_text().endswith('Still going.')
+            now.click()
+            page.clock.run_for(100)
+            assert posts[-1] == ('interrupt', {'id': 'm%d' % (len(posts) - 1)}), posts
+            # What the interrupt leaves in the transcript: a stopped call, one quiet line, nothing nobody typed.
+            page.evaluate("""(line) => { const at = (s) => new Date(Date.now() + s * 1000).toISOString();
+              const user = (content, extra) => ({type: 'user', message: {content}, ...extra});
+              [{type: 'assistant', timestamp: at(-90), message: {content: [{type: 'tool_use', id: 'c', name: 'Bash', input: {command: 'sleep 600'}}]}},
+               user([{type: 'tool_result', tool_use_id: 'c', is_error: true, content: "The user doesn't want to proceed"}],
+                 {timestamp: at(0), toolDenialKind: 'user-rejected'}),
+               user([{type: 'text', text: '[Request interrupted by user for tool use]'}], {timestamp: at(0)}),
+               user(line, {timestamp: at(1), origin: {kind: 'human'}, promptSource: 'typed'}),
+               {type: 'assistant', timestamp: at(4), message: {content: [{type: 'text', text: 'Stopped. Which branch?'}]}},
+              ].forEach((r, i) => stream.onmessage({lastEventId: 'f:' + i, data: JSON.stringify(r)})); }""", PROMPT)
+            page.clock.run_for(100)
+            assert page.locator('.ov-in').count() == 2 and 'read it first' not in page.inner_text('.ov-lw')
+            assert page.locator('.ov-bh').inner_text().startswith('Interrupted, ')
+            assert '1 interrupted' in page.inner_text('.ov-tally') and page.locator('.ov-tally .bad').count() == 0
+            shot(page, 'interrupt-after-%dx%d.png' % (width, height))
             page.close()
 
     def test_polls_leaving_and_failures_lose_nothing(self):

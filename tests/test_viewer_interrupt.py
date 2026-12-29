@@ -107,6 +107,38 @@ class Interrupt(ViewerTest):
         assert got['note'].startswith('[1mit went on with something else')
         assert directory.snapshot()[0]['status'] == 'idle'
 
+    def test_a_message_that_outlived_its_turn_starts_a_new_one_once(self):
+        directory, client = self.agent()
+        first = directory.queue_message('demo', 'first', 'operator')['id']
+        self.pull(client)
+        client.call('beat', {'status': 'idle'})   # no tool call took it
+        second = directory.queue_message('demo', 'second', 'operator')   # just after the turn ended
+        assert second == dict(ok=True, id=second['id'], state='pending') and first != second['id']
+        self.answers['resume'] = (1, b'a question is open in its pane')
+        with self.run_command(client):
+            assert not self.pull(client) and not self.pull(client)   # refused: a pause before the next try
+            assert self.steps == [(['turn', 'resume'], 2)]
+            self.answers['resume'], client.resume_at = (0, b''), 0
+            assert self.pull(client) and not self.pull(client)       # started: the hook is on it, no second line
+        assert self.steps == [(['turn', 'resume'], 2)] * 2
+        text = json.loads(self.hook(client))['hookSpecificOutput']['additionalContext']
+        assert 0 < text.index('\nfirst\n') < text.index('\nsecond\n')
+        self.pull(client)
+        assert [m['state'] for m in directory.snapshot()[0]['steer_messages']] == ['delivered'] * 2
+
+    def test_the_page_can_take_a_message_for_an_idle_agent_back(self):
+        for command in (True, False):
+            directory, client = self.agent(command)
+            assert directory.queue_message('demo', 'x', 'operator', or_pane=True)['state'] == 'pending'
+            client.call('beat', {'status': 'idle'})
+            assert directory.queue_message('demo', 'y', 'operator', or_pane=True) == dict(ok=True, state='idle')
+            assert len(directory.snapshot()[0]['steer_messages']) == 1   # not kept here: it goes out over there
+            got = directory.queue_message('demo', 'z', 'operator')['state']
+            assert got == ('pending' if command else 'not_delivered')
+            for path in self.tmp_path.iterdir():
+                if path.is_file():
+                    path.unlink()
+
     def test_no_interrupt_for_a_message_the_hook_already_has(self):
         directory, client = self.agent()
         mid = directory.queue_message('demo', 'now', 'operator')['id']
@@ -264,6 +296,11 @@ class TmuxTurn(ViewerTest):
         assert 'Enter' not in pane.keys and 'BSpace' in pane.keys
         pane = Pane('idle-ruled', echo='my own words ' + PROMPT)
         assert 'did not take the line' in self.turn(pane, 'resume') and pane.keys == [PROMPT]
+
+    def test_the_page_knows_the_line(self):
+        # Else the line that starts a turn shows as a message somebody typed.
+        script = (Path(tmux_turn.__file__).parent.parent / 'ui.js').read_text()
+        assert "const RESUME_LINE = '%s';" % PROMPT in script
 
     def test_command_line(self):
         import contextlib

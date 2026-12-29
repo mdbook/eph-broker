@@ -136,6 +136,8 @@ const BASE_CSS = `
 .ov-who{display:block;font-size:.8rem;font-weight:600;color:var(--dim);margin-bottom:.05rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ov-ch{display:block;font-size:.68rem;font-weight:500;letter-spacing:.02em;color:var(--faint);margin-bottom:.1rem}
 .ov-bd{padding:.5rem 0;min-width:0;position:relative}
+/* the gutter is often taller than one line of text: center the text on the bar */
+:is(.ov-in,.ov-ag,.ov-sys)>.ov-bd{align-content:center}
 .ov-ag{--rail:color-mix(in srgb,var(--agent) 45%,var(--rule))}
 .ov-ag .ov-who{color:var(--agent)}
 .ov-in{margin-top:1.4rem;--rail:var(--you)}

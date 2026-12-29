@@ -1137,6 +1137,59 @@ class Pages(BrowserTest):
         # The approved mockup at the same sizes, for a side-by-side review.
         self.shot_mockup('unified-transcript.html', 'unified-mockup', "document.getElementById('mock').hidden = true")
 
+    def test_short_message_sits_in_the_middle_of_its_bar(self):
+        # The gutter (who, source, time) is taller than one line of text, so the text centers on the colored bar.
+        # A message taller than the gutter keeps its place at the top.
+        import re
+        import dash
+        css = re.search(r'<style>(.*?)</style>', dash.PAGE, re.S).group(1)
+        script = (Path(__file__).parent.parent / 'viewer' / 'ui.js').read_text()
+        t = '2026-12-01T14:%02d:00Z'
+        web = {'type': 'broker', 'subtype': 'web_message', 'state': 'queued', 'via': 'tool'}
+        records = [
+            {'type': 'user', 'timestamp': t % 50, 'message': {'content': 'Plain one-liner'}},
+            dict(web, id='m1', text='One line with a chip', timestamp=t % 51),
+            {'type': 'assistant', 'timestamp': t % 52, 'message': {'content': [{'type': 'text', 'text': 'Short answer.'}]}},
+            dict(web, id='m2', text='\n'.join('Line %d of a long message' % i for i in range(1, 7)), timestamp=t % 53)]
+        agents = {'quick_replies': [], 'agents': [{'name': 'kestrel', 'kind': 'claude-code', 'status': 'busy', 'age': 4,
+                                                   'can_tail': True, 'can_steer_pull': True}]}
+        stream = """window.EventSource = class {
+          constructor() { setTimeout(() => %s.forEach((r, i) =>
+            this.onmessage && this.onmessage({data: JSON.stringify(r), lastEventId: 'e:' + i})), 10); }
+          addEventListener() {}
+          close() {}
+        };""" % json.dumps(records)
+
+        def answer(route):
+            path = route.request.url.split('?')[0]
+            body, kind = ((script, 'text/javascript') if path.endswith('/ui.js') else
+                          (json.dumps(agents), 'application/json') if path.endswith('/api/agents') else
+                          ('{}', 'application/json') if '/api/' in path else
+                          ('<!doctype html><style>' + css + '</style><main></main>', 'text/html'))
+            route.fulfill(body=body, content_type=kind)
+        for width, height in ((1440, 900), (390, 844)):
+            page = self.browser.new_page(viewport={'width': width, 'height': height})
+            page.add_init_script(stream)
+            page.route('**/*', answer)
+            page.goto('http://view.example.test/#kestrel')
+            page.evaluate("""async () => {
+              (await import('/ui.js')).mount(document.querySelector('main'), {canAct: true}); }""")
+            page.wait_for_function("document.querySelectorAll('.log .ov-in').length === 3")
+            rows = page.evaluate("""() => [...document.querySelectorAll('.log .ov-in, .log .ov-ag:not(.ov-f)')].map((row) => {
+              const range = document.createRange(); range.selectNodeContents(row.querySelector('.ov-bd'));
+              const text = range.getBoundingClientRect(), bar = row.getBoundingClientRect();
+              return {text: row.querySelector('.ov-bd').textContent, over: text.top - bar.top,
+                under: bar.bottom - text.bottom, chip: !!row.querySelector('.ov-rc')};
+            })""")
+            print('bar %sx%s: %s' % (width, height, rows))
+            shot(page, 'bar-%dx%d.png' % (width, height))
+            assert [r['chip'] for r in rows] == [False, True, False, True], rows
+            if width > 720:
+                for row in rows[:3]:
+                    assert abs(row['over'] - row['under']) <= 3, row
+                assert rows[3]['over'] <= 12, rows[3]
+            page.close()
+
     def test_polls_leaving_and_failures_lose_nothing(self):
         # A hermes view on a stubbed sidecar whose polls, frames and answers the test hands out one by one.
         script = (Path(__file__).parent.parent / 'viewer' / 'ui.js').read_text()

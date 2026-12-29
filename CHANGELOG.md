@@ -12,6 +12,8 @@
 - On the Agents page only messages sent from the page carry "you". A prompt typed in the agent's pane says "pane, typed",
   since a launcher types there too, and lines from the harness moved to **Everything**. An interrupt leaves one line,
   "Interrupted, 1:34 PM", and the call it stopped counts as interrupted, not failed.
+- Chat messages held for an agent show on the Agents page as one message each again, with their own sender, time and channel.
+  Since the channel server began to write them as JSON lines, all of them showed as one raw block under the newest sender.
 - Messages sent from the Agents page, and their **Interrupt now** button, are still there after a page reload in the same
   browser tab.
 - On the Agents page a message that still waits stands on a light strip, with one line saying what it waits for and a real

@@ -2230,6 +2230,47 @@ function channelItem(a, body, ts, key) {
     text: String(body || '').trim(), images, ts: t || ts};
 }
 
+// One line of a held batch, {...attributes, "body": "..."}, or null. Masking a secret can break a line's JSON. The
+// attributes come before the body, and a quote inside a value is escaped, so they can still be read on their own.
+function heldLine(line) {
+  const object = (s) => {
+    try { const o = JSON.parse(s); return o && typeof o === 'object' && !Array.isArray(o) ? o : null; } catch (e) { return null; }
+  };
+  const o = object(line);
+  if (o) return typeof o.body === 'string' ? {a: o, body: o.body} : null;
+  const mark = ', "body": "', at = line.indexOf(mark), a = at > 0 ? object(line.slice(0, at) + '}') : null;
+  const plain = {n: '\n', t: '\t', r: ''};
+  return a && {a, body: line.slice(at + mark.length).replace(/"\}$/, '').replace(/\\(?:u([0-9a-f]{4})|(.))/g,
+    (x, hex, c) => hex ? String.fromCharCode(parseInt(hex, 16)) : c in plain ? plain[c] : c)};
+}
+
+// The messages of a held batch as {a: attributes, body}. a: the batch's own attributes; its sender is only the newest
+// message's, so text that no line claims is shown without one.
+function heldParts(text, a) {
+  const lines = text.split('\n'), first = lines.find((l) => /^(\{|--- \[)/.test(l)) || '', parts = [];
+  const from = (own) => ({...own, source: a.source});
+  if (first[0] === '{') {   // one JSON object per line; only the channel server starts a line
+    for (const line of lines.slice(lines.indexOf(first))) {
+      if (!line.trim()) continue;
+      const p = heldLine(line) || {a: {}, body: line};
+      parts.push({a: from(p.a), body: p.body});
+    }
+    return parts;
+  }
+  // Older channel servers: a header line per message. Only the next header of the announced number counts: a message can
+  // hold a line that looks like one.
+  let total = Number(a.count) || 0;
+  for (const line of lines) {
+    const b = BATCH_LINE.exec(line);
+    if (b && !total) total = Number(b[2]);
+    if (b && Number(b[1]) === parts.length + 1 && parts.length < total && Number(b[2]) === total) {
+      parts.push({a: from(tagAttrs(b[3])), body: ''});
+    } else if (parts.length) parts[parts.length - 1].body += line + '\n';
+  }
+  if (!parts.length && text.trim()) parts.push({a: from({}), body: text});   // no header to trust: show the text, never drop it
+  return parts;
+}
+
 // Every <channel ...>BODY</channel> in a prompt as items, a batch split into a header plus one item per message.
 // Empty when the text holds no channel tag.
 export function channelItems(text, ts, key = 'c') {
@@ -2239,19 +2280,9 @@ export function channelItems(text, ts, key = 'c') {
   while ((m = CHANNEL_RE.exec(String(text || '')))) {
     const a = tagAttrs(m[1]), k = key + '.' + n++;
     if (a.kind !== 'batch') { out.push(channelItem(a, m[2], ts, k)); continue; }
-    // Only the next header of the announced number counts: a message can hold a line that looks like one.
-    const parts = [];
-    let total = Number(a.count) || 0;
-    for (const line of m[2].split('\n')) {
-      const b = BATCH_LINE.exec(line);
-      if (b && !total) total = Number(b[2]);
-      if (b && Number(b[1]) === parts.length + 1 && parts.length < total && Number(b[2]) === total) {
-        parts.push({a: {source: a.source, ...tagAttrs(b[3])}, body: []});
-      } else if (parts.length) parts[parts.length - 1].body.push(line);
-    }
-    if (!parts.length && m[2].trim()) parts.push({a, body: [m[2]]});   // no header to trust: show the text, never drop it
+    const parts = heldParts(m[2], a);
     out.push({kind: 'batch', key: k, n: parts.length || Number(a.count) || 0, via: String(a.source || '').replace(/-channel$/, ''), ts});
-    parts.forEach((p, i) => out.push({...channelItem(p.a, p.body.join('\n'), ts, k + '.' + i), batch: k}));
+    parts.forEach((p, i) => out.push({...channelItem(p.a, p.body, ts, k + '.' + i), batch: k}));
   }
   return out;
 }

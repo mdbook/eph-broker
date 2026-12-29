@@ -383,16 +383,17 @@ console.log(JSON.stringify(items));''' % (json.dumps(module.as_uri()), '[' + ','
         assert edit['files'][0]['path'] == 'a.py'
         plan, = self.codex_views(('response_item', dict(type='function_call', name='update_plan', arguments=json.dumps(
             dict(plan=[dict(step='Read', status='completed'), dict(step='Fix', status='in_progress')])))))
-        assert plan['todo'] == [dict(text='Read', done=True), dict(text='Fix', done=False)]
+        assert plan['todo'] == [dict(text='Read', done=True), dict(text='Fix', done=False, now=True)]
         node = shutil.which('node')
         if node:
             module = self.tmp_path / 'ui.mjs'
             module.write_text((Path(__file__).parents[1] / 'viewer/ui.js').read_text())
             records = [dict(type='system', subtype='codex', content=json.dumps(v)) for v in (edit, plan)] + [failure]
-            script = '''const {recordItems, foldResults} = await import(%s);
+            script = '''const {recordItems, foldResults, todoOf} = await import(%s);
 const [edit, plan] = foldResults(%s.flatMap((r, i) => recordItems(r, 'demo', 'k' + i)));
 if (edit.patches.length !== 1 || !edit.failed || edit.out !== 'no match') throw Error(JSON.stringify(edit));
-if (plan.verb !== 'Plan' || plan.code !== '1 of 2 done') throw Error(JSON.stringify(plan));''' % (
+if (plan.verb !== 'Plan' || plan.code !== '1 of 2 done') throw Error(JSON.stringify(plan));
+if (todoOf([plan]).map((t) => t.text + ' ' + t.state).join() !== 'Read done,Fix now') throw Error(JSON.stringify(todoOf([plan])));''' % (
                 json.dumps(module.as_uri()), json.dumps(records))
             result = subprocess.run([node, '--input-type=module', '-e', script], capture_output=True, text=True, timeout=30)
             assert result.returncode == 0, result.stderr[-2000:]

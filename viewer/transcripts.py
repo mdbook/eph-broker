@@ -149,7 +149,8 @@ def _codex(record, calls):
             if name == 'update_plan':
                 try:
                     plan = json.loads(payload.get('arguments', '{}'))['plan']
-                    items = [dict(text=p.get('step'), completed=p.get('status') == 'completed') for p in plan]
+                    items = [dict(text=p.get('step'), completed=p.get('status') == 'completed',
+                                  now=p.get('status') == 'in_progress') for p in plan]
                     return _view(dict(type='item.completed', item_type='todo_list',
                                       **item_detail(dict(type='todo_list', items=items))), stamp)
                 except (ValueError, TypeError, KeyError, AttributeError):

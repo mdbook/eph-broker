@@ -420,7 +420,7 @@ console.log('ok');
         script = """
 import {inTime, parseRoute, makeRoute, viewFetch, rowSummary, tailRows, plainText, splitNow, describe, paneNeeds, toolLine, sentStatus, steerHint,
   recordItems, channelItems, foldResults, attrTime, rowItems, groupTurns, stepsSummary, workState, sessionList, dur, attachResults, toolResult, dayLabel,
-  mmss, secs, doingNow, whatRuns, joinSent, composeStore} from %s;
+  mmss, secs, doingNow, whatRuns, todoOf, joinSent, composeStore} from %s;
 const assert = (c, m) => { if (!c) { console.error('FAIL', m); process.exit(1); } };
 const told = (state, more) => sentStatus({state, ...more}, 'kestrel').slice(1).join('|');
 assert(told('not_delivered', {reason: 'agent idle, no wake channel'}) === "bad|Not delivered. kestrel can't be reached right now.", 'failure');
@@ -675,6 +675,31 @@ assert(now.what === 'Thinking' && now.since === 2500 && now.last === 2500, 'betw
 now = whatRuns([said, runs, {kind: 'agent', ts: 6000}, {kind: 'user', ts: 9000, web: true}]);
 assert(now.what === 'Thinking' && now.turn === 1000 && now.last === 6000, 'a waiting message from here is not a turn: ' + JSON.stringify(now));
 assert(whatRuns([running({stopped: true}), running({verb: 'Thought'})]).what === 'Thinking' && whatRuns([]).last === null, 'nothing runs');
+}
+{
+// The to-do list: Claude Code's task tools and its older TodoWrite, and hermes.
+let n = 0;
+const call = (name, input, out, err) => [{type: 'assistant', message: {content: [{type: 'tool_use', id: 'd' + ++n, name, input}]}},
+  ...(out == null ? [] : [{type: 'user', message: {content: [{type: 'tool_result', tool_use_id: 'd' + n, content: out, is_error: !!err}]}}])];
+const items = (...recs) => foldResults(recs.flat().flatMap((r, i) => recordItems(r, 'kestrel', 't' + i)));
+const list = (its) => todoOf(its).map((t) => t.text + ' ' + t.state).join();
+const made = [call('TaskCreate', {subject: 'Read'}, 'Task #1 created successfully: Read'), call('TaskCreate', {subject: 'Fix'}, 'Task #2 created successfully: Fix'),
+  call('TaskCreate', {subject: 'Test'}, 'Task #3 created successfully: Test')];
+const moved = [...made, call('TaskUpdate', {taskId: '1', status: 'completed'}, 'Updated task #1 status'),
+  call('TaskUpdate', {taskId: '2', status: 'in_progress', subject: 'Fix it'}, 'Updated task #2 status')];
+assert(list(items(...made)) === 'Read next,Fix next,Test next' && list(items(...moved)) === 'Read done,Fix it now,Test next', 'tasks: ' + list(items(...moved)));
+assert(list(items(...moved, call('TaskUpdate', {taskId: '3', status: 'deleted'}, 'Updated task #3 deleted'), call('TaskList', {}, 'x'))) === 'Read done,Fix it now', 'deleted');
+assert(list(items(...moved, call('TaskUpdate', {taskId: '3', status: 'completed'}, 'no', true), call('TaskUpdate', {taskId: '9', status: 'completed'}, 'ok'))) === list(items(...moved)), 'refused, or unknown here');
+assert(whatRuns(items(...made, call('TaskUpdate', {taskId: '1', status: 'completed'}))).what === 'Thinking', 'a to-do call is not work');
+const todos = (...s) => ({todos: s.map((status, i) => ({content: 'Step ' + (i + 1), status}))});
+const ask = {type: 'user', message: {content: 'More'}};
+assert(list(items(call('TodoWrite', todos('completed', 'in_progress', 'pending'), 'ok'), ask)) === 'Step 1 done,Step 2 now,Step 3 next', 'an open list outlives a message');
+assert(list(items(call('TodoWrite', todos('completed', 'completed'), 'ok'))) === 'Step 1 done,Step 2 done', 'finished');
+assert(list(items(call('TodoWrite', todos('completed', 'completed'), 'ok'), ask)) === '', 'a finished list goes with the next message');
+const row = (args) => rowItems({id: 5, role: 'assistant', tool_calls: [{id: 'h', name: 'todo', args}]});
+const whole = {id: 6, role: 'tool', tool_call_id: 'h', content: JSON.stringify(todos('completed', 'cancelled', 'in_progress'))};
+assert(list(attachResults(row({merge: true, todos: [{id: '3', status: 'in_progress'}]}), [whole])) === 'Step 1 done,Step 3 now', 'hermes answers with the whole list');
+assert(list(row(todos('pending'))) === 'Step 1 next' && list(row({merge: true, ...todos('pending')})) === '', 'hermes before its answer');
 }
 assert(workState({live: {run_id: 'r', status: 'running', tool: 'terminal'}}).what === 'running terminal', 'live run');
 assert(workState({waiting: true, phase: 'model', since_ts: 5}).since === 5000 && workState({rows: []}) === null, 'waiting, idle');
@@ -1358,6 +1383,34 @@ class Pages(BrowserTest):
             assert abs(box['x'] + box['width'] - right['x'] - right['width']) < 1, (box, right)
             assert box['height'] == (36 if width > 720 else 44)
             shot(page, 'live-%dx%d%s.png' % (width, height, '-quick' * quick))
+            # The to-do list: a ring with a count beside Stop, the list itself on a click. Its calls are not steps.
+            ring, panel = page.locator('.ov-tdw button'), page.locator('.ov-tdp')
+            assert ring.is_hidden()
+
+            def todo(n, *states):
+                page.evaluate("""([n, list]) => stream.onmessage({lastEventId: 'e:' + n, data: JSON.stringify({type: 'assistant', timestamp: new Date().toISOString(),
+                  message: {content: [{type: 'tool_use', id: 'todo' + n, name: 'TodoWrite', input: {todos: list}}]}})})""",
+                              [n, [{'content': '<b>Step</b> %d' % i, 'status': s} for i, s in enumerate(states, 1)]])
+                page.clock.run_for(100)
+            todo(2, 'completed', 'in_progress', 'pending')
+            assert ring.get_attribute('aria-label') == 'To-do list, 1 of 3 done' and ring.inner_text().startswith('1 of 3')
+            assert 'pytest -q' in words.inner_text() and page.locator('.log').inner_text().count('TodoWrite') == 0
+            box, end = ring.bounding_box(), stop.bounding_box()
+            assert box['height'] == end['height'] and box['y'] == end['y'] and box['x'] + box['width'] < end['x']
+            assert panel.is_hidden()
+            ring.click()
+            assert ring.get_attribute('aria-expanded') == 'true'
+            assert panel.locator('li').all_inner_texts() == ['<b>Step</b> 1\ndone', '<b>Step</b> 2\nin progress', '<b>Step</b> 3\nto do']
+            at = panel.bounding_box()
+            assert at['x'] >= 0 and at['x'] + at['width'] <= width and at['y'] + at['height'] <= box['y'], at
+            shot(page, 'todo-%dx%d%s.png' % (width, height, '-quick' * quick))
+            todo(3, 'completed', 'completed', 'in_progress')
+            assert panel.is_visible() and ring.inner_text().startswith('2 of 3'), 'the open list follows along'
+            page.keyboard.press('Escape')
+            assert panel.is_hidden() and ring.evaluate('(b) => b === document.activeElement')
+            ring.click()
+            page.mouse.click(3, 3)
+            assert panel.is_hidden()
             stop.click()
             page.wait_for_function("document.querySelector('.ov-ltx b').textContent === 'Stopping…'")
             page.clock.run_for(100)

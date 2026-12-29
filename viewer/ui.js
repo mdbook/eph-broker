@@ -405,10 +405,24 @@ const BASE_CSS = `
 .ov-lstop{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 45%,var(--rule2));font-weight:600;font-size:.84rem;padding:0 .9rem;background:var(--ground)}
 .ov-lstop:hover{color:var(--bad);background:color-mix(in srgb,var(--bad) 10%,var(--ground))}
 .ov-lstop:disabled{opacity:.5;cursor:default}
+/* the to-do list: a ring in the live row, the list opens over the transcript */
+.ov-ring{flex:none;width:16px;height:16px;border-radius:50%;background:conic-gradient(var(--agent) var(--p),var(--rule2) 0);
+  -webkit-mask:radial-gradient(circle,transparent 4.5px,black 5px);mask:radial-gradient(circle,transparent 4.5px,black 5px)}
+.ov-tdw{position:relative;flex:none}
+.ov-tdw > .ov-hb{font-size:.84rem;font-variant-numeric:tabular-nums}
+.ov-tdp{position:absolute;right:0;bottom:calc(100% + 8px);width:min(24rem,calc(100cqw - 32px));max-height:min(22rem,50vh);overflow:auto;box-sizing:border-box;
+  padding:12px 16px;border:1px solid var(--rule);border-radius:10px;background:var(--ground);box-shadow:var(--pop)}
+.ov-tdp h4{margin:0 0 8px;font:600 14px/20px var(--sans);color:var(--ink)}
+.ov-todos{list-style:none;margin:0;padding:0;display:grid;gap:4px}
+.ov-todos li{display:flex;align-items:flex-start;gap:10px;padding:2px 0;font-size:14px;line-height:20px;color:var(--ink);overflow-wrap:anywhere}
+.ov-todos .done{color:var(--dim)}.ov-todos .now{font-weight:600}
+.ov-tk{flex:none;display:grid;place-items:center;box-sizing:border-box;width:16px;height:16px;margin-top:2px;border:1.5px solid var(--rule2);border-radius:50%}
+.done .ov-tk{border:0;color:var(--agent)}.now .ov-tk{border:4px solid var(--agent)}
 .ov-sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 @container ov (max-width:720px){.ov-lin{padding:4px 21px 0 16px;gap:8px}}
 @container ovcol (max-width:560px){
-  .ov-lin .ov-lstop{padding:0 14px}
+  .ov-live .ov-tdl{display:none}.ov-lin .ov-hb{padding:0 8px}.ov-lin .ov-lstop{padding:0 14px}
+  .ov-tdw{position:static}.ov-tdp{left:16px;right:16px;width:auto}
   /* two short lines in the same height: the word and the time, then what runs */
   .ov-ltx{display:grid;grid-template-columns:auto 1fr;gap:0 8px;line-height:1.3}
   .ov-ltx .ov-what{grid-row:2;grid-column:1/-1;font-size:.8rem}.ov-ltx .ov-what:empty{display:none}
@@ -1297,7 +1311,7 @@ export function rowItems(row, agentName) {
     const name = callName(c), input = callInput(c);
     const [verb, code] = toolLine(name, input);
     out.push({kind: 'step', key: key + 'c' + i, verb, code, ts, rowId: row.id, callId: c.id != null ? String(c.id) : null,
-      tool: name, cmd: typeof input.command === 'string' ? input.command.slice(0, 2000) : '', args: stepArgs(input)});
+      tool: name, cmd: typeof input.command === 'string' ? input.command.slice(0, 2000) : '', args: stepArgs(input), todo: todoCall(name, input)});
   });
   return out;
 }
@@ -1343,6 +1357,7 @@ export function attachResults(items, toolRows) {
       if (r) next++;
     }
     if (!r) continue;
+    if (it.todo) it.todo = todoResult(r.content) || it.todo;
     Object.assign(it, toolResult(r), {ms: Number.isFinite(r.ts) && Number.isFinite(it.ts) ? Math.max(0, Math.round(r.ts * 1000 - it.ts)) : null});
   }
   return items;
@@ -1386,6 +1401,45 @@ export function groupTurns(items) {
   return out;
 }
 
+// ---- the agent's to-do list. A step that is a to-do call carries what it did to the list as `todo`: {list} is all of
+// it, {add} one more entry (its result names the id), {id, status, text} a change to one, {} a call that only reads.
+const TODO_TOOL = /^(TodoWrite|Task(Create|Update|List|Get)|todo(_list)?)$/;   // Claude Code (old and new), hermes
+const TODO_STATE = {completed: 'done', in_progress: 'now', pending: 'next'}, TODO_OFF = /^(cancelled|deleted)$/;
+const todoList = (list) => list.filter((t) => t && text0(t.content) && !TODO_OFF.test(t.status))
+  .map((t) => ({text: clipText(text0(t.content), 300), state: TODO_STATE[t.status] || 'next'}));
+function todoCall(name, input) {
+  if (!TODO_TOOL.test(name)) return undefined;
+  if (Array.isArray(input.todos) && !input.merge) return {list: todoList(input.todos)};
+  if (name === 'TaskCreate' && text0(input.subject)) return {add: clipText(text0(input.subject), 300)};
+  if (name === 'TaskUpdate' && input.taskId != null) return {id: String(input.taskId), status: input.status, text: clipText(text0(input.subject), 300)};
+  return {};
+}
+// hermes answers every to-do call with the whole list, also after a merge.
+function todoResult(v) {
+  if (typeof v === 'string') { try { v = JSON.parse(v); } catch (e) { return null; } }
+  return v && Array.isArray(v.todos) ? {list: todoList(v.todos)} : null;
+}
+// The list as the steps left it: [{text, state: done | now | next}]. A finished list goes away with the next message.
+// Limit: entries made before the oldest record the page has are missing until the agent writes its list again.
+export function todoOf(items) {
+  let all = new Map();
+  for (const it of items) {
+    if ((it.kind === 'user' || it.kind === 'channel') && !(it.web && !it.arrived) && [...all.values()].every((t) => t.state === 'done')) all = new Map();
+    const d = it.kind === 'step' && !it.failed && !it.stopped && it.todo;
+    if (!d) continue;
+    if (d.list) all = new Map(d.list.map((t, i) => [i, t]));
+    else if (d.add) {
+      const made = /^Task #(\S+) created successfully/.exec(it.out || '');
+      if (made) all.set(made[1], {text: d.add, state: 'next'});
+    } else if (all.has(d.id)) {
+      const old = all.get(d.id);
+      if (TODO_OFF.test(d.status)) all.delete(d.id);
+      else all.set(d.id, {text: d.text || old.text, state: TODO_STATE[d.status] || old.state});
+    }
+  }
+  return [...all.values()];
+}
+
 // What the sidecar says is running now, or null when the agent is between turns.
 export function workState(frame) {
   if (!frame || typeof frame !== 'object') return null;
@@ -1415,16 +1469,16 @@ export function doingNow(step) {
   if (/^(Agent|Task)$/.test(t)) return 'Waiting for a helper: ' + code;
   return 'Using ' + (t || 'a tool') + (code ? ': ' + code : '');
 }
-// From the transcript: the newest call that still runs, when this turn began, and the last sign of life.
+// From the transcript: the newest call that still runs, when this turn began, the last sign of life and the to-do list.
 export function whatRuns(items) {
-  const out = {what: 'Thinking', since: null, turn: null, last: null};
+  const out = {what: 'Thinking', since: null, turn: null, last: null, todo: todoOf(items)};
   let going = null;
   for (const it of items) {
     if (it.web && !it.arrived) continue;   // sent from here: it says nothing about what runs
     if (Number.isFinite(it.ts)) out.last = Math.max(out.last || 0, it.ts + (it.ms || 0));
     if (it.kind === 'user' || it.kind === 'channel') { out.turn = it.ts; going = null; }
     if (it.kind === 'agent') going = null;
-    if (it.kind === 'step' && it.verb !== 'Thought' && it.ms == null && it.out == null && !it.stopped) going = it;
+    if (it.kind === 'step' && !it.todo && it.verb !== 'Thought' && it.ms == null && it.out == null && !it.stopped) going = it;
   }
   out.since = out.last;
   if (going) { out.what = doingNow(going); out.since = going.ts; }
@@ -1435,7 +1489,7 @@ function hermesRuns(work, since, last) {
   const what = work && work.what && work.what !== 'model' ? work.what : 'thinking';
   return {what: what[0].toUpperCase() + what.slice(1), since, turn: since, last};
 }
-// set({state: run | wait | idle | off, label, what, since, turn, stop, stopping}); label replaces the changing word.
+// set({state: run | wait | idle | off, label, what, since, turn, stop, stopping, todo}); label replaces the changing word.
 function liveRow(onStop) {
   const row = el('div', 'ov-live idle'), inner = el('div', 'ov-lin'), bars = el('span', 'ov-bars'), text = el('span', 'ov-ltx');
   const word = el('b'), what = el('span', 'ov-what'), time = el('span', 'ov-for'), heard = el('span', 'ov-sr'), stop = el('button', 'ov-hb ov-lstop', 'Stop');
@@ -1443,8 +1497,29 @@ function liveRow(onStop) {
   // A screen reader hears a change of state, not every word and second.
   text.append(word, what, time); text.setAttribute('aria-hidden', 'true'); heard.setAttribute('role', 'status');
   stop.type = 'button'; stop.hidden = true; stop.onclick = onStop;
-  inner.append(bars, text, heard, stop); row.append(inner);
-  let s = {}, tick = null, start = 0;
+  const todoW = el('span', 'ov-tdw'), todoB = el('button', 'ov-hb'), todoP = el('div', 'ov-tdp');
+  todoB.type = 'button'; todoB.setAttribute('aria-expanded', 'false'); todoW.hidden = todoP.hidden = true;
+  const shut = (e) => { if (!todoW.contains(e.target)) flip(false); };
+  function flip(on) {
+    todoP.hidden = !on; todoB.setAttribute('aria-expanded', String(on));
+    document[on ? 'addEventListener' : 'removeEventListener']('pointerdown', shut, true);
+  }
+  todoB.onclick = () => flip(todoP.hidden);
+  todoW.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !todoP.hidden) { e.preventDefault(); e.stopPropagation(); flip(false); todoB.focus(); } });
+  todoW.append(todoB, todoP);
+  inner.append(bars, text, heard, todoW, stop); row.append(inner);
+  let s = {}, tick = null, start = 0, listed = '[]';
+  function paintTodo(todo) {
+    const key = JSON.stringify(todo);
+    if (key === listed) return;
+    listed = key; todoW.hidden = !todo.length;
+    if (!todo.length) { flip(false); return; }
+    const done = todo.filter((t) => t.state === 'done').length, ring = el('span', 'ov-ring');
+    ring.style.setProperty('--p', done / todo.length * 100 + '%');
+    todoB.replaceChildren(ring, done + ' of ' + todo.length, el('span', 'ov-tdl', 'done'));
+    todoB.setAttribute('aria-label', 'To-do list, ' + done + ' of ' + todo.length + ' done');
+    todoP.replaceChildren(el('h4', null, 'To do'), todoRows(todo));
+  }
   const calm = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion:reduce)');
   function paint() {
     const now = Date.now(), n = calm && calm.matches ? 0 : start + Math.max(0, Math.floor((now - (s.turn || now)) / WORD_MS));
@@ -1458,10 +1533,21 @@ function liveRow(onStop) {
     stop.hidden = !s.stop; stop.disabled = !!s.stopping;
     const say = s.state === 'run' ? s.label || 'Working' : s.label;
     if (heard.textContent !== say) heard.textContent = say;
+    paintTodo(s.todo || []);
     clearInterval(tick);
     tick = s.state === 'run' || s.state === 'wait' ? setInterval(() => { if (row.isConnected) paint(); else clearInterval(tick); }, 1000) : null;
     paint();
   }};
+}
+function todoRows(todo) {
+  const list = el('ol', 'ov-todos');
+  for (const t of todo) {
+    const li = el('li', t.state), mark = el('span', 'ov-tk');
+    if (t.state === 'done') mark.append(icon('check'));
+    li.append(mark, el('span', null, t.text), el('span', 'ov-sr', t.state === 'done' ? 'done' : t.state === 'now' ? 'in progress' : 'to do'));
+    list.append(li);
+  }
+  return list;
 }
 const STOPPING_MS = 10000;   // a hermes agent that still works this long after a stop gets its button back
 // The live line of one open agent. It uses the busy signal of the buttons under it, so the two never disagree.
@@ -1486,11 +1572,12 @@ function liveLine(o) {
     failed = now.state === 'failed';
     const stopping = posting || now.state === 'asked' || hermes && Date.now() - asked < STOPPING_MS;
     const can = o.canAct && !!o.comp() && (hermes ? agent.can_steer : agent.can_stop);
-    line.set(agent.status === 'grey' ? {state: 'off', label: 'Offline', what: agent.age != null ? 'Last seen ' + ago(agent.age) : ''}
+    const state = agent.status === 'grey' ? {state: 'off', label: 'Offline', what: agent.age != null ? 'Last seen ' + ago(agent.age) : ''}
       : paneNeeds(agent) ? {state: 'wait', label: 'Waiting for you at the pane'}
       : busy && stopping ? {state: 'run', label: 'Stopping…', stop: can, stopping}
       : busy ? {state: 'run', what: doing.what, since: doing.since || doing.turn, turn: doing.turn, stop: can}
-      : {state: 'idle', label: 'Idle' + (doing.last ? ' since ' + clock(doing.last) : '')});
+      : {state: 'idle', label: 'Idle' + (doing.last ? ' since ' + clock(doing.last) : '')};
+    line.set({...state, todo: doing.todo});
   }
   return {row: line.row, set(next) { agent = next; paint(); }, doing(d) { doing = d; paint(); }};
 }
@@ -1969,7 +2056,7 @@ function turnNodes(groups, openKeys, allOpen, o = {}) {
 // view) until Load earlier asks for more.
 function liveView(log, o) {
   let rows = [], es = null, retry = null, work = null, workSince = null, first = true, stopped = false;
-  let follow = true, allOpen = false, more = false, max = o.limit || 300;
+  let follow = true, allOpen = false, more = false, max = o.limit || 300, todo = [];
   const page = o.limit || 100, tools = new Map(), openKeys = new Set(), openText = new Set(), controller = new AbortController();
   const lw = el('div', 'ov-lw'), earlier = el('div', 'ov-earlier'), loadBtn = el('button', 'ov-tgl', 'Load earlier');
   loadBtn.type = 'button'; earlier.append(loadBtn);
@@ -1980,7 +2067,7 @@ function liveView(log, o) {
     return null;
   };
   function paintWork() {
-    o.onDoing(hermesRuns(work, work && (work.since || workSince), lastTs()));
+    o.onDoing({...hermesRuns(work, work && (work.since || workSince), lastTs()), todo});
   }
   function keepTools(list) {
     for (const r of list || []) if (r && r.role === 'tool' && Number.isFinite(r.id)) tools.set(r.id, r);
@@ -1990,7 +2077,7 @@ function liveView(log, o) {
     const items = attachResults(rows.flatMap((r) => rowItems(r, o.name)), tools.values());
     const nodes = turnNodes(groupTurns(items), openKeys, allOpen, {name: o.name, working: !!work, open: openText});
     if (!nodes.length && !work) nodes.push(el('p', 'ov-empty', o.empty || 'No messages in this session yet.'));
-    earlier.hidden = !more;
+    earlier.hidden = !more; todo = todoOf(items);
     paintWork();
     lw.replaceChildren(earlier, ...nodes, latest);
     if (follow && o.scroll) log.scrollTop = log.scrollHeight;
@@ -2093,7 +2180,8 @@ export function inTime(items) {
 
 // A Claude Code or Codex agent, live: tail records from the broker's transcript stream painted into `log` with the
 // same rows as a hermes session. Records are keyed by their stream id, so a reconnect that replays them merges
-// instead of doubling. System events (hooks, compaction, harness records) show only under Everything; errors always.
+// instead of doubling. System events (hooks, compaction, harness records) and to-do calls, whose list is in the live
+// line, show only under Everything; errors always.
 // o: {name, url, limit, scroll, empty, onNote(text), onPaint(), onCount(hidden), onNow(id), onRetry(id)}.
 const TAIL_CAP = 1000;
 function tailView(log, o) {
@@ -2113,8 +2201,8 @@ function tailView(log, o) {
     frame = 0;
     const all = foldResults(inTime([...items.values()]));
     let list = all;
-    const hidden = list.filter((it) => it.kind === 'sys' && !it.err).length;
-    if (!every) list = list.filter((it) => it.kind !== 'sys' || it.err);
+    const extra = (it) => it.kind === 'sys' && !it.err || !!it.todo && !it.failed, hidden = list.filter(extra).length;
+    if (!every) list = list.filter((it) => !extra(it));
     if (o.limit) list = newest(list, o.limit);
     const nodes = turnNodes(groupTurns(list), openKeys, allOpen, {name: o.name, open: openText, onNow: o.onNow, onRetry: o.onRetry, picture: o.picture, changed: schedule});
     if (!nodes.length) nodes.push(el('p', 'ov-empty', o.empty || 'Nothing said yet.'));
@@ -2814,7 +2902,7 @@ function useStep(b, key, ts) {
   const input = b.input && typeof b.input === 'object' ? b.input : {}, name = String(b.name || 'tool');
   const [verb, code] = toolLine(toolTitle(name), input);
   const step = {kind: 'step', key, verb, code, ts, callId: b.id != null ? String(b.id) : null, tool: toolTitle(name),
-    cmd: typeof input.command === 'string' ? input.command.slice(0, 2000) : '', args: stepArgs(input)};
+    cmd: typeof input.command === 'string' ? input.command.slice(0, 2000) : '', args: stepArgs(input), todo: todoCall(name, input)};
   if (typeof input.old_string === 'string' || typeof input.new_string === 'string') {
     step.diff = {old: clipText(input.old_string, 4000), new: clipText(input.new_string, 4000)};
   } else if (typeof input.content === 'string' && /^(Write|write_file)$/.test(name)) step.diff = {old: '', new: clipText(input.content, 4000)};
@@ -2861,6 +2949,7 @@ function codexItems(ev, key, ts, agentName) {
     if (patches.length) step.patches = patches;
   } else if (t === 'todo_list' && Array.isArray(ev.todo)) {
     step.code = ev.todo.filter((i) => i && i.done).length + ' of ' + ev.todo.length + ' done';
+    step.todo = {list: todoList(ev.todo.map((i) => i && {content: i.text, status: i.done ? 'completed' : i.now ? 'in_progress' : 'pending'}))};
     step.out = ev.todo.map((i) => (i && i.done ? '✓ ' : '○ ') + String(i && i.text || '')).join('\n');
   } else if (t === 'mcp_tool_call') step.code = s(ev.tool);
   else if (t === 'web_search') step.code = s(ev.query);

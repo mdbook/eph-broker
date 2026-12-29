@@ -100,6 +100,11 @@ Right above the message box one live line says what the agent is doing: a word t
 runs and for how long, or "Idle since 10:46 AM", "Waiting for you at the pane", "Offline". While the agent works,
 [**Stop**](#stop) at its end ends the turn. Browsers set to reduced motion get a still line that always says "Working…".
 
+An agent that keeps a to-do list has a ring with "2 of 5 done" in the live line; a click opens the list. It is read from the
+transcript: Claude Code's task tools and its older `TodoWrite`, Codex plans, and Hermes' to-do tool. A finished list goes
+away with the next message. The calls themselves show only under **Everything**. Claude Code leaves these tools off with its
+newer models: start the agent with `CLAUDE_CODE_ENABLE_TODO_TOOLS=1` to turn them on.
+
 Every agent kind uses the same transcript rows: a `hermes` session from its view sidecar, a
 Claude Code or Codex session from its tail. Messages that arrived over a chat channel (a
 `<channel ...>` prompt, as the Zulip channel plugin writes them) show as messages from their

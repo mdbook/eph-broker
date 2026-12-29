@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The live line on the Agents page shows the agent's to-do list as a ring with a count, and the list itself on a click, for
+  Claude Code, Codex and Hermes. Claude Code needs `CLAUDE_CODE_ENABLE_TODO_TOOLS=1` with its newer models.
 - Messages on the Agents page show their formatting: headings, tables, nested lists, quotes, code with a copy button, names
   and channels, and ticket numbers as links (`TICKET_URL_TEMPLATE`). Pictures that came with a message show as pictures and
   open at full size; the agent's own client brings them. Upgrade the directory before the clients. See

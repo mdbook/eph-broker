@@ -26,7 +26,8 @@ def item_detail(item, cwd=None, snaps=None, file_diffs=None):
     elif t == "mcp_tool_call":
         out["tool"] = red(".".join(x for x in (item.get("server"), item.get("tool")) if isinstance(x, str)), 160)
     elif t == "todo_list" and isinstance(item.get("items"), list):
-        out["todo"] = [{"text": red(i.get("text"), 300), "done": i.get("completed") is True}
+        out["todo"] = [{"text": red(i.get("text"), 300), "done": i.get("completed") is True,
+                        **({"now": True} if i.get("now") is True else {})}
                        for i in item["items"][:30] if isinstance(i, dict) and red(i.get("text"), 300)]
     elif t == "web_search":
         out["query"] = red(item.get("query"), 300)

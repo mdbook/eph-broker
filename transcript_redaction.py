@@ -33,6 +33,44 @@ def _redact_secretish_text(s):
     return _SECRET_KV_RE.sub(lambda m: m.group(1) + m.group(2) + "[redacted]", s)
 
 
+def _redact_json_line(line):
+    """A line of JSON with its decoded values redacted; None when it is not JSON or holds nothing to redact."""
+    body = line.lstrip()
+    if not body.startswith(("{", "[")):
+        return None
+    red = _redact_secretish(body)
+    try:
+        if red == json.dumps(json.loads(body)):
+            return None   # keep the line as it was written
+    except json.JSONDecodeError:
+        return None
+    except (ValueError, RecursionError):
+        pass   # over the decoder's limits: red is the bare marker
+    # The writer may have escaped these so that no value can close the tag around it. JSON has them only in strings.
+    for c in "<>&":
+        red = red.replace(c, "\\u%04x" % ord(c))
+    return line[:len(line) - len(body)] + red
+
+
+def _redact_lines(s):
+    """Text of several lines, some of which may be JSON (held channel messages, a captured stream). In those a quote or
+    line break is escaped, which hides a value from the text floor, so they are decoded first."""
+    s = _SECRETISH_RES[0].sub("[redacted]", s)   # a private key may span lines
+    out, plain = [], []
+    for line in s.split("\n"):
+        red = _redact_json_line(line)
+        if red is None:
+            plain.append(line)
+            continue
+        if plain:
+            out.append(_redact_secretish_text("\n".join(plain)))
+            plain = []
+        out.append(red)
+    if plain:
+        out.append(_redact_secretish_text("\n".join(plain)))
+    return "\n".join(out)
+
+
 def _redact_secretish(text):
     """Replace secret-shaped substrings with a marker. Pure; never raises on str input."""
     s = "" if text is None else str(text)
@@ -75,4 +113,4 @@ def _redact_secretish(text):
     except (ValueError, RecursionError):
         # Decoder limits (huge integers/deep nesting) must neither raise nor expose values.
         return '"[redacted]"'
-    return _redact_secretish_text(s)
+    return _redact_lines(s) if "\n" in s else _redact_secretish_text(s)

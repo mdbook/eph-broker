@@ -546,7 +546,8 @@ def _broker_state():
     import write_grant
 
     files = [p for p in (os.getenv("EVENTS_LOG"), os.getenv("BROKER_STATE_PATH")) if p]
-    return [*hidden_paths(), *(os.path.realpath(os.path.expanduser(p)) for p in (
+    archive = [p for p in (os.getenv("SESSION_ARCHIVE_DIR", "").strip(),) if p]
+    return [*hidden_paths(), *(os.path.realpath(os.path.expanduser(p)) for p in (*archive,
         os.path.dirname(os.path.abspath(__file__)), os.path.dirname(test_environment.tmp_root()), steer.root(),
         *write_grant.state_dirs(), write_grant.codex_home_root(),
         os.getenv("HERMES_HOME_ROOT") or "~/.cache/eph-hermes-homes", *map(os.path.dirname, files)))]

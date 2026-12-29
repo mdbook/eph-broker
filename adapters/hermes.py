@@ -14,7 +14,8 @@ LAUNCH MODEL: a per-worker, one-shot CLI process, NOT an api_server:
   * isolated: a PRIVATE HERMES_HOME per worker (config + sessions DB), never ~/.hermes or a shared server. The
     home lives across the worker's turns (so a forward or the warm re-prompt can `--resume`); _run_worker's finally
     removes it next to the worktree (weakref.finalize on the Worker is the backstop), and homes older than
-    HOME_MAX_AGE_S are swept when the harness is built.
+    HOME_MAX_AGE_S are swept when the harness is built. Every delete goes through session_archive.py, which saves
+    the session first if SESSION_ARCHIVE_DIR is set.
   * `chat -q`, not `-z`: the `-z` path ignores --ignore-rules, agent.system_prompt, agent.disabled_toolsets and
     --max-turns, and auto-approves (YOLO). The chat path honours all four and reads `approvals` from the private
     config: off on a gated turn (eph-gate is the only judge), deny for single-query on an ungated one.
@@ -127,6 +128,7 @@ cgroup, KillMode=control-group). Normal teardown / hard-kill paths kill the whol
 Verified against hermes-agent v0.21.5 (2026.9.24), upstream dd3ba4b4; see HERMES_VERIFIED_VERSION.
 """
 import json, logging, os, re, secrets, shlex, shutil, signal, subprocess, tempfile, time, weakref
+import session_archive
 
 from . import cc as _cc
 from .cc import _NO_OVERRIDE, load_backend, scrub_worker_env, SPAWN_MODELS_JSON
@@ -746,7 +748,7 @@ class HermesHarness:
                 if st.st_mtime >= cutoff:
                     continue
                 if os.path.isdir(path) and not os.path.islink(path):
-                    shutil.rmtree(path, ignore_errors=True)
+                    session_archive.discard(path, "hermes")
                 else:
                     os.unlink(path)
             except OSError as e:
@@ -757,9 +759,10 @@ class HermesHarness:
         if home and os.path.isdir(home):
             os.utime(home)                                  # mtime = last turn (sweep age)
             return home
+        session_archive.retry_kept()
         home = tempfile.mkdtemp(prefix=f"{worker.run_id}-", dir=self.home_root)   # mkdtemp: 0700
         worker.hermes_home = home
-        weakref.finalize(worker, shutil.rmtree, home, True)   # backstop; _run_worker's finally removes it first
+        weakref.finalize(worker, session_archive.backstop, home, "hermes")   # _run_worker's finally removes it first
         return home
 
     @staticmethod

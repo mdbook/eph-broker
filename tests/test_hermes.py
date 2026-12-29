@@ -738,6 +738,71 @@ def test_hermes_home_lifecycle():
        "_run_worker's finally (not just the weakref)")
 
 
+def test_session_archive_hermes_worker():
+    """Through the real _run_worker: the session is saved at cleanup, and a failed save changes nothing but the home."""
+    import contextlib, sqlite3, tarfile
+    from unittest.mock import patch
+    import session_archive
+    seen = {}
+    with tempfile.TemporaryDirectory() as d, _Registry(d):
+        archive, blocked = os.path.join(d, "archive"), os.path.join(d, "file")
+        open(blocked, "w").close()
+        for case, setting in (("off", ""), ("on", archive), ("failed", os.path.join(blocked, "sub"))):
+            alerts, turns = [], []
+            os.makedirs(os.path.join(d, case))
+            a = _seam_adapter(os.path.join(d, case), _route(), alerts)
+            one_turn = a.hermes.one_turn
+            with patch.dict(os.environ, {"SESSION_ARCHIVE_DIR": setting}):
+                def turn(adapter, worker, *args, **kw):
+                    env = one_turn(adapter, worker, *args, **kw)
+                    home = worker.hermes_home
+                    # Like a killed hermes: the row is only in the write-ahead log, because nobody closed the database.
+                    code = ("import os, sqlite3, sys; c = sqlite3.connect(sys.argv[1]); "
+                            "c.execute('pragma journal_mode=wal'); c.execute('create table t (x)'); "
+                            "c.execute(\"insert into t values ('made-up')\"); c.commit(); os._exit(0)")
+                    subprocess.run([sys.executable, "-c", code, os.path.join(home, "state.db")], check=True)
+                    assert os.path.getsize(os.path.join(home, "state.db-wal"))
+                    os.makedirs(os.path.join(home, "sessions"), exist_ok=True)
+                    with open(os.path.join(home, "sessions", "s.json"), "w") as f:
+                        f.write("{}")
+                    turns.append((home, env, sorted(os.listdir(home))))
+                    return env
+
+                a.hermes.one_turn = turn
+                a.spawn("gitlab:mr:7", dict(_MR_BRIEF))
+                for _ in range(200):
+                    if turns and not a.liveness("gitlab:mr:7"):
+                        break
+                    time.sleep(0.05)
+                a.teardown("gitlab:mr:7"); a._join("gitlab:mr:7", timeout=10)
+            (home, env, names), = turns
+            assert "config.yaml" in names, names
+            seen[case] = ({k: v for k, v in env.items() if k != "run_id"}, alerts, a.worktree_mgr.removed)
+            assert os.path.isdir(home) == (case == "failed"), case
+            session_archive._kept.pop(home, None)
+            if case == "off":
+                assert not os.path.exists(archive)
+        assert seen["off"][0]["status"] == "pass" and seen["off"] == seen["on"] == seen["failed"], seen
+        (name,) = os.listdir(archive)
+        assert "-hermes-" in name, name
+        out = os.path.join(d, "out")
+        with tarfile.open(os.path.join(archive, name)) as tar:
+            assert sorted(tar.getnames()) == ["sessions/s.json", "state.db"], tar.getnames()
+            os.mkdir(out)
+            with open(os.path.join(out, "state.db"), "wb") as f:
+                f.write(tar.extractfile("state.db").read())
+        with contextlib.closing(sqlite3.connect(os.path.join(out, "state.db"))) as db:
+            assert db.execute("select x from t").fetchall() == [("made-up",)]
+
+        # A state.db that is a link is not followed.
+        home = os.path.join(d, "homes-2", "run-link-x")
+        os.makedirs(home)
+        os.symlink(os.path.join(out, "state.db"), os.path.join(home, "state.db"))
+        assert session_archive.save(home, "hermes", archive) is None and len(os.listdir(archive)) == 1
+    ok("session archive: a hermes run saves state.db with its write-ahead log and sessions/, no config; a failed save "
+       "leaves the result, alerts and worktree cleanup unchanged")
+
+
 FAKE_CLAUDE_REC = r'''#!/usr/bin/env python3
 import json, os, sys, time
 with open(os.environ["FAKE_RECORD"], "a") as f:

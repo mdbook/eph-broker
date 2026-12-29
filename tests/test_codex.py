@@ -6,7 +6,7 @@ CODEX_HOME's hooks.json + config.toml trust entries (like the real one: untruste
 `codex exec --json` records its argv / stdin / env names / home, runs the REAL eph-gate hook command on a few tool
 calls, and prints `--json` events. No real Codex, model, login or network.
 """
-import gc, hashlib, json, os, shlex, shutil, signal, stat, subprocess, sys, tempfile, threading, time, unittest
+import gc, hashlib, json, os, re, shlex, shutil, signal, stat, subprocess, sys, tarfile, tempfile, threading, time, unittest
 
 os.environ.setdefault("WORKER_SANDBOX", "off")   # fake CLI; kernel boundary is tested in test_sandbox.py
 os.environ.setdefault("WORKTREES_ROOT", "/tmp/eph-broker-test")   # run temp folders, never the live broker's root
@@ -29,6 +29,7 @@ from adapters.hermes_gate import gate as GATE
 import label_row  # noqa: F401
 import routing as R
 import dash
+import session_archive
 import sync_clone as SC
 from worktree import WorktreeManager
 from routing import Route, ADAPTERS
@@ -349,7 +350,7 @@ def test_release_canary_codex_launch_gate_and_receipt():
     if not os.path.exists(os.path.join(ROOT, "prompts", "ansible", "read-report.md")):
         raise unittest.SkipTest("the read-only canary's prompt is not in this tree")
     with tempfile.TemporaryDirectory(dir=ROOT) as d, _Codex(d), \
-            _Env(CODE_TEST_DEPS_CONFIG="", BROKER_STREAM_ENABLED="0"):
+            _Env(CODE_TEST_DEPS_CONFIG="", BROKER_STREAM_ENABLED="0", SESSION_ARCHIVE_DIR=os.path.join(d, "archive")):
         gate = os.path.join(d, "gate")
         os.mkdir(gate)
         for name, value in (("mode", "enforce"), ("full", "on")):
@@ -398,6 +399,7 @@ def test_release_canary_codex_launch_gate_and_receipt():
         assert not a.worktree_mgr.publish.called and not a.worktree_mgr.publish_mr.called
         a.worktree_mgr.remove.assert_called_once()
         assert not os.listdir(os.path.join(d, 'homes'))
+        assert len(os.listdir(os.path.join(d, 'archive'))) == 1      # the canary's session is saved like any other
     ok('Codex release canary uses configured row and live hook policy, native evidence, one turn and cleanup')
 
 
@@ -4011,6 +4013,121 @@ def test_cc_seam_dispatch():
             X.CODEX_BIN, X.CODEX_HOME_ROOT, X.CODEX_LINUX_SANDBOX_BIN = old
         assert env and env["status"] == "done" and a.codex is not None and a.hermes is None, (env, a.hermes)
     ok("codex: CCAdapter._one_turn builds the codex harness lazily and hands it the turn; hermes stays unbuilt")
+
+
+def _archived(path):
+    with tarfile.open(path) as tar:
+        return {m.name: tar.extractfile(m).read() for m in tar.getmembers()}
+
+
+def test_session_archive_saves_only_the_codex_session():
+    with tempfile.TemporaryDirectory() as d, _Codex(d):
+        wt = _git_repo(os.path.join(d, "wt"))
+        archive = os.path.join(d, "archive")
+        a = _adapter(d)
+        homes = a.codex.home_root
+
+        def run(run_id):
+            w = Worker("vikunja:task:9533", run_id, wt)
+            assert a._one_turn(w, _route(), "SYS", "P", resume=False)["status"] == "done"
+            return w
+
+        with _Env(SESSION_ARCHIVE_DIR=None):                # off: deleted, nothing written
+            session_archive.discard(run("run-off").codex_home, "codex")
+        assert not os.listdir(homes) and not os.path.exists(archive)
+
+        with _Env(SESSION_ARCHIVE_DIR=archive):
+            w = run("run-on")
+            home = w.codex_home
+            assert {"auth.json", "config.toml", "sessions"} <= set(os.listdir(home)), os.listdir(home)
+            sessions = os.path.join(home, "sessions")
+            os.makedirs(os.path.join(sessions, "2026", "01"))
+            with open(os.path.join(sessions, "2026", "01", "rollout.jsonl"), "w") as f:
+                f.write("made-up\n")
+            # What a worker could plant to get the login into the archive, or to hang the broker.
+            login = os.path.join(d, "auth-source.json")
+            os.symlink(login, os.path.join(sessions, "link.json"))
+            os.link(login, os.path.join(sessions, "hard.json"))
+            os.symlink(d, os.path.join(sessions, "linked-dir"))
+            os.mkfifo(os.path.join(sessions, "pipe"))
+            session_archive.discard(home, "codex")
+            assert not os.path.exists(home) and os.path.exists(login)
+            (name,) = os.listdir(archive)
+            assert re.fullmatch(r"\d{8}T\d{6}Z-codex-run-on-\w+\.tar\.gz", name), name
+            path = os.path.join(archive, name)
+            assert stat.S_IMODE(os.stat(archive).st_mode) == 0o700 and stat.S_IMODE(os.stat(path).st_mode) == 0o600
+            assert _archived(path) == {f"sessions/{TID}.count": b"1", "sessions/2026/01/rollout.jsonl": b"made-up\n"}
+
+            # The weakref backstop saves too.
+            w = run("run-gc")
+            home = w.codex_home
+            del w
+            gc.collect()
+            assert not os.path.exists(home) and len([n for n in os.listdir(archive) if "-run-gc-" in n]) == 1
+
+            # An existing file is never overwritten, and a linked sessions folder is not followed.
+            home = os.path.join(homes, "run-twice-x")
+            for text in ("first", "second"):
+                os.makedirs(os.path.join(home, "sessions"))
+                with open(os.path.join(home, "sessions", "s"), "w") as f:
+                    f.write(text)
+                os.utime(home, (1000000000, 1000000000))
+                session_archive.discard(home, "codex")
+            os.makedirs(home)
+            os.symlink(d, os.path.join(home, "sessions"))
+            session_archive.discard(home, "codex")
+            twice = sorted(n for n in os.listdir(archive) if "run-twice" in n)
+            assert twice == ["20010909T014640Z-codex-run-twice-x-2.tar.gz",
+                             "20010909T014640Z-codex-run-twice-x.tar.gz"], twice
+            assert [_archived(os.path.join(archive, n)) for n in twice] == [
+                {"sessions/s": b"second"}, {"sessions/s": b"first"}]
+            assert not os.listdir(homes)
+    ok("session archive: codex sessions/ only (no login, config, link, hard link or FIFO), 0700/0600, no overwrite, off = nothing")
+
+
+def test_session_archive_sweep_and_failed_saves():
+    with tempfile.TemporaryDirectory() as d, _Codex(d):
+        homes, archive = os.path.join(d, "homes"), os.path.join(d, "archive")
+        blocked = os.path.join(d, "file")
+        open(blocked, "w").close()
+        old, ancient = os.path.join(homes, "run-old-x"), os.path.join(homes, "run-ancient-x")
+        relay = os.path.join(homes + "-writes", "run-relay")
+        os.makedirs(relay)
+        for path, age in ((old, X.HOME_MAX_AGE_S + 60), (ancient, session_archive.KEEP_UNSAVED_S + 60),
+                          (relay, X.HOME_MAX_AGE_S + 60)):
+            os.makedirs(os.path.join(path, "sessions"))
+            with open(os.path.join(path, "sessions", "s"), "w") as f:
+                f.write("made-up")
+            os.utime(path, (time.time() - age,) * 2)
+        with _Env(SESSION_ARCHIVE_DIR=os.path.join(blocked, "sub")), \
+                patch.object(session_archive.log, "warning") as warning:
+            _adapter(d)                                     # builds the harness, which sweeps
+            logged = [c.args[0] % c.args[1:] for c in warning.call_args_list]
+            assert os.path.isdir(old) and not os.path.exists(ancient) and not os.path.exists(relay), logged
+            assert len(logged) == 2 and any("run_id=run-old " in m and "keeping" in m for m in logged) \
+                and any("run_id=run-ancient " in m and "deleting" in m for m in logged), logged
+            session_archive.backstop(old, "codex")          # the finalizer does not repeat a save that just failed
+            session_archive.retry_kept()                    # nor does a new worker, within the hour
+            assert warning.call_count == 2 and os.path.isdir(old)
+        for bad in ("relative", homes, os.path.join(homes, "sub")):       # inside the homes it would be swept
+            try:
+                session_archive.save(old, "codex", bad)
+                raise AssertionError(bad)
+            except ValueError:
+                pass
+        with _Env(SESSION_ARCHIVE_DIR=archive):
+            with patch.object(session_archive, "RETRY_S", 0):
+                session_archive.retry_kept()                # the running broker's own retry
+            assert not os.path.exists(old) and not session_archive._kept
+            os.makedirs(os.path.join(old, "sessions"))
+            with open(os.path.join(old, "sessions", "s"), "w") as f:
+                f.write("crashed")
+            os.utime(old, (time.time() - X.HOME_MAX_AGE_S - 60,) * 2)
+            _adapter(d)
+            assert not os.path.exists(old)
+            saved = [_archived(os.path.join(archive, n)) for n in os.listdir(archive)]
+            assert sorted(s["sessions/s"] for s in saved) == [b"crashed", b"made-up"], saved
+    ok("session archive: the sweep saves before deleting; a failed save keeps the home for a retry, up to 7 days")
 
 
 if __name__ == "__main__":

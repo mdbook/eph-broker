@@ -16,7 +16,8 @@ LAUNCH, per turn (headless, never the TUI or a shared app-server daemon):
 CODEX_HOME: one PRIVATE home per worker under CODEX_HOME_ROOT (mkdtemp, 0700), never ~/.codex. It lives across the
   worker's turns (Codex keeps the thread rollouts there, which `resume` needs) and is removed with the worktree
   (cc._run_worker's finally; weakref.finalize is the backstop); homes older than HOME_MAX_AGE_S are swept when the
-  harness is built. Before EVERY turn the home is swept down to what Codex itself wrote and resume needs
+  harness is built. Every delete goes through session_archive.py, which saves sessions/ first if SESSION_ARCHIVE_DIR
+  is set. Before EVERY turn the home is swept down to what Codex itself wrote and resume needs
   (_HOME_KEEP: sessions/, archived_sessions/, log/, *.sqlite*); everything else (a planted AGENTS.md, rules/,
   skills/, config.toml, hooks.json, auth.json) is removed and the broker's own files are rewritten fresh.
 
@@ -118,6 +119,7 @@ RESULT: `--json` events: thread.started (thread id), item.completed agent_messag
 Verified against: see CODEX_VERIFIED. Bump it deliberately after re-checking the flags and keys above.
 """
 import difflib, glob, json, logging, os, re, shlex, shutil, stat, subprocess, sys, tempfile, threading, time, weakref
+import session_archive
 import steer
 import stream
 import worktree
@@ -971,7 +973,10 @@ class CodexHarness:
                 if st.st_mtime >= cutoff:
                     continue
                 if os.path.isdir(path) and not os.path.islink(path):
-                    shutil.rmtree(path, ignore_errors=True)
+                    if root == writes:
+                        shutil.rmtree(path, ignore_errors=True)
+                    else:
+                        session_archive.discard(path, "codex")
                 else:
                     os.unlink(path)
             except OSError as e:
@@ -982,9 +987,10 @@ class CodexHarness:
         if home and os.path.isdir(home):
             os.utime(home)
             return home
+        session_archive.retry_kept()
         home = tempfile.mkdtemp(prefix=f"{worker.run_id}-", dir=self.home_root)   # 0700
         worker.codex_home = home
-        weakref.finalize(worker, shutil.rmtree, home, True)
+        weakref.finalize(worker, session_archive.backstop, home, "codex")
         return home
 
     @staticmethod

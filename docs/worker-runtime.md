@@ -68,6 +68,26 @@ that turn.
 If an earlier run's worktree folder is still there when the next run starts, no worker starts, and the ticket comment
 and the ops alert name the folder. Trigger the ticket again once the folder is gone.
 
+## Saved sessions
+
+A Codex or Hermes worker keeps its session in a private home, which the broker deletes when the run ends. Set
+`SESSION_ARCHIVE_DIR` to a folder and the broker saves the session there first, also for a home that a killed broker left
+behind. Unset, nothing is saved. Claude Code keeps its own session files, so this setting does not touch them.
+
+- Each run gives one file, `<date>-<harness>-<run id>-<random>.tar.gz`. The date is the time of the last turn, in UTC.
+  An existing file is never overwritten.
+- It holds only the `sessions/` folder and, for Hermes, `state.db`. The login link, the config and everything else in the
+  home are left out. Links, and files that have a second name, are skipped with a warning in the log.
+- The folder gets mode 0700 and the files 0600. Its filesystem must support hard links, and it can't be inside
+  `CODEX_HOME_ROOT` or `HERMES_HOME_ROOT`.
+- If saving fails, the run's result stays as it is, and the log names the run id. That home is kept and tried again, at
+  most once an hour when a new worker starts, and by the sweep after a broker restart. At 7 days old it is deleted
+  without being saved.
+
+The broker never deletes from this folder, so clean it up yourself. A `.partial-*` folder in it is from a broker that was
+killed while saving. Sessions contain whatever the worker read, and the worker sandbox doesn't hide the folder by
+itself: add it to `WORKER_SANDBOX_HIDE` if other workers must not read it.
+
 ## Interrupted worker commits
 
 With `TURN_CAP_PUBLISH_CLEAN_COMMIT=1`, a stopped code worker's commit ahead of the cut can take the

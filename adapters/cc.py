@@ -39,6 +39,7 @@ import events                         # outbound mr.opened (EVENTS_WEBHOOK_URL; 
 import notify                         # notify.delivered: ack a try-stop alert only on a real delivery
 import test_environment
 import sandbox
+import session_archive                # saves a codex/hermes session before its private home is deleted
 import sync_clone                     # granted workers are cut apart from the docker sync target
 from worktree import PushTargetRefused   # fail-closed push target (BROKER_PUSH_HOSTS only)
 from worktree import format_wip_skipped, WIP_SKIPPED_LIST_MAX   # turn-cap WIP: name new files left out
@@ -4775,10 +4776,12 @@ class CCAdapter(Adapter):
                 log.exception("canary: worktree cleanup failed for %s", request_id)
                 result.update(completed=False, error="canary worktree cleanup failed")
             test_environment.remove_tmpdir(getattr(worker, "test_tmpdir", None))
-            for attr in ("ssh_tmpdir", "ssh_control_dir", "codex_home"):
+            for attr in ("ssh_tmpdir", "ssh_control_dir"):
                 path = getattr(worker, attr, None)
                 if path:
                     shutil.rmtree(path, ignore_errors=True)
+            if getattr(worker, "codex_home", None):
+                session_archive.discard(worker.codex_home, "codex")
             if not result["completed"] and result["error"] is None:
                 result["error"] = "canary interrupted"
             result["finished_at"] = time.time()
@@ -6038,9 +6041,9 @@ class CCAdapter(Adapter):
                 except Exception as e:
                     log.warning("worktree remove key=%s failed: %s", key, e)
             if getattr(worker, "hermes_home", None):     # A hermes worker's private HERMES_HOME goes with it
-                shutil.rmtree(worker.hermes_home, ignore_errors=True)   # (weakref.finalize in hermes.py = backstop)
+                session_archive.discard(worker.hermes_home, "hermes")   # (weakref.finalize in hermes.py = backstop)
             if getattr(worker, "codex_home", None):      # ...and a codex worker's private CODEX_HOME (only the
-                shutil.rmtree(worker.codex_home, ignore_errors=True)    # auth.json SYMLINK is removed, never its target)
+                session_archive.discard(worker.codex_home, "codex")     # auth.json SYMLINK is removed, never its target)
             if getattr(worker, "thread_dir", None):      # the broker-prefetched Zulip thread file's
                 shutil.rmtree(worker.thread_dir, ignore_errors=True)   # per-worker dir goes with the worker too:
                                                           # runs on every exit path (clean, raised, teardown)

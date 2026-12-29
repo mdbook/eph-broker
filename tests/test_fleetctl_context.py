@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 from fleetctl import context as X
 from fleetctl import inflight_check as I
 from fleetctl import tree_check
-from fleetctl.panes import BUSY, DIALOG, IDLE, UNSENT, Classification
+from fleetctl.panes import BUSY, DIALOG, IDLE, UNKNOWN, UNSENT, Classification
 
 import test_fleetctl_clear as TC     # the clear driver's fake pane, bus, loader and pager
 
@@ -1689,6 +1689,63 @@ class UnreadableLogTests(unittest.TestCase):
             with patch.object(X.hermes, "alive", return_value=False) as alive:
                 self.assertIs(X.session_alive(None, r, 5), False)
             alive.assert_called_once_with(r)
+
+
+class NotIdleLogTests(unittest.TestCase):
+    """The log line for an agent that stays above its ceiling while its pane is not idle."""
+    LINE = "fleetctl context: agent-a has been above its ceiling for %d min but not force-cleared: its pane reads %s"
+
+    def setUp(self):
+        self.tokens = {"agent-a": 170000}
+        self.states = {"agent-a": BUSY}
+        self.w, _, self.clear = watcher(self.tokens, pane_state=self.states)
+
+    def logged(self, *minutes):
+        """The watcher's warnings over sweeps at these minutes."""
+        with self.assertLogs("eph-broker.fleetctl.context", "WARNING") as cm:
+            X.log.warning("sentinel")                   # assertLogs fails on no output (assertNoLogs is 3.10+)
+            for m in minutes:
+                self.w.sweep(now=m * 60)
+        return [r.getMessage() for r in cm.records[1:]]
+
+    def test_busy_above_the_ceiling_is_logged_once_after_30_minutes(self):
+        self.assertEqual(self.logged(*range(0, 30)), [])                # up to 29 minutes
+        self.assertEqual(self.logged(*range(31, 90)), [self.LINE % (31, "busy")])
+        self.assertEqual(self.clear.calls, [])
+
+    def test_each_state_is_named_and_pane_text_is_not(self):
+        for state in (DIALOG, UNSENT, UNKNOWN):
+            with self.subTest(state=state):
+                self.w, _, _ = watcher(self.tokens)
+                self.w.observe = lambda n: Classification(state, "SECRET draft", "test")
+                self.assertEqual(self.logged(0, 31, 32), [self.LINE % (31, state)])
+
+    def test_below_the_ceiling_is_not_logged_and_restarts_the_time(self):
+        self.tokens["agent-a"] = 120000
+        self.assertEqual(self.logged(0, 60), [])
+        self.tokens["agent-a"] = 170000
+        self.assertEqual(self.logged(61, 90), [])
+        self.assertEqual(self.logged(92), [self.LINE % (31, "busy")])
+
+    def test_below_the_floor_starts_over(self):
+        self.assertEqual(len(self.logged(0, 31)), 1)
+        self.tokens["agent-a"] = 20000
+        self.assertEqual(self.logged(32), [])
+        self.tokens["agent-a"] = 170000
+        self.assertEqual(self.logged(33, 62), [])
+        self.assertEqual(self.logged(64), [self.LINE % (31, "busy")])
+
+    def test_a_busy_spell_does_not_restart_an_in_flight_hold(self):
+        pager = TC.Pager()
+        self.w, _, _ = watcher(self.tokens, pane_state=self.states, idle_s=0, inflight=True, page=pager.escalate)
+        self.states["agent-a"] = IDLE
+        with patch.object(self.w, "_inflight", return_value=X.TreeCheck(False, "a build")):
+            self.assertEqual(len(self.logged(0)), 1)
+            self.states["agent-a"] = BUSY
+            self.assertEqual(self.logged(120), [self.LINE % (120, "busy")])
+            self.states["agent-a"] = IDLE
+            self.assertEqual(self.logged(121, 240), [])                 # the same hold, not logged again
+        self.assertEqual(len(pager.pages), 1)                           # four hours since the hold began
 
 
 class ConfigTests(unittest.TestCase):

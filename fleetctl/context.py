@@ -23,7 +23,8 @@ V1 rules, per agent and sweep:
    (_CommandCheck). An idle agent held back by its tree is logged with the reason, once until the reason changes.
    With FLEETCTL_CONTEXT_INFLIGHT on, an agent with something still running, or where that cannot be told, is held
    back and logged the same way (fleetctl/inflight_check.py, or the row's `inflight_cmd`). The same such hold for
-   HOLD_PAGE_S is paged once, to where the clear driver's refusals go.
+   HOLD_PAGE_S is paged once, to where the clear driver's refusals go. An agent above its ceiling for more than
+   NOT_IDLE_LOG_S whose pane is not idle is logged with the pane's state, never pane text, and not paged.
 3. At or above the ceiling: one nudge DM to the agent over the fleetctl bus, asking it to save its state and send
    `clear-request`.
 
@@ -87,6 +88,7 @@ HOLD_PAGE_S = 4 * 3600.0        # the same in-flight hold for this long is paged
 # The status codes that mean only new content in a file: not a delete, rename, type change or merge conflict.
 _CONTENT_CHANGES = (" M", "M ", "MM", "A ", " A", "AM", "??")
 UNREADABLE_LOG_S = 1800.0       # an alive agent unreadable for this long is logged
+NOT_IDLE_LOG_S = 1800.0         # above the ceiling for longer than this with a pane that is not idle is logged
 DEFAULT_FLOORS_NAME = "context-floors.conf"
 DEFAULT_NUDGE = ("Your context is at {tokens} tokens, past your ceiling of {ceiling}. Reach a clean stopping point, "
                  "save your state, then send clear-request.")
@@ -723,6 +725,7 @@ class ContextWatcher:
         out = {"tokens": reading.tokens, "floor": limits.floor, "ceiling": limits.ceiling}
         st = self._state.setdefault(name, {"nudged": False, "cleared": False, "idle_since": None, "tokens": None,
                                            "held": None, "held_at": None, "paged": False,
+                                           "pane_held": None,       # the last logged reason of a pane not idle
                                            "nudged_at": 0,          # the token count the next nudge counts from
                                            "ceiling_since": None,   # above the ceiling without a break since then
                                            "attempt": None, "refused_at": None})        # the last force-clear
@@ -733,7 +736,8 @@ class ContextWatcher:
         elif st["ceiling_since"] is None:
             st["ceiling_since"] = now
         if reading.tokens < limits.floor:
-            st.update(nudged=False, cleared=False, idle_since=None, held=None, attempt=None, refused_at=None)
+            st.update(nudged=False, cleared=False, idle_since=None, held=None, pane_held=None, attempt=None,
+                      refused_at=None)
             return dict(out, state="below_floor")
         if self._force_clear(name, row, st, changed, limits, now):
             return dict(out, state="would_force_clear" if self.dry_run else "force_cleared")
@@ -802,6 +806,8 @@ class ContextWatcher:
         pane = self.observe(name)
         if pane.state != IDLE:
             st["idle_since"] = None                     # busy, a dialog, unsent text: not idle, start over
+            if st["ceiling_since"] is not None and now - st["ceiling_since"] > NOT_IDLE_LOG_S:
+                self._note_held(name, st, "its pane reads %s" % pane.state, now, idle=False)
             return False
         if st["idle_since"] is None or changed:
             st["idle_since"] = now                      # idle now, or it did something since the last sweep
@@ -837,9 +843,15 @@ class ContextWatcher:
         st["attempt"] = self.clear(name, retry=True) if retry else self.clear(name)
         return True
 
-    def _note_held(self, name, st, reason, now):
-        """Log why an idle agent is not force-cleared: once until the reason changes, not on every sweep."""
-        if reason != st["held"]:
+    def _note_held(self, name, st, reason, now, idle=True):
+        """Log why an agent is not force-cleared: once until the reason changes, not on every sweep. The reason of one
+        that is not idle is kept apart, so a busy spell does not restart the time _page_held counts."""
+        if not idle:
+            if reason != st["pane_held"]:
+                st["pane_held"] = reason
+                log.warning("fleetctl context: %s has been above its ceiling for %d min but not force-cleared: %s",
+                            name, (now - st["ceiling_since"]) // 60, reason)
+        elif reason != st["held"]:
             st.update(held=reason, held_at=now, paged=False)
             log.warning("fleetctl context: %s is idle above its floor but not force-cleared: %s", name, reason)
 

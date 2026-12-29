@@ -1633,6 +1633,14 @@ fleetctl context: helper is idle above its floor but not force-cleared: git fail
 fleetctl context: helper is idle above its floor but not force-cleared: the git check timed out after 10s
 ```
 
+An agent that has been above its ceiling for more than 30 minutes while its pane is not idle is logged the same way.
+The line names the state the pane reads as (`busy`, `dialog`, `unsent` or `unknown`), never pane text, and nobody is
+paged. A sweep that cannot read the agent restarts the 30 minutes.
+
+```
+fleetctl context: helper has been above its ceiling for 31 min but not force-cleared: its pane reads busy
+```
+
 An agent that cannot be read for 30 minutes while its session is alive is logged once as a warning, and once more
 when it reads again. The lines give its name and how long, never pane text, and nobody is paged. A session that is
 not running restarts the 30 minutes. When the broker cannot tell whether it is running, the time keeps counting but

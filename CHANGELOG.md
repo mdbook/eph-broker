@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The code and inbox workers' prompts now tell them to save fewer facts to shared memory, and which ones to leave out.
 - An agent whose DM to fleetctl has a request word such as `clear-request` in it, but also other text, is now told that
   nothing was done and what to send. Before, the DM was dropped with only a log line. See
   [docs/fleetctl.md](docs/fleetctl.md#request-words).

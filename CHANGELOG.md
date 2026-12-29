@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The dashboard header and the browser tab show the ticket icon from `assets/icon/` instead of the old two-bar square. The icon set is now blue, like the page.
 - The Agents page can interrupt a busy Claude Code agent: **Interrupt now** on a waiting message, or **Interrupt** next to
   Send, ends its turn and delivers the message right away. Off until the agent registers with `--interrupt-command`.
   Upgrade the directory before the clients. See [docs/agent-directory.md](docs/agent-directory.md#interrupt-now).

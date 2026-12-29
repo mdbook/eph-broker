@@ -30,6 +30,7 @@ import time
 from transcript_assets import transcript_basic, transcript_css, transcript_format, transcript_renderer, transcript_text
 
 import coalescer
+import icon_svg
 import site_env  # noqa: F401  config/site.conf carries the FLEET_*/SUPERVISOR_STATUS_PATH values
 import stream
 import tickets
@@ -983,7 +984,7 @@ PAGE = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <title>eph-broker</title>
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%232b57c9'/%3E%3Crect x='7' y='9.5' width='18' height='4.5' rx='2.2' fill='%23fff'/%3E%3Crect x='7' y='18' width='11.5' height='4.5' rx='2.2' fill='%23fff'/%3E%3C/svg%3E">
+<link rel="icon" type="image/svg+xml" href="__FAVICON__">
 <style>
   /* Tokens: one brand colour, the rest semantic. Every text pairing clears WCAG AA (4.5:1) in both themes.
      run/wait/block are always paired with an icon shape and a word, never colour alone. */
@@ -1037,9 +1038,7 @@ PAGE = r"""<!DOCTYPE html>
   .top{position:sticky;top:0;z-index:5;background:var(--s1);border-bottom:1px solid var(--line)}
   .top-in{max-width:1440px;margin:0 auto;padding:0 40px;height:64px;display:flex;align-items:center;gap:28px}
   .brand{display:flex;align-items:center;gap:10px;font-weight:650;font-size:16px;letter-spacing:-.01em;white-space:nowrap}
-  .logo{width:24px;height:24px;border-radius:7px;background:var(--brand);position:relative;flex:none}
-  .logo::before,.logo::after{content:"";position:absolute;left:22%;height:14%;border-radius:2px;background:var(--onbrand)}
-  .logo::before{top:30%;width:56%} .logo::after{top:56%;width:36%}
+  .logo{width:24px;height:24px;flex:none}
   .inst{font-weight:400;font-size:13px;color:var(--t2)}
   .dot{width:7px;height:7px;border-radius:50%;background:var(--run)}
   .dot.bad{background:var(--block)}
@@ -1456,7 +1455,7 @@ PAGE = r"""<!DOCTYPE html>
 </head>
 <body>
 <header class="top"><div class="top-in">
-  <div class="brand"><span class="logo" aria-hidden="true"></span><span class="d-only">eph-broker</span><span class="m-only vt" id="vt" role="heading" aria-level="1"></span><span class="inst" id="inst"></span><span class="dot" id="dot" title="state feed"></span></div>
+  <div class="brand"><img class="logo" src="__HEADER_ICON__" width="24" height="24" alt="" aria-hidden="true"><span class="d-only">eph-broker</span><span class="m-only vt" id="vt" role="heading" aria-level="1"></span><span class="inst" id="inst"></span><span class="dot" id="dot" title="state feed"></span></div>
   <nav class="nav" aria-label="Views">
     <a href="#now" data-view="now">Now</a><a href="#runs" data-view="runs">Runs</a>
     <a href="#queue" data-view="queue">Queue</a><a href="#fleet" data-view="fleet" id="tab-fleet">Fleet</a>
@@ -2697,7 +2696,9 @@ PAGE = (PAGE.replace('/* TRANSCRIPT_TEXT_HELPERS */', transcript_basic())
         .replace('/* TRANSCRIPT_FORMAT */', transcript_format())
         .replace('/* TRANSCRIPT_MARKDOWN */', transcript_text())
         .replace('/* TRANSCRIPT_RENDERER */', transcript_renderer())
-        .replace('/* TRANSCRIPT_CSS */', transcript_css()))
+        .replace('/* TRANSCRIPT_CSS */', transcript_css())
+        .replace('__FAVICON__', icon_svg.data_uri(icon_svg.FAVICON))
+        .replace('__HEADER_ICON__', icon_svg.data_uri(icon_svg.SMALL)))
 
 
 # A module view whose root carries data-fill (the Agents tab) gets exactly the viewport: the page itself never

@@ -15648,19 +15648,24 @@ def test_stream_status_probe_and_dash_close_labels():
 
 
 def test_dash_favicon_reuses_brand_mark():
-    """The served dash page carries an inline-SVG data-URI favicon in <head> that reuses the topbar
-    brand mark (brand-blue rounded square, two white bars), with no separate asset/route."""
+    """The served page draws the icons in assets/icon/, in the header and the favicon, both as data: URIs with no
+    separate asset/route. A changed icon file fails here until icon_svg.py has the same text."""
     import urllib.parse
     page = dash.PAGE
-    head = page[:page.index("</head>")]
-    m = re.search(r'<link rel="icon" type="image/svg\+xml" href="data:image/svg\+xml,([^"]+)">', head)
-    assert m, "favicon <link rel=icon> missing from dash.PAGE <head>"
-    svg = urllib.parse.unquote(m.group(1))
-    assert svg.startswith("<svg") and svg.endswith("</svg>"), svg
-    assert "#2b57c9" in svg and "linearGradient" not in svg, "solid fill = the light-theme --brand"
-    assert svg.count("rx=") == 3 and "fill='#fff'" in svg, "rounded square + two white bars"
-    assert "#" not in m.group(1), "raw '#' would truncate the data URI as a fragment"
-    ok("dash.PAGE <head> has an inline SVG data-URI favicon reusing the brand mark")
+    head, body = page.split("</head>", 1)
+    for where, html, pattern, name in (
+            ("favicon", head, r'<link rel="icon" type="image/svg\+xml" href="data:image/svg\+xml,([^"]+)">',
+             "favicon-16.svg"),
+            ("header", body, r'<div class="brand"><img class="logo" src="data:image/svg\+xml,([^"]+)" '
+                             r'width="24" height="24" alt="" aria-hidden="true">', "eph-broker-small.svg")):
+        m = re.search(pattern, html)
+        assert m, where + " icon missing from dash.PAGE"
+        assert "#" not in m.group(1), "raw '#' would truncate the data URI as a fragment"
+        with open(os.path.join(ROOT, "assets", "icon", name), encoding="utf-8") as f:
+            assert urllib.parse.unquote(m.group(1)) == f.read().rstrip("\n"), where + " is not assets/icon/" + name
+    # the old mark (a brand-blue tile with two bars) is gone
+    assert ".logo::before" not in page and "rx='9'" not in page
+    ok("dash.PAGE header and favicon carry the art from assets/icon/ as data: URIs")
 
 
 class _Fleet:

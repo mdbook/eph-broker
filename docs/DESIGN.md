@@ -216,12 +216,14 @@ status color for chips and pills, 8% `--block` for the error banner, 16% for sta
 
 - The name is always lowercase `eph-broker`, including at the start of a heading. Never "Eph-Broker" or
   "EPH broker".
-- In the dashboard header: a 24px `--brand` tile (7px radius) with two `--onbrand` bars, then the name at
-  16px/650, then the instance label in 13px `--t2` and a 7px live dot (`--run`, `--block` when the state feed
-  fails). The favicon is the same tile as an inline SVG.
-- The repository icon set (`assets/icon/`) is a coral ticket with a merge arrow on a dark tile. Use it for the
-  README, packages and anything outside the dashboard. Its colors and the file to pick for each display size
-  are in `assets/icon/README.md`.
+- In the dashboard header: `assets/icon/eph-broker-small.svg` at 24px, the same in light and dark, then the name at
+  16px/650 (on phones the view title), then the instance label in 13px `--t2` and a 7px live dot (`--run`,
+  `--block` when the state feed fails). The favicon is `assets/icon/favicon-16.svg`.
+- The icon set (`assets/icon/`) is a white ticket with a merge arrow on a tile in the brand blue. Use it everywhere: the
+  dashboard, the README and packages. Its colors and the file to pick for each display size are in
+  `assets/icon/README.md`.
+- The page embeds both icons as `data:` images, so their SVG ids cannot clash with ids on the page. The packages do
+  not ship `assets/`, so `icon_svg.py` holds an exact copy of the two files, and a test fails when they differ.
 
 ## API and log output
 
@@ -236,15 +238,13 @@ The JSON API and log line conventions are in [STANDARDS.md](STANDARDS.md#error-h
    change together.
 3. Radius has twelve distinct pixel values (2 to 14px) plus 999px, where a four-step scale would do.
 4. Transcript styles use half-pixel sizes (11.5, 12.5, 14.5px) outside the type scale.
-5. The dashboard logo and favicon (blue tile, two bars) do not match the repository icon set (coral ticket on
-   dark), and none of the icon set's colors appear in the UI.
-6. The running pill (`.pill.run`) uses `--brand` blue, while every other running indicator uses `--run` green.
-7. Hard-coded `#fff` on the switch knob and the bad toast text instead of a token.
-8. Several mono stacks (`.targs`, `.sline`, `.fpath`, `.pm`, `.cmd`, `details.harness .ln`) omit
+5. The running pill (`.pill.run`) uses `--brand` blue, while every other running indicator uses `--run` green.
+6. Hard-coded `#fff` on the switch knob and the bad toast text instead of a token.
+7. Several mono stacks (`.targs`, `.sline`, `.fpath`, `.pm`, `.cmd`, `details.harness .ln`) omit
    `"JetBrains Mono"`.
-9. The state-fetch error banner text is lowercase ("state fetch failed: ...") while all other UI copy is
+8. The state-fetch error banner text is lowercase ("state fetch failed: ...") while all other UI copy is
    sentence case.
-10. On the Now view's Running table the Tokens column is left-aligned; on Runs it is right-aligned.
-11. The error banner is capped at 1360px wide while the page is 1440px.
-12. The Details drawer's disclosure marker hangs outside the page gutter (`list-style-position: outside`).
-13. Seven inline `style=` attributes in the markup bypass the stylesheet.
+9. On the Now view's Running table the Tokens column is left-aligned; on Runs it is right-aligned.
+10. The error banner is capped at 1360px wide while the page is 1440px.
+11. The Details drawer's disclosure marker hangs outside the page gutter (`list-style-position: outside`).
+12. Seven inline `style=` attributes in the markup bypass the stylesheet.

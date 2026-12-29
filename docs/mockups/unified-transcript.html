@@ -68,9 +68,7 @@
   .top{position:sticky;top:0;z-index:5;background:var(--s1);border-bottom:1px solid var(--line)}
   .top-in{max-width:1440px;margin:0 auto;padding:0 40px;height:64px;display:flex;align-items:center;gap:28px}
   .brand{display:flex;align-items:center;gap:10px;font-weight:650;font-size:16px;letter-spacing:-.01em;white-space:nowrap}
-  .logo{width:24px;height:24px;border-radius:7px;background:var(--brand);position:relative;flex:none}
-  .logo::before,.logo::after{content:"";position:absolute;left:22%;height:14%;border-radius:2px;background:var(--onbrand)}
-  .logo::before{top:30%;width:56%} .logo::after{top:56%;width:36%}
+  .logo{width:24px;height:24px;flex:none}
   .inst{font-weight:400;font-size:13px;color:var(--t2)}
   .dot{width:7px;height:7px;border-radius:50%;background:var(--run)}
   .nav{display:flex;align-self:stretch;gap:4px}
@@ -554,7 +552,7 @@
 </head>
 <body>
 <header class="top"><div class="top-in">
-  <div class="brand"><span class="logo" aria-hidden="true"></span>eph-broker <span class="inst">demo</span><span class="dot" aria-hidden="true"></span></div>
+  <div class="brand"><img class="logo" src="../../assets/icon/eph-broker-small.svg" width="24" height="24" alt="" aria-hidden="true">eph-broker <span class="inst">demo</span><span class="dot" aria-hidden="true"></span></div>
   <nav class="nav" aria-label="Views">
     <a href="#">Now</a><a href="#">Runs</a><a href="#">Queue</a>
     <a href="#" id="nav-fleet">Fleet</a><a href="#" aria-current="page">Agents</a>

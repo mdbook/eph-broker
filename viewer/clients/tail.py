@@ -272,7 +272,8 @@ def follow(client, path, alive, interval=0.5, lines=2000, pull_every=PULL_SECOND
             if client.state.get('steer_dir') and time.monotonic() >= pull:
                 pull = time.monotonic() + min(idle, pull_every)
                 try:
-                    client.call('beat')
+                    if client.interrupts(client.call('beat')):
+                        pull = time.monotonic() + 1   # the hook reads the message now: show that soon
                     trouble = None
                 except (OSError, http.client.HTTPException, ValueError) as exc:
                     if str(exc) != trouble:

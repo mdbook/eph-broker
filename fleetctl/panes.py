@@ -35,6 +35,8 @@ DIALOG = "dialog"
 UNSENT = "unsent"
 UNKNOWN = "unknown"
 STATES = (IDLE, BUSY, DIALOG, UNSENT, UNKNOWN)
+# The detail of a BUSY pane whose turn has ended while a background task still runs.
+BACKGROUND_TASK = "a background task is running"
 # Not a classifier state: what PaneGate.wait_idle() answers when no two reads in a row agreed before its deadline.
 TIMEOUT = "timeout"
 
@@ -296,7 +298,7 @@ class ClaudeCodeClassifier(PaneClassifier):
         if _FOOTER_BUSY.search(footer):
             return Classification(BUSY, composer, "working indicator below the prompt", exact, dim)
         if _FOOTER_TASKS.search(footer):
-            return Classification(BUSY, composer, "a background task is running", exact, dim)
+            return Classification(BUSY, composer, BACKGROUND_TASK, exact, dim)
         if working is None:
             return Classification(UNKNOWN, None, "a task list runs off the top of the screen", False)
         if composer:

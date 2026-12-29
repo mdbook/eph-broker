@@ -219,7 +219,7 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
                 if not self.authorized():
                     return None
                 segments = urlsplit(self.path).path.split('/')
-                if len(segments) == 5 and segments[:3] == ['', 'api', 'agents'] and segments[4] == 'steer':
+                if len(segments) == 5 and segments[:3] == ['', 'api', 'agents'] and segments[4] in ('steer', 'interrupt'):
                     self.close_connection = True
                     if not auth.can_act(self.headers):
                         return self.send(403, {'ok': False, 'error': 'read-only viewer'})
@@ -232,8 +232,12 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
                         data = json.loads(body)
                         if not isinstance(data, dict):
                             raise Refused('expected a JSON object')
+                        name = unquote(segments[3])
+                        if segments[4] == 'interrupt':
+                            return self.send(200, directory.interrupt(name, data.get('id')))
                         return self.send(200, directory.queue_message(
-                            unquote(segments[3]), data.get('text'), auth.user(self.headers, self.peer())))
+                            name, data.get('text'), auth.user(self.headers, self.peer()),
+                            interrupt=data.get('interrupt') is True))
                     except (ValueError, RecursionError) as exc:
                         return self.send(getattr(exc, 'status', 400), {'ok': False, 'error': str(exc)})
                     except OSError:

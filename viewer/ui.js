@@ -264,7 +264,11 @@ const BASE_CSS = `
 /* delivery state of a message sent from this page */
 .ov-rc{display:inline-flex;align-items:center;margin-left:.5rem;vertical-align:.1em;font:600 .7rem/1.5 var(--sans);color:var(--dim);white-space:nowrap;
   padding:0 .45rem;border-radius:99px;background:var(--panel);border:1px solid var(--rule)}
-.ov-rc.pend{color:var(--amber)}.ov-rc.ok{color:var(--agent)}.ov-rc.bad{color:var(--bad)}
+.ov-rc.pend{color:var(--amber)}.ov-rc.ok{color:var(--agent)}.ov-rc.bad{color:var(--bad);white-space:normal;border-radius:12px}
+.ov-now{margin-left:.5rem;vertical-align:.1em;height:26px;padding:0 .7rem;border-radius:99px;cursor:pointer;font:600 .74rem/1 var(--sans);white-space:nowrap;
+  background:color-mix(in srgb,var(--bad) 14%,transparent);color:var(--bad);border:1px solid color-mix(in srgb,var(--bad) 60%,transparent)}
+.ov-now:hover{background:color-mix(in srgb,var(--bad) 22%,transparent)}
+@media (pointer:coarse),(max-width:720px){.ov-now{height:var(--ctl);padding:0 1rem}}
 /* system events (hooks, compaction, harness records): only with Everything on; errors always */
 .ov-sys .ov-gut{font-size:.68rem}
 .ov-sys .ov-who{font-size:.72rem;font-weight:500;color:var(--faint)}
@@ -529,11 +533,13 @@ export function steerHint(agent) {
 }
 
 // The composer's buttons. Idle, or with no way to interrupt: one Send. Working with an interrupt route: Stop,
-// Interrupt and Queue (Send becomes Queue: the message waits here for the turn to end).
-export function sendMode(working, canInterrupt, name) {
-  const split = !!(working && canInterrupt);
-  return {split, label: split ? 'Queue' : 'Send',
-    hint: split ? (name || 'The agent') + ' is busy. Queue waits for this turn to end; Stop or Interrupt ends it now.' : ''};
+// Interrupt and Queue (Send becomes Queue: the message waits here for the turn to end). An agent that reads messages
+// at its next tool call (midTurn) keeps Send and only gets Interrupt beside it.
+export function sendMode(working, canInterrupt, name, midTurn) {
+  const force = !!(working && canInterrupt), split = force && !midTurn;
+  return {split, force, label: split ? 'Queue' : 'Send',
+    hint: split ? (name || 'The agent') + ' is busy. Queue waits for this turn to end; Stop or Interrupt ends it now.'
+      : force ? 'Send arrives at the next tool call. Interrupt ends this turn and delivers it now.' : ''};
 }
 
 // A one-line "what it is doing" note split into the work and who it waits on, so the wait can stand out.
@@ -689,6 +695,7 @@ function composer(opts) {
   stop.type = 'button'; force.type = 'button'; send.type = 'submit';
   stop.title = 'Stop ' + opts.name + "'s current turn";
   force.title = 'Interrupt ' + opts.name + "'s current turn now and send this message";
+  force.setAttribute('aria-label', 'Interrupt and send now');
   acts.append(stop, force, send, more.wrap);
   box.append(attach, input, acts);
   qr.setAttribute('role', 'group'); qr.setAttribute('aria-label', 'Quick replies');
@@ -702,16 +709,14 @@ function composer(opts) {
   const store = composeStore(opts.name);
   function paint() {
     for (const b of [input, send, stop, force, ...qr.children]) b.disabled = !canSend || busy;
-    const mode = sendMode(working && canSend, !!opts.interrupt, opts.name);
-    stop.hidden = force.hidden = !mode.split;
+    const mode = sendMode(working && canSend, !!opts.interrupt, opts.name, opts.midTurn);
+    stop.hidden = !mode.split; force.hidden = !mode.force;
     send.textContent = mode.label;
     send.title = mode.split ? opts.name + ' is busy: this waits in the queue and goes when the turn ends (Enter)'
       : 'Send (Enter). Shift+Enter for a new line';
     const items = [];
-    if (mode.split) {
-      items.push({label: 'Stop', note: 'ends the turn', bad: true, disabled: busy, run: doStop},
-        {label: 'Interrupt', note: 'ends the turn, sends now', bad: true, disabled: busy, run: doForce});
-    }
+    if (mode.split) items.push({label: 'Stop', note: 'ends the turn', bad: true, disabled: busy, run: doStop});
+    if (mode.force) items.push({label: 'Interrupt', note: 'ends the turn, sends now', bad: true, disabled: busy, run: doForce});
     if (list.length) {
       if (items.length) items.push('hr');
       items.push({heading: 'Quick replies'}, ...list.map((r) => ({label: r.label, disabled: !canSend || busy, run: () => submit(r.text)})));
@@ -725,15 +730,30 @@ function composer(opts) {
     input.style.height = '';
     if (input.scrollHeight > input.clientHeight) input.style.height = (input.scrollHeight + input.offsetHeight - input.clientHeight) + 'px';
   }
+  // A message that waits for the next tool call can be pushed through while the agent works.
+  const urgent = (rec) => !!(opts.now && canSend && working && rec.state === 'queued' && rec.via !== 'wake' && rec.interrupt !== 'asked' && rec.interrupt !== 'done');
+  async function doNow(id) {
+    const rec = mine.get(id);
+    if (!rec || !urgent(rec)) return;
+    Object.assign(rec, {interrupt: 'asked', note: ''}); receipt(id, rec);
+    try { await opts.now(id); }
+    catch (err) { if (rec.state === 'queued') { Object.assign(rec, {interrupt: 'failed', note: err.message}); receipt(id, rec); } }
+  }
   function receipt(id, rec) {
     const sink = opts.sink && opts.sink();
+    rec.urgent = urgent(rec);
     if (sink) sink({type: 'broker', subtype: 'web_message', id, state: rec.state, via: rec.via || 'tool',
-      reason: rec.reason, text: rec.text, timestamp: new Date().toISOString()});
+      reason: rec.reason, interrupt: rec.interrupt, note: rec.note, urgent: rec.urgent, text: rec.text, timestamp: rec.at});
     if (rec.li) {
-      rec.li.lastChild.textContent = steerState(rec.state, rec.reason);
-      rec.li.lastChild.className = 'ov-qs' + (rec.state === 'delivered' || (rec.state === 'dm_sent' && !rec.reason) ? ' ok' : '');
+      const state = rec.li.querySelector('.ov-qs'), now = rec.li.querySelector('.ov-now');
+      state.textContent = rec.state === 'queued' && interruptState(rec.interrupt, rec.note) || steerState(rec.state, rec.reason);
+      state.className = 'ov-qs' + (rec.state === 'delivered' || (rec.state === 'dm_sent' && !rec.reason) ? ' ok' : '');
+      if (now) now.remove();
+      if (rec.urgent) rec.li.append(nowButton(() => doNow(id)));
     }
   }
+  // The buttons on waiting messages come and go with the agent's turn.
+  function offers() { for (const [id, rec] of mine) if (!!rec.urgent !== urgent(rec)) receipt(id, rec); }
   async function submit(text, via) {
     if (!canSend || busy || !text.trim()) return false;
     busy = true; why = ''; paint();
@@ -741,7 +761,7 @@ function composer(opts) {
       const result = await (via || opts.send)(text);
       const id = typeof result === 'string' ? result : result && result.id;
       if (typeof id === 'string') {
-        const rec = {text, state: 'queued', li: null, ...(typeof result === 'object' ? result : {})};
+        const rec = {text, state: 'queued', li: null, at: new Date().toISOString(), ...(typeof result === 'object' ? result : {})};
         mine.set(id, rec);
         const sink = opts.sink && opts.sink();
         if (!sink) {
@@ -819,12 +839,12 @@ function composer(opts) {
     finally { busy = false; paint(); }
   }
   async function doForce() {
-    if (!input.value.trim()) return doStop();
+    if (!input.value.trim()) { if (opts.stop) return doStop(); input.focus(); return; }
     await submitDraft(opts.interrupt);
   }
   async function sendNow() {
     if (!canSend || busy || !input.value.trim()) return;
-    if (sendMode(working && canSend, !!opts.interrupt).split) { hold(input.value); sentDraft(input.value); input.focus(); return; }
+    if (sendMode(working && canSend, !!opts.interrupt, opts.name, opts.midTurn).split) { hold(input.value); sentDraft(input.value); input.focus(); return; }
     await submitDraft();
   }
   stop.onclick = doStop;
@@ -860,19 +880,23 @@ function composer(opts) {
       for (const m of states || []) {
         const rec = mine.get(m.id);
         const state = m.state === 'pending' ? 'queued' : m.state;
-        if (!rec || rec.state === 'delivered' || rec.state === state) continue;
-        Object.assign(rec, m, {state});
+        // A poll from before an interrupt says nothing about it, nor does the directory about one it refused.
+        const cut = m.interrupt ? {interrupt: m.interrupt, note: m.note || ''} : {interrupt: rec && rec.interrupt, note: rec && rec.note};
+        if (!rec || rec.state === 'delivered' || (rec.state === state && rec.interrupt === cut.interrupt && rec.note === cut.note)) continue;
+        Object.assign(rec, m, cut, {state});
         receipt(m.id, rec);
       }
+      offers();
       paint();
       if (!working) flush();
     },
     // The agent is mid-turn: offer Stop, Interrupt and Queue. When the turn ends the queue goes out.
     working(flag) {
       if (working === !!flag) return;
-      working = !!flag; paint();
+      working = !!flag; paint(); offers();
       if (!working) flush();
     },
+    now: doNow,
   };
 }
 
@@ -890,16 +914,44 @@ async function paneMessage(agent, text) {
 
 // current() is the agent as last polled: whether it is idle decides the way the message goes. No send or stop is tied to
 // the page: leaving halfway through an interrupt would stop the turn and lose the message.
-function steerSend(base, name, current) {
+function steerSend(base, name, current, interrupt = false) {
   return async (text) => {
     if (viaPane(current())) return paneMessage(current(), text);
     const response = await viewFetch(base + 'api/agents/' + encodeURIComponent(name) + '/steer', {
-      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({text}),
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(interrupt ? {text, interrupt} : {text}),
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || 'HTTP ' + response.status);
     return {...data, state: data.state === 'pending' ? 'queued' : data.state};
   };
+}
+
+// The composer's options for an agent that reads messages at its next tool call. Its client may also know how to end
+// the turn it is in (can_interrupt): then a message can go right away, from the composer or once it waits.
+function steerOpts(base, name, current) {
+  const agent = current(), opts = {send: steerSend(base, name, current), hint: steerHint(agent), midTurn: true};
+  if (!agent.can_interrupt) return opts;
+  return {...opts, interrupt: steerSend(base, name, current, true), now: async (id) => {
+    const response = await viewFetch(base + 'api/agents/' + encodeURIComponent(name) + '/interrupt', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id}),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'HTTP ' + response.status);
+  }};
+}
+const interruptible = (agent) => !!agent.can_interrupt && agent.status === 'busy';
+
+// What became of an interrupt while its message still waits.
+export function interruptState(state, note) {
+  return state === 'asked' ? 'Interrupting…' : state === 'done' ? 'Interrupted, it reads this now'
+    : state === 'failed' ? 'Not interrupted: ' + (note || 'no reason given') + '. Queued for the next tool call' : '';
+}
+
+function nowButton(run) {
+  const b = el('button', 'ov-now', 'Interrupt now');
+  b.type = 'button'; b.title = 'End the current turn and deliver this message now';
+  b.onclick = run;
+  return b;
 }
 
 // The sidecar's say / stop routes for one session. Interrupt is stop, then say.
@@ -1240,9 +1292,13 @@ function messageRows(g, o = {}) {
   if (user) {
     if (g.text) clamped(el('span', 'ov-tx', g.text), g.text, bd, g.key, o.open);
     if (g.stateLabel) {
-      const chip = el('span', 'ov-rc ' + (g.stateCls || ''), g.stateLabel);
-      if (bd.lastChild && bd.lastChild.classList.contains('ov-tgl')) bd.insertBefore(chip, bd.lastChild);
-      else bd.append(chip);
+      const marks = [el('span', 'ov-rc ' + (g.stateCls || ''), g.stateLabel)];
+      if (g.urgent && o.onNow) {
+        marks.push(nowButton(() => o.onNow(g.webId)));
+        marks[1].dataset.now = g.webId;
+      }
+      if (bd.lastChild && bd.lastChild.classList.contains('ov-tgl')) bd.lastChild.before(...marks);
+      else bd.append(...marks);
     }
   } else clamped(replyNode(g.text), g.text, bd, g.key, o.open);
   const r = rowEl(user ? 'ov-in' : 'ov-ag', gutter(g.who, g.source, g.ts), bd);
@@ -1496,7 +1552,7 @@ function newest(items, n) {
 // A Claude Code or Codex agent, live: tail records from the broker's transcript stream painted into `log` with the
 // same rows as a hermes session. Records are keyed by their stream id, so a reconnect that replays them merges
 // instead of doubling. System events (hooks, compaction, harness records) show only under Everything; errors always.
-// o: {name, url, limit, scroll, empty, onNote(text), onPaint(), onCount(hidden)}.
+// o: {name, url, limit, scroll, empty, onNote(text), onPaint(), onCount(hidden), onNow(id)}.
 const TAIL_CAP = 1000;
 function tailView(log, o) {
   const items = new Map(), twins = new Map(), openKeys = new Set(), openText = new Set();
@@ -1517,9 +1573,12 @@ function tailView(log, o) {
     const hidden = list.filter((it) => it.kind === 'sys' && !it.err).length;
     if (!every) list = list.filter((it) => it.kind !== 'sys' || it.err);
     if (o.limit) list = newest(list, o.limit);
-    const nodes = turnNodes(groupTurns(list), openKeys, allOpen, {name: o.name, open: openText});
+    const nodes = turnNodes(groupTurns(list), openKeys, allOpen, {name: o.name, open: openText, onNow: o.onNow});
     if (!nodes.length) nodes.push(el('p', 'ov-empty', o.empty || 'Nothing said yet.'));
+    const at = document.activeElement, held = at && at.classList.contains('ov-now') ? at.dataset.now : null;
     lw.replaceChildren(...nodes, latest);
+    // New rows replace the old ones: a focused button keeps the keyboard.
+    if (held) for (const b of lw.querySelectorAll('.ov-now')) if (b.dataset.now === held) b.focus({preventScroll: true});
     if (follow && o.scroll !== false) log.scrollTop = log.scrollHeight;
     if (o.onCount) o.onCount(hidden);
     if (o.onPaint) o.onPaint();
@@ -1862,7 +1921,10 @@ export function mount(el0, ctx = {}) {
     if (hermesComp) {
       comp.update(ctx.canAct && agent.can_steer, ctx.canAct ? NO_MESSAGES(agent.name) : READ_ONLY, replies, [], '');
       comp.working(working);
-    } else comp.update(ctx.canAct, READ_ONLY, replies, agent.steer_messages, steerHint(agent));
+    } else {
+      comp.update(ctx.canAct, READ_ONLY, replies, agent.steer_messages, steerHint(agent));
+      comp.working(interruptible(agent));
+    }
   }
 
   async function showAgent(agent) {
@@ -1879,15 +1941,14 @@ export function mount(el0, ctx = {}) {
     detail.setAttribute('aria-label', agent.name);
     detail.replaceChildren(shell.ov);
     if (agent.can_steer_pull) {
-      comp = composer({name: agent.name, signal: ctx.signal,
-        send: steerSend(base, agent.name, () => agents.find((a) => a.name === agent.name)),
-        hint: steerHint(agent), sink: () => view && view.note});
+      comp = composer({name: agent.name, signal: ctx.signal, sink: () => view && view.note,
+        ...steerOpts(base, agent.name, () => agents.find((a) => a.name === agent.name) || agent)});
     }
     if (agent.can_tail) {
       updateHead(agent);
       if (comp) shell.ov.append(comp.form);
       view = tailView(shell.log, {name: agent.name, from: agent.pane_from,
-        url: base + 'api/agents/' + encodeURIComponent(agent.name) + '/transcript',
+        url: base + 'api/agents/' + encodeURIComponent(agent.name) + '/transcript', onNow: (id) => comp && comp.now(id),
         onNote: (text) => shell.setNote(text), onPaint: () => shell.refind(), onCount: (n) => shell.setHidden(n)});
       return;
     }
@@ -2112,9 +2173,10 @@ const WEB_STATE = {
 };
 function webItem(o, ts) {
   const state = ['sent', 'waking'].includes(o.state) ? 'queued' : String(o.state || 'queued');
-  const label = (WEB_STATE[state] || WEB_STATE.queued)(o.via, o.reason);
-  const item = {kind: 'user', key: 'w' + o.id, web: true, who: 'you', source: 'web', ts, state,
-    stateLabel: label, stateCls: state === 'not_delivered' ? 'bad' : state === 'queued' || (state === 'dm_sent' && o.reason) ? 'pend' : 'ok'};
+  const cut = state === 'queued' ? interruptState(o.interrupt, o.note) : '';
+  const label = cut || (WEB_STATE[state] || WEB_STATE.queued)(o.via, o.reason);
+  const item = {kind: 'user', key: 'w' + o.id, web: true, webId: String(o.id), who: 'you', source: 'web', ts, state,
+    urgent: !!o.urgent, stateLabel: label, stateCls: state === 'not_delivered' || (cut && o.interrupt === 'failed') ? 'bad' : state === 'queued' || (state === 'dm_sent' && o.reason) ? 'pend' : 'ok'};
   if (state === 'reply') item.reply = String(o.text || '');
   else if (o.text) item.text = String(o.text);
   return item;
@@ -2317,7 +2379,7 @@ export function quickView(el0, agentName, ctx = {}) {
     const ok = !!ctx.canAct && (mode === 'tail' ? agent.can_steer_pull : agent.can_steer);
     comp.update(ok, ctx.canAct ? NO_MESSAGES(agentName) : READ_ONLY,
       replies, agent.steer_messages, mode === 'tail' ? steerHint(agent) : '');
-    comp.working(mode === 'view' && running);
+    comp.working(mode === 'view' ? running : interruptible(agent));
   }
 
   // Claude Code / Codex: the tail stream, the newest few turns.
@@ -2325,7 +2387,8 @@ export function quickView(el0, agentName, ctx = {}) {
     mode = 'tail';
     feed = tailView(shell.log, {name: agentName, from: agent.pane_from,
       url: base + 'api/agents/' + encodeURIComponent(agentName) + '/transcript',
-      limit: QUICK_ROWS, onNote: (text) => shell.setNote(text), onPaint: () => shell.refind(), onCount: (n) => shell.setHidden(n)});
+      limit: QUICK_ROWS, onNow: (id) => comp && comp.now(id),
+      onNote: (text) => shell.setNote(text), onPaint: () => shell.refind(), onCount: (n) => shell.setHidden(n)});
   }
 
   // hermes: the sidecar's event stream, through this module's proxy, in the tab's own renderer.
@@ -2365,8 +2428,8 @@ export function quickView(el0, agentName, ctx = {}) {
       else if (agent.can_view) startView();
       else shell.setNote(agentName + ' does not share its transcript, so only its presence shows here.');
       if (agent.can_steer_pull && mode === 'tail') {
-        comp = composer({name: agentName, send: steerSend(base, agentName, () => agent), signal: controller.signal,
-          hint: steerHint(agent), sink: () => feed && feed.note});
+        comp = composer({name: agentName, signal: controller.signal, sink: () => feed && feed.note,
+          ...steerOpts(base, agentName, () => agent)});
       } else if (mode === 'view') {
         comp = composer({name: agentName, max: 8000, slash: true, signal: controller.signal,
           send: acts.say, interrupt: acts.interrupt, stop: acts.stop});

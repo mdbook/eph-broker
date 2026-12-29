@@ -180,7 +180,8 @@ In the Agents tab, pick the registered agent and use the message box or a quick 
 The composer accepts up to 4000 characters. Busy agents show **Queued**, then **Delivered**
 after the hook's log record reaches the directory on a beat. Idle agents use their configured
 wake channel instead, as described below; without one (and without a [DM fallback](#dm-fallback))
-the UI says **Not delivered: agent idle, no wake channel**. There is no Stop-hook injection.
+the UI says **Not delivered: agent idle, no wake channel**. There is no Stop-hook injection. To deliver sooner, see
+[Interrupt now](#interrupt-now).
 The hook labels each message as operator feedback sent via the Agents tab, with the sender
 and UTC queue time, separately from the tool's output. Existing permissions and constraints
 still apply. Message delimiters are neutralised in the body, and sender metadata is kept
@@ -212,7 +213,7 @@ Protocol and recovery:
   like a file from `steer.enqueue`: dotfile, fsync, atomic rename, 0700 directories and 0600 files.
   All steer-path components refuse symlinks. The next beat includes `steer_queued: [id]`.
 * The client tails `log.jsonl` and reports `steer_delivered: [id]` on the beat. List
-  snapshots expose `steer_messages: [{id, state, via?, reason?}]`, not message text or sender names.
+  snapshots expose `steer_messages: [{id, state, via?, reason?, interrupt?, note?}]`, not message text or sender names.
   The hook prints and flushes context first, then writes a delivered record with
   `output_confirmed: true`, then removes its `.delivered` claim. A normal delivery is
   once, including retrying a lost beat response. Delivery across crashes is at-least-once:
@@ -236,6 +237,54 @@ Protocol and recovery:
   Explicit deregistration clears that registration's server queue; finish outstanding
   deliveries first. Treat both state directories as private message storage and remove
   obsolete local steer directories when retiring an agent.
+
+### Interrupt now
+
+A message to a busy agent waits for its next tool call. During a long command that can take minutes. With an interrupt
+command on the agent's side, the page offers **Interrupt now** on the waiting message, and **Interrupt** next to Send
+while the agent works. Either one ends the turn the agent is in and starts a new one that reads every waiting message,
+oldest first. It is off by default: no command, no button.
+
+For a Claude Code agent in tmux, add the shipped command to its registration:
+
+```sh
+python3 -m viewer.clients.agentdir --state agentdir-state/demo.json register \
+  --kind claude-code --ttl 30 --steer-dir "$PWD/agentdir-state/demo-steer" \
+  --interrupt-command "python3 -m viewer.clients.tmux_turn --socket /path/to/tmux.sock --session demo"
+```
+
+Leave out `--socket` for your own default tmux server. Then install the same `steer.py` command as above as the agent's
+**UserPromptSubmit** hook too, so that the new turn gets the message at once instead of at its first tool call:
+
+```json
+{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"python3 -I /opt/eph-broker/viewer/steer.py /absolute/path/agentdir-state/demo-steer"}]}]}}
+```
+
+As that hook it also hands over anything that still waits whenever a turn starts. With nothing waiting it prints nothing.
+
+What happens on a click:
+
+1. The directory marks the message, and the agent's client sees that on its next pull (every five seconds with `tail`).
+   The client takes the waiting files out of the inbox first, because a hook that runs while its turn is cut off would
+   confirm a message the agent never sees. If the hook already had the message, nothing is interrupted.
+2. The client runs the command with `stop` added. `tmux_turn` reads the pane, presses Escape once if a turn is running,
+   and waits for it to end. A turn that ended by itself is fine.
+3. The files go back into the inbox, whatever the command answered.
+4. After a successful `stop`, the client runs the command with `resume` added. `tmux_turn` reads the pane again, types one
+   fixed line (`--prompt` changes it) and presses Enter. The message itself is never typed into the pane.
+
+`tmux_turn` refuses when a question or permission dialog is open (Escape would answer it), when the prompt holds unsent
+text, and when it cannot read the pane. The message then stays queued and its chip says why. The same goes for a command
+that fails, or an agent that does not answer within a minute.
+
+Any other command works as well, for another harness or terminal. It runs without a shell, as the account of the client,
+with a 20 second limit per step. Exit 0 means the step worked. The first line it prints is shown on the page when a step
+fails. It never gets the message or the sender.
+
+Whoever may send messages may interrupt; the server checks it the same way. On the wire, `POST /api/agents/NAME/interrupt`
+takes `{id: "..."}`, and `/steer` takes `interrupt: true` with the text. Beat responses carry `steer_interrupt: [id]` until
+the client reports `steer_interrupted: {id: {ok, note}}`. Upgrade the directory before the clients: an older directory
+refuses to register an agent with the `interrupt` cap.
 
 ### Idle-agent delivery
 
@@ -625,7 +674,7 @@ The command can reach agents on any box, so one server can take messages for age
 UI routes are `/healthz`, the page's own files (`/ui.js`, `/pane.js`, `/transcript.js`, `/transcript.css`,
 `/vendor/...`, `/hermes-ui/...`, and `/` in standalone mode), `/fleet-index`, `/api/agents`,
 `/api/agents/NAME/events` (SSE presence snapshots every five seconds, ending with null on removal),
-`/api/agents/NAME/transcript` (SSE, for `tail` agents) and POST `/api/agents/NAME/steer`. `ui.js` exports `mount(el, ctx)` and
+`/api/agents/NAME/transcript` (SSE, for `tail` agents) and POST `/api/agents/NAME/steer` and `/interrupt`. `ui.js` exports `mount(el, ctx)` and
 `quickView(el, name, ctx)`; `ctx.baseUrl` optionally prefixes routes, and `ctx.signal` or the
 returned function unmounts it. All agent text
 is rendered with textContent. Hermes agents with a view add the routes in
@@ -665,7 +714,7 @@ precision so consecutive commands work within one second. Bodies are limited to 
 Register includes `{name,kind,caps,ttl,view_url?,status?}` (`register --view-url URL` in the CLI); optional status is `busy` or `idle`
 and restores presence atomically with registration. Without it, a new entry starts as `live`.
 TTL is 3..86400 seconds. Allowed kinds are
-`hermes`, `claude-code`, `codex`, `generic`; caps are `view`, `steer`, `steer-pull`, `tail`. A name owned by
+`hermes`, `claude-code`, `codex`, `generic`; caps are `view`, `steer`, `steer-pull`, `interrupt`, `tail`. A name owned by
 another live/grey kid cannot be replaced. Beat optionally includes `{status:"busy"|"idle"}`.
 
 `AGENTDIR_VIEW_ALLOW` defaults empty (no view URLs accepted). Comma-separated rules are

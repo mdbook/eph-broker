@@ -389,6 +389,9 @@ mode = sendMode(true, true, 'atlas');
 assert(mode.split && mode.label === 'Queue' &&
   mode.hint === 'atlas is busy. Queue waits for this turn to end; Stop or Interrupt ends it now.', 'working: Stop, Interrupt, Queue');
 assert(!sendMode(true, false, 'atlas').split, 'no interrupt route: no split');
+mode = sendMode(true, true, 'atlas', true);
+assert(!mode.split && mode.force && mode.label === 'Send' && mode.hint.includes('next tool call'), 'read mid-turn: Send and Interrupt');
+assert(!sendMode(false, true, 'atlas', true).force, 'idle: nothing to interrupt');
 const calls = [];
 globalThis.fetch = async (url, init) => {
   calls.push([url.split('/').pop(), JSON.parse(init.body), init.headers.get('X-Broker-Action')]);
@@ -1188,6 +1191,97 @@ class Pages(BrowserTest):
                 for row in rows[:3]:
                     assert abs(row['over'] - row['under']) <= 3, row
                 assert rows[3]['over'] <= 12, rows[3]
+            page.close()
+
+    def test_interrupt_now_on_a_waiting_message(self):
+        # Sent to a busy Claude Code agent: the row offers Interrupt now until the message is read, and says what came
+        # of it. The composer has Interrupt beside Send, on a phone in its menu.
+        import re
+        import dash
+        css = re.search(r'<style>(.*?)</style>', dash.PAGE, re.S).group(1)
+        script = (Path(__file__).parent.parent / 'viewer' / 'ui.js').read_text()
+        agent = {'name': 'kestrel', 'kind': 'claude-code', 'status': 'busy', 'age': 4, 'can_tail': True,
+                 'can_steer_pull': True, 'can_interrupt': True}
+        posts, answers = [], {}
+
+        def answer(route):
+            path = route.request.url.split('?')[0]
+            if route.request.method == 'POST':
+                action, data = path.split('/')[-1], json.loads(route.request.post_data)
+                posts.append((action, data))
+                if action in answers:
+                    return route.fulfill(status=409, body=json.dumps({'error': answers[action]}), content_type='application/json')
+                mid = data.get('id') or 'm%d' % len(posts)
+                body = dict(ok=True, id=mid, state='pending', **({'interrupt': 'asked'} if action == 'interrupt' or data.get('interrupt') else {}))
+                return route.fulfill(body=json.dumps(body), content_type='application/json')
+            body, kind = ((script, 'text/javascript') if path.endswith('/ui.js') else
+                          (json.dumps({'quick_replies': [], 'agents': [agent]}), 'application/json')
+                          if path.endswith('/api/agents') else ('{}', 'application/json') if '/api/' in path else
+                          ('<!doctype html><meta name="viewport" content="width=device-width"><style>' + css + '</style><main></main>', 'text/html'))
+            route.fulfill(body=body, content_type=kind)
+        stream = """window.EventSource = class { constructor() { window.stream = this; } addEventListener() {} close() {} };"""
+        for width, height in ((1440, 900), (390, 844)):
+            posts.clear(); answers.clear(); agent.update(status='busy', steer_messages=[])
+            page = self.browser.new_page(viewport={'width': width, 'height': height})
+            page.clock.install()
+            page.add_init_script(stream)
+            page.route('**/*', answer)
+
+            def poll(*messages, **changes):
+                agent.update(steer_messages=list(messages), **changes)
+                with page.expect_response('**/api/agents'):
+                    page.clock.run_for(5100)
+                page.clock.run_for(100)
+            page.goto('http://view.example.test/#kestrel')
+            page.evaluate("""async () => { (await import('/ui.js')).mount(document.querySelector('main'), {canAct: true}); }""")
+            page.wait_for_selector('.ov-msg')
+            page.fill('.ov-msg', 'Stop, wrong branch')
+            page.click('.ov-send')
+            page.wait_for_function("document.querySelector('.ov-send').disabled === false")
+            page.clock.run_for(100)
+            assert posts == [('steer', {'text': 'Stop, wrong branch'})]
+            chip, now = page.locator('.ov-in .ov-rc'), page.locator('.ov-in .ov-now')
+            assert chip.inner_text() == 'Queued for the next tool call' and now.count() == 1
+            shot(page, 'interrupt-queued-%dx%d.png' % (width, height))
+            # New rows replace old ones while the agent works; the keyboard stays on the button.
+            now.focus()
+            page.evaluate("""stream.onmessage({lastEventId: 'e:1', data: JSON.stringify({type: 'assistant',
+              timestamp: '2026-12-01T14:00:00Z', message: {content: [{type: 'text', text: 'Still going.'}]}})})""")
+            page.clock.run_for(100)
+            assert page.evaluate("document.activeElement.classList.contains('ov-now')")
+            page.keyboard.press('Enter')
+            page.clock.run_for(100)
+            assert posts[1:] == [('interrupt', {'id': 'm1'})]
+            assert chip.inner_text() == 'Interrupting…' and now.count() == 0
+            poll({'id': 'm1', 'state': 'queued'})   # an answer from before the click
+            assert chip.inner_text() == 'Interrupting…'
+            poll({'id': 'm1', 'state': 'queued', 'interrupt': 'failed', 'note': 'a question is open in its pane'})
+            assert chip.inner_text() == 'Not interrupted: a question is open in its pane. Queued for the next tool call'
+            assert now.count() == 1 and not page.evaluate('document.documentElement.scrollWidth > innerWidth')
+            shot(page, 'interrupt-failed-%dx%d.png' % (width, height))
+            answers['interrupt'] = 'this message is no longer waiting'
+            now.click()
+            page.wait_for_function("document.querySelector('.ov-in .ov-rc').textContent.includes('no longer waiting')")
+            poll({'id': 'm1', 'state': 'queued', 'interrupt': 'done'})
+            assert chip.inner_text() == 'Interrupted, it reads this now' and now.count() == 0
+            poll({'id': 'm1', 'state': 'delivered', 'interrupt': 'done'})
+            assert chip.inner_text() == 'Read mid-turn' and now.count() == 0
+            # From the composer: one request sends and interrupts. No Stop, no Queue.
+            assert page.inner_text('.ov-send') == 'Send' and page.locator('.ov-stop').is_hidden()
+            page.fill('.ov-msg', 'Right now')
+            if width > 720:
+                page.click('.ov-force')
+            else:
+                assert page.locator('.ov-force').is_hidden()
+                page.click('.ov-cmore')
+                page.locator('.ov-acts [role=menuitem]').filter(has_text='Interrupt').click()
+            page.wait_for_function("document.querySelectorAll('.ov-in').length === 2 || (window.stream, false)", polling=50)
+            assert posts[-1] == ('steer', {'text': 'Right now', 'interrupt': True}), posts
+            assert chip.last.inner_text() == 'Interrupting…' and page.input_value('.ov-msg') == ''
+            # Idle: nothing to end, so nothing offers it.
+            poll({'id': 'm1', 'state': 'delivered'}, {'id': 'm%d' % len(posts), 'state': 'queued', 'interrupt': 'failed', 'note': 'x'},
+                 status='idle')
+            assert now.count() == 0 and page.locator('.ov-force').is_hidden()
             page.close()
 
     def test_polls_leaving_and_failures_lose_nothing(self):

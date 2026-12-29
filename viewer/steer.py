@@ -343,7 +343,7 @@ def hook_command(key, python=None):
                                              subject_dir(key)))
 
 
-def deliver(sdir, now=None):
+def deliver(sdir, now=None, event="PostToolUse"):
     """Claim queued messages, emit and flush context, then confirm delivery and remove claims.
 
     Output must precede every delivered record. If output or logging fails, leave claims for retry.
@@ -385,9 +385,9 @@ def deliver(sdir, now=None):
     text = "\n\n".join(out) or None
     if not text:
         return None
-    # PostToolUse plain stdout is only shown in verbose mode. additionalContext reaches the model,
+    # Plain stdout of a PostToolUse hook is only shown in verbose mode. additionalContext reaches the model,
     # but does not create a user-role turn; the framing above makes the message's origin explicit.
-    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}),
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}),
           flush=True)
     for got, msg in claims:
         try:
@@ -424,7 +424,9 @@ def main(argv):
     if len(argv) != 2 or not for_main_agent(event):
         return 0
     try:
-        deliver(argv[1])
+        # As a UserPromptSubmit hook it hands over what still waits when a turn starts, for example after an interrupt.
+        name = json.loads(event).get("hook_event_name")
+        deliver(argv[1], event=name if name == "UserPromptSubmit" else "PostToolUse")
     except Exception:
         return 0
     return 0

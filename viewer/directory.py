@@ -24,6 +24,8 @@ DOUBTFUL = ('wake channel failed', EXPIRED)
 # dm_sent: the wake could not be sent and the fallback DM to the agent's bot went out. It carries no receipt
 # frame, so it is history, not an outstanding message.
 TERMINAL = ('delivered', 'not_delivered', 'dm_sent')
+INTERRUPT_S = 60     # an interrupt the agent's client has not answered by then has failed
+NOTE_CHARS = 120     # its one-line answer, shown next to the message
 WAKE_HOLD_S = 3600   # a wake without a receipt holds its place in the queue this long
 # The supervisor status file (SUPERVISOR_STATUS_PATH) is rewritten every sweep; older than this, its pane readings
 # are history and the agent shows its own busy/idle again (same bound as the dash's Fleet flags).
@@ -262,7 +264,7 @@ class Directory:
         if (data.get('name') != name or data.get('kind') not in adapters.KINDS or
                 type(ttl) is not int or not 3 <= ttl <= 86400 or
                 not isinstance(caps, list) or
-                not all(c in ('view', 'steer', 'steer-pull', 'tail') for c in caps)):
+                not all(c in ('view', 'steer', 'steer-pull', 'interrupt', 'tail') for c in caps)):
             raise Refused('invalid name, kind, caps, or ttl (3..86400 seconds)')
         url = data.get('view_url')
         if transcripts.can_tail(data):
@@ -293,8 +295,10 @@ class Directory:
                                       last_beat=self.clock(), messages=messages, wake=self.wake_channels.get(name))
         return {'ok': True}
 
-    def queue_message(self, name, text, doer):
-        """Called only by the action-gated module listener. IDs belong to this registration, not the browser."""
+    def queue_message(self, name, text, doer, interrupt=False):
+        """Called only by the action-gated module listener. IDs belong to this registration, not the browser.
+
+        interrupt: also end the turn a busy agent is in, so that it reads this now. An idle agent has none."""
         from . import steer
         with self.lock:
             self.reap()
@@ -303,6 +307,8 @@ class Directory:
                 raise Refused('agent not found', 404)
             if 'steer-pull' not in entry['caps']:
                 raise Refused('this agent does not accept pull steering', 403)
+            if interrupt and 'interrupt' not in entry['caps']:
+                raise Refused('this agent cannot be interrupted from here', 403)
             if not isinstance(text, str) or not text.strip() or len(text) > TEXT_MAX_CHARS:
                 raise Refused('message must contain 1..4000 characters')
             # A lone surrogate is valid JSON but cannot be encoded for the wake transport or the agent's own API.
@@ -323,6 +329,8 @@ class Directory:
                     message['state'] = 'waking'
                 else:
                     message.update(state='not_delivered', reason='agent idle, no wake channel')
+            elif interrupt:
+                message.update(interrupt='asked', asked=self.clock())
             messages.append(message)
             # Keep a bounded recent history without evicting undelivered messages.
             while len(messages) > MESSAGE_LIMIT:
@@ -333,7 +341,30 @@ class Directory:
         if channel or fallback:
             messages = self._wake(name, kid, [message], channel, fallback)
             message = next((m for m in messages if m['id'] == message['id']), message)
-        return dict(ok=True, **{k: message[k] for k in ('id', 'state', 'via', 'reason') if k in message})
+        return dict(ok=True, **{k: message[k] for k in ('id', 'state', 'via', 'reason', 'interrupt') if k in message})
+
+    def interrupt(self, name, mid):
+        """End the agent's turn for a message that still waits for its hook. Action-gated like queue_message.
+
+        This only marks the message. The agent's client sees it on its next beat, runs its own configured command
+        and reports back in steer_interrupted (_beat_messages)."""
+        with self.lock:
+            self.reap()
+            entry = self.entries.get(name)
+            if entry is None:
+                raise Refused('agent not found', 404)
+            if 'interrupt' not in entry['caps']:
+                raise Refused('this agent cannot be interrupted from here', 403)
+            messages = self._aged(entry['messages'])
+            message = next((m for m in messages if m['id'] == mid), None)
+            if message is None or message['state'] not in ('pending', 'queued'):
+                raise Refused('this message is no longer waiting', 409)
+            if message.get('interrupt') != 'asked':
+                message.pop('note', None)
+                message.update(interrupt='asked', asked=self.clock())
+                self._save_messages(entry['kid'], messages)
+                entry['messages'] = messages
+            return dict(ok=True, id=mid, state=message['state'], interrupt='asked')
 
     def _wake(self, name, kid, batch, channel, fallback):
         """Send messages saved as waking, in one wake, and save how that went. Returns the kid's messages.
@@ -390,10 +421,15 @@ class Directory:
                 not (message['state'] in ('waking', 'sent') and self._age(message) >= WAKE_HOLD_S))
 
     def _aged(self, messages):
-        """Copies, with messages the hook did not take in time marked as expired. Wakes keep their own states."""
-        return [dict(m, state='not_delivered', reason=EXPIRED)
-                if self.max_age and m['state'] in ('pending', 'queued') and self._left(m) <= 0 else dict(m)
-                for m in messages]
+        """Copies, with messages the hook did not take in time marked as expired, and interrupts nobody answered as
+        failed. Wakes keep their own states."""
+        messages = [dict(m, state='not_delivered', reason=EXPIRED)
+                    if self.max_age and m['state'] in ('pending', 'queued') and self._left(m) <= 0 else dict(m)
+                    for m in messages]
+        for message in messages:
+            if message.get('interrupt') == 'asked' and self.clock() - message['asked'] >= INTERRUPT_S:
+                message.update(interrupt='failed', note='no answer from the agent')
+        return messages
 
     def _save_messages(self, kid, messages):
         updated = dict(self.steering)
@@ -421,8 +457,19 @@ class Directory:
                     not all(isinstance(mid, str) and len(mid) <= 64 for mid in ids)):
                 raise Refused('invalid steering acknowledgement')
             reports[field] = set(ids)
+        interrupted = data.get('steer_interrupted', {})
+        if (not isinstance(interrupted, dict) or len(interrupted) > ACK_LIMIT or
+                not all(isinstance(r, dict) and type(r.get('ok')) is bool and isinstance(r.get('note', ''), str)
+                        for r in interrupted.values())):
+            raise Refused('invalid interrupt report')
         messages = [dict(m) for m in entry['messages']]
         for message in messages:
+            result = interrupted.get(message['id'])
+            if result and message.get('interrupt') == 'asked':
+                message.update(interrupt='done' if result['ok'] else 'failed')
+                note = ' '.join(''.join(c if c.isprintable() else ' ' for c in result.get('note', '')).split())
+                if note:
+                    message['note'] = note[:NOTE_CHARS]
             if (message['id'] in reports['steer_delivered'] and
                     (message['state'] != 'not_delivered' or message.get('reason') in DOUBTFUL)):
                 message['state'] = 'delivered'
@@ -449,8 +496,11 @@ class Directory:
                         **({'expires_in': self._left(m)} if self.max_age else {}))
                    for m in messages if m['state'] == 'pending']
         withdraw = [m['id'] for m in messages if wakes and m['state'] == 'queued']
+        asked = [m['id'] for m in messages if m.get('interrupt') == 'asked' and m['state'] in ('pending', 'queued')]
         if pending:
             reply['steer'] = pending
+        if asked:
+            reply['steer_interrupt'] = asked
         if withdraw:
             reply['steer_withdraw'] = withdraw
         return reply
@@ -498,7 +548,8 @@ class Directory:
             result = []
             for entry in sorted(self.entries.values(), key=lambda e: e['name']):
                 public = {k: v for k, v in entry.items() if k not in ('kid', 'view_url', 'messages')}
-                public['steer_messages'] = [{k: m[k] for k in ('id', 'state', 'via', 'reason') if k in m}
+                public['steer_messages'] = [{k: m[k] for k in ('id', 'state', 'via', 'reason', 'interrupt', 'note')
+                                             if k in m}
                                             for m in self._aged(entry['messages'])]
                 public['age'] = max(0, now - entry['last_beat'])
                 if public['age'] >= entry['ttl']:
@@ -510,6 +561,7 @@ class Directory:
                                           callable(getattr(adapter, 'view', None)))
                 public['can_steer'] = 'steer' in entry['caps']
                 public['can_steer_pull'] = 'steer-pull' in entry['caps']
+                public['can_interrupt'] = 'steer-pull' in entry['caps'] and 'interrupt' in entry['caps']
                 public['can_dm'] = bool(self.dm_channels.get(entry['name']) or entry['wake'])
                 public['can_tail'] = transcripts.can_tail(entry)
                 context = entry['name'] in self.tails and self.tails[entry['name']].context

@@ -5,6 +5,7 @@ import fcntl
 import http.client
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -14,6 +15,9 @@ import urllib.request
 from .. import adapters, auth
 from . import inbox
 from .errors import APIError
+
+
+INTERRUPT_TIMEOUT_S = 20   # for each of the two calls of the interrupt command
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -100,6 +104,57 @@ class Client:
                 self.save()
             return [mid for mid, m in messages.items() if m['state'] == 'delivered']
 
+    def interrupts(self, reply):
+        """Act on the interrupts in a beat's reply. Only for the one long-running process: hooks beat too, and must not."""
+        asked = reply.get('steer_interrupt', [])
+        if asked and self.state.get('interrupt_command') and self.state.get('steer_dir'):
+            self.interrupt(asked)
+            return True
+        return False
+
+    def interrupt(self, asked):
+        """End the agent's turn and start a new one that reads its waiting messages.
+
+        The inbox files are taken away first: a hook that runs just as its turn is cut off would confirm a message
+        the agent never sees. They come back before the new turn starts, or when the turn could not be ended."""
+        with self.locked():
+            messages, path = self.state.setdefault('steer_pending', {}), self.state['steer_dir']
+            for message in messages.values():
+                message['withdraw'] = True
+            inbox.sync(path, messages)
+            taken = [message for message in messages.values() if message['state'] == 'withdrawn']
+            for message in messages.values():
+                message.pop('withdraw', None)
+            for message in taken:
+                message['state'] = 'pending'
+            self.save()
+        ended, ok, note = False, True, ''
+        if {message['id'] for message in taken} & set(asked):   # else the hook has them, and there is nothing to end
+            ended, note = self.run_interrupt('stop')
+            with self.locked():
+                inbox.sync(path, self.state.setdefault('steer_pending', {}))
+                self.save()
+            ok = ended
+            if ended:
+                ok, note = self.run_interrupt('resume')
+        report = {'steer_interrupted': {mid: {'ok': ok, 'note': note} for mid in asked}}
+        if ended and not ok:
+            report['status'] = 'idle'   # its turn is over and no hook says so
+        self.call('beat', report)
+
+    def run_interrupt(self, step):
+        """(worked, the first line it printed) for one call of the configured command."""
+        try:
+            done = subprocess.run(self.state['interrupt_command'] + [step], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, timeout=INTERRUPT_TIMEOUT_S)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print('agentdir: interrupt command (%s): %s' % (step, type(exc).__name__), file=sys.stderr)
+            return False, 'the interrupt command did not run'
+        lines = done.stdout.decode(errors='replace').strip().splitlines()
+        if done.returncode:
+            print('agentdir: interrupt command (%s): exit %d' % (step, done.returncode), file=sys.stderr)
+        return done.returncode == 0, lines[0][:200] if lines else ''
+
     def call(self, action, data=None, recover=True):
         with self.locked():
             return self._call(action, data, recover)
@@ -114,9 +169,11 @@ class Client:
             if self.state.get('status') in ('busy', 'idle'):
                 data['status'] = self.state['status']
             # Only this beat consumer with a local inbox can promise pull delivery.
-            data['caps'] = [cap for cap in data.get('caps', []) if cap != 'steer-pull']
+            data['caps'] = [cap for cap in data.get('caps', []) if cap not in ('steer-pull', 'interrupt')]
             if self.state.get('steer_dir'):
                 data['caps'].append('steer-pull')
+                if self.state.get('interrupt_command'):
+                    data['caps'].append('interrupt')
         delivered, withdrawn = [], []
         if action == 'beat' and self.state.get('steer_dir'):
             messages = self.state.setdefault('steer_pending', {})
@@ -218,6 +275,9 @@ def main(argv=None):
     register.add_argument('--ttl', type=int, default=60)
     register.add_argument('--steer-dir', help='private per-agent inbox/log directory for the PostToolUse '
                           'hook; without it, messages are turned off and undelivered ones withdrawn')
+    register.add_argument('--interrupt-command', type=shlex.split, help='ends and restarts the agent\'s turn for '
+                          'an urgent message, for example viewer.clients.tmux_turn; run without a shell, with "stop" '
+                          'and then "resume" added; needs --steer-dir')
     beat = commands.add_parser('beat')
     beat.add_argument('--every', type=float, help='defaults to registered ttl/3')
     lifetime = beat.add_mutually_exclusive_group()
@@ -259,11 +319,14 @@ def main(argv=None):
                         caps=list(filter(None, args.caps.split(','))), ttl=args.ttl)
             if args.view_url is not None:
                 data['view_url'] = args.view_url
+            if args.interrupt_command and not args.steer_dir:
+                raise ValueError('--interrupt-command needs --steer-dir')
             if args.steer_dir:
                 if client.state.get('steer_pending') and client.state.get('steer_dir') != os.path.abspath(args.steer_dir):
                     raise ValueError('cannot move steer directory with pending messages')
                 inbox.sync(args.steer_dir, {})
                 client.state['steer_dir'] = os.path.abspath(args.steer_dir)
+                client.state['interrupt_command'] = args.interrupt_command or []
                 client.save()
             delivered = [] if args.steer_dir else client.steer_off()
             if delivered:  # before registering: the server takes receipts only while messages are on
@@ -282,7 +345,7 @@ def main(argv=None):
             try:
                 while alive(args.while_pid, args.while_tmux):
                     try:
-                        client.call('beat')
+                        client.interrupts(client.call('beat'))
                     except (OSError, http.client.HTTPException, APIError) as exc:
                         if isinstance(exc, APIError) and not (exc.status in (408, 429) or
                                                               500 <= exc.status < 600):

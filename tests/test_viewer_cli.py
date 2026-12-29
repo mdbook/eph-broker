@@ -128,7 +128,7 @@ class CLI(ViewerTest):
         directory.wake_sender, directory.dm_sender = Mock(return_value=True), Mock(return_value=True)
         client.call('beat', {'status': 'idle'})
         assert directory.snapshot()[0]['can_dm'] and not directory.snapshot()[0]['wake']
-        for _ in range(MESSAGE_LIMIT + 1):   # Sent as DM is history: it never fills the queue
+        for _ in range(MESSAGE_LIMIT + 1):   # a sent DM is history: it never fills the queue
             assert directory.queue_message('demo', 'Wrap up', 'operator')['state'] == 'dm_sent'
         directory.wake_sender.assert_not_called()
         assert directory.dm_sender.call_args.args[0] == bot

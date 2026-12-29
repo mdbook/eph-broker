@@ -127,7 +127,7 @@ class UI(ViewerTest):
         # Standalone users cannot manufacture the host's action grant.
         assert not UIAuth(socket_peer=False, basic=b'demo:password').can_act({'X-Viewer-Can-Act': '1'})
         script = request(directory, '/ui.js', 'X-Forwarded-User: operator\r\n')[1]
-        assert b'Queued' in script and b'next tool call' in script and b'Delivered' in script
+        assert b'Waiting for ' in script and b'next tool call' in script and b"'Read'" in script
         assert b'input.maxLength = opts.max || 4000' in script and b'comp.update(ctx.canAct, READ_ONLY' in script
         assert b'if (agent.can_steer_pull)' in script and b'b.disabled = !canSend || busy' in script
         assert b"const ok = !!ctx.canAct && (mode === 'tail' ? agent.can_steer_pull : agent.can_steer)" in script
@@ -147,7 +147,7 @@ class UI(ViewerTest):
         assert result['state'] == 'not_delivered' and result['reason'] == 'agent idle, no wake channel'
         script = request(directory, '/ui.js', 'X-Forwarded-User: operator\r\n')[1]
         assert b'Not delivered: agent idle, no wake channel' in script
-        assert b'Sent, awaiting consumption' in script and b'receipt(m.id, rec)' in script
+        assert b'Sent, not read yet' in script and b'receipt(m.id, rec)' in script
         renderer = request(directory, '/transcript.js', 'X-Forwarded-User: operator\r\n')[1]
         assert b"o.state === 'not_delivered'" in renderer and b'Not delivered: ' in renderer
 
@@ -418,21 +418,25 @@ console.log('ok');
         if not node:
             self.skipTest('node unavailable')
         script = """
-import {inTime, parseRoute, makeRoute, viewFetch, rowSummary, tailRows, plainText, splitNow, describe, paneNeeds, toolLine, steerState, steerHint,
+import {inTime, parseRoute, makeRoute, viewFetch, rowSummary, tailRows, plainText, splitNow, describe, paneNeeds, toolLine, sentStatus, steerHint,
   recordItems, channelItems, foldResults, attrTime, rowItems, groupTurns, stepsSummary, workState, sessionList, dur, attachResults, toolResult, dayLabel,
   mmss, secs, liveState, joinSent, composeStore} from %s;
 const assert = (c, m) => { if (!c) { console.error('FAIL', m); process.exit(1); } };
-assert(steerState('not_delivered', 'agent idle, no wake channel') === 'Not delivered: agent idle, no wake channel', 'failure');
-assert(steerState('sent') === 'Sent, awaiting consumption' && steerState('delivered') === 'Delivered', 'wake states');
+const told = (state, more) => sentStatus({state, ...more}, 'kestrel').slice(1).join('|');
+assert(told('not_delivered', {reason: 'agent idle, no wake channel'}) === "bad|Not delivered. kestrel can't be reached right now.", 'failure');
+assert(told('not_delivered', {reason: 'expired'}) === 'bad|Not delivered: expired', 'failure with a reason');
+assert(told('queued', {via: 'tool'}) === '|Waiting for the next tool call' && told('queued') === '|Waiting for the end of this turn', 'waiting');
+assert(told('queued', {via: 'turn', interrupt: 'failed', note: 'x'}) === "warn|Couldn't interrupt: x. Still waiting for the end of this turn.", 'refused');
+assert(told('sent') === '|Sent, not read yet' && told('delivered', {via: 'wake'}) === 'ok|Read', 'wake states');
 assert(steerHint({status: 'idle', wake: null}) === 'Not delivered: agent idle, no wake channel', 'idle without wake');
 assert(steerHint({status: 'idle', wake: {kind: 'zulip-dm'}}).includes('Wakes'), 'idle wake hint');
 assert(steerHint({status: 'idle', pane_url: '/p', pane_messages: true}).includes('direct message'), 'idle pane hint');
 assert(steerHint({status: 'busy', wake: {kind: 'zulip-dm'}}).includes('next tool call'), 'busy hint');
-assert(steerState('dm_sent') === 'Sent as DM', 'dm fallback state');
+assert(told('dm_sent') === 'ok|Sent', 'dm fallback state');
 const unsure = 'timed out, may have been sent';
-assert(steerState('sent', unsure) === 'May have been sent, awaiting consumption' && steerState('dm_sent', unsure) === 'May have been sent as DM', 'timeouts');
-const late = (state, via) => recordItems({type: 'broker', subtype: 'web_message', id: 'm2', state, via, reason: unsure, text: 'x'})[0];
-assert(late('sent', 'wake').stateLabel.startsWith('May have') && late('dm_sent', 'dm').stateCls === 'pend', 'timeouts in the transcript');
+assert(told('sent', {reason: unsure}) === '|May have been sent, not read yet' && told('dm_sent', {reason: unsure}) === 'warn|May have been sent', 'timeouts');
+const late = (state, via) => sentStatus(recordItems({type: 'broker', subtype: 'web_message', id: 'm2', state, via, reason: unsure, text: 'x'})[0].sent, 'kestrel');
+assert(late('sent', 'wake')[2].startsWith('May have') && late('dm_sent', 'dm')[1] === 'warn', 'timeouts in the transcript');
 assert(steerHint({status: 'idle', wake: null, can_dm: true}).includes('as a DM'), 'idle dm fallback hint');
 const r = makeRoute('books', 'a/b c', '42');
 assert(JSON.stringify(parseRoute(r)) === JSON.stringify({name: 'books', session: 'a/b c', id: '42'}), r);
@@ -558,10 +562,10 @@ assert(foldResults(typed([{type: 'tool_result', tool_use_id: 'c', is_error: true
 // Messages from this page stand where their time puts them.
 const line = (key, ts, web) => ({key, ts, web});
 assert(inTime([line('w', 5, true), line('a', 1), line('b', null), line('c', 9), line('v', 20, true)]).map((i) => i.key).join('') === 'abwcv', 'order');
-// Broker web messages: one item per id whose state chip moves.
+// Broker web messages: one item per id whose state moves.
 const web = (state, extra = {}) => recordItems({type: 'broker', subtype: 'web_message', id: 'm1', state, via: 'tool', text: 'stop', ...extra})[0];
-assert(web('queued').stateCls === 'pend' && web('delivered').stateLabel === 'Read mid-turn' && web('reply').reply === 'stop', 'web states');
-assert(web('not_delivered', {reason: 'agent idle'}).stateLabel === 'Not delivered: agent idle' && web('sent').key === 'wm1', 'failure');
+assert(web('sent').sent.state === 'queued' && web('delivered').sent.state === 'delivered' && web('reply').reply === 'stop', 'web states');
+assert(web('not_delivered', {reason: 'agent idle'}).sent.reason === 'agent idle' && web('sent').key === 'wm1', 'failure');
 // A message sent from the page comes back as a DM. It shows once, as typed, whichever copy arrives first and whether
 // the agent was idle (a user prompt) or working (a queued command, here from a runner that names no origin).
 const from = {sender: 'pane@x', prefix: 'Kim, from the tab:'}, t0 = Date.parse('2026-12-01T16:07:04Z');
@@ -574,14 +578,14 @@ const receipt = (n, text, ts = t0 + 3000) => recordItems({type: 'broker', subtyp
 const shown = (list, f = from) => {
   const items = new Map(), twins = new Map();
   for (const one of list) { const it = joinSent(items, twins, one, f); items.set(it.key, it); }
-  return [...items.values()].map((i) => i.kind + '|' + i.text + '|' + (i.stateLabel || ''));
+  return [...items.values()].map((i) => i.kind + '|' + i.text + '|' + (i.sent ? sentStatus(i.sent, 'kestrel')[2] : ''));
 };
 assert(queued(dm(1, 'x')).kind === 'channel' && queued(dm(1, 'x')).text === 'x', 'queued without origin');
 assert(queued('<channel is a tag').kind === 'user', 'typed text is never lost');
 for (const arrive of [queued, prompted]) {
   const copy = arrive(dm(1, 'Kim, from the tab:\\nstop\\nnow'));
   for (const order of [[receipt(1, 'stop\\nnow'), copy, copy], [copy, receipt(1, 'stop\\nnow'), copy], [copy]]) {
-    assert(shown(order).join() === 'user|stop\\nnow|Delivered', JSON.stringify(shown(order)));
+    assert(shown(order).join() === 'user|stop\\nnow|Read', JSON.stringify(shown(order)));
   }
 }
 const two = [receipt(1, 'test'), receipt(2, 'test'), prompted(dm(1, 'Kim, from the tab:\\ntest')), queued(dm(2, 'Kim, from the tab:\\ntest'))];
@@ -595,7 +599,7 @@ assert(shown([receipt(1, 'hi'), prompted(dm(5, 'Kim, from the tab:\\nhi'))], nul
 const wake = (state) => recordItems({type: 'broker', subtype: 'web_message', id: '0123456789abcdef', state, via: 'wake', text: 'hi'})[0];
 const framed = prompted(dm(6, 'A frame. id 0123456789abcdef\\nhi', 'wake@x'));
 for (const order of [[wake('sent'), framed, wake('delivered')], [framed, wake('sent'), wake('delivered')]]) {
-  assert(shown(order, null).join() === 'user|hi|Delivered', JSON.stringify(shown(order, null)));
+  assert(shown(order, null).join() === 'user|hi|Read', JSON.stringify(shown(order, null)));
 }
 // Codex events become the same items.
 const cx = (ev) => recordItems({type: 'system', subtype: 'codex', content: JSON.stringify(ev)}, 'juniper')[0];
@@ -1115,7 +1119,7 @@ class Pages(BrowserTest):
             meta: all('.ov-cm').map((e) => e.textContent), who: all('.ov-ext .ov-who').map((e) => e.textContent),
             batch: all('.ov-bh').map((e) => e.textContent), files: all('.ov-file').map((e) => e.textContent),
             sys: all('.ov-sys').length, every: every && !every.hidden ? every.textContent : null,
-            chip: all('.ov-rc').map((e) => e.textContent), more: all('.ov-tx + .ov-tgl').map((e) => e.textContent),
+            chip: all('.ov-st').map((e) => e.textContent), more: all('.ov-tx + .ov-tgl').map((e) => e.textContent),
             mark: [...ov.classList].filter((c) => c.startsWith('mark-')),
             rail: getComputedStyle(log.querySelector('.ov-ext > .ov-gut')).borderRightStyle,
             edge: getComputedStyle(log.querySelector('.ov-ext')).borderLeftStyle,
@@ -1134,7 +1138,7 @@ class Pages(BrowserTest):
             assert m['who'] == ['Sam Rivera', 'deploy-bot', 'Ana Ortiz', 'Sam Rivera'], m
             assert m['meta'] == ['Direct message', '#ops›deploys', 'Mentioned youin#ops›deploys', 'Direct message'], m
             assert m['batch'][0].startswith('2 messages held while kestrel was idle'), m
-            assert m['files'] == ['export-duration.png'] and m['chip'] == ['Read mid-turn'], m
+            assert m['files'] == ['export-duration.png'] and m['chip'] == ['Read'], m
             assert m['more'] == ['Show 4 more lines'] and m['sys'] == 0 and m['every'] == 'Everything 1', m
             assert m['mark'] == ['mark-rail'] and m['icon'] == 'none', m
             assert (m['rail'] if width > 720 else m['edge']) == 'dashed', m
@@ -1202,7 +1206,7 @@ class Pages(BrowserTest):
               const range = document.createRange(); range.selectNodeContents(row.querySelector('.ov-bd'));
               const text = range.getBoundingClientRect(), bar = row.getBoundingClientRect();
               return {text: row.querySelector('.ov-bd').textContent, over: text.top - bar.top,
-                under: bar.bottom - text.bottom, chip: !!row.querySelector('.ov-rc')};
+                under: bar.bottom - text.bottom, chip: !!row.querySelector('.ov-st')};
             })""")
             print('bar %sx%s: %s' % (width, height, rows))
             shot(page, 'bar-%dx%d.png' % (width, height))
@@ -1248,13 +1252,13 @@ class Pages(BrowserTest):
                     page.fill('.ov-msg', text)
                     page.click('.ov-send')
                     page.wait_for_function("document.querySelector('.ov-msg').value === ''")
-                chips = page.locator('.ov-in .ov-rc')
+                chips = page.locator('.ov-in .ov-st')
                 if pane:
                     steer[:] = [{'ok': True, 'state': 'idle'}]
                     send('third')
                     assert posts == [('/api/agents/kestrel/steer', {'text': 'third', 'or_pane': True}),
                                      ('/pane/box/kestrel/message', {'text': 'third'})], posts
-                    chips.get_by_text('Sent as DM').wait_for()
+                    chips.get_by_text('Sent').wait_for()
                 else:
                     steer[:] = [{'ok': True, 'id': 'm1', 'state': 'not_delivered', 'reason': 'agent idle, no wake channel'},
                                 {'ok': True, 'id': 'm2', 'state': 'pending'}]
@@ -1263,7 +1267,7 @@ class Pages(BrowserTest):
                     again.wait_for()
                     shot(page, 'retry-%dx%d.png' % (width, height))
                     again.click()
-                    chips.get_by_text('Queued for the next tool call').wait_for()
+                    chips.get_by_text('Waiting for the next tool call').wait_for()
                     assert posts == [('/api/agents/kestrel/steer', {'text': 'third'})] * 2 and again.count() == 0
                 assert chips.count() == 1 and page.locator('.ov-in').count() == 1, 'one message, one row'
                 page.close()
@@ -1315,8 +1319,12 @@ class Pages(BrowserTest):
             page.wait_for_function("document.querySelector('.ov-send').disabled === false")
             page.clock.run_for(100)
             assert posts == [('steer', {'text': 'Stop, wrong branch'})]
-            chip, now = page.locator('.ov-in .ov-rc'), page.locator('.ov-in .ov-now')
-            assert chip.inner_text() == 'Queued for the next tool call' and now.count() == 1
+            chip, now = page.locator('.ov-in .ov-st'), page.locator('.ov-in .ov-now')
+            assert chip.inner_text() == 'Waiting for the next tool call' and now.count() == 1
+            # An open message stands on a strip; its button is beside the words, on a phone below them and thumb-sized.
+            strip, words, button = page.locator('.ov-in .ov-open'), page.locator('.ov-in .ov-sm').bounding_box(), now.bounding_box()
+            assert strip.count() == 1 and button['height'] >= (36 if width > 720 else 44), button
+            assert (button['x'] >= words['x'] + words['width'] if width > 720 else button['y'] >= words['y'] + words['height']), (words, button)
             shot(page, 'interrupt-queued-%dx%d.png' % (width, height))
             # New rows replace old ones while the agent works; the keyboard stays on the button.
             now.focus()
@@ -1327,20 +1335,20 @@ class Pages(BrowserTest):
             page.keyboard.press('Enter')
             page.clock.run_for(100)
             assert posts[1:] == [('interrupt', {'id': 'm1'})]
-            assert chip.inner_text() == 'Interrupting…' and now.count() == 0
+            assert chip.inner_text() == 'Stopping what kestrel is doing…' and now.count() == 0
             poll({'id': 'm1', 'state': 'queued'})   # an answer from before the click
-            assert chip.inner_text() == 'Interrupting…'
+            assert chip.inner_text() == 'Stopping what kestrel is doing…'
             poll({'id': 'm1', 'state': 'queued', 'interrupt': 'failed', 'note': 'a question is open in its pane'})
-            assert chip.inner_text() == 'Not interrupted: a question is open in its pane. Queued for the next tool call'
+            assert chip.inner_text() == "Couldn't interrupt: a question is open in its pane. Still waiting for the next tool call."
             assert now.count() == 1 and not page.evaluate('document.documentElement.scrollWidth > innerWidth')
             shot(page, 'interrupt-failed-%dx%d.png' % (width, height))
             answers['interrupt'] = 'this message is no longer waiting'
             now.click()
-            page.wait_for_function("document.querySelector('.ov-in .ov-rc').textContent.includes('no longer waiting')")
+            page.wait_for_function("document.querySelector('.ov-in .ov-st').textContent.includes('no longer waiting')")
             poll({'id': 'm1', 'state': 'queued', 'interrupt': 'done'})
-            assert chip.inner_text() == 'Interrupted, it reads this now' and now.count() == 0
+            assert chip.inner_text() == 'Stopped. kestrel is reading this now…' and now.count() == 0
             poll({'id': 'm1', 'state': 'delivered', 'interrupt': 'done'})
-            assert chip.inner_text() == 'Read mid-turn' and now.count() == 0
+            assert chip.inner_text() == 'Read' and now.count() == 0 and strip.count() == 0
             # From the composer: one request sends and interrupts. No Stop, no Queue.
             assert page.inner_text('.ov-send') == 'Send' and page.locator('.ov-stop').is_hidden()
             page.fill('.ov-msg', 'Right now')
@@ -1352,7 +1360,7 @@ class Pages(BrowserTest):
                 page.locator('.ov-acts [role=menuitem]').filter(has_text='Interrupt').click()
             page.wait_for_function("document.querySelectorAll('.ov-in').length === 2 || (window.stream, false)", polling=50)
             assert posts[-1] == ('steer', {'text': 'Right now', 'interrupt': True}), posts
-            assert chip.last.inner_text() == 'Interrupting…' and page.input_value('.ov-msg') == ''
+            assert chip.last.inner_text() == 'Stopping what kestrel is doing…' and page.input_value('.ov-msg') == ''
             # Idle: nothing to end, so nothing offers it.
             poll({'id': 'm1', 'state': 'delivered'}, {'id': 'm%d' % len(posts), 'state': 'queued', 'interrupt': 'failed', 'note': 'x'},
                  status='idle')
@@ -1366,7 +1374,7 @@ class Pages(BrowserTest):
             page.evaluate("""stream.onmessage({lastEventId: 'e:1', data: JSON.stringify({type: 'assistant',
               timestamp: '2026-12-01T14:00:00Z', message: {content: [{type: 'text', text: 'Still going.'}]}})})""")
             page.clock.run_for(5200)
-            assert chip.all_inner_texts() == ['Read mid-turn', 'Queued for the next tool call'] and now.count() == 1
+            assert chip.all_inner_texts() == ['Read', 'Waiting for the next tool call'] and now.count() == 1
             assert page.locator('.ov-row.ov-in, .ov-row.ov-ag').first.inner_text().endswith('Still going.')
             now.click()
             page.clock.run_for(100)

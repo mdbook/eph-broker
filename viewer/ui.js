@@ -260,16 +260,35 @@ const BASE_CSS = `
 /* long text folds after 8 lines */
 .ov-clamp{max-height:calc(1.55em * 8);overflow:hidden}
 .ov-reply.ov-clamp{max-height:calc(1.62em * 8)}
-.ov-bd > .ov-tgl{display:block;margin-top:.15rem}
-/* delivery state of a message sent from this page */
-.ov-rc{display:inline-flex;align-items:center;margin-left:.5rem;vertical-align:.1em;font:600 .7rem/1.5 var(--sans);color:var(--dim);white-space:nowrap;
-  padding:0 .45rem;border-radius:99px;background:var(--panel);border:1px solid var(--rule)}
-.ov-rc.pend{color:var(--amber)}.ov-rc.ok{color:var(--agent)}.ov-rc.bad{color:var(--bad);white-space:normal;border-radius:12px}
-.ov-now{margin-left:.5rem;vertical-align:.1em;height:26px;padding:0 .7rem;border-radius:99px;cursor:pointer;font:600 .74rem/1 var(--sans);white-space:nowrap;
-  background:color-mix(in srgb,var(--bad) 14%,transparent);color:var(--bad);border:1px solid color-mix(in srgb,var(--bad) 60%,transparent)}
-.ov-again{margin-left:.6rem;background:none;border:0;padding:0;color:var(--ink);font:600 .76rem var(--sans);cursor:pointer;text-decoration:underline;text-underline-offset:3px}
-.ov-now:hover{background:color-mix(in srgb,var(--bad) 22%,transparent)}
-@media (pointer:coarse),(max-width:720px){.ov-now{height:var(--ctl);padding:0 1rem}.ov-again{min-height:var(--ctl);padding:0 .6rem;margin-left:0}}
+:is(.ov-bd,.ov-sm) > .ov-tgl{display:block;margin-top:.15rem}
+/* A message sent from this page. While it is open (waiting, stopping, refused, not delivered) it stands on a light strip
+   with its state in words below the text and its one action at the end. Once read it is a plain row again. */
+.ov-in .ov-bd.ov-sent{display:flex;align-items:center;gap:.5rem 1rem;white-space:normal;padding:.45rem 0;transition:background-color .25s var(--ease)}
+.ov-in .ov-bd.ov-open{background:color-mix(in srgb,var(--you) 6%,var(--ground));border-radius:0 10px 10px 0;margin-left:-.75rem;padding:.55rem .6rem .55rem .75rem}
+.ov-sm{flex:1;min-width:0}
+.ov-sm .ov-tx{white-space:pre-wrap;display:block}
+.ov-sm .ov-qt{display:block}
+.ov-queue li:has(.ov-do){padding-block:4px}
+.ov-st{display:flex;align-items:flex-start;gap:.35rem;margin-top:.1rem;font:500 .8rem/1.45 var(--sans);color:var(--dim)}
+.ov .ov-st svg.ov-i{width:.85rem;height:.85rem;margin-top:.15rem}
+.ov-st.warn{color:var(--amber)}.ov-st.bad{color:var(--bad)}
+.ov-st.ok{color:var(--faint);font-weight:400}
+.ov-st.go svg{animation:ov-turn .9s linear infinite}
+@keyframes ov-turn{to{transform:rotate(360deg)}}
+/* the action: the shape of the buttons beside Send, solid ground so that it stands out from the strip */
+.ov-do{flex:none;height:var(--ctl);padding:0 .9rem;border-radius:7px;cursor:pointer;white-space:nowrap;font:600 .84rem/1 var(--sans);
+  background:var(--ground);color:var(--ink);border:1px solid var(--rule2);box-shadow:var(--shadow,none);transition:border-color var(--q) var(--ease),color var(--q) var(--ease),transform var(--q) var(--ease)}
+.ov-do.ov-now{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 45%,var(--rule2))}
+.ov-do:hover{border-color:currentColor}
+.ov-do.ov-now:hover{background:color-mix(in srgb,var(--bad) 22%,transparent)}
+.ov-do:active{transform:scale(.97)}
+/* narrow: the name stands above the text, so the strip covers the whole row and the button goes under the words */
+@container ov (max-width:720px){
+  .ov-row.ov-in:has(>.ov-open){background:color-mix(in srgb,var(--you) 6%,var(--ground));border-radius:0 10px 10px 0;padding-top:.2rem;padding-right:.6rem}
+  .ov-in .ov-bd.ov-open{background:none;margin-left:0;padding:.1rem 0 .6rem}
+  .ov-in .ov-bd.ov-sent{flex-direction:column;align-items:stretch}
+  .ov-bd > .ov-do{align-self:flex-start}
+}
 /* system events (hooks, compaction, harness records): only with Everything on; errors always */
 .ov-sys .ov-gut{font-size:.68rem}
 .ov-sys .ov-who{font-size:.72rem;font-weight:500;color:var(--faint)}
@@ -435,6 +454,10 @@ function el(tag, cls, text) {
 
 // Line icons from the mockup, drawn with DOM calls (no markup strings).
 const ICONS = {
+  wait: [['circle', {cx: '8', cy: '8', r: '5.6'}], ['path', {d: 'M8 4.9V8l2.1 1.5'}]],
+  spin: [['path', {d: 'M8 2.4a5.6 5.6 0 1 1-5.6 5.6'}]],
+  check: [['path', {d: 'M3.4 8.4l3 3 6.2-6.6'}]],
+  alert: [['path', {d: 'M8 2.6 14 13.2H2ZM8 6.6v3M8 11.5v.1'}]],
   folder: [['path', {d: 'M2.5 3.5h4l1.5 1.5h5.5v7.5h-11ZM2.5 7h11'}]],
   search: [['circle', {cx: '7', cy: '7', r: '4.6'}], ['path', {d: 'M10.4 10.4 14 14'}]],
   attach: [['path', {d: 'M10.5 4.5 5.4 9.6a1.4 1.4 0 0 0 2 2l5.3-5.3a2.8 2.8 0 0 0-4-4L3.4 7.6a4.2 4.2 0 0 0 6 6l4.1-4.1'}]],
@@ -514,12 +537,29 @@ export function viewFetch(url, init = {}) {
   });
 }
 
-export function steerState(state, reason) {
-  if (state === 'not_delivered') return 'Not delivered: ' + (reason || 'wake channel failed');
+// The state of a message sent from this page: [icon, tone, words]. m: {state, via, reason, interrupt, note}.
+export function sentStatus(m, name) {
+  const {state, via, reason} = m;
+  if (state === 'not_delivered') {
+    return ['alert', 'bad', !reason || /wake channel/.test(reason) ? 'Not delivered. ' + name + " can't be reached right now." : 'Not delivered: ' + reason];
+  }
+  if (state === 'dm_sent') return reason ? ['alert', 'warn', 'May have been sent'] : ['check', 'ok', 'Sent'];
+  if (state === 'delivered') return ['check', 'ok', 'Read'];
+  if (state === 'reply') return ['check', 'ok', 'Replied'];
+  if (m.interrupt === 'asked') return ['spin', 'go', 'Stopping what ' + name + ' is doing…'];
+  if (m.interrupt === 'done') return ['spin', 'go', 'Stopped. ' + name + ' is reading this now…'];
+  const next = via === 'tool' ? 'the next tool call' : 'the end of this turn';
+  if (m.interrupt === 'failed') return ['alert', 'warn', "Couldn't interrupt: " + (m.note || 'no reason given') + '. Still waiting for ' + next + '.'];
   // A reason on a sent message: the transport timed out, so nobody knows whether it went out.
-  if (state === 'sent' || state === 'waking') return reason ? 'May have been sent, awaiting consumption' : 'Sent, awaiting consumption';
-  if (state === 'dm_sent') return reason ? 'May have been sent as DM' : 'Sent as DM';   // no wake; it went as a DM to its bot
-  return state === 'delivered' ? 'Delivered' : 'Queued';
+  if (via === 'wake' || state === 'sent' || state === 'waking') return ['wait', '', reason ? 'May have been sent, not read yet' : 'Sent, not read yet'];
+  return ['wait', '', 'Waiting for ' + next];
+}
+
+function statusLine(m, name) {
+  const [shape, tone, words] = sentStatus(m, name), line = el('span', 'ov-st ' + tone);
+  line.append(icon(shape), el('span', null, words));
+  if (m.reason) line.title = m.reason;
+  return line;
 }
 
 // An idle agent runs no hook. If its pane server takes messages, that server sends them, not the directory.
@@ -765,10 +805,9 @@ function composer(opts) {
     if (sink) sink({type: 'broker', subtype: 'web_message', id: row, state: rec.state, via: rec.via || 'tool',
       reason: rec.reason, interrupt: rec.interrupt, note: rec.note, urgent: rec.urgent, retry: rec.retry, text: rec.text, timestamp: rec.at});
     if (rec.li) {
-      const state = rec.li.querySelector('.ov-qs'), now = rec.li.querySelector('.ov-now, .ov-again');
-      state.textContent = rec.state === 'queued' && interruptState(rec.interrupt, rec.note) || steerState(rec.state, rec.reason);
-      state.className = 'ov-qs' + (rec.state === 'delivered' || (rec.state === 'dm_sent' && !rec.reason) ? ' ok' : '');
-      if (now) now.remove();
+      const words = el('div', 'ov-sm');
+      words.append(el('span', 'ov-qt', rec.text), statusLine({...rec, via: rec.via || 'tool'}, opts.name || 'the agent'));
+      rec.li.replaceChildren(words);
       if (rec.urgent) rec.li.append(nowButton(() => doNow(row)));
       if (rec.retry) rec.li.append(retryButton(() => doRetry(row)));
     }
@@ -787,7 +826,7 @@ function composer(opts) {
         keepSent();
         const sink = opts.sink && opts.sink();
         if (!sink && !rec.li) {
-          rec.li = el('li'); rec.li.append(el('span', 'ov-qt', text), el('span', 'ov-qs'));
+          rec.li = el('li');
           queue.append(rec.li);
           while (queue.children.length > 3 + held.length) queue.firstChild.remove();
         }
@@ -979,21 +1018,15 @@ function steerOpts(base, name, current) {
 }
 const interruptible = (agent) => !!agent.can_interrupt && agent.status === 'busy';
 
-// What became of an interrupt while its message still waits.
-export function interruptState(state, note) {
-  return state === 'asked' ? 'Interrupting…' : state === 'done' ? 'Interrupted, it reads this now'
-    : state === 'failed' ? 'Not interrupted: ' + (note || 'no reason given') + '. Queued for the next tool call' : '';
-}
-
 function nowButton(run) {
-  const b = el('button', 'ov-now', 'Interrupt now');
+  const b = el('button', 'ov-do ov-now', 'Interrupt now');
   b.type = 'button'; b.title = 'End the current turn and deliver this message now';
   b.onclick = run;
   return b;
 }
 
 function retryButton(run) {
-  const b = el('button', 'ov-again', 'Retry');
+  const b = el('button', 'ov-do', 'Retry');
   b.type = 'button'; b.title = 'Send this message again';
   b.onclick = run;
   return b;
@@ -1337,24 +1370,19 @@ function messageRows(g, o = {}) {
   const user = g.kind === 'user';
   if (user) {
     if (g.text) clamped(el('span', 'ov-tx', g.text), g.text, bd, g.key, o.open);
-    if (g.stateLabel) {
-      const marks = [el('span', 'ov-rc ' + (g.stateCls || ''), g.stateLabel)];
-      if (g.urgent && o.onNow) {
-        marks.push(nowButton(() => o.onNow(g.webId)));
-        marks[1].dataset.now = g.webId;
-      }
-      if (g.retry && o.onRetry) {
-        marks.push(retryButton(() => o.onRetry(g.webId)));
-        marks[marks.length - 1].dataset.now = g.webId;
-      }
-      if (bd.lastChild && bd.lastChild.classList.contains('ov-tgl')) bd.lastChild.before(...marks);
-      else bd.append(...marks);
+    if (g.sent) {
+      const words = el('div', 'ov-sm');
+      words.append(...bd.childNodes, statusLine(g.sent, o.name || 'the agent'));
+      bd.append(words);
+      bd.classList.add('ov-sent'); bd.classList.toggle('ov-open', /^(queued|not_delivered)$/.test(g.sent.state));
+      const b = g.urgent && o.onNow ? nowButton(() => o.onNow(g.webId)) : g.retry && o.onRetry ? retryButton(() => o.onRetry(g.webId)) : null;
+      if (b) { b.dataset.now = g.webId; bd.append(b); }
     }
   } else clamped(replyNode(g.text), g.text, bd, g.key, o.open);
   const r = rowEl(user ? 'ov-in' : 'ov-ag', gutter(g.who, g.source, g.ts), bd);
   if (g.id != null) r.dataset.mid = String(g.id);
   if (g.err) r.classList.add('ov-failed');
-  if (!user || g.text || g.stateLabel) rows.push(r);
+  if (!user || g.text || g.sent) rows.push(r);
   if (user && g.reply) {
     const rb = el('div', 'ov-bd');
     clamped(replyNode(g.reply), g.reply, rb, g.key + '/reply', o.open);
@@ -2228,22 +2256,12 @@ export function channelItems(text, ts, key = 'c') {
   return out;
 }
 
-// A web message the broker relayed (steer.py's broker/web_message records): one user item whose state chip moves
+// A web message the broker relayed (steer.py's broker/web_message records): one user item whose state moves
 // from queued to delivered (or not delivered), and a reply when the worker answers.
-const WEB_STATE = {
-  queued: (via, why) => via === 'wake' ? steerState('sent', why) : via === 'tool' ? 'Queued for the next tool call'
-    : 'Queued for the end of this turn',
-  delivered: (via) => via === 'wake' ? 'Delivered' : via === 'tool' ? 'Read mid-turn' : 'Read at the next turn',
-  not_delivered: (via, why) => 'Not delivered: ' + (why || 'wake channel failed'),
-  dm_sent: (via, why) => steerState('dm_sent', why),
-  reply: () => 'Replied',
-};
 function webItem(o, ts) {
   const state = ['sent', 'waking'].includes(o.state) ? 'queued' : String(o.state || 'queued');
-  const cut = state === 'queued' ? interruptState(o.interrupt, o.note) : '';
-  const label = cut || (WEB_STATE[state] || WEB_STATE.queued)(o.via, o.reason);
-  const item = {kind: 'user', key: 'w' + o.id, web: true, webId: String(o.id), who: 'you', source: 'web', ts, state,
-    urgent: !!o.urgent, retry: !!o.retry, stateLabel: label, stateCls: state === 'not_delivered' || (cut && o.interrupt === 'failed') ? 'bad' : state === 'queued' || (state === 'dm_sent' && o.reason) ? 'pend' : 'ok'};
+  const item = {kind: 'user', key: 'w' + o.id, web: true, webId: String(o.id), who: 'you', source: 'web', ts,
+    urgent: !!o.urgent, retry: !!o.retry, sent: {state, via: o.via, reason: o.reason, interrupt: o.interrupt, note: o.note}};
   if (state === 'reply') item.reply = String(o.text || '');
   else if (o.text) item.text = String(o.text);
   return item;

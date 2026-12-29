@@ -13,6 +13,8 @@
   "Interrupted, 1:34 PM", and the call it stopped counts as interrupted, not failed.
 - Messages sent from the Agents page, and their **Interrupt now** button, are still there after a page reload in the same
   browser tab.
+- On the Agents page a message that still waits stands on a light strip, with one line saying what it waits for and a real
+  button at the end (below the text on a phone). Once it is read, the strip goes and a small "Read" stays.
 - On the Agents page a short message is centered next to its colored bar. It used to sit at the top.
 - The new `SESSION_ARCHIVE_DIR` names a folder where the broker saves each Codex and Hermes worker's session before it
   deletes the worker's private home. Off by default. See [docs/worker-runtime.md](docs/worker-runtime.md#saved-sessions).

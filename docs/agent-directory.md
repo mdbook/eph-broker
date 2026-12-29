@@ -182,10 +182,10 @@ only this agent's steer directory. Use one beat process per state file, and neve
 state file or steer directory between agents or runs.
 
 In the Agents tab, pick the registered agent and use the message box or a quick reply.
-The composer accepts up to 4000 characters. Busy agents show **Queued**, then **Delivered**
+The composer accepts up to 4000 characters. Busy agents show **Waiting for the next tool call**, then **Read**
 after the hook's log record reaches the directory on a beat. Idle agents use their configured
 wake channel instead, as described below; without one (and without a [DM fallback](#dm-fallback) or an interrupt command)
-the UI says **Not delivered: agent idle, no wake channel** and offers **Retry**. There is no Stop-hook injection. To deliver sooner, see
+the UI says **Not delivered. NAME can't be reached right now.** and offers **Retry**. There is no Stop-hook injection. To deliver sooner, see
 [Interrupt now](#interrupt-now).
 The hook labels each message as operator feedback sent via the Agents tab, with the sender
 and UTC queue time, separately from the tool's output. Existing permissions and constraints
@@ -284,7 +284,7 @@ What happens on a click:
    fixed line (`--prompt` changes it) and presses Enter. The message itself is never typed into the pane.
 
 `tmux_turn` refuses when a question or permission dialog is open (Escape would answer it), when the prompt holds unsent
-text, and when it cannot read the pane. The message then stays queued and its chip says why. The same goes for a command
+text, and when it cannot read the pane. The message then stays queued and its row says why. The same goes for a command
 that fails, or an agent that does not answer within a minute.
 
 Any other command works as well, for another harness or terminal. It runs without a shell, as the account of the client,
@@ -335,8 +335,8 @@ and **UNTRUSTED COMMENT** markers. Task constraints still apply. The transport h
 deadline and runs outside the directory lock. With a listening target this removes the
 next-tool-call wait, so a wake normally arrives within about ten seconds.
 
-A successful DM shows **Sent, awaiting consumption**, not Delivered. For agents with `tail`,
-the directory marks **Delivered** when a signed user-role transcript record contains the
+A successful DM shows **Sent, not read yet**. For agents with `tail`,
+the directory marks **Read** when a signed user-role transcript record contains the
 forwarded message's metadata and ID. Tool results and assistant echoes do not acknowledge
 it. For listeners without a canonical user-role transcript record, acknowledge only after
 the main agent consumes that ID, using the same enrolled client:
@@ -348,10 +348,10 @@ python3 -m viewer.clients.agentdir --state agentdir-state/demo.json ack-wake MES
 This sends a signed `steer_delivered` beat, is idempotent, and does not require a tool call.
 Do not acknowledge merely because the transport accepted the DM or the agent became busy.
 The UI refreshes delivery on its next presence poll. A failed transport shows
-**Not delivered: wake channel failed** unless the [DM fallback](#dm-fallback) sends it, and
+**Not delivered. NAME can't be reached right now.** unless the [DM fallback](#dm-fallback) sends it, and
 never silently falls back to an idle tool inbox.
-A transport that times out may have sent the message, so it shows **May have been sent, awaiting
-consumption** and nothing sends it again. A later consumption receipt overrides both. A failed DM is never retried, and the [DM fallback](#dm-fallback) sends at
+A transport that times out may have sent the message, so it shows **May have been sent, not read
+yet** and nothing sends it again. A later consumption receipt overrides both. A failed DM is never retried, and the [DM fallback](#dm-fallback) sends at
 most one DM per message. After a directory
 crash during sending, the persisted `waking` state also awaits a consumption receipt rather
 than resending. Inspect the target before retrying such messages to avoid duplicates.
@@ -361,7 +361,7 @@ Not-delivered records count as completed history, so they do not fill the outsta
 
 When an idle agent's wake cannot be sent, because it has no wake channel or the transport
 failed, the directory sends the same text once as a DM to the agent's bot and the UI
-shows **Sent as DM**. The first line names the sender (`AGENTDIR_DM_PREFIX`, default
+shows **Sent**. The first line names the sender (`AGENTDIR_DM_PREFIX`, default
 `From {doer} via broker view:`, with the name cut to letters, digits, spaces and `._@+:-`).
 The rest is the same untrusted frame a wake sends: Unicode-normalised, delimiters neutralised,
 capped at 4000 characters and wrapped as an untrusted comment. The recipient is the agent's
@@ -636,7 +636,7 @@ rest is exactly what they typed.
 
 Then add `"messages": true` to that server's entry in `AGENTDIR_PANE_HOSTS`. The message box in the Agents tab sends
 through it whenever the agent is idle, instead of the directory's own [wake channel](#idle-agent-delivery), and shows
-"Sent as DM". A message sent just as the turn ends goes this way too. While the agent works, messages still arrive at its
+**Sent**. A message sent just as the turn ends goes this way too. While the agent works, messages still arrive at its
 next tool call. The agent needs `steer-pull` to
 have a message box at all. List every agent the entry matches in `to`: the others get an error when you send.
 

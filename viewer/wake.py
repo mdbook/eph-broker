@@ -5,7 +5,7 @@ DM means sent, not consumed. Only the enrolled agent can acknowledge consumption
 
 When a wake cannot be sent (no wake channel, or the transport failed), the directory may fall back to a
 DM to the agent's bot (send_dm): a one-line sender prefix, then the same untrusted frame a wake sends, through
-the same transport, shown as "Sent as DM". The recipient comes from AGENTDIR_DM_CHANNELS, else the wake channel.
+the same transport, shown as "Sent". The recipient comes from AGENTDIR_DM_CHANNELS, else the wake channel.
 
 A send answers True (sent), False (not sent) or None: the transport timed out, so the message may have been sent
 and nothing may send it again.

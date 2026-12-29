@@ -647,7 +647,7 @@ class PanePageTest(BrowserTest):
             page.goto(self.url + 'kestrel')
             page.wait_for_selector('.ov-cin textarea:enabled')
             send(page, 'go on')
-            page.wait_for_selector('text=Sent as DM')
+            page.wait_for_selector('.ov-st.ok:has-text("Sent")')
             assert (self.tmp_path / 'sent').read_text() == 'go on|' and not self.steered
             self.shot(page, 'idle-message')
             self.signed_in = False

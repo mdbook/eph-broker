@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Messages on the Agents page show their formatting: headings, tables, nested lists, quotes, code with a copy button, names
+  and channels, and ticket numbers as links (`TICKET_URL_TEMPLATE`). Pictures that came with a message show as pictures and
+  open at full size; the agent's own client brings them. Upgrade the directory before the clients. See
+  [docs/agent-directory.md](docs/agent-directory.md#pictures-in-messages).
 - The message box on the Agents page completes `/` with the agent's skills and `@` with the files in its folder, and sends
   pictures: attach them or paste them, up to four per message. Pictures need an interrupt command on the agent's side.
   Upgrade the directory before the clients. See [docs/agent-directory.md](docs/agent-directory.md#skills-files-and-pictures).

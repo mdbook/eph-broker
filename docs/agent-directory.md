@@ -105,9 +105,15 @@ Claude Code or Codex session from its tail. Messages that arrived over a chat ch
 `<channel ...>` prompt, as the Zulip channel plugin writes them) show as messages from their
 sender, with where they came from ("Direct message", "#channel › topic", "Mentioned you in
 #channel › topic"), not as raw markup. Several messages held while the agent was idle show under
-one "N messages held" divider, one row each. Attachments the event names by local path show as
-file name chips, since the browser cannot load the agent's files. Text longer than eight lines
-folds behind **Show N more lines**. A channel message is marked with a dashed rule by default;
+one "N messages, delivered together" divider, one row each. Text longer than eight lines
+folds behind **Show N more lines**, with a table, code or headings later.
+
+Messages show as formatted text: headings, lists, tables, quotes, code with **Copy**, links, and the names and channels of a
+Zulip message. A `#` with a number links to that ticket when the broker has a `TICKET_URL_TEMPLATE`. Nothing in a message
+is read as HTML, and links go to `http` and `https` addresses only. [Pictures](#pictures-in-messages) show below their
+message and open at full size; other files show their name.
+
+ A channel message is marked with a dashed rule by default;
 **Settings › Display** switches that to a small icon or nothing, per browser. For a tailing agent,
 **Everything** in the header also shows harness records and routine system events (hooks,
 compaction) and says how many are hidden; errors always show. File edits show as a diff in their
@@ -275,6 +281,25 @@ the pane server carry text only. Leaving the agent's page drops pictures that we
   them in `pictures: [id]`. The type comes from the first bytes. The client fetches each with a signed `POST /v1/picture`
   `{id}`. The directory deletes a picture once its message is read or has failed, and after ten minutes if no message
   took it; the client deletes its copy after seven days.
+
+### Pictures in messages
+
+A chat message names its pictures by a path on the agent's box (`image_path` in its `<channel ...>` tag). The page asks for
+one when it scrolls into view, and the client that [tails](#transcript-tail-claude-code-codex-and-other-harnesses) the
+session brings it on its next beat, so the first look takes a moment. A picture that cannot be shown stays a chip with its
+name, with the reason as its tooltip. Pictures sent from the message box come back the same way after a reload, until the
+client deletes its copy.
+
+Whoever may read the transcript may see its pictures. Text in a transcript is masked where it looks like a secret; a picture
+cannot be. The client decides what leaves the box, not the directory: only a file that the tag of a channel message in this
+transcript names, or one from the message box in the steer directory, and only if it is a PNG, JPEG, GIF or WebP by its first
+bytes and at most 8 MB. A path somebody typed into a message does not count. This needs a client with a steer directory.
+
+* Clients offer it with `show` in `steer_box`; the agent list shows it as `can_show`.
+* `GET /api/agents/NAME/picture?of=PATH` returns the picture, 202 `{"ready": false}` while it is on its way, or 404 with the
+  reason. The beat response names up to four in `want_pictures`. The client answers with signed `POST /v1/show`
+  `{ref, at, size, data}`, one request per 180 KB, or `{ref, error}`. The directory keeps pictures in memory for ten minutes,
+  64 MB for all agents together.
 
 ### Interrupt now
 
@@ -699,7 +724,7 @@ The command can reach agents on any box, so one server can take messages for age
 ## Listeners and authentication
 
 * Agent API: `AGENTDIR_AGENT_BIND`, default `127.0.0.1:8790`. Only POST `/v1/enroll`,
-  `/v1/register`, `/v1/beat`, `/v1/events`, `/v1/lists`, `/v1/picture`, `/v1/deregister` exist. Enrollment authenticates the signed
+  `/v1/register`, `/v1/beat`, `/v1/events`, `/v1/lists`, `/v1/picture`, `/v1/show`, `/v1/deregister` exist. Enrollment authenticates the signed
   one-use token; all other requests require per-agent HMAC. `--server URL` or `AGENTDIR_SERVER`
   changes the client target. Never expose plaintext credentials over a network: use a TLS proxy.
   Connections have a 10-second socket idle timeout, including request lines, headers, bodies and
@@ -764,7 +789,7 @@ Signing headers: `X-Agentdir-Kid`, `X-Agentdir-Ts` (Unix seconds, fractional sec
 `X-Agentdir-Sig` (hex HMAC-SHA256 of `method|path|ts|sha256(body)` using the agent key).
 Skew must be within 60 seconds; timestamps must strictly increase. The CLI uses microsecond
 precision so consecutive commands work within one second. Bodies are limited to 16 KiB,
-`/v1/beat` and `/v1/events` to 64 KiB, `/v1/lists` to 256 KiB.
+`/v1/beat` and `/v1/events` to 64 KiB, `/v1/lists` and `/v1/show` to 256 KiB.
 Register includes `{name,kind,caps,ttl,view_url?,status?}` (`register --view-url URL` in the CLI); optional status is `busy` or `idle`
 and restores presence atomically with registration. Without it, a new entry starts as `live`.
 TTL is 3..86400 seconds. Allowed kinds are

@@ -236,8 +236,6 @@ const BASE_CSS = `
 .ov-up img{width:44px;height:32px;object-fit:cover;border-radius:4px}
 .ov-up .ov-hb{min-width:32px;height:32px;padding:0}
 .ov-sug p{margin:0;padding:8px 10px;color:var(--dim);font:14px var(--sans)}
-.ov-mypics{display:flex;flex-wrap:wrap;gap:8px;margin:.35rem 0 .2rem}
-.ov-mypics img{display:block;max-width:min(100%,22rem);max-height:13rem;border:1px solid var(--rule);border-radius:8px}
 @media (pointer:coarse){.ov-up .ov-hb{min-height:44px;min-width:44px}}
 .ov-cnotes{margin:0;min-height:1.1em;color:var(--dim);font-size:.78rem}
 .ov-cnotes.ov-err{color:var(--bad)}
@@ -253,7 +251,6 @@ const BASE_CSS = `
 .ov-ext.ov-bot{--rail:color-mix(in srgb,var(--dim) 45%,var(--rule))}
 .ov-ext.ov-bot .ov-who{color:var(--dim)}
 .ov-tx{white-space:pre-wrap}
-.ov-imgs{display:flex;flex-wrap:wrap;gap:6px;margin:.45rem 0 .1rem}
 .ov-file{display:inline-flex;align-items:center;gap:6px;max-width:100%;min-height:28px;padding:0 10px;border:1px solid var(--rule);border-radius:6px;
   background:var(--panel);color:var(--dim);font:.78rem var(--sans);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 /* batch: one divider, then a row per held message */
@@ -417,6 +414,45 @@ const BASE_CSS = `
   .ov-ltx .ov-what{grid-row:2;grid-column:1/-1;font-size:.8rem}.ov-ltx .ov-what:empty{display:none}
 }
 @container ovcol (max-width:340px){.ov-for{display:none}}
+/* messages: people and agents write markdown; people keep the page's sans, the agent its serif */
+.ov-tx.ov-md{white-space:normal}
+.ov-tx.ov-md p{margin:.35em 0}
+.ov-md :is(h3,h4,h5){margin:1.1em 0 .35em;font:600 1.12em/1.35 var(--sans);color:var(--ink)}
+.ov-md h4{font-size:1.02em}.ov-md h5{font-size:.92em;color:var(--dim)}
+.ov-md em{font-style:italic}.ov-md del{color:var(--dim)}
+.ov-md li > :is(ul,ol){margin:.15em 0}
+.ov-md blockquote{margin:.6em 0;padding:.1em 0 .1em .9em;border-left:3px solid var(--rule2);color:var(--dim)}
+.ov-md blockquote > :first-child{margin-top:0}.ov-md blockquote > :last-child{margin-bottom:0}
+.ov-md hr{border:0;border-top:1px solid var(--rule);margin:1em 0}
+.ov-tblw{overflow-x:auto;margin:.7em 0;border:1px solid var(--rule);border-radius:8px;width:fit-content;max-width:100%}
+.ov-md table{border-collapse:collapse;font:.88rem/1.45 var(--sans);font-variant-numeric:tabular-nums}
+.ov-md :is(th,td){padding:7px 14px;text-align:left;vertical-align:top;border-top:1px solid var(--rule);white-space:normal}
+.ov-md th{border-top:0;background:var(--panel);font-weight:600;color:var(--ink);white-space:nowrap}
+.ov-md :is(th,td).r{text-align:right}.ov-md :is(th,td).c{text-align:center}
+.ov-at{padding:.05em .3em;border-radius:4px;background:color-mix(in srgb,var(--you) 10%,transparent);color:var(--you);font-weight:600}
+.ov-tix{font-variant-numeric:tabular-nums;white-space:nowrap}
+.ov-code{position:relative}
+.ov-codeh{display:flex;align-items:center;justify-content:space-between;margin:-.35rem -.45rem .35rem 0;color:var(--w-dim);font:12px var(--sans);user-select:none}
+.ov-cp{height:26px;padding:0 8px;border:0;border-radius:5px;background:none;color:var(--w-dim);font:12px var(--sans);cursor:pointer}
+.ov-cp:hover{color:var(--w-ink);background:color-mix(in srgb,var(--w-dim) 16%,transparent)}
+.ov-pics{display:flex;flex-wrap:wrap;align-items:flex-start;gap:8px;margin:.55rem 0 .2rem}
+.ov-pic{display:block;padding:0;border:1px solid var(--rule);border-radius:8px;overflow:hidden;background:var(--panel);cursor:zoom-in;max-width:min(100%,22rem);transition:border-color var(--q) var(--ease)}
+.ov-pic:hover{border-color:var(--faint)}
+.ov-pic img{display:block;max-width:100%}
+.ov-file svg.ov-i{width:.95rem;height:.95rem}
+/* a folded message fades out instead of being cut through a row */
+.ov-md.ov-clamp{-webkit-mask:linear-gradient(black calc(100% - 3.2em),transparent);mask:linear-gradient(black calc(100% - 3.2em),transparent)}
+.ov-md.ov-rich.ov-clamp{max-height:30em}
+/* a picture at full size */
+.ov-dlg{box-sizing:border-box;width:min(460px,calc(100vw - 32px));max-height:calc(100dvh - 32px);overflow:auto;padding:24px;border:1px solid var(--rule);border-radius:12px;background:var(--ground);color:var(--ink);box-shadow:var(--pop);font:15px/1.5 var(--sans)}
+.ov-dlg::backdrop{background:rgba(15,18,22,.5)}
+.ov-btns{display:flex;flex-wrap:wrap;gap:8px}
+.ov-sec{background:var(--ground);color:var(--ink);border-color:var(--rule2)}.ov-sec:hover:not(:disabled){background:var(--panel)}
+.ov-dlg.big{width:auto;max-width:calc(100vw - 32px);padding:12px}
+.ov-dlg.big img{display:block;max-width:100%;max-height:calc(100dvh - 120px);border-radius:6px;margin:0 auto}
+.ov-dlg.big .ov-btns{margin-top:10px;align-items:center;justify-content:space-between;color:var(--dim);font-size:13px}
+@media (pointer:coarse){.ov-cp{min-height:44px;min-width:44px}}
+@media (max-width:720px){.ov-tx.ov-md{font-size:16px}}
 @media (prefers-reduced-motion:reduce){:is(.adir,.aqv) *{animation:none!important;transition:none!important}}`;
 
 const CSS = BASE_CSS + `
@@ -569,7 +605,7 @@ export function viewFetch(url, init = {}) {
   return fetch(url, {...init, headers, credentials: 'same-origin'}).then(async (r) => {
     if (!r.ok || !(r.headers.get('Content-Type') || '').startsWith('application/json')) return r;
     const text = await r.text();
-    let status = 200;
+    let status = r.status;
     try {
       const j = JSON.parse(text);
       if (j && typeof j === 'object' && j.error && j.status >= 400 && j.status <= 599) status = j.status;
@@ -912,7 +948,8 @@ function composer(opts) {
     const sink = opts.sink && opts.sink(), row = rec.row || id;
     rec.urgent = urgent(rec); rec.retry = failed(rec);
     if (sink) sink({type: 'broker', subtype: 'web_message', id: row, state: rec.state, via: rec.via || 'tool',
-      reason: rec.reason, interrupt: rec.interrupt, note: rec.note, urgent: rec.urgent, retry: rec.retry, text: rec.text, files: rec.files, timestamp: rec.at});
+      reason: rec.reason, interrupt: rec.interrupt, note: rec.note, urgent: rec.urgent, retry: rec.retry, text: rec.text, timestamp: rec.at,
+      files: rec.files.map((f, i) => ({name: f.name, url: f.url, ref: 'sent/' + id + '-' + (i + 1)}))});
     if (rec.li) {
       const words = el('div', 'ov-sm');
       words.append(el('span', 'ov-qt', rec.text), statusLine({...rec, via: rec.via || 'tool'}, opts.name || 'the agent'));
@@ -1177,6 +1214,9 @@ async function pictureData(file) {
     reader.readAsDataURL(blob);
   });
 }
+// Where the page gets a picture of an agent's transcript, or null while its client cannot bring one.
+const pictureFrom = (base, name, current) => (ref) => (current() || {}).can_show
+  ? base + 'api/agents/' + encodeURIComponent(name) + '/picture?of=' + encodeURIComponent(ref) : null;
 const interruptible = (agent) => !!agent.can_interrupt && agent.status === 'busy';
 
 function nowButton(run) {
@@ -1455,62 +1495,232 @@ function liveLine(o) {
   return {row: line.row, set(next) { agent = next; paint(); }, doing(d) { doing = d; paint(); }};
 }
 
-// Markdown as DOM: paragraphs, lists, fenced and inline code, bold and http(s) links. Text only; nothing is parsed
-// as HTML.
+// ---- rich text. Everything becomes DOM nodes with text in them: nothing from a message is ever parsed as HTML, and
+// links go to http(s) only. The counts in the patterns keep a hostile line from costing seconds.
+const site = {ticket: null};   // from the host page: ticket number -> its address, or '' when there is none
+function link(text, href) {
+  const a = el('a', null, text);
+  a.href = href; a.target = '_blank'; a.rel = 'noopener noreferrer';
+  return a;
+}
+const INLINE = [
+  /(?<!`)(?<tick>`{1,3})(?!`)(?<code>[^\n]{1,1000}?)(?<!`)\k<tick>(?!`)/,
+  /@_?\*\*(?<person>[^*|\n]{1,200})(?:\|\d+)?\*\*/,
+  /#\*\*(?<channel>[^*\n]{1,200})\*\*/,
+  /\*\*(?=\S)(?<bold>[^\n]{0,2000}?\S)\*\*/,
+  /~~(?=\S)(?<struck>[^\n]{0,2000}?\S)~~/,
+  /(?<![\w*])\*(?=[^\s*])(?<star>[^*\n]{0,1000}?[^\s*])\*(?![\w*])/,
+  /(?<!\w)_(?=[^\s_])(?<under>[^_\n]{0,1000}?[^\s_])_(?!\w)/,
+  /!?\[(?<label>[^\]\n]{0,200})\]\((?<href>https?:\/\/[^\s)]+|\/user_uploads\/[^\s)]+)\)/,
+  /(?<bare>https?:\/\/[^\s<>()]*[^\s<>().,;:!?'"*])/,
+  /(?<![\w/&#])#(?<ticket>\d{3,6})\b/,
+].map((r) => r.source).join('|');
 function inlineNodes(text) {
-  const out = [], re = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>()]*[^\s<>().,;:!?'"])/g;
+  const out = [], re = new RegExp(INLINE, 'g');
   let last = 0, m;
+  const wrap = (tag, inner) => { const n = el(tag); n.append(...inlineNodes(inner)); return n; };
   while ((m = re.exec(text))) {
-    if (m.index > last) out.push(text.slice(last, m.index));
-    if (m[1] != null) out.push(el('code', null, m[1]));
-    else if (m[2] != null) out.push(el('strong', null, m[2]));
+    const g = m.groups;
+    let node = null;
+    if (g.code != null) node = el('code', null, g.code);
+    else if (g.person != null) node = el('span', 'ov-at', '@' + g.person);
+    else if (g.channel != null) node = el('span', 'ov-at', '#' + g.channel.replace('>', ' › '));
+    else if (g.bold != null) node = wrap('strong', g.bold);
+    else if (g.struck != null) node = wrap('del', g.struck);
+    else if (g.star != null || g.under != null) node = wrap('em', g.star || g.under);
+    else if (g.href != null) node = g.href[0] === '/' ? fileChip(g.label || base0(g.href)) : link(g.label || g.href, g.href);
+    else if (g.bare != null) node = link(g.bare, g.bare);
     else {
-      const a = el('a', null, m[3] || m[5]);
-      a.href = m[4] || m[5]; a.target = '_blank'; a.rel = 'noopener noreferrer';
-      out.push(a);
+      const address = site.ticket ? site.ticket(g.ticket) : '';
+      if (!/^https?:\/\//.test(address)) continue;
+      node = link('#' + g.ticket, address); node.classList.add('ov-tix');
     }
-    last = re.lastIndex;
+    if (m.index > last) out.push(text.slice(last, m.index));
+    out.push(node); last = re.lastIndex;
   }
   if (last < text.length) out.push(text.slice(last));
   return out;
 }
 
-function mdNodes(src) {
-  const out = [];
-  String(src || '').split('```').forEach((part, i) => {
-    if (i % 2) {
-      const nl = part.indexOf('\n'), pre = el('pre');
-      pre.append(el('code', null, (nl >= 0 ? part.slice(nl + 1) : part).replace(/\n$/, '')));
-      out.push(pre);
-      return;
-    }
-    let para = [], list = null;
-    const flush = () => {
-      if (para.length) {
-        const p = el('p');
-        para.forEach((line, j) => { if (j) p.append(el('br')); p.append(...inlineNodes(line)); });
-        out.push(p); para = [];
-      }
-      if (list) { out.push(list); list = null; }
-    };
-    for (const line of part.split('\n')) {
-      const item = /^\s*([-*+]|\d+[.)])\s+(.*)$/.exec(line);
-      if (!line.trim()) flush();
-      else if (item) {
-        if (para.length) flush();
-        if (!list) {
-          list = el(/\d/.test(item[1]) ? 'ol' : 'ul');
-          if (list.tagName === 'OL') list.start = parseInt(item[1], 10);
-        }
-        const li = el('li'); li.append(...inlineNodes(item[2])); list.append(li);
-      } else {
-        if (list) flush();
-        para.push(line.replace(/^#{1,6}\s+/, ''));
-      }
-    }
-    flush();
+function codeBlock(lang, text) {
+  const pre = el('pre', 'ov-code'), head = el('span', 'ov-codeh'), copy = el('button', 'ov-cp', 'Copy');
+  copy.type = 'button'; copy.setAttribute('aria-label', 'Copy this code');
+  copy.onclick = () => {
+    if (navigator.clipboard) navigator.clipboard.writeText(text).then(() => { copy.textContent = 'Copied'; setTimeout(() => { copy.textContent = 'Copy'; }, 1200); }).catch(() => {});
+  };
+  head.append(el('span', null, lang || 'text'), copy);
+  pre.append(head, el('code', null, text));
+  return pre;
+}
+const cells = (line) => line.trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, '|'));
+function tableNode(rows, marks) {
+  const table = el('table'), body = el('tbody'), side = marks.map((m) => /^:.*:$/.test(m) ? 'c' : /:$/.test(m) ? 'r' : null);
+  rows.forEach((row, i) => {
+    const tr = el('tr');
+    marks.forEach((_, j) => { const c = el(i ? 'td' : 'th', side[j]); c.append(...inlineNodes(row[j] || '')); if (!i) c.scope = 'col'; tr.append(c); });
+    if (i) body.append(tr); else { const head = el('thead'); head.append(tr); table.append(head); }
   });
+  table.append(body);
+  const wrap = el('div', 'ov-tblw'); wrap.append(table);
+  wrap.tabIndex = 0; wrap.setAttribute('role', 'region'); wrap.setAttribute('aria-label', 'Table');   // a wide one scrolls, also with the keyboard
+  return wrap;
+}
+// Markdown as DOM: headings, paragraphs, nested lists, quotes ("> " and Zulip's ```quote block), tables, code, rules.
+const LIST = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/, FENCE = /^(\s*)(`{3,}|~{3,})\s*([^`]*)$/;
+function mdNodes(src, depth = 0) {
+  const out = [], lines = String(src || '').split('\n');
+  let para = [];
+  const flush = () => {
+    if (!para.length) return;
+    const p = el('p');
+    para.forEach((line, j) => { if (j) p.append(el('br')); p.append(...inlineNodes(line)); });
+    out.push(p); para = [];
+  };
+  const quote = (text) => { const q = el('blockquote'); q.append(...(depth < 6 ? mdNodes(text, depth + 1) : [text])); out.push(q); };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    let m = FENCE.exec(line);
+    if (m) {
+      flush();
+      const body = [], [, indent, fence, info] = m, [lang, ...rest] = info.trim().split(/\s+/);
+      const ends = (l) => { const t = l.trim(); return t.length >= fence.length && t === fence[0].repeat(t.length); };
+      while (++i < lines.length && !ends(lines[i])) body.push(lines[i].startsWith(indent) ? lines[i].slice(indent.length) : lines[i].trimStart());
+      if (lang === 'quote' || lang === 'spoiler') quote((rest.length ? '**' + rest.join(' ') + '**\n' : '') + body.join('\n'));
+      else out.push(codeBlock(lang, body.join('\n')));
+      continue;
+    }
+    if (/^\s*>/.test(line)) {
+      flush();
+      const body = [];
+      for (; i < lines.length && /^\s*>/.test(lines[i]); i++) body.push(lines[i].replace(/^\s*> ?/, ''));
+      i--; quote(body.join('\n'));
+      continue;
+    }
+    const under = line.includes('|') ? (lines[i + 1] || '').trim() : '';
+    if (under.includes('|') && /^\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?$/.test(under)) {
+      flush();
+      const marks = cells(under), rows = [cells(line)];
+      for (i += 2; i < lines.length && lines[i].includes('|'); i++) rows.push(cells(lines[i]));
+      i--; out.push(tableNode(rows, marks));
+      continue;
+    }
+    if ((m = /^(#{1,6})\s+(\S.*)$/.exec(line))) {
+      flush();
+      const h = el('h' + Math.min(5, m[1].length + 2));
+      h.append(...inlineNodes(m[2].trimEnd().replace(/ #+$/, ''))); out.push(h);
+      continue;
+    }
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { flush(); out.push(el('hr')); continue; }
+    if (LIST.test(line)) {
+      flush();
+      const open = [];   // the lists around this item: {indent, list}
+      for (; i < lines.length; i++) {
+        const it = LIST.exec(lines[i]);
+        if (!it) {
+          if (!/^\s{2,}\S/.test(lines[i]) || FENCE.test(lines[i])) break;
+          open[open.length - 1].list.lastChild.append(el('br'), ...inlineNodes(lines[i].trim()));
+          continue;
+        }
+        const indent = it[1].length;
+        while (open.length > 1 && indent < open[open.length - 1].indent) open.pop();
+        if (!open.length || indent > open[open.length - 1].indent + 1) {
+          const list = el(/\d/.test(it[2]) ? 'ol' : 'ul');
+          if (list.tagName === 'OL') list.start = parseInt(it[2], 10);
+          if (open.length) open[open.length - 1].list.lastChild.append(list); else out.push(list);
+          open.push({indent, list});
+        }
+        const li = el('li'); li.append(...inlineNodes(it[3])); open[open.length - 1].list.append(li);
+      }
+      i--;
+      continue;
+    }
+    if (!line.trim()) flush(); else para.push(line);
+  }
+  flush();
   return out;
+}
+
+// ---- pictures and files that came with a message. A picture shows as one once the page has it; anything else, and a
+// picture that cannot be had, is a chip with its name.
+function fileChip(name) {
+  const c = el('span', 'ov-file');
+  c.append(icon('attach'), name);
+  return c;
+}
+const PICTURE = /\.(png|jpe?g|gif|webp)$/i, SHOW_TRIES = 25, SHOW_AGAIN_MS = 60000;
+// By address, for as long as the page is open: the transcript is painted again with every record.
+const pictures = new Map();
+async function loadPicture(p, address) {
+  let url = address;
+  for (let tries = 0; !address.startsWith('blob:'); tries++) {
+    const r = await viewFetch(address);
+    if (r.ok && r.status !== 202) { url = URL.createObjectURL(await r.blob()); break; }
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'HTTP ' + r.status);
+    if (tries === SHOW_TRIES) throw new Error('the agent did not send it');
+    await new Promise((go) => setTimeout(go, tries < 4 ? 500 : 1500));   // the agent's client brings it
+  }
+  const img = new Image();
+  img.src = url;
+  await img.decode().catch(() => { throw new Error('it cannot be opened as a picture'); });
+  Object.assign(p, {url, width: img.naturalWidth || 1, height: img.naturalHeight || 1});
+}
+// changed(): the picture is here, or cannot be had, so its row has to be painted again.
+function pictureNode(name, address, changed) {
+  let p = pictures.get(address);
+  if (!p || p.failed && Date.now() - p.failed > SHOW_AGAIN_MS) pictures.set(address, p = {});
+  if (!p.url) {
+    const chip = fileChip(name);
+    if (p.failed) { chip.title = 'This picture cannot be shown here: ' + p.why; return chip; }
+    const seen = new IntersectionObserver((all) => {
+      if (!all.some((e) => e.isIntersecting)) return;
+      seen.disconnect();
+      p.going = p.going || loadPicture(p, address).catch((err) => { p.why = err.message; p.failed = Date.now(); });
+      p.going.then(changed);
+    });
+    seen.observe(chip);
+    return chip;
+  }
+  const b = el('button', 'ov-pic'), img = el('img');
+  b.type = 'button'; b.title = name; b.setAttribute('aria-label', 'Open ' + name);
+  img.alt = name; img.src = p.url;
+  // Its size before it is drawn, so that nothing moves: at most 22rem wide and 13rem high.
+  img.style.width = 'min(' + p.width + 'px,22rem,' + (13 * p.width / p.height).toFixed(3) + 'rem)'; img.style.aspectRatio = p.width + '/' + p.height;
+  b.onclick = () => {
+    const d = dialog(b.closest('.ov'), name), big = el('img'), row = el('div', 'ov-btns'), shut = el('button', 'ov-cb ov-sec', 'Close');
+    d.classList.add('big'); big.src = p.url; big.alt = name; shut.type = 'button'; shut.onclick = () => d.close();
+    row.append(el('span', null, name), shut); d.append(big, row); d.showModal();
+  };
+  b.append(img);
+  return b;
+}
+// files: a path on the agent's box, or {name, url, ref} for one sent from this page. o.picture(ref) is its address.
+function fileRow(files, o) {
+  const box = el('div', 'ov-pics');
+  for (const f of files) {
+    const own = typeof f !== 'string', name = own ? f.name : base0(f) || f, ref = own ? f.ref : f;
+    const address = own && f.url || (own || PICTURE.test(name)) && ref && o.picture && o.picture(ref);
+    const node = address ? pictureNode(name, address, o.changed) : fileChip(name);
+    if (!own && !node.title) node.title = f;
+    box.append(node);
+  }
+  return box;
+}
+// The upload links in a message's text that name a file it brought along: the file itself shows below, so the link goes.
+function withoutUploads(text, files) {
+  const have = new Set(files.map(base0));
+  if (!have.size) return text;
+  return text.replace(/!?\[([^\]\n]{0,500})\]\(\/user_uploads\/([^\s)]+)\)/g, (all, name, path) => have.has(base0(path)) || have.has(name) ? '' : all).trim();
+}
+
+// A dialog on top of the view, removed when it closes.
+function dialog(root, label) {
+  const d = el('dialog', 'ov-dlg');
+  d.setAttribute('aria-label', label);
+  d.addEventListener('click', (e) => { if (e.target === d) d.close(); });
+  d.addEventListener('close', () => d.remove());
+  d.addEventListener('keydown', (e) => e.stopPropagation());
+  root.append(d);
+  return d;
 }
 
 const clock = (ms) => new Date(ms).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
@@ -1542,13 +1752,15 @@ function rowEl(cls, gut, body) {
   return r;
 }
 
-// Long text folds after 8 lines behind "Show N more lines". open holds the keys opened by hand, across repaints.
+// Long text folds behind "Show N more lines", with a table, code or headings later than plain text. open holds the keys opened by hand, across repaints.
 const CLAMP = 8;
 function clamped(node, text, bd, key, open = new Set()) {
-  const lines = String(text || '').split('\n').length, long = lines > CLAMP || String(text || '').length > 1200;
+  const rich = !!node.querySelector('table,pre,h3,h4,h5,blockquote'), cap = rich ? 26 : CLAMP;
+  const lines = String(text || '').split('\n').length, long = lines > cap || String(text || '').length > (rich ? 2400 : 1200);
+  node.classList.toggle('ov-rich', rich);
   bd.append(node);
   if (!long) return;
-  const more = lines > CLAMP ? 'Show ' + (lines - CLAMP) + ' more lines' : 'Show more', b = el('button', 'ov-tgl', more);
+  const more = !rich && lines > cap ? 'Show ' + (lines - cap) + ' more lines' : 'Show more', b = el('button', 'ov-tgl', more);
   b.type = 'button';
   const paint = () => {
     const on = open.has(key);
@@ -1558,6 +1770,12 @@ function clamped(node, text, bd, key, open = new Set()) {
   b.onclick = () => { if (!open.delete(key)) open.add(key); paint(); };
   paint();
   bd.append(b);
+}
+
+function wordsNode(text) {
+  const words = el('div', 'ov-tx ov-md');
+  words.append(...mdNodes(text));
+  return words;
 }
 
 function replyNode(text) {
@@ -1582,31 +1800,12 @@ function channelMeta(g) {
   return cm;
 }
 
-// Attachments an event names by local path: the browser cannot load those, so they show as named chips.
-function fileChips(paths) {
-  const box = el('div', 'ov-imgs');
-  for (const p of paths) {
-    const c = el('span', 'ov-file', base0(p) || p);
-    c.title = p;
-    box.append(c);
-  }
-  return box;
-}
-
-// Pictures sent from this page. After a reload only their names are left.
-function myPictures(files) {
-  if (!files.every((f) => f.url)) return fileChips(files.map((f) => f.name));
-  const box = el('div', 'ov-mypics');
-  for (const f of files) { const img = el('img'); img.src = f.url; img.alt = f.name; box.append(img); }
-  return box;
-}
-
 const isBot = (g) => /(^|[-_.])bot@/i.test(g.sender || '');
 
 // One non-step item as transcript rows: a message, a channel message, a batch divider or a system event.
 function messageRows(g, o = {}) {
   if (g.kind === 'batch') {
-    const what = g.n + (g.n === 1 ? ' message' : ' messages') + ' held while ' + (o.name || 'the agent') + ' was idle';
+    const what = g.n === 1 ? '1 message, held for a moment' : g.n + ' messages, delivered together';
     return [rowEl('ov-bh', null, el('div', 'ov-bd', what + (Number.isFinite(g.ts) ? ' · ' + clock(g.ts) : '')))];
   }
   if (g.kind === 'note') return [rowEl('ov-bh', null, el('div', 'ov-bd', g.text + (Number.isFinite(g.ts) ? ', ' + clock(g.ts) : '')))];
@@ -1618,16 +1817,17 @@ function messageRows(g, o = {}) {
   const bd = el('div', 'ov-bd'), rows = [];
   if (g.kind === 'channel') {
     bd.append(channelMeta(g));
-    clamped(el('div', 'ov-tx', g.text), g.text, bd, g.key, o.open);
-    if (g.images && g.images.length) bd.append(fileChips(g.images));
+    const files = g.images || [], text = withoutUploads(g.text, files);
+    if (text) clamped(wordsNode(text), text, bd, g.key, o.open);
+    if (files.length) bd.append(fileRow(files, o));
     const r = rowEl('ov-in ov-ext' + (isBot(g) ? ' ov-bot' : '') + (g.batch ? ' ov-bi' : ''), gutter(g.who, g.via, g.ts), bd);
     if (g.id != null) r.dataset.mid = String(g.id);
     return [r];
   }
   const user = g.kind === 'user';
   if (user) {
-    if (g.text) clamped(el('span', 'ov-tx', g.text), g.text, bd, g.key, o.open);
-    if (g.files) bd.append(myPictures(g.files));
+    if (g.text) clamped(wordsNode(g.text), g.text, bd, g.key, o.open);
+    if (g.files) bd.append(fileRow(g.files, o));
     if (g.sent) {
       const words = el('div', 'ov-sm');
       words.append(...bd.childNodes, statusLine(g.sent, o.name || 'the agent'));
@@ -1916,7 +2116,7 @@ function tailView(log, o) {
     const hidden = list.filter((it) => it.kind === 'sys' && !it.err).length;
     if (!every) list = list.filter((it) => it.kind !== 'sys' || it.err);
     if (o.limit) list = newest(list, o.limit);
-    const nodes = turnNodes(groupTurns(list), openKeys, allOpen, {name: o.name, open: openText, onNow: o.onNow, onRetry: o.onRetry});
+    const nodes = turnNodes(groupTurns(list), openKeys, allOpen, {name: o.name, open: openText, onNow: o.onNow, onRetry: o.onRetry, picture: o.picture, changed: schedule});
     if (!nodes.length) nodes.push(el('p', 'ov-empty', o.empty || 'Nothing said yet.'));
     const at = document.activeElement, held = at && at.dataset.now;
     lw.replaceChildren(...nodes, latest);
@@ -1970,7 +2170,7 @@ function tailView(log, o) {
     destroy() { stopped = true; clearTimeout(retry); cancelAnimationFrame(frame); if (es) es.close(); },
     seek() {},
     // A web message this page just sent (the composer's receipt), shown at once and updated by the stream.
-    note(rec) { notes.set(rec.id, rec); put(recordItems(rec, o.name)); schedule(); },
+    note(rec) { if (!notes.has(rec.id)) follow = true; notes.set(rec.id, rec); put(recordItems(rec, o.name)); schedule(); },
     toggleSteps() { allOpen = !allOpen; openKeys.clear(); paint(); return allOpen; },
     toggleEvery() { every = !every; paint(); return every; },
   };
@@ -2188,6 +2388,7 @@ export function mount(el0, ctx = {}) {
     try { return decodeURIComponent(location.hash.slice(1)); } catch (e) { return ''; }
   };
   const base = ctx.baseUrl || '/';
+  site.ticket = ctx.ticketUrl || null;
   const summaryOf = (name) => { try { return ctx.agentSummary ? ctx.agentSummary(name) : null; } catch (e) { return null; } };
   const style = el('style', null, CSS);
   const wrap = el('div', 'adir');
@@ -2304,6 +2505,7 @@ export function mount(el0, ctx = {}) {
       updateHead(agent);
       if (comp) shell.col.append(comp.form);
       view = tailView(shell.log, {name: agent.name, from: agent.pane_from,
+        picture: pictureFrom(base, agent.name, () => agents.find((a) => a.name === agent.name) || agent),
         url: base + 'api/agents/' + encodeURIComponent(agent.name) + '/transcript', onNow: (id) => comp && comp.now(id), onRetry: (id) => comp && comp.retry(id),
         onAgent: heard, onDoing: (d) => nowLine.doing(d),
         onNote: (text) => shell.setNote(text), onPaint: () => shell.refind(), onCount: (n) => shell.setHidden(n)});
@@ -2753,6 +2955,7 @@ export function foldResults(items) {
 
 export function quickView(el0, agentName, ctx = {}) {
   const base = ctx.baseUrl || '/';
+  site.ticket = ctx.ticketUrl || null;
   const api = base + 'api/a/' + encodeURIComponent(agentName) + '/';
   const summaryOf = () => { try { return ctx.agentSummary ? ctx.agentSummary(agentName) : null; } catch (e) { return null; } };
   let stopped = false, started = false, session = null, running = false, agent = null, gone = false,
@@ -2794,7 +2997,7 @@ export function quickView(el0, agentName, ctx = {}) {
   // Claude Code / Codex: the tail stream, the newest few turns.
   function startTail() {
     mode = 'tail';
-    feed = tailView(shell.log, {name: agentName, from: agent.pane_from,
+    feed = tailView(shell.log, {name: agentName, from: agent.pane_from, picture: pictureFrom(base, agentName, () => agent),
       url: base + 'api/agents/' + encodeURIComponent(agentName) + '/transcript',
       onAgent: (a) => { if (a && !stopped) { agent = a; paintSummary(); paintComposer(); } }, onDoing: (d) => nowLine.doing(d),
       limit: QUICK_ROWS, onNow: (id) => comp && comp.now(id), onRetry: (id) => comp && comp.retry(id),

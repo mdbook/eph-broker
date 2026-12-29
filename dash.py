@@ -2794,6 +2794,7 @@ function agentSummary(name){
 }
 function viewerContext(m, signal, agentName){
   return {baseUrl: '/viewer/' + m.name + '/', canAct: can, signal, agentName, agentSummary,
+    ticketUrl: n => ticketUrl('vikunja:task:' + n),
     openAgent: name => { location.hash = '#module/' + m.name + '/' + encodeURIComponent(name); }};
 }
 function moduleRoute(){

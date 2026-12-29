@@ -150,6 +150,7 @@ aborted. A reload or navigation aborts and unmounts the old view.
 - `canAct`: whether `/actions` allowed this browser. A hint, not authorization.
 - `agentName`: decoded agent selected by a full-view link, or null.
 - `openAgent(name)`: navigate to the module tab and select that agent.
+- `ticketUrl(number)`: the address of the ticket that a `#` with a number in a message means, or '' for none. Optional.
 - `agentSummary(name)`: what the Fleet view knows about that agent, or null when
   Fleet does not list it. Returns `{state, label, doing, model, context_tokens,
   context_limit, detail}`: `state` is one of `run`, `wait`, `idle`, `block`,

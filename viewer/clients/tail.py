@@ -15,6 +15,7 @@ import uuid
 from collections import deque
 
 from .. import transcripts
+from . import show
 from .errors import APIError
 from .lists import Session
 
@@ -284,6 +285,9 @@ def follow(client, path, alive, interval=0.5, lines=2000, pull_every=PULL_SECOND
                     reply = client.call('beat')
                     if reply.get('want_lists'):
                         client.call('lists', follower.session.report())
+                    if reply.get('want_pictures'):
+                        show.send(client, reply['want_pictures'], [line for _, line in follower.lines])
+                        pull = time.monotonic() + 1   # a message often has more than one
                     if client.interrupts(reply):
                         pull = time.monotonic() + 1   # the hook reads the message now: show that soon
                     trouble = None

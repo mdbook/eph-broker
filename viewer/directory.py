@@ -27,7 +27,12 @@ DOUBTFUL = ('wake channel failed', EXPIRED)
 TERMINAL = ('delivered', 'not_delivered', 'dm_sent')
 INTERRUPT_S = 60     # an interrupt or a stop the agent's client has not answered by then has failed
 LISTS_S = 30         # older than this, the lists of a message box are asked for again
-LISTS_BYTES = 262144
+LISTS_BYTES = 262144  # one request, for lists and for a part of a picture
+SHOWN_BYTES = 64 << 20   # pictures of transcripts kept in memory, all agents together
+SHOWN_S = 600
+SHOW_AGAIN_S = 30    # after the agent's client said why it cannot bring one
+SHOW_WAITING = 32    # per agent
+SHOW_PER_BEAT = 4
 NOTE_CHARS = 120     # its one-line answer, shown next to the message
 WAKE_HOLD_S = 3600   # a wake without a receipt holds its place in the queue this long
 # The supervisor status file (SUPERVISOR_STATUS_PATH) is rewritten every sweep; older than this, its pane readings
@@ -243,11 +248,11 @@ class Directory:
                             del entry['stop']   # the turn is over: it must not end the next one
                     entry['last_beat'] = self.clock()
                     return self._beat_messages(entry, data)
-                elif path in ('/v1/lists', '/v1/picture'):
+                elif path in ('/v1/lists', '/v1/picture', '/v1/show'):
                     entry = self.entries.get(name)
                     if entry is None or entry['kid'] != kid:
                         raise Refused('register first', 409)
-                    return self._take_lists(entry, data) if path == '/v1/lists' else self._give_picture(entry, data)
+                    return {'/v1/lists': self._take_lists, '/v1/picture': self._give_picture, '/v1/show': self._take_shown}[path](entry, data)
                 elif path == '/v1/deregister':
                     # {"revoke": false} only removes the entry, for agents that restart with their key.
                     if type(data.get('revoke', True)) is not bool:
@@ -310,11 +315,11 @@ class Directory:
                                       view_url=url, ttl=ttl,
                                       status=data.get('status', previous['status'] if previous else 'live'),
                                       last_beat=self.clock(), messages=messages, wake=self.wake_channels.get(name),
-                                      **{k: previous[k] for k in ('box', 'lists', 'want_lists') if previous and k in previous})
+                                      **{k: previous[k] for k in ('box', 'lists', 'want_lists', 'shown') if previous and k in previous})
         return {'ok': True}
 
     def _box(self, name, what):
-        """The entry of an agent whose client can do `what` for its message box: 'lists' or 'pictures'."""
+        """The entry of an agent whose client can do `what` for the page: 'lists', 'pictures' or 'show'."""
         self.reap()
         entry = self.entries.get(name)
         if entry is None:
@@ -372,6 +377,57 @@ class Directory:
         except FileNotFoundError:
             pass
         raise Refused('picture not found', 404)
+
+    def show(self, name, ref):
+        """A picture of the agent's transcript as (type, bytes), None while its client is asked for it. Whoever may read
+        the transcript may see it: the client gives out only what the transcript names (clients/show.py)."""
+        with self.lock:
+            entry = self._box(name, 'show')
+            shown = entry.setdefault('shown', {})
+            if not isinstance(ref, str) or not 0 < len(ref) <= 1024:
+                raise Refused('name one picture')
+            now = self.clock()
+            for old in [r for r, p in shown.items() if now - p['at'] >= (SHOW_AGAIN_S if p['state'] == 'failed' else SHOWN_S)]:
+                del shown[old]
+            picture = shown.get(ref)
+            if picture is None:
+                if sum(p['state'] == 'asked' for p in shown.values()) >= SHOW_WAITING:
+                    raise Refused('too many pictures are on their way', 503)
+                shown[ref] = dict(state='asked', at=now, data=b'')
+            elif picture['state'] == 'failed':
+                raise Refused(picture['why'], 404)
+            elif picture['state'] == 'here':
+                return pictures.kind(picture['data']), picture['data']
+            return None
+
+    def _take_shown(self, entry, data):
+        """One part of a picture the page asked for, or why there is none. A client that starts over begins at 0."""
+        picture = entry.get('shown', {}).get(data.get('ref')) if isinstance(data.get('ref'), str) else None
+        if picture is None or picture['state'] != 'asked':
+            return {'ok': True}   # two clients of one agent, or nobody waits any more
+        if isinstance(data.get('error'), str):
+            picture.update(state='failed', why=one_line(data['error']), at=self.clock(), data=b'')
+            return {'ok': True}
+        at, size = data.get('at'), data.get('size')
+        part = base64.b64decode(data.get('data'), validate=True)
+        if at == 0:
+            picture['data'] = b''
+        if (type(at) is not int or type(size) is not int or at != len(picture['data']) or not part or
+                not at + len(part) <= size <= SHOWN_BYTES // 4):
+            raise Refused('invalid picture part')
+        picture['data'] += part
+        if len(picture['data']) == size:
+            if not pictures.kind(picture['data']):
+                picture.update(state='failed', why='it is not a picture', data=b'')
+            else:
+                picture.update(state='here', at=self.clock())
+        held = [(p['at'], e['name'], ref, len(p['data'])) for e in self.entries.values() for ref, p in e.get('shown', {}).items()]
+        over = sum(size for *_, size in held) - SHOWN_BYTES
+        for _, name, ref, size in sorted(held):
+            if over > 0 and size and self.entries[name]['shown'][ref] is not picture:
+                del self.entries[name]['shown'][ref]
+                over -= size
+        return {'ok': True}
 
     def queue_message(self, name, text, doer, interrupt=False, or_pane=False, picture_ids=()):
         """Called only by the action-gated module listener. IDs belong to this registration, not the browser.
@@ -585,7 +641,7 @@ class Directory:
         # Not a cap: a directory from before this refuses caps it does not know, and ignores a field like this.
         entry['stops'] = data.get('steer_stops', entry.get('stops')) is True
         box = data.get('steer_box', entry.get('box', []))
-        entry['box'] = [what for what in ('lists', 'pictures') if isinstance(box, list) and what in box]
+        entry['box'] = [what for what in ('lists', 'pictures', 'show') if isinstance(box, list) and what in box]
         stopped = data.get('steer_stopped')
         if stopped is not None:
             if (not isinstance(stopped, dict) or type(stopped.get('ok')) is not bool or
@@ -644,6 +700,9 @@ class Directory:
             reply['steer_resume'] = True
         if entry.get('want_lists') and self._offers(entry, 'lists'):
             reply['want_lists'] = True
+        wanted = [ref for ref, p in entry.get('shown', {}).items() if p['state'] == 'asked']
+        if wanted and self._offers(entry, 'show'):
+            reply['want_pictures'] = wanted[:SHOW_PER_BEAT]
         return reply
 
     def _events(self, kid, name, data):
@@ -689,7 +748,7 @@ class Directory:
             result = []
             for entry in sorted(self.entries.values(), key=lambda e: e['name']):
                 public = {k: v for k, v in entry.items() if k not in (
-                    'kid', 'view_url', 'messages', 'stops', 'stop', 'box', 'lists', 'want_lists')}
+                    'kid', 'view_url', 'messages', 'stops', 'stop', 'box', 'lists', 'want_lists', 'shown')}
                 public['steer_messages'] = [{k: m[k] for k in ('id', 'state', 'via', 'reason', 'interrupt', 'note')
                                              if k in m}
                                             for m in self._aged(entry['messages'])]
@@ -706,6 +765,7 @@ class Directory:
                 public['can_interrupt'] = 'steer-pull' in entry['caps'] and 'interrupt' in entry['caps']
                 public['can_stop'] = self._can_stop(entry)
                 public['can_list'], public['can_attach'] = self._offers(entry, 'lists'), self._offers(entry, 'pictures')
+                public['can_show'] = self._offers(entry, 'show')
                 if self._stop(entry):
                     public['stop'] = {k: v for k, v in entry['stop'].items() if k != 'at'}
                 public['can_dm'] = bool(self.dm_channels.get(entry['name']) or entry['wake'])

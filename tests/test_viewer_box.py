@@ -361,7 +361,7 @@ class Page(BrowserTest):
                 page.click('.ov-send')
                 self.sent(page)
                 assert self.posts == [('picture', {'data': b64(png(30, 40))}), ('steer', {'text': 'Look at this', 'pictures': ['picture1']})]
-                picture = page.locator('.ov-in .ov-mypics img')
+                picture = page.locator('.ov-in .ov-pic img')
                 assert picture.get_attribute('alt') == 'pasted.png' and picture.evaluate('(i) => i.decode().then(() => i.naturalWidth)') == 30
                 assert not page.evaluate('document.documentElement.scrollWidth > innerWidth')
                 # After a reload the page has the name only.
@@ -380,7 +380,7 @@ class Page(BrowserTest):
         page.get_by_role('button', name='Retry').wait_for(state='detached')
         assert [what for what, _ in self.posts] == ['picture', 'steer'] * 2, self.posts
         assert self.posts[1][1] == {'text': '', 'pictures': ['picture1']} and self.posts[3][1] == {'text': '', 'pictures': ['picture3']}
-        assert page.locator('.ov-in').count() == 1 and page.locator('.ov-mypics img').count() == 1
+        assert page.locator('.ov-in').count() == 1 and page.locator('.ov-pic img').count() == 1
         self.posts.clear()
         page.fill('.ov-msg', 'text only')
         page.click('.ov-send')

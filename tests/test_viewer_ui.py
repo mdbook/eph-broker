@@ -357,7 +357,7 @@ class UI(ViewerTest):
         import dash
         root = Path(__file__).parent.parent
         script = (root / 'viewer' / 'ui.js').read_text()
-        for gone in ('hermes-ui/view.js', 'attachShadow', 'gradient', 'Steer'):
+        for gone in ('hermes-ui/view.js', 'attachShadow', 'background:linear-gradient', 'Steer'):
             assert gone not in script, gone
         # A transcript, not a chat. No bubbles, no right-aligned turns, no fill behind user turns.
         for gone in ('.ad-ev', 'align-self:flex-end', 'border-radius:14px'):
@@ -1175,7 +1175,7 @@ class Pages(BrowserTest):
             assert not m['raw'] and m['ext'] == 4 and m['doc'] == m['win'] and not m['wide'], m
             assert m['who'] == ['Sam Rivera', 'deploy-bot', 'Ana Ortiz', 'Sam Rivera'], m
             assert m['meta'] == ['Direct message', '#ops›deploys', 'Mentioned youin#ops›deploys', 'Direct message'], m
-            assert m['batch'][0].startswith('2 messages held while kestrel was idle'), m
+            assert m['batch'][0].startswith('2 messages, delivered together'), m
             assert m['files'] == ['export-duration.png'] and m['chip'] == ['Read'], m
             assert m['more'] == ['Show 4 more lines'] and m['sys'] == 0 and m['every'] == 'Everything 1', m
             assert m['mark'] == ['mark-rail'] and m['icon'] == 'none', m

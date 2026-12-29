@@ -238,7 +238,7 @@ class Client:
             self.save()
             data['steer_stops'] = bool(self.state.get('interrupt_command'))
             # What its message box can offer. Pictures need a way to start a turn: no wake carries them.
-            data['steer_box'] = (['lists'] if 'tail' in self.state.get('registration', {}).get('caps', []) else []) + (
+            data['steer_box'] = (['lists', 'show'] if 'tail' in self.state.get('registration', {}).get('caps', []) else []) + (
                 ['pictures'] if self.state.get('interrupt_command') else [])
             data['steer_queued'] = [mid for mid, m in messages.items() if m['state'] == 'queued']
             delivered = [mid for mid, m in messages.items() if m['state'] == 'delivered']

@@ -18,8 +18,7 @@ run() {
   shift
   case "$suite_shard" in 1|2|export) ;; *) echo "check.sh: no shard $suite_shard for: $*" >&2; exit 2 ;; esac
   case "$shard:$suite_shard" in
-    repo:export) ;;
-    all:*|repo:*|"$suite_shard:$suite_shard") "$@" ;;
+    all:*|"$suite_shard:$suite_shard") "$@" ;;
   esac
 }
 

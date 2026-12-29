@@ -142,9 +142,9 @@ def test_a_failing_suite_stops_its_shard():
 
 
 def test_an_unknown_argument_runs_nothing():
-    unknown = [["3/2"], ["0/2"], ["1/3"], ["/"], [""], ["1"], ["all"], ["typo"], ["1/2", "2/2"]]
+    unknown = [["3/2"], ["0/2"], ["1/3"], ["/"], [""], ["1"], ["all"], ["repo"], ["typo"], ["1/2", "2/2"]]
     if "export" not in PARTS:
-        unknown += [["repo"], ["export"]]   # the public copy has no such parts
+        unknown.append(["export"])   # the public copy has no such part
     for args in unknown:
         assert _check_sh(*args) == (2, []), args
 
@@ -193,8 +193,10 @@ def test_ci_installs_the_tools_and_refuses_skips():
     assert any("playwright install --with-deps" in ln and ln.endswith(" chromium") for ln in lines), job
     gate = shlex.split(next(ln for ln in lines if "tools/check-skips.py" in ln))
     assert gate[:4] == ["-", "python3", "tools/check-skips.py", "--allow"], gate
-    # both parts of the gate, in parallel jobs
-    assert gate[5:] == ["sh", "tools/check.sh", "$PART"] and "- PART: [repo, export]" in lines, gate
+    # every part of the gate, each in its own parallel job
+    assert gate[5:] == ["sh", "tools/check.sh", "$PART"], gate
+    matrix = next(ln for ln in lines if ln.startswith("- PART: ["))
+    assert re.findall(r"[\w/]+", matrix.split("[", 1)[1]) == PARTS, matrix
     allow = re.compile(gate[4], re.I)
     for why in ("bubblewrap not installed", "no bwrap installed", "host disallows bubblewrap namespaces: denied"):
         assert not check_skips.needed_skip(f"  SKIP  x: {why}", allow), why

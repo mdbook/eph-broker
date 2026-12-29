@@ -370,9 +370,9 @@ class UI(ViewerTest):
         assert '.adir,.aqv{--ctl:36px;' in script and '.adir,.aqv{--ctl:44px}' in script
         assert 'height:var(--ctl);min-height:var(--ctl)' in script and 'width:var(--ctl);height:var(--ctl)' in script
         assert '--ctl:36px;' in dash.PAGE and 'height:var(--ctl);padding:0 16px' in dash.PAGE
-        # Steps start folded; Stop, Interrupt and Queue live in the composer while the agent works.
+        # Steps start folded; while the agent works Stop is on the live line, Interrupt and Queue in the composer.
         assert "let open = allOpen || openKeys.has(g.key)" in script and ".ov-row.ov-f{display:none}" in script
-        assert "el('button', 'ov-cb ov-stop', 'Stop')" in script and "el('button', 'ov-cb ov-force', 'Interrupt')" in script
+        assert "el('button', 'ov-hb ov-lstop', 'Stop')" in script and "el('button', 'ov-cb ov-force', 'Interrupt')" in script
         # The mockup's demo strip does not ship.
         assert 'Mockup' not in script and 'Agent state' not in script
         assert (root / 'docs' / 'mockups' / 'agent-view.html').is_file()
@@ -420,7 +420,7 @@ console.log('ok');
         script = """
 import {inTime, parseRoute, makeRoute, viewFetch, rowSummary, tailRows, plainText, splitNow, describe, paneNeeds, toolLine, sentStatus, steerHint,
   recordItems, channelItems, foldResults, attrTime, rowItems, groupTurns, stepsSummary, workState, sessionList, dur, attachResults, toolResult, dayLabel,
-  mmss, secs, liveState, joinSent, composeStore} from %s;
+  mmss, secs, doingNow, whatRuns, joinSent, composeStore} from %s;
 const assert = (c, m) => { if (!c) { console.error('FAIL', m); process.exit(1); } };
 const told = (state, more) => sentStatus({state, ...more}, 'kestrel').slice(1).join('|');
 assert(told('not_delivered', {reason: 'agent idle, no wake channel'}) === "bad|Not delivered. kestrel can't be reached right now.", 'failure');
@@ -658,9 +658,24 @@ const noon = new Date(2026, 10, 25, 12).getTime();
 assert(dayLabel(noon, noon + 3600e3) === 'Today' && dayLabel(noon - 864e5, noon) === 'Yesterday', 'days');
 assert(!/Today|Yesterday/.test(dayLabel(noon - 3 * 864e5, noon)), 'older day');
 assert(mmss(31000) === '0:31' && mmss(72000) === '1:12' && secs(300) === '0.3s' && secs(27400) === '27.4s', 'clocks');
-assert(liveState({what: ''}, 1000, null, 32000) === 'thinking for 0:31', 'thinking');
-assert(liveState({what: 'running terminal'}, 1000, null, 2000) === 'running terminal for 0:01', 'running');
-assert(liveState(null, null, null) === 'idle' && liveState(null, null, noon).startsWith('idle, last step '), 'idle');
+{
+const running = (o) => ({kind: 'step', verb: 'Ran', code: '', ts: 5000, ms: null, ...o});
+for (const [step, words] of [[{cmd: 'pytest -q', code: 'pytest -q'}, 'Running pytest -q'], [{cmd: 'pytest -q', code: 'Run the tests'}, 'Run the tests'],
+  [{verb: 'Read', code: 'a.py'}, 'Reading a.py'], [{verb: 'Edited', code: 'a.py'}, 'Editing a.py'], [{tool: 'Grep', code: 'x'}, 'Searching for x'],
+  [{tool: 'Task', code: 'review'}, 'Waiting for a helper: review'], [{tool: 'mcp', code: ''}, 'Using mcp']]) {
+  assert(doingNow(running(step)) === words, 'doing now: ' + doingNow(running(step)));
+}
+const said = {kind: 'user', ts: 1000}, done = running({ts: 2000, ms: 500, out: 'ok'}), runs = running({verb: 'Read', code: 'a.py'});
+let now = whatRuns([said, done, runs]);
+assert(now.what === 'Reading a.py' && now.since === 5000 && now.turn === 1000, 'a call that still runs: ' + JSON.stringify(now));
+now = whatRuns([said, runs, running({ts: 5001, ms: 10, out: ''})]);
+assert(now.what === 'Reading a.py', 'one of two calls at once is done, the other still runs');
+now = whatRuns([said, done]);
+assert(now.what === 'Thinking' && now.since === 2500 && now.last === 2500, 'between calls: ' + JSON.stringify(now));
+now = whatRuns([said, runs, {kind: 'agent', ts: 6000}, {kind: 'user', ts: 9000, web: true}]);
+assert(now.what === 'Thinking' && now.turn === 1000 && now.last === 6000, 'a waiting message from here is not a turn: ' + JSON.stringify(now));
+assert(whatRuns([running({stopped: true}), running({verb: 'Thought'})]).what === 'Thinking' && whatRuns([]).last === null, 'nothing runs');
+}
 assert(workState({live: {run_id: 'r', status: 'running', tool: 'terminal'}}).what === 'running terminal', 'live run');
 assert(workState({waiting: true, phase: 'model', since_ts: 5}).since === 5000 && workState({rows: []}) === null, 'waiting, idle');
 assert(workState({live: {run_id: 'r', status: 'running', ended: true}}) === null, 'ended run');
@@ -810,8 +825,8 @@ class Pages(BrowserTest):
                 m = page.evaluate("""() => {
                   const shown = (s) => [...document.querySelectorAll(s)].filter((e) => e.getClientRects().length);
                   const h = (s) => { const e = shown(s)[0]; return e ? e.getBoundingClientRect().height : null; };
-                  // Working: Queue, plus Stop and Interrupt as buttons (desktop) or behind ··· (phone).
-                  const row = ['.ov-msg', '.ov-send', '.ov-stop', '.ov-force', '.ov-cmore'].filter((s) => shown(s).length);
+                  // Working: Queue, plus Interrupt as a button (desktop) or behind ··· (phone). Stop is on the live line.
+                  const row = ['.ov-msg', '.ov-send', '.ov-force', '.ov-cmore'].filter((s) => shown(s).length);
                   return {box: h('.ov-msg'), send: h('.ov-send'), row: row.join(),
                     heights: new Set(row.map((s) => h(s))).size,
                     // One row: the text box and every button share their top edge, not just a height.
@@ -820,19 +835,22 @@ class Pages(BrowserTest):
                     open: document.querySelectorAll('.ov-stepsrow:not(.ov-f)').length,
                     fits: document.documentElement.scrollWidth <= innerWidth,
                     hint: document.querySelector('.ov-cnotes').textContent,
+                    live: document.querySelector('.ov-what').textContent, stop: h('.ov-lstop'),
+                    // Stop ends where the row under it ends.
+                    right: shown('.ov-lstop')[0].getBoundingClientRect().right - shown(innerWidth > 720 ? '.ov-send' : '.ov-cmore')[0].getBoundingClientRect().right,
                     send_contrast: window.buttonContrast(document.querySelector('.ov-send'))};
                 }""")
                 print('view %s %s: %s' % (theme, width, m))
-                row = '.ov-msg,.ov-send,.ov-stop,.ov-force' if width > 720 else '.ov-msg,.ov-send,.ov-cmore'
+                row = '.ov-msg,.ov-send,.ov-force' if width > 720 else '.ov-msg,.ov-send,.ov-cmore'
                 assert m['box'] == m['send'] == ctl and m['heights'] == 1 and m['edges'] == 1 and m['row'] == row, m
                 assert m['bar'] >= ctl and m['open'] == 0 and m['fits'] and m['label'] == 'Queue', m
                 assert m['hint'] == 'atlas is busy. Queue waits for this turn to end; Stop or Interrupt ends it now.', m
                 assert m['send_contrast'] >= 4.5, m
-        # Phone: Stop and Interrupt sit behind the composer's secondary control.
+                assert m['live'] == 'Running terminal' and m['stop'] == ctl and abs(m['right']) < 1, m
+        # Phone: Interrupt sits behind the composer's secondary control.
         page.set_viewport_size({'width': 390, 'height': 900})
         page.click('.ov-cmore')
-        assert page.inner_text('.ov-acts .ad-menu').startswith('Stop')
-        assert 'Interrupt' in page.inner_text('.ov-acts .ad-menu')
+        assert page.inner_text('.ov-acts .ad-menu').startswith('Interrupt')
         page.keyboard.press('Escape')
         # A turn's steps open in place from the tally and show the tool wells.
         page.set_viewport_size({'width': 1440, 'height': 900})
@@ -1292,6 +1310,84 @@ class Pages(BrowserTest):
                 assert chips.count() == 1 and page.locator('.ov-in').count() == 1, 'one message, one row'
                 page.close()
 
+    def test_the_live_line_says_what_runs_and_stops_it(self):
+        import re
+        import dash
+        css = re.search(r'<style>(.*?)</style>', dash.PAGE, re.S).group(1)
+        script = (Path(__file__).parent.parent / 'viewer' / 'ui.js').read_text()
+        first = {'name': 'kestrel', 'kind': 'claude-code', 'status': 'busy', 'age': 4, 'last_beat': 100, 'can_tail': True,
+                 'can_steer_pull': True, 'can_interrupt': True, 'can_stop': True}
+        posts, listed = [], []
+
+        def answer(route):
+            path = route.request.url.split('?')[0]
+            if route.request.method == 'POST':
+                posts.append((path.split('/')[-1], json.loads(route.request.post_data)))
+                return route.fulfill(body='{"ok": true, "state": "asked"}', content_type='application/json')
+            body, kind = ((script, 'text/javascript') if path.endswith('/ui.js') else
+                          (json.dumps({'quick_replies': [], 'agents': listed}), 'application/json')
+                          if path.endswith('/api/agents') else
+                          ('<!doctype html><meta name="viewport" content="width=device-width"><style>' + css + '</style><main></main>', 'text/html'))
+            route.fulfill(body=body, content_type=kind)
+        stream = """window.EventSource = class {
+          constructor() { window.stream = this; this.on = {}; } addEventListener(k, f) { this.on[k] = f; } close() {} };"""
+        for width, height, quick in ((1440, 900, False), (390, 844, False), (1440, 900, True)):
+            posts.clear(); listed[:] = [first]
+            page = self.browser.new_page(viewport={'width': width, 'height': height}, reduced_motion='reduce')
+            page.clock.install()
+            page.add_init_script(stream)
+            page.route('**/*', answer)
+
+            def tell(**changes):
+                page.evaluate("(a) => stream.on.presence({data: JSON.stringify(a)})", dict(first, **changes))
+                page.clock.run_for(50)
+            page.goto('http://view.example.test/#kestrel')
+            page.evaluate("""async (quick) => { const ui = await import('/ui.js'), box = document.querySelector('main');
+              if (quick) ui.quickView(box, 'kestrel', {canAct: true}); else ui.mount(box, {canAct: true}); }""", quick)
+            page.wait_for_selector('.ov-live.run')
+            page.evaluate("""() => { const at = (s) => new Date(Date.now() + s * 1000).toISOString();
+              [{type: 'user', timestamp: at(-30), message: {content: 'Fix the tests'}},
+               {type: 'assistant', timestamp: at(-12), message: {content: [{type: 'tool_use', id: 'c', name: 'Bash', input: {command: 'pytest -q'}}]}},
+              ].forEach((r, i) => stream.onmessage({lastEventId: 'e:' + i, data: JSON.stringify(r)})); }""")
+            page.clock.run_for(100)
+            words, stop = page.locator('.ov-ltx'), page.locator('.ov-lstop')
+            assert re.sub(r'\s+', ' ', words.inner_text()) in ('Working… Running pytest -q 0:12', 'Working… 0:12 Running pytest -q'), words.inner_text()
+            assert page.locator('.ov-live [role=status]').inner_text() == 'Working'
+            right = page.locator('.ov-send' if width > 720 else '.ov-cmore').bounding_box()
+            box = stop.bounding_box()
+            assert abs(box['x'] + box['width'] - right['x'] - right['width']) < 1, (box, right)
+            assert box['height'] == (36 if width > 720 else 44)
+            shot(page, 'live-%dx%d%s.png' % (width, height, '-quick' * quick))
+            stop.click()
+            page.wait_for_function("document.querySelector('.ov-ltx b').textContent === 'Stopping…'")
+            page.clock.run_for(100)
+            assert posts == [('stop', {})] and stop.is_disabled()
+            tell(last_beat=101, stop={'state': 'asked'})
+            assert stop.is_disabled() and posts == [('stop', {})]
+            # Refused: the agent's reason under the box, and the button is back.
+            tell(last_beat=102, stop={'state': 'failed', 'note': 'a question is open in its pane'})
+            assert stop.is_enabled() and words.locator('b').inner_text() == 'Working…'
+            assert page.inner_text('.ov-cnotes') == 'Could not stop: a question is open in its pane'
+            stop.click()
+            page.wait_for_function("document.querySelector('.ov-ltx b').textContent === 'Stopping…'")
+            page.clock.run_for(100)
+            assert len(posts) == 2
+            tell(last_beat=103, status='idle')
+            assert words.inner_text().startswith('Idle since ') and stop.is_hidden()
+            # A poll that was asked before the turn ended does not bring the button back.
+            with page.expect_response('**/api/agents'):
+                page.clock.run_for(5100)
+            page.clock.run_for(100)
+            assert stop.is_hidden()
+            tell(last_beat=104, status='busy', pane='dialog')
+            assert words.inner_text().startswith('Waiting for you at the pane') and stop.is_hidden()
+            tell(last_beat=105, status='grey', age=7300)
+            assert re.sub(r'\s+', ' ', words.inner_text()) == 'Offline Last seen 2h ago' and stop.is_hidden()
+            tell(last_beat=106, can_stop=False)
+            assert words.locator('b').inner_text() == 'Working…' and stop.is_hidden()
+            assert quick or not page.evaluate('document.documentElement.scrollWidth > innerWidth')
+            page.close()
+
     def test_interrupt_now_on_a_waiting_message(self):
         # Sent to a busy Claude Code agent: the row offers Interrupt now until the message is read, and says what came
         # of it. The composer has Interrupt beside Send, on a phone in its menu.
@@ -1369,8 +1465,8 @@ class Pages(BrowserTest):
             assert chip.inner_text() == 'Stopped. kestrel is reading this now…' and now.count() == 0
             poll({'id': 'm1', 'state': 'delivered', 'interrupt': 'done'})
             assert chip.inner_text() == 'Read' and now.count() == 0 and strip.count() == 0
-            # From the composer: one request sends and interrupts. No Stop, no Queue.
-            assert page.inner_text('.ov-send') == 'Send' and page.locator('.ov-stop').is_hidden()
+            # From the composer: one request sends and interrupts. No Queue, and no Stop from a client that has none.
+            assert page.inner_text('.ov-send') == 'Send' and page.locator('.ov-lstop').is_hidden()
             page.fill('.ov-msg', 'Right now')
             if width > 720:
                 page.click('.ov-force')

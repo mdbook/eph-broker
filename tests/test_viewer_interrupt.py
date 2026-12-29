@@ -219,6 +219,75 @@ class Interrupt(ViewerTest):
         with self.assertRaises(SystemExit), open(os.devnull, 'w') as quiet, patch('sys.stderr', quiet):
             register('--interrupt-command', 'turn')
 
+    def test_stop_ends_the_turn_and_a_waiting_message_starts_the_next(self):
+        directory, client = self.agent()
+        self.pull(client)
+        assert directory.snapshot()[0]['can_stop'] and 'stop' not in directory.snapshot()[0]
+        mid = directory.queue_message('demo', 'then this', 'operator')['id']
+        self.pull(client)
+        assert directory.stop('demo') == dict(ok=True, state='asked') == directory.stop('demo')
+        assert directory.snapshot()[0]['stop'] == {'state': 'asked'}
+        with self.run_command(client):
+            assert client.call('beat', {'status': 'busy'})['steer_stop'] and self.steps == []   # a hook does not act
+            assert self.pull(client)
+            # Nothing is there for a hook of the turn that is being cut off.
+            assert self.steps == [(['turn', 'stop'], 0)]
+            now = directory.snapshot()[0]
+            assert now['status'] == 'idle' and 'stop' not in now and self.message(directory) == dict(id=mid, state='queued')
+            assert self.pull(client)
+        assert self.steps[1:] == [(['turn', 'resume'], 1)]
+        assert '\\nthen this\\n' in self.hook(client)
+        assert directory.stop('demo') == dict(ok=True, state='idle')   # no turn, nothing asked
+        with self.run_command(client):
+            assert not self.pull(client)
+
+    def test_a_stop_that_fails_says_why_and_one_that_comes_late_ends_nothing(self):
+        directory, client = self.agent()
+        self.pull(client)
+        directory.stop('demo')
+        self.answers['stop'] = (1, b'a question is open\x07 in its pane\n')
+        with self.run_command(client):
+            assert self.pull(client) and not self.pull(client)
+        assert directory.snapshot()[0]['stop'] == {'state': 'failed', 'note': 'a question is open in its pane'}
+        assert directory.snapshot()[0]['status'] == 'busy'
+        directory.stop('demo')   # again: starts clean
+        assert directory.snapshot()[0]['stop'] == {'state': 'asked'}
+        self.now += INTERRUPT_S
+        assert directory.snapshot()[0]['stop'] == {'state': 'failed', 'note': 'no answer from the agent'}
+        directory.stop('demo')
+        client.call('beat', {'status': 'idle'})   # it ended by itself
+        client.call('beat', {'status': 'busy'})
+        self.steps.clear()
+        with self.run_command(client):
+            assert not self.pull(client)
+        assert self.steps == [] and 'stop' not in directory.snapshot()[0]
+        for bad in ([], {'ok': 1}, {'ok': True, 'note': 3}):
+            with self.assertRaisesRegex(ValueError, 'invalid stop report'):
+                client.call('beat', {'steer_stopped': bad})
+
+    def test_stop_needs_a_client_that_knows_it_and_a_person_who_may_act(self):
+        from test_viewer_ui import request
+        directory, client = self.agent()
+        del directory.entries['demo']['stops']   # a client from before Stop never says so
+        assert not directory.snapshot()[0]['can_stop'] and directory.snapshot()[0]['can_interrupt']
+        with self.assertRaisesRegex(Refused, 'cannot be stopped'):
+            directory.stop('demo')
+        self.pull(client)
+
+        def post(act):
+            headers = 'X-Forwarded-User: operator\r\nContent-Type: application/json\r\nContent-Length: 2\r\n'
+            return request(directory, '/api/agents/demo/stop', headers + 'X-Viewer-Can-Act: 1\r\n' * act, method='POST', body=b'{}')[0]
+        assert post(False) == 403 and 'stop' not in directory.snapshot()[0]
+        assert post(True) == 200 and directory.snapshot()[0]['stop'] == {'state': 'asked'}
+        assert not self.agent_without_command()['can_stop']
+
+    def agent_without_command(self):
+        (self.tmp_path / 'other').mkdir()
+        self.tmp_path = self.tmp_path / 'other'
+        directory, client = self.agent(command=False)
+        self.pull(client)
+        return directory.snapshot()[0]
+
 
 class Pane:
     """A Claude Code pane: screens by name, then its prompt once something is typed."""

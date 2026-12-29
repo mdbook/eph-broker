@@ -96,8 +96,6 @@ const BASE_CSS = `
   border-width:0 1.5px 1.5px 0;transform:rotate(45deg)}
 .ov-sess:hover,.ov-sess[aria-expanded=true]{background:var(--panel)}
 .ov-sessname{display:none;font:500 .9rem var(--sans);white-space:nowrap}.ov-sessname.ov-solo{display:inline}
-.ov-state{color:var(--dim);font-size:.84rem;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
-.ov.busy .ov-state{color:var(--amber)}
 .ov-grow{flex:1 1 0}
 .ov-tools{display:flex;align-items:center;gap:4px;flex:none}
 /* header buttons: quiet until hovered, one control tall */
@@ -177,7 +175,6 @@ const BASE_CSS = `
 .ov-term dt{color:var(--w-dim)}.ov-term dd{margin:0;color:var(--w-ink);min-width:0}
 .ov-meta{display:flex;flex-wrap:wrap;gap:.2rem 1.2rem;margin-top:.45rem;color:var(--w-dim);font:11.5px var(--sans);font-variant-numeric:tabular-nums}
 .ov-meta .bad{color:var(--w-bad);font-weight:600}
-.ov-tail .ov-bd::before{content:"";flex:none;width:8px;height:8px;border-radius:50%;background:currentColor;animation:ov-pulse 1.4s ease-in-out infinite}
 @keyframes ov-pulse{50%{opacity:.3}}
 
 /* turn tally: one tick per tool call, height = how long it ran, red = failed. The quiet "N tool calls" line. */
@@ -192,9 +189,6 @@ const BASE_CSS = `
 .ov-tsep{color:var(--faint);font-size:.76rem;margin:0 -.45rem}
 .ov-row.ov-f{display:none}
 .ov-row.hit>.ov-bd{background:color-mix(in srgb,var(--amber) 14%,transparent)}
-
-/* the live tail: the one moving line in the body */
-.ov-tail .ov-bd{display:flex;align-items:center;gap:.55rem;color:var(--amber);font-size:.85rem;font-variant-numeric:tabular-nums;padding:.45rem 0}
 
 /* ---- composer: a solid strip pinned to the bottom of the card, under the transcript column */
 .ov-compose{flex:none;position:relative;z-index:2;border-top:1px solid var(--rule);background:var(--ground);
@@ -211,13 +205,14 @@ const BASE_CSS = `
 .ov-qr button:disabled{opacity:.5;cursor:not-allowed}
 .ov-box{display:flex;align-items:flex-end;gap:6px;min-width:0;background:var(--ground);border:1px solid var(--rule2);border-radius:10px;padding:4px;
   transition:border-color var(--q) var(--ease)}
-.ov-box:focus-within{border-color:color-mix(in srgb,var(--iris) 60%,var(--rule2))}
+.ov-box .ov-msg:focus-visible{outline:0}
+.ov-box:focus-within{border-color:var(--iris);box-shadow:0 0 0 1px var(--iris)}
 .ov-attach{flex:none;width:var(--ctl);height:var(--ctl);display:grid;place-items:center;background:none;border:0;border-radius:6px;color:var(--faint);cursor:pointer}
 .ov-attach:hover:not(:disabled){color:var(--ink);background:var(--panel)}
 .ov-attach:disabled{cursor:default}
 .ov-msg{flex:1;min-width:0;resize:none;display:block;margin:0;height:var(--ctl);min-height:var(--ctl);max-height:40vh;overflow-y:auto;box-sizing:border-box;
   background:transparent;color:var(--ink);border:0;outline:0;padding:calc((var(--ctl) - 1.45rem) / 2) 4px;font:1rem/1.45 var(--sans)}
-.ov-msg::placeholder{color:var(--faint);opacity:1}
+.ov-msg::placeholder{color:var(--faint);opacity:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ov-msg:disabled{opacity:.6}
 .ov-acts{display:flex;gap:6px;flex:none;position:relative}
 .ov-cb{height:var(--ctl);min-width:var(--ctl);border-radius:7px;padding:0 .95rem;font:600 .84rem var(--sans);cursor:pointer;border:1px solid transparent;white-space:nowrap}
@@ -225,15 +220,13 @@ const BASE_CSS = `
 .ov-cb:disabled{opacity:.5;cursor:default}
 :is(.ov-send,.ov-pri){background:var(--iris);color:var(--onbrand)}
 :is(.ov-send,.ov-pri):hover:not(:disabled){background:color-mix(in srgb,var(--iris) 85%,var(--ink))}
-.ov-stop{background:transparent;color:var(--bad);border-color:color-mix(in srgb,var(--bad) 50%,transparent)}
-.ov-stop:hover:not(:disabled){background:color-mix(in srgb,var(--bad) 10%,transparent)}
 .ov-force{background:color-mix(in srgb,var(--bad) 14%,transparent);color:var(--bad);border-color:color-mix(in srgb,var(--bad) 60%,transparent)}
 .ov-force:hover:not(:disabled){background:color-mix(in srgb,var(--bad) 22%,transparent)}
-/* the phone's secondary send control (Stop, Interrupt, quick replies); desktop shows those as buttons and chips */
+/* the phone's secondary send control (Interrupt, quick replies); desktop shows those as buttons and chips */
 .ov-acts > .ad-menu-w{display:none}
 .ov-cmore{width:var(--ctl);padding:0;background:transparent;color:var(--dim);border-color:var(--rule2);letter-spacing:.08em}
 .ov-acts .ad-menu{top:auto;bottom:calc(100% + 8px)}
-.ov-cnotes{margin:0;min-height:1.1em;padding:0 .2rem;color:var(--dim);font-size:.78rem}
+.ov-cnotes{margin:0;min-height:1.1em;color:var(--dim);font-size:.78rem}
 .ov-cnotes.ov-err{color:var(--bad)}
 
 /* ---- channel messages: a normal row plus where it came from. External rows (anything that did not
@@ -300,32 +293,31 @@ const BASE_CSS = `
 .ov-hn{display:inline-grid;place-items:center;min-width:18px;height:18px;padding:0 5px;border-radius:99px;background:var(--panel);
   border:1px solid var(--rule);font-size:.7rem;color:var(--faint);font-variant-numeric:tabular-nums}
 /* the Latest button rides the bottom of the transcript while you read older turns */
-.ov-latest{position:sticky;bottom:10px;display:flex;margin:8px 0 0 auto;align-items:center;gap:6px;height:32px;padding:0 12px;border-radius:99px;
+.ov-latest{position:sticky;bottom:10px;display:flex;margin:8px 5px 0 auto;align-items:center;gap:6px;height:32px;padding:0 12px;border-radius:99px;
   border:1px solid var(--rule2);background:var(--ground);color:var(--ink);font:600 .8rem var(--sans);box-shadow:var(--pop);cursor:pointer}
 
 /* Transcript | Pane, for agents whose terminal can be opened here (the pane itself is pane.js) */
 .ov-seg{display:inline-flex;flex:none;box-sizing:border-box;height:var(--ctl);padding:3px;gap:2px;border-radius:9px;background:var(--s3,var(--panel))}
 .ov-seg button{min-width:88px;padding:0 12px;border:0;border-radius:7px;background:none;color:var(--dim);font:600 13px var(--sans);cursor:pointer;white-space:nowrap}
 .ov-seg button[aria-pressed=true]{background-color:var(--ground);color:var(--ink);box-shadow:var(--shadow,none)}
-.ov.v-pane > :is(.log,.ov-compose,.ov-search,.ov-note,.ov-ask),.ov.v-pane :is(.ov-sesswrap,.ov-sessname,.ov-state,.ov-txt){display:none}
+.ov.v-pane > :is(.ov-col,.ov-search,.ov-note),.ov.v-pane :is(.ov-sesswrap,.ov-sessname,.ov-txt){display:none}
 .ov:not(.v-pane) .ov-pt{display:none}
 .ov-brk{display:none}
 .ov-ask{flex:none;display:flex;align-items:center;gap:12px;padding:10px 20px calc(10px + env(safe-area-inset-bottom));border-top:1px solid var(--rule);
   background:color-mix(in srgb,var(--amber) 9%,var(--ground));font-size:14px}
 .ov-ask span{flex:1;min-width:0}.ov-ask b{color:var(--amber)}
-.ov.asks > .ov-compose{display:none}
+.ov.asks .ov-compose{display:none}
 
 /* ---- compact view: under 720px of VIEW width (phone, quick view, narrow window). The gutter folds inline, the
-   header is one row (back, name, status dot, ···) over one truncated line (harness, host, session, live state). */
+   header is one row (back, name, status dot, ···) over one truncated line (harness, host, session). */
 @container ov (max-width:720px){
-  .ov-bar{flex-wrap:wrap;--edge:16px;padding:4px 12px 6px 16px;row-gap:0;column-gap:8px}
+  .ov-bar{flex-wrap:wrap;--edge:16px;padding:4px 16px 6px 16px;row-gap:0;column-gap:8px}
   .ov-idn{flex:1 1 0}
   .ov-nm{font-size:1.15rem}
   .ov-idn .ad-st{font-size:0;gap:0;padding:0 4px;background:none}
   .ov-sub{order:5;flex-basis:100%;display:flex;align-items:baseline;gap:.35rem;min-width:0;overflow:hidden;white-space:nowrap;
     font-size:.8rem;color:var(--dim)}
   .ov-sub > *{flex:none}
-  .ov-sub > .ov-state{flex:0 1 auto}
   .ov.has-pane .ov-sub{flex:1 1 0}
   .ov.has-pane .ov-brk{display:block;order:4;flex-basis:100%}
   .ov-seg{order:6;height:44px;padding:0;overflow:hidden}
@@ -333,7 +325,7 @@ const BASE_CSS = `
   .ov-seg button[aria-pressed=true]{background-color:var(--ground);box-shadow:none}
   .ov-ask{padding:8px 16px calc(8px + env(safe-area-inset-bottom))}
   .ov-sub > * + *::before{content:'· ';color:var(--faint)}
-  .ov-hz,.ov-state{font-size:.8rem}
+  .ov-hz{font-size:.8rem}
   .ov-sesswrap{display:none!important}
   .ov-sessname{display:inline;font:inherit;color:var(--ink)}
   .ov-grow,.ov-tools{display:none}
@@ -347,16 +339,15 @@ const BASE_CSS = `
   .ov-gut{border:0;text-align:left;padding:.55rem 0 0;display:flex;gap:.6rem;align-items:baseline}
   .ov-who,.ov-ch{display:inline;margin:0}.ov-ch::before{content:'· '}
   .ov-bd{padding-top:.15rem}
-  .ov-day{border-left-color:transparent;padding-left:0}.ov-day .ov-gut{display:none}
+  .ov-day{border-left:0;padding-left:0}.ov-day .ov-gut{display:none}
   .ov-tally{border-left-color:transparent}.ov-tally .ov-gut{display:none}
-  .ov-tail{border-left-color:transparent}.ov-tail .ov-gut{display:none}
   .ov-earlier{display:block}
   .ov-term{margin-left:-.35rem;margin-right:-.35rem}
   .ov.mark-rail .ov-ext{border-left-style:dashed}
-  .ov-bh{border-left-color:transparent;padding-left:0}.ov-bh .ov-gut{display:none}
+  .ov-bh{border-left:0;padding-left:0}.ov-bh .ov-gut{display:none}
   .ov-sys{border-left-color:transparent}
   .ov-compose{padding:8px 0 calc(8px + env(safe-area-inset-bottom))}
-  .ov-cin{padding:0 12px}
+  .ov-cin{padding:0 16px}
 }
 @container ov (min-width:350px) and (max-width:720px){
   .ov.asks .ov-idn .ad-st{gap:4px;padding:0 10px;background:color-mix(in srgb,currentColor 13%,var(--s1))}
@@ -365,7 +356,7 @@ const BASE_CSS = `
 /* Touch screens of any size get the 44px tap target too. */
 @media (pointer:coarse){.adir,.aqv{--ctl:44px}.ov-seg{padding-top:0;padding-bottom:0}.ov-seg button{border:3px solid transparent;border-radius:12px;background-clip:padding-box}}
 /* Phones: 44px tap targets; iOS does not zoom a 16px field. The composer is ONE row: attach, text, one primary button
-   (Send, or Queue while the agent works) and Stop / Interrupt behind a small secondary control. No hint line. */
+   (Send, or Queue while the agent works) and Interrupt behind a small secondary control. No hint line. */
 @media (max-width:720px){
   .adir,.aqv{--ctl:44px}
   .ov-msg{font-size:16px}
@@ -373,10 +364,46 @@ const BASE_CSS = `
   .ov-tgl{min-height:var(--ctl)}
   .ov-latest{height:var(--ctl)}
   .ov-cnotes:not(.ov-err){display:none}
-  .ov-qr,.ov-stop,.ov-force{display:none}
+  .ov-qr,.ov-force{display:none}
+  .ov-attach{margin-left:-4px}
   .ov-acts > .ad-menu-w{display:flex}
   .ov-queue li{padding:0 4px 0 10px;font-size:.8rem}
 }
+/* ---- the live line: what the agent is doing, right above the message box, and the button that ends it. One control
+   tall in every state, so nothing under it ever moves. */
+.ov-col{container:ovcol/inline-size;flex:1;min-width:0;min-height:0;display:flex;flex-direction:column}
+.ov-live{flex:none;position:relative;z-index:2;border-top:1px solid var(--rule);background:var(--ground)}
+/* the right edge is Send's: the box's border and padding are 5px */
+.ov-lin{box-sizing:border-box;max-width:var(--w);margin:0 auto;padding:6px calc(var(--edge) + 5px) 0 calc(var(--edge) + var(--gut) + .75rem);
+  display:flex;align-items:center;gap:10px;min-height:calc(var(--ctl) + 6px);font-size:.9rem;color:var(--dim)}
+.ov-live ~ .ov-compose{border-top:0;padding-top:6px}
+.ov-live ~ .ov-ask{border-top:0}
+.ov.asks .ov-live{border-top:2px solid var(--amber)}
+.ov-bars{flex:none;display:flex;align-items:flex-end;gap:2px;width:19px;height:16px}
+.ov-bars i{flex:1;height:100%;border-radius:1px;background:var(--rule2);transform:scaleY(.22);transform-origin:bottom}
+.ov-live.run .ov-bars i{background:var(--amber);animation:ov-bar 1.1s var(--ease) infinite alternate}
+.ov-live.run .ov-bars i:nth-child(1){transform:scaleY(.45)}.ov-live.run .ov-bars i:nth-child(2){transform:scaleY(.95);animation-delay:-.7s}
+.ov-live.run .ov-bars i:nth-child(3){transform:scaleY(.6);animation-delay:-.35s}.ov-live.run .ov-bars i:nth-child(4){transform:scaleY(.8);animation-delay:-.95s}
+@keyframes ov-bar{from{transform:scaleY(.25)}to{transform:scaleY(1)}}
+.ov-live.wait .ov-bars i{background:var(--amber);transform:scaleY(.5)}
+.ov-ltx{flex:1;min-width:0;display:flex;align-items:baseline;gap:8px;white-space:nowrap}
+.ov-ltx b{flex:none;font-weight:600;color:var(--ink)}
+.ov-live.run .ov-ltx b,.ov-live.wait .ov-ltx b{color:var(--amber)}
+.ov-live.idle .ov-ltx b{font-weight:500;color:var(--dim)}
+.ov-what{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.ov-for{flex:none;color:var(--faint);font-size:.84rem;font-variant-numeric:tabular-nums}
+.ov-lstop{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 45%,var(--rule2));font-weight:600;font-size:.84rem;padding:0 .9rem;background:var(--ground)}
+.ov-lstop:hover{color:var(--bad);background:color-mix(in srgb,var(--bad) 10%,var(--ground))}
+.ov-lstop:disabled{opacity:.5;cursor:default}
+.ov-sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+@container ov (max-width:720px){.ov-lin{padding:4px 21px 0 16px;gap:8px}}
+@container ovcol (max-width:560px){
+  .ov-lin .ov-lstop{padding:0 14px}
+  /* two short lines in the same height: the word and the time, then what runs */
+  .ov-ltx{display:grid;grid-template-columns:auto 1fr;gap:0 8px;line-height:1.3}
+  .ov-ltx .ov-what{grid-row:2;grid-column:1/-1;font-size:.8rem}.ov-ltx .ov-what:empty{display:none}
+}
+@container ovcol (max-width:340px){.ov-for{display:none}}
 @media (prefers-reduced-motion:reduce){:is(.adir,.aqv) *{animation:none!important;transition:none!important}}`;
 
 const CSS = BASE_CSS + `
@@ -723,7 +750,7 @@ function composer(opts) {
   const form = el('form', 'ov-compose'), cin = el('div', 'ov-cin'), queue = el('ul', 'ov-queue'), qr = el('div', 'ov-qr');
   const box = el('div', 'ov-box'), input = el('textarea', 'ov-msg'), acts = el('div', 'ov-acts');
   const attach = iconButton('ov-attach', 'attach', 'Attach images');
-  const stop = el('button', 'ov-cb ov-stop', 'Stop'), force = el('button', 'ov-cb ov-force', 'Interrupt');
+  const force = el('button', 'ov-cb ov-force', 'Interrupt');
   const send = el('button', 'ov-cb ov-send', 'Send'), hint = el('p', 'ov-cnotes');
   const moreBtn = el('button', 'ov-cb ov-cmore', '···');
   moreBtn.setAttribute('aria-label', 'More send options'); moreBtn.title = 'More send options';
@@ -739,11 +766,10 @@ function composer(opts) {
   if (phone && phone.addEventListener) phone.addEventListener('change', placeholder, opts.signal ? {signal: opts.signal} : undefined);
   input.setAttribute('aria-label', 'Message ' + opts.name);
   input.setAttribute('enterkeyhint', 'send');
-  stop.type = 'button'; force.type = 'button'; send.type = 'submit';
-  stop.title = 'Stop ' + opts.name + "'s current turn";
+  force.type = 'button'; send.type = 'submit';
   force.title = 'Interrupt ' + opts.name + "'s current turn now and send this message";
   force.setAttribute('aria-label', 'Interrupt and send now');
-  acts.append(stop, force, send, more.wrap);
+  acts.append(force, send, more.wrap);
   box.append(attach, input, acts);
   qr.setAttribute('role', 'group'); qr.setAttribute('aria-label', 'Quick replies');
   queue.setAttribute('aria-label', 'Queued messages'); queue.setAttribute('aria-live', 'polite');
@@ -755,14 +781,13 @@ function composer(opts) {
   const held = [];          // {id, text, li, ...}: queued here until the turn ends
   const store = composeStore(opts.name);
   function paint() {
-    for (const b of [input, send, stop, force, ...qr.children]) b.disabled = !canSend || busy;
+    for (const b of [input, send, force, ...qr.children]) b.disabled = !canSend || busy;
     const mode = sendMode(working && canSend, !!opts.interrupt, opts.name, opts.midTurn);
-    stop.hidden = !mode.split; force.hidden = !mode.force;
+    force.hidden = !mode.force;
     send.textContent = mode.label;
     send.title = mode.split ? opts.name + ' is busy: this waits in the queue and goes when the turn ends (Enter)'
       : 'Send (Enter). Shift+Enter for a new line';
     const items = [];
-    if (mode.split) items.push({label: 'Stop', note: 'ends the turn', bad: true, disabled: busy, run: doStop});
     if (mode.force) items.push({label: 'Interrupt', note: 'ends the turn, sends now', bad: true, disabled: busy, run: doForce});
     if (list.length) {
       if (items.length) items.push('hr');
@@ -906,10 +931,11 @@ function composer(opts) {
       sent.then((ok) => { if (ok) { unhold(item); flush(); } else unsent(item); });
     }
   }
+  function notStopped(reason) { why = 'Could not stop: ' + reason; paint(); }
   async function doStop() {
-    if (!opts.stop || busy) return;
+    if (!opts.stop || busy) return false;
     busy = true; why = ''; paint();
-    try { await opts.stop(); } catch (err) { why = 'Could not stop: ' + err.message; }
+    try { await opts.stop(); return true; } catch (err) { notStopped(err.message); return false; }
     finally { busy = false; paint(); }
   }
   async function doForce() {
@@ -921,7 +947,6 @@ function composer(opts) {
     if (sendMode(working && canSend, !!opts.interrupt, opts.name, opts.midTurn).split) { hold(input.value); sentDraft(input.value); input.focus(); return; }
     await submitDraft();
   }
-  stop.onclick = doStop;
   force.onclick = doForce;
   form.onsubmit = (e) => { e.preventDefault(); sendNow(); };
   input.addEventListener('input', () => { grow(); store.draft(input.value); if (canSend && why) { why = ''; paint(); } });
@@ -964,13 +989,13 @@ function composer(opts) {
       paint();
       if (!working) flush();
     },
-    // The agent is mid-turn: offer Stop, Interrupt and Queue. When the turn ends the queue goes out.
+    // The agent is mid-turn: offer Interrupt and Queue. When the turn ends the queue goes out.
     working(flag) {
       if (working === !!flag) return;
       working = !!flag; paint(); offers();
       if (!working) flush();
     },
-    now: doNow, retry: doRetry, recall,
+    now: doNow, retry: doRetry, recall, stop: doStop, notStopped,
   };
 }
 
@@ -1007,14 +1032,17 @@ function steerSend(base, name, current, interrupt = false) {
 // the turn it is in (can_interrupt): then a message can go right away, from the composer or once it waits.
 function steerOpts(base, name, current) {
   const agent = current(), opts = {send: steerSend(base, name, current), hint: steerHint(agent), midTurn: true};
+  if (agent.can_stop) opts.stop = () => agentPost(base, name, 'stop', {});
   if (!agent.can_interrupt) return opts;
-  return {...opts, interrupt: steerSend(base, name, current, true), now: async (id) => {
-    const response = await viewFetch(base + 'api/agents/' + encodeURIComponent(name) + '/interrupt', {
-      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id}),
-    });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || 'HTTP ' + response.status);
-  }};
+  return {...opts, interrupt: steerSend(base, name, current, true), now: (id) => agentPost(base, name, 'interrupt', {id})};
+}
+// What this page asks of an agent besides taking a message.
+async function agentPost(base, name, what, body) {
+  const response = await viewFetch(base + 'api/agents/' + encodeURIComponent(name) + '/' + what, {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || 'HTTP ' + response.status);
 }
 const interruptible = (agent) => !!agent.can_interrupt && agent.status === 'busy';
 
@@ -1200,10 +1228,98 @@ export function workState(frame) {
   return null;
 }
 
-// The header's live state: "thinking for 0:31" (or what runs) while working, "idle, last step 10:46" between turns.
-export function liveState(work, since, lastTs, now = Date.now()) {
-  if (work) return (work.what || 'thinking') + (since ? ' for ' + mmss(now - since) : '');
-  return 'idle' + (Number.isFinite(lastTs) ? ', last step ' + clock(lastTs) : '');
+// ---- the live line
+const WORDS = ['Working', 'Finagling', 'Tinkering', 'Noodling', 'Puzzling', 'Wrangling', 'Conjuring', 'Untangling', 'Pondering', 'Fiddling', 'Rummaging', 'Percolating', 'Scheming', 'Whittling'];
+const WORD_MS = 9000;
+// What a call that still runs does, in plain words.
+export function doingNow(step) {
+  const code = String(step.code || '').trim(), t = step.tool || '';
+  if (step.cmd) return code && code !== step.cmd ? code : 'Running ' + step.cmd;
+  if (step.verb === 'Edited') return 'Editing ' + code;
+  if (step.verb === 'Read') return 'Reading ' + code;
+  if (/^(Grep|Glob|WebSearch)$/.test(t)) return 'Searching for ' + code;
+  if (t === 'WebFetch') return 'Reading ' + code;
+  if (/^(Agent|Task)$/.test(t)) return 'Waiting for a helper: ' + code;
+  return 'Using ' + (t || 'a tool') + (code ? ': ' + code : '');
+}
+// From the transcript: the newest call that still runs, when this turn began, and the last sign of life.
+export function whatRuns(items) {
+  const out = {what: 'Thinking', since: null, turn: null, last: null};
+  let going = null;
+  for (const it of items) {
+    if (it.web && !it.arrived) continue;   // sent from here: it says nothing about what runs
+    if (Number.isFinite(it.ts)) out.last = Math.max(out.last || 0, it.ts + (it.ms || 0));
+    if (it.kind === 'user' || it.kind === 'channel') { out.turn = it.ts; going = null; }
+    if (it.kind === 'agent') going = null;
+    if (it.kind === 'step' && it.verb !== 'Thought' && it.ms == null && it.out == null && !it.stopped) going = it;
+  }
+  out.since = out.last;
+  if (going) { out.what = doingNow(going); out.since = going.ts; }
+  return out;
+}
+// The same from the hermes sidecar's run state.
+function hermesRuns(work, since, last) {
+  const what = work && work.what && work.what !== 'model' ? work.what : 'thinking';
+  return {what: what[0].toUpperCase() + what.slice(1), since, turn: since, last};
+}
+// set({state: run | wait | idle | off, label, what, since, turn, stop, stopping}); label replaces the changing word.
+function liveRow(onStop) {
+  const row = el('div', 'ov-live idle'), inner = el('div', 'ov-lin'), bars = el('span', 'ov-bars'), text = el('span', 'ov-ltx');
+  const word = el('b'), what = el('span', 'ov-what'), time = el('span', 'ov-for'), heard = el('span', 'ov-sr'), stop = el('button', 'ov-hb ov-lstop', 'Stop');
+  bars.append(el('i'), el('i'), el('i'), el('i')); bars.setAttribute('aria-hidden', 'true');
+  // A screen reader hears a change of state, not every word and second.
+  text.append(word, what, time); text.setAttribute('aria-hidden', 'true'); heard.setAttribute('role', 'status');
+  stop.type = 'button'; stop.hidden = true; stop.onclick = onStop;
+  inner.append(bars, text, heard, stop); row.append(inner);
+  let s = {}, tick = null, start = 0;
+  const calm = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion:reduce)');
+  function paint() {
+    const now = Date.now(), n = calm && calm.matches ? 0 : start + Math.max(0, Math.floor((now - (s.turn || now)) / WORD_MS));
+    word.textContent = s.label || WORDS[n % WORDS.length] + '…';
+    what.textContent = what.title = s.what || '';
+    time.textContent = s.since && (s.state === 'run' || s.state === 'wait') ? mmss(now - s.since) : '';
+  }
+  return {row, set(next) {
+    if (next.state === 'run' && s.state !== 'run') start = Math.floor(Math.random() * WORDS.length);
+    s = next; row.className = 'ov-live ' + s.state;
+    stop.hidden = !s.stop; stop.disabled = !!s.stopping;
+    const say = s.state === 'run' ? s.label || 'Working' : s.label;
+    if (heard.textContent !== say) heard.textContent = say;
+    clearInterval(tick);
+    tick = s.state === 'run' || s.state === 'wait' ? setInterval(() => { if (row.isConnected) paint(); else clearInterval(tick); }, 1000) : null;
+    paint();
+  }};
+}
+const STOPPING_MS = 10000;   // a hermes agent that still works this long after a stop gets its button back
+// The live line of one open agent. It uses the busy signal of the buttons under it, so the two never disagree.
+// o: {name, canAct, comp(): the composer or null, hermes(): whether its sidecar says what runs, working()}.
+function liveLine(o) {
+  let agent = null, doing = {}, asked = 0, posting = false, failed = null;
+  const line = liveRow(stop);
+  async function stop() {
+    const comp = o.comp();
+    if (!comp || posting) return;
+    posting = true; asked = Date.now(); paint();
+    const ok = await comp.stop();
+    posting = false;
+    if (!ok) asked = 0;
+    else if (!o.hermes()) agent = {...agent, stop: {state: 'asked'}};   // until the directory says more
+    paint();
+  }
+  function paint() {
+    if (!agent) return;
+    const hermes = o.hermes(), busy = hermes ? o.working() : agent.status === 'busy', now = agent.stop || {};
+    if (now.state === 'failed' && failed === false && o.comp()) o.comp().notStopped(now.note || 'the agent did not say why');
+    failed = now.state === 'failed';
+    const stopping = posting || now.state === 'asked' || hermes && Date.now() - asked < STOPPING_MS;
+    const can = o.canAct && !!o.comp() && (hermes ? agent.can_steer : agent.can_stop);
+    line.set(agent.status === 'grey' ? {state: 'off', label: 'Offline', what: agent.age != null ? 'Last seen ' + ago(agent.age) : ''}
+      : paneNeeds(agent) ? {state: 'wait', label: 'Waiting for you at the pane'}
+      : busy && stopping ? {state: 'run', label: 'Stopping…', stop: can, stopping}
+      : busy ? {state: 'run', what: doing.what, since: doing.since || doing.turn, turn: doing.turn, stop: can}
+      : {state: 'idle', label: 'Idle' + (doing.last ? ' since ' + clock(doing.last) : '')});
+  }
+  return {row: line.row, set(next) { agent = next; paint(); }, doing(d) { doing = d; paint(); }};
 }
 
 // Markdown as DOM: paragraphs, lists, fenced and inline code, bold and http(s) links. Text only; nothing is parsed
@@ -1510,11 +1626,10 @@ function turnNodes(groups, openKeys, allOpen, o = {}) {
 // rows, with the live tail line at the end and Load earlier at the top. limit keeps only the newest rows (the quick
 // view) until Load earlier asks for more.
 function liveView(log, o) {
-  let rows = [], es = null, retry = null, tick = null, work = null, workSince = null, first = true, stopped = false;
+  let rows = [], es = null, retry = null, work = null, workSince = null, first = true, stopped = false;
   let follow = true, allOpen = false, more = false, max = o.limit || 300;
   const page = o.limit || 100, tools = new Map(), openKeys = new Set(), openText = new Set(), controller = new AbortController();
   const lw = el('div', 'ov-lw'), earlier = el('div', 'ov-earlier'), loadBtn = el('button', 'ov-tgl', 'Load earlier');
-  const tailText = el('div', 'ov-bd'), tail = rowEl('ov-tail', null, tailText);
   loadBtn.type = 'button'; earlier.append(loadBtn);
   const latest = latestButton(log, () => { follow = true; });
   log.replaceChildren(lw);
@@ -1523,11 +1638,7 @@ function liveView(log, o) {
     return null;
   };
   function paintWork() {
-    const since = work && (work.since || workSince);
-    const text = liveState(work, since, lastTs());
-    tail.hidden = !work;
-    if (work) tailText.textContent = text;
-    if (o.onClock) o.onClock(text, !!work);
+    o.onDoing(hermesRuns(work, work && (work.since || workSince), lastTs()));
   }
   function keepTools(list) {
     for (const r of list || []) if (r && r.role === 'tool' && Number.isFinite(r.id)) tools.set(r.id, r);
@@ -1539,7 +1650,7 @@ function liveView(log, o) {
     if (!nodes.length && !work) nodes.push(el('p', 'ov-empty', o.empty || 'No messages in this session yet.'));
     earlier.hidden = !more;
     paintWork();
-    lw.replaceChildren(earlier, ...nodes, tail, latest);
+    lw.replaceChildren(earlier, ...nodes, latest);
     if (follow && o.scroll) log.scrollTop = log.scrollHeight;
     if (o.onPaint) o.onPaint();
   }
@@ -1552,7 +1663,6 @@ function liveView(log, o) {
     const next = workState(p);
     if (!!next !== !!work) { workSince = next ? Date.now() : null; o.onWork(next); }
     work = next;
-    clearInterval(tick); tick = work ? setInterval(paintWork, 1000) : null;
     paint();
   }
   async function backfill(older) {
@@ -1599,7 +1709,7 @@ function liveView(log, o) {
   paint();
   connect();
   return {
-    destroy() { stopped = true; controller.abort(); clearTimeout(retry); clearInterval(tick); if (es) es.close(); },
+    destroy() { stopped = true; controller.abort(); clearTimeout(retry); if (es) es.close(); },
     seek,
     // Show or hide every step at once; returns whether they are now shown.
     toggleSteps() { allOpen = !allOpen; openKeys.clear(); paint(); return allOpen; },
@@ -1659,7 +1769,8 @@ function tailView(log, o) {
   }
   function paint() {
     frame = 0;
-    let list = foldResults(inTime([...items.values()]));
+    const all = foldResults(inTime([...items.values()]));
+    let list = all;
     const hidden = list.filter((it) => it.kind === 'sys' && !it.err).length;
     if (!every) list = list.filter((it) => it.kind !== 'sys' || it.err);
     if (o.limit) list = newest(list, o.limit);
@@ -1671,6 +1782,7 @@ function tailView(log, o) {
     if (held) for (const b of lw.querySelectorAll('[data-now]')) if (b.dataset.now === held) b.focus({preventScroll: true});
     if (follow && o.scroll !== false) log.scrollTop = log.scrollHeight;
     if (o.onCount) o.onCount(hidden);
+    o.onDoing(whatRuns(all));
     if (o.onPaint) o.onPaint();
   }
   // Records arrive in bursts on connect: paint once per animation frame, not once per record.
@@ -1689,6 +1801,11 @@ function tailView(log, o) {
       items.clear(); twins.clear();
       for (const rec of notes.values()) put(recordItems(rec, o.name));   // the stream does not bring these back
       schedule();
+    });
+    // The list is polled every few seconds; a turn that starts or ends here shows at once.
+    current.addEventListener('presence', (m) => {
+      let agent; try { agent = JSON.parse(m.data); } catch (e) { return; }
+      o.onAgent(agent);
     });
     current.addEventListener('end', () => {
       current.close();
@@ -1751,11 +1868,10 @@ function viewShell(o) {
   }
   if (!o.quick) idn.append(el('h2', 'ov-nm', o.name));
   idn.append(status);
-  const sub = el('div', 'ov-sub'), hz = el('span', 'ov-hz'), sessName = el('span', 'ov-sessname'), state = el('span', 'ov-state');
+  const sub = el('div', 'ov-sub'), hz = el('span', 'ov-hz'), sessName = el('span', 'ov-sessname');
   const sessBtn = el('button', 'ov-sess'), sess = popMenu(sessBtn, []);
   sessBtn.title = 'Switch session'; sess.wrap.classList.add('ov-sesswrap', 'left');
-  state.setAttribute('aria-live', 'off');
-  sub.append(hz, sess.wrap, sessName, state);
+  sub.append(hz, sess.wrap, sessName);
   const stats = el('button', 'ov-hb ov-stats'), statsMenu = popMenu(stats, []);
   stats.title = 'Model and context';
   const files = popMenu(iconButton('ov-hb ov-ic', 'folder', 'Files and memory'),
@@ -1792,13 +1908,14 @@ function viewShell(o) {
   const qnow = el('p', 'ov-qnow'), note = el('p', 'ov-note'), log = el('div', 'log');
   qnow.hidden = true; note.hidden = true; note.setAttribute('role', 'status');
   log.tabIndex = 0; log.setAttribute('aria-label', o.name + ' conversation');
-  ov.append(bar, search, qnow, note, log);
+  const col = el('div', 'ov-col');
+  col.append(log); ov.append(bar, search, qnow, note, col);
 
   // Shown under the transcript while the agent waits on something only its pane can answer.
   const ask = el('div', 'ov-ask'), askText = el('span'), askGo = el('button', 'ov-cb ov-pri', 'Open the pane');
   ask.hidden = true; askGo.type = 'button'; askGo.onclick = () => setPane(true);
   askText.append(el('b', null, 'Needs you at the pane.'), ' ' + o.name + ' waits for an answer there.');
-  ask.append(askText, askGo); ov.append(ask);
+  ask.append(askText, askGo); col.append(ask);
 
   let extra = [], sessions = [], session = null, ctxItems = [], stepsOn = false, hasPane = false, pane = null, paneOn = false;
   function setPane(on) {
@@ -1867,7 +1984,7 @@ function viewShell(o) {
     actions.set(items);
   }
   paintActions();
-  return {ov, log,
+  return {ov, log, col,
     setStatus(st, label) { status.replaceChildren(chip(st, label)); },
     // m: {detail, host, model, tokens, limit, read, session, sessions}
     setMeta(m) {
@@ -1887,10 +2004,10 @@ function viewShell(o) {
       statsMenu.set(ctxItems);
       paintActions();
     },
-    setClock(text, busy) { state.textContent = text || ''; state.hidden = !text; ov.classList.toggle('busy', !!busy); },
-    // What the agent says it is doing: a line under the header in the quick view, the live state's tooltip in the tab.
+    setLive(row) { col.insertBefore(row, ask); },
+    // What the agent says it is doing: a line under the header in the quick view, the status chip's tooltip in the tab.
     setNow(doing, waiting) {
-      state.title = [doing, waiting].filter(Boolean).join(' ');
+      status.title = [doing, waiting].filter(Boolean).join(' ');
       if (!o.quick) return;
       qnow.hidden = !doing && !waiting;
       qnow.replaceChildren(el('b', null, 'Now'), doing + (doing && waiting ? ' ' : ''), el('span', 'w', waiting));
@@ -1918,6 +2035,7 @@ function viewShell(o) {
   };
 }
 
+const newer = (a, b) => a && a.last_beat > b.last_beat ? a : b;
 export function mount(el0, ctx = {}) {
   const standalone = !ctx.openAgent;
   const navigate = standalone ? (route) => { location.hash = '#' + encodeURIComponent(route); } : ctx.openAgent;
@@ -1945,7 +2063,7 @@ export function mount(el0, ctx = {}) {
 
   let stopped = false, route = parseRoute(routeNow()), shown = null, view = null, agents = [];
   let shell = null, viewStatus = null, replies = [], session = null, working = false, hermesComp = false, gone = false;
-  let sessions = [], cfgInfo = {}, pane = null;
+  let sessions = [], cfgInfo = {}, pane = null, nowLine = null;
   const items = new Map();
   let comp = null;
   paneNote = (text) => { if (shell) shell.setNote(text); else unsent.textContent = text; };
@@ -2010,7 +2128,7 @@ export function mount(el0, ctx = {}) {
     shell.setMeta({detail: info.detail, host: cfgInfo.host, model: info.model || cfgInfo.model, tokens: info.tokens,
       limit: info.limit, read: info.read, session: hermesComp ? session : null, sessions: hermesComp ? sessions : []});
     shell.setNow(info.doing, info.waiting);
-    if (!hermesComp) shell.setClock(agent.age != null ? 'last seen ' + ago(agent.age) : '', false);
+    nowLine.set(agent);
     if (!comp) return;
     if (hermesComp) {
       comp.update(ctx.canAct && agent.can_steer, ctx.canAct ? NO_MESSAGES(agent.name) : READ_ONLY, replies, [], '');
@@ -2031,6 +2149,8 @@ export function mount(el0, ctx = {}) {
       onEvery: agent.can_tail ? () => !!(view && view.toggleEvery()) : null,
       onSession: (id) => navigate(makeRoute(agent.name, id)), onView: (on) => showPane(agent, mine, on)});
     shell.setActions([{label: 'Copy link', run: () => copyLink(agent.name)}]);
+    nowLine = liveLine({name: agent.name, canAct: ctx.canAct, comp: () => comp, hermes: () => hermesComp, working: () => working});
+    shell.setLive(nowLine.row);
     detail.classList.add('full');
     detail.setAttribute('aria-label', agent.name);
     detail.replaceChildren(shell.ov);
@@ -2040,9 +2160,10 @@ export function mount(el0, ctx = {}) {
     }
     if (agent.can_tail) {
       updateHead(agent);
-      if (comp) shell.ov.append(comp.form);
+      if (comp) shell.col.append(comp.form);
       view = tailView(shell.log, {name: agent.name, from: agent.pane_from,
         url: base + 'api/agents/' + encodeURIComponent(agent.name) + '/transcript', onNow: (id) => comp && comp.now(id), onRetry: (id) => comp && comp.retry(id),
+        onAgent: heard, onDoing: (d) => nowLine.doing(d),
         onNote: (text) => shell.setNote(text), onPaint: () => shell.refind(), onCount: (n) => shell.setHidden(n)});
       if (comp) comp.recall(agent.steer_messages);
       return;
@@ -2052,7 +2173,7 @@ export function mount(el0, ctx = {}) {
       shell.log.append(el('p', 'adir-note', agent.kind === 'hermes'
         ? agent.name + ' has not registered a live view, so only its presence shows here.'
         : agent.name + ' does not share its transcript, so only its presence shows here.'));
-      if (comp) shell.ov.append(comp.form);
+      if (comp) shell.col.append(comp.form);
       return;
     }
     // hermes with a view: transcript rows from the sidecar, and a say / stop / interrupt composer.
@@ -2061,7 +2182,7 @@ export function mount(el0, ctx = {}) {
     hermesComp = true;
     comp = composer({name: agent.name, max: 8000, slash: true, signal: ctx.signal,
       send: acts.say, interrupt: acts.interrupt, stop: acts.stop});
-    shell.ov.append(comp.form);
+    shell.col.append(comp.form);
     shell.setNote('Connecting to ' + agent.name + '…');
     updateHead(agent);
     try {
@@ -2076,7 +2197,7 @@ export function mount(el0, ctx = {}) {
       shell.setNote('');
       view = liveView(shell.log, {name: agent.name, api, session, scroll: true, seek: route.id,
         onNote: (text) => shell.setNote(text),
-        onClock: (text, busy) => shell.setClock(text, busy),
+        onDoing: (d) => nowLine.doing(d),
         onPaint: () => shell.refind(),
         onWork: (w) => {
           working = !!w;
@@ -2128,7 +2249,15 @@ export function mount(el0, ctx = {}) {
     renderList(); showRoute();
   };
   if (standalone) window.addEventListener('hashchange', onHash);
-  const stopPoll = poller(ctx, (data, quick) => { agents = data; replies = quick; renderList(); showRoute(); }, error);
+  // The open agent's own stream is quicker than the poll, whose answer may be the older one.
+  function heard(agent) {
+    if (!agent || agent.name !== shown) return;
+    agents = agents.map((a) => a.name === agent.name ? agent : a);
+    renderList(); showRoute();
+  }
+  const stopPoll = poller(ctx, (data, quick) => {
+    agents = data.map((a) => newer(agents.find((b) => b.name === a.name), a)); replies = quick; renderList(); showRoute();
+  }, error);
   showRoute();
   const cleanup = () => {
     stopped = true; stopPoll();
@@ -2490,11 +2619,13 @@ export function quickView(el0, agentName, ctx = {}) {
   const shell = viewShell({name: agentName, quick: true,
     onSteps: () => !!(feed && feed.toggleSteps()),
     onEvery: () => !!(feed && feed.toggleEvery && feed.toggleEvery())});
+  const nowLine = liveLine({name: agentName, canAct: ctx.canAct, comp: () => comp, hermes: () => mode === 'view', working: () => running});
+  shell.setLive(nowLine.row);
   const wrap = el('div', 'aqv');
   // Presence errors (the poller clears its own on every success) stay apart from stream notes.
   const error = el('p', 'aqv-sub');
   error.setAttribute('role', 'status');
-  shell.ov.insertBefore(error, shell.log);
+  shell.col.insertBefore(error, shell.log);
   wrap.append(shell.ov);
   el0.replaceChildren(el('style', null, QUICK_CSS), wrap);
 
@@ -2506,7 +2637,7 @@ export function quickView(el0, agentName, ctx = {}) {
     shell.setMeta({detail: info.detail, host: cfgInfo.host, model: info.model || cfgInfo.model, tokens: info.tokens,
       limit: info.limit, read: info.read, session, sessions: []});
     shell.setNow(info.doing, info.waiting);
-    if (mode !== 'view') shell.setClock(agent && agent.age != null ? 'last seen ' + ago(agent.age) : '', false);
+    nowLine.set(agent);
   }
 
   function paintComposer() {
@@ -2522,6 +2653,7 @@ export function quickView(el0, agentName, ctx = {}) {
     mode = 'tail';
     feed = tailView(shell.log, {name: agentName, from: agent.pane_from,
       url: base + 'api/agents/' + encodeURIComponent(agentName) + '/transcript',
+      onAgent: (a) => { if (a && !stopped) { agent = a; paintSummary(); paintComposer(); } }, onDoing: (d) => nowLine.doing(d),
       limit: QUICK_ROWS, onNow: (id) => comp && comp.now(id), onRetry: (id) => comp && comp.retry(id),
       onNote: (text) => shell.setNote(text), onPaint: () => shell.refind(), onCount: (n) => shell.setHidden(n)});
   }
@@ -2540,7 +2672,7 @@ export function quickView(el0, agentName, ctx = {}) {
       if (!session) { shell.setNote(agentName + ' has no session yet.'); return; }
       feed = liveView(shell.log, {name: agentName, api, session, limit: QUICK_ROWS, scroll: true, empty: 'Nothing said yet.',
         onNote: (text) => shell.setNote(text),
-        onClock: (text, busy) => shell.setClock(text, busy),
+        onDoing: (d) => nowLine.doing(d),
         onPaint: () => shell.refind(),
         onWork: (w) => { running = !!w; if (agent) paintSummary(); paintComposer(); }});
     } catch (err) {
@@ -2549,7 +2681,8 @@ export function quickView(el0, agentName, ctx = {}) {
   }
 
   const stopPoll = poller(ctx, (agents, quick) => {
-    agent = agents.find((a) => a.name === agentName) || null;
+    const found = agents.find((a) => a.name === agentName);
+    agent = found ? newer(agent, found) : null;
     replies = quick;
     if (!agent) {
       gone = true;
@@ -2570,7 +2703,7 @@ export function quickView(el0, agentName, ctx = {}) {
         comp = composer({name: agentName, max: 8000, slash: true, signal: controller.signal,
           send: acts.say, interrupt: acts.interrupt, stop: acts.stop});
       }
-      if (comp) shell.ov.append(comp.form);
+      if (comp) shell.col.append(comp.form);
     }
     paintSummary();
     paintComposer();

@@ -80,11 +80,10 @@ first, then the agent with a back link). The address bar follows the pick
 a message work. A `hermes` agent with a view shows its live view, below.
 
 An agent's page opens with one header row: name, status, harness, model and tokens, for a Hermes
-view also the host, the session picker and the live state ("thinking for 0:31", or "idle, last step
-10:46"; other kinds show when the agent was last seen), files and search icons, **Show steps**, and
-a `⋯` menu (**Copy link**). Hovering the live state shows what the agent says it is doing now. On a
-phone or in the quick view the header is one compact row (back, name, status dot, `⋯`) over one line
-with harness, session and live state; the header tools and the session list move into `⋯`. Status
+view also the host and the session picker, files and search icons, **Show steps**, and a `⋯` menu
+(**Copy link**). Hovering the status shows what the agent says it is doing now. On a phone or in the
+quick view the header is one compact row (back, name, status dot, `⋯`) over one line with harness and
+session; the header tools and the session list move into `⋯`. Status
 and the doing-now line come from the Fleet view when it lists the agent (see `agentSummary` in
 [modules](modules.md)); otherwise the header shows directory presence only. Model and context size
 come from the transcript of a tailing Claude Code or Codex agent, on whatever host it runs, and from
@@ -96,6 +95,10 @@ window down. The page follows the dashboard theme and type scale; the design ref
 [docs/mockups/unified-transcript.html](mockups/unified-transcript.html). In the dashboard the tab
 fills the window exactly: the page never scrolls and has no title (the tab names it), only the
 transcript and a long agent list scroll, and the header and message box always stay on screen.
+
+Right above the message box one live line says what the agent is doing: a word that changes now and then, the call that
+runs and for how long, or "Idle since 10:46 AM", "Waiting for you at the pane", "Offline". While the agent works,
+[**Stop**](#stop) at its end ends the turn. Browsers set to reduced motion get a still line that always says "Working…".
 
 Every agent kind uses the same transcript rows: a `hermes` session from its view sidecar, a
 Claude Code or Codex session from its tail. Messages that arrived over a chat channel (a
@@ -120,11 +123,11 @@ shows as one quiet line with its time, and the call it stopped counts as interru
 
 On the Fleet page, **Quick view** on a listed agent opens a card (a bottom sheet on a phone). The
 card's own header names the agent; under it sit the view's compact header row (status, kind,
-session, live state, and `⋯`), what it is doing and waiting on, its newest turns in the same
-transcript rows as the Agents tab, and the same message box with one-tap quick replies
+session, and `⋯`), what it is doing and waiting on, its newest turns in the same
+transcript rows as the Agents tab, and the same live line and message box with one-tap quick replies
 (`AGENTDIR_QUICK_REPLIES` in [settings](settings.md); behind the `···` control on a phone). For a
-`hermes` agent with a view the box sends messages: **Send** starts a turn. While the agent works it
-offers **Stop** (ends the turn), **Interrupt** (ends the turn and sends the message now) and
+`hermes` agent with a view the box sends messages: **Send** starts a turn. While the agent works the
+live line has **Stop** (ends the turn), and the box offers **Interrupt** (ends the turn and sends the message now) and
 **Queue**: a queued message waits in a list above the box, with **Remove**, and is sent when the
 turn ends. What you typed and queued is kept per agent in the browser tab's session storage: after a
 reload or a look at another agent the text is back in the box and the queue is back as **Not sent**,
@@ -274,7 +277,8 @@ As that hook it also hands over anything that still waits whenever a turn starts
 
 What happens on a click:
 
-1. The directory marks the message, and the agent's client sees that on its next pull (every five seconds with `tail`).
+1. The directory marks the message, and the agent's client sees that on its next pull (every second with `tail` while the
+   agent works).
    The client takes the waiting files out of the inbox first, because a hook that runs while its turn is cut off would
    confirm a message the agent never sees. If the hook already had the message, nothing is interrupted.
 2. The client runs the command with `stop` added. `tmux_turn` reads the pane, presses Escape once if a turn is running,
@@ -295,6 +299,17 @@ Whoever may send messages may interrupt; the server checks it the same way. On t
 takes `{id: "..."}`, and `/steer` takes `interrupt: true` with the text. Beat responses carry `steer_interrupt: [id]` until
 the client reports `steer_interrupted: {id: {ok, note}}`. Upgrade the directory before the clients: an older directory
 refuses to register an agent with the `interrupt` cap.
+
+### Stop
+
+An agent with an [interrupt command](#interrupt-now) can also be stopped without a message: **Stop** on the live line ends
+the turn and leaves the agent idle. It runs the same command with `stop`, under the same rules, so it refuses on an open
+question too. The reason then shows under the message box. A message that still waits is not lost: it starts the next turn.
+
+`POST /api/agents/NAME/stop` answers `{ok: true, state: "asked"}`, or `"idle"` when no turn runs. Beat responses carry
+`steer_stop: true` until the client reports `steer_stopped: {ok, note}`, the turn ends by itself, or a minute has passed.
+The client says that it knows this with `steer_stops: true` in its beats. Without it the page shows no button, so the
+directory and the clients can be upgraded in any order. A stop is not kept over a restart of the directory.
 
 ### Idle-agent delivery
 
@@ -416,7 +431,8 @@ the agent itself runs through `codex exec`), and
 looks for a newer one every five seconds. When several agents share one `CODEX_HOME`, add `--cwd DIR` so each follows
 only the sessions started in its own working directory. `--transcript` still takes one rollout file or a Codex
 `--json` event file.
-A tail also fetches [mid-turn messages](#mid-turn-steering-posttooluse) every five seconds (`--pull-every SECONDS`): add `--steer-dir DIR` to
+A tail also fetches [mid-turn messages](#mid-turn-steering-posttooluse) every five seconds (`--pull-every SECONDS`), or every
+second while an agent with an interrupt command works: add `--steer-dir DIR` to
 `register`, install the hook, and no separate `beat` process is needed.
 Run one tail process per credential file. Other CLI calls on that file (`status`, a steer
 `beat`) may run beside it: every call takes `<state>.sign.lock` and adopts a file another
@@ -686,7 +702,8 @@ The command can reach agents on any box, so one server can take messages for age
 UI routes are `/healthz`, the page's own files (`/ui.js`, `/pane.js`, `/transcript.js`, `/transcript.css`,
 `/vendor/...`, `/hermes-ui/...`, and `/` in standalone mode), `/fleet-index`, `/api/agents`,
 `/api/agents/NAME/events` (SSE presence snapshots every five seconds, ending with null on removal),
-`/api/agents/NAME/transcript` (SSE, for `tail` agents) and POST `/api/agents/NAME/steer` and `/interrupt`. `ui.js` exports `mount(el, ctx)` and
+`/api/agents/NAME/transcript` (SSE, for `tail` agents, with a `presence` event when the agent's entry changes) and POST
+`/api/agents/NAME/steer`, `/interrupt` and `/stop`. `ui.js` exports `mount(el, ctx)` and
 `quickView(el, name, ctx)`; `ctx.baseUrl` optionally prefixes routes, and `ctx.signal` or the
 returned function unmounts it. All agent text
 is rendered with textContent. Hermes agents with a view add the routes in
@@ -790,9 +807,9 @@ and tool calls folds into one tally line (a bar per tool call, "5 tool calls, 38
 timed from the message before the steps to the reply after them, and "Show 5 steps") that opens
 to the steps: thinking, and each tool call as a terminal well with its command, output, exit code
 and run time (joined from the tool result rows). **Show steps** in the header opens or closes them
-all. A live line at the end shows what is running and for how long. The session list from `cfg`
+all. The session list from `cfg`
 is the header's session picker, and the address bar follows the session and a linked message.
-The composer sends with `say`; while the agent works it offers **Stop** (`stop`), **Interrupt**
+The composer sends with `say`; while the agent works there are **Stop** (`stop`) on the live line, **Interrupt**
 (`stop`, then `say`) and **Queue** (held in the page, sent when the turn ends). The attach button
 is drawn but disabled: image sends are not wired through the view yet.
 Viewers without the broker actions permission, or agents without the `steer` cap, get the same

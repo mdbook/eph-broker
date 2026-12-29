@@ -219,7 +219,7 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
                 if not self.authorized():
                     return None
                 segments = urlsplit(self.path).path.split('/')
-                if len(segments) == 5 and segments[:3] == ['', 'api', 'agents'] and segments[4] in ('steer', 'interrupt'):
+                if len(segments) == 5 and segments[:3] == ['', 'api', 'agents'] and segments[4] in ('steer', 'interrupt', 'stop'):
                     self.close_connection = True
                     if not auth.can_act(self.headers):
                         return self.send(403, {'ok': False, 'error': 'read-only viewer'})
@@ -235,6 +235,8 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
                         name = unquote(segments[3])
                         if segments[4] == 'interrupt':
                             return self.send(200, directory.interrupt(name, data.get('id')))
+                        if segments[4] == 'stop':
+                            return self.send(200, directory.stop(name))
                         return self.send(200, directory.queue_message(
                             name, data.get('text'), auth.user(self.headers, self.peer()),
                             interrupt=data.get('interrupt') is True, or_pane=data.get('or_pane') is True))
@@ -342,9 +344,16 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
             self.send_header('Connection', 'close')
             self.end_headers()
             self.close_connection = True
-            cursor = self.headers.get('Last-Event-ID', '')[:128]
+            cursor, told = self.headers.get('Last-Event-ID', '')[:128], None
             try:
                 while True:
+                    # The page polls the whole list every few seconds. Its open agent has a live line and a Stop
+                    # button, so what changed about that one comes along here, within a second.
+                    agent = next((a for a in directory.snapshot() if a['name'] == name), None)
+                    now = agent and dict(agent, age=0, last_beat=0, context=None)
+                    if agent and now != told:
+                        self.wfile.write(('event: presence\ndata: ' + json.dumps(agent) + '\n\n').encode())
+                        told = now
                     with directory.lock:
                         directory.reap()
                         entry = directory.entries.get(name)

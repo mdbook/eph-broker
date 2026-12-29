@@ -853,6 +853,42 @@ if (plan.verb !== 'Plan' || plan.code !== '1 of 2 done') throw Error(JSON.string
             _, body = request(self.directory, '/api/agents/demo/transcript', 'X-Forwarded-User: reader\r\n')
         assert b'event: end' in body and not self.directory.tails
 
+    def test_stream_tells_when_the_agent_changes_and_only_then(self):
+        client = self.client()
+        steps = [lambda: None, lambda: client.call('beat', {'status': 'busy'}), lambda: client.call('beat', {'status': 'busy'}),
+                 lambda: client.call('beat', {'status': 'idle'})]
+
+        def live(_):
+            if not steps:
+                raise BrokenPipeError()
+            self.now += 1
+            steps.pop(0)()
+        with patch('viewer.server.time.sleep', side_effect=live):
+            _, body = request(self.directory, '/api/agents/demo/transcript', 'X-Forwarded-User: reader\r\n')
+        told = [json.loads(frame.split(b'data: ')[1]) for frame in body.split(b'\n\n') if b'event: presence' in frame]
+        assert [a['status'] for a in told] == ['live', 'busy', 'idle'] and told[-1] == self.directory.snapshot()[0]
+
+    def test_a_stop_reaches_a_working_agent_within_a_second(self):
+        path = self.tmp_path / 'stop.jsonl'
+        path.write_text(message('first') + '\n')
+        client, _ = self.steer_client()
+        client.state['interrupt_command'] = ['turn']
+        client.call('register', dict(name='demo', kind='claude-code', caps=['tail'], ttl=30))
+        client.call('beat', {'status': 'busy'})
+        start, stopped = self.now, []
+
+        def each(at):
+            if at == 7:
+                self.directory.stop('demo')
+
+        def run(step):
+            stopped.append((self.now - start, step))
+            return True, ''
+        with patch.object(client, 'run_interrupt', run):
+            self.run_tail(client, path, 20, each)
+        assert len(stopped) == 1 and stopped[0][1] == 'stop' and 7 <= stopped[0][0] <= 8, stopped
+        assert self.directory.snapshot()[0]['status'] == 'idle'
+
     def test_shared_assets_are_authenticated_and_renderer_mounts(self):
         client = self.client()
         for path in ('/transcript.js', '/transcript.css'):

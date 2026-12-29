@@ -24,7 +24,7 @@ DOUBTFUL = ('wake channel failed', EXPIRED)
 # dm_sent: the wake could not be sent and the fallback DM to the agent's bot went out. It carries no receipt
 # frame, so it is history, not an outstanding message.
 TERMINAL = ('delivered', 'not_delivered', 'dm_sent')
-INTERRUPT_S = 60     # an interrupt the agent's client has not answered by then has failed
+INTERRUPT_S = 60     # an interrupt or a stop the agent's client has not answered by then has failed
 NOTE_CHARS = 120     # its one-line answer, shown next to the message
 WAKE_HOLD_S = 3600   # a wake without a receipt holds its place in the queue this long
 # The supervisor status file (SUPERVISOR_STATUS_PATH) is rewritten every sweep; older than this, its pane readings
@@ -102,6 +102,11 @@ def message_max_age():
     if not 0 <= value < float('inf'):
         raise ValueError('AGENTDIR_MESSAGE_MAX_AGE_S must be 0 (never) or a number of seconds')
     return value
+
+
+def one_line(note):
+    """An agent's own words, fit to show next to a control."""
+    return ' '.join(''.join(c if c.isprintable() else ' ' for c in note).split())[:NOTE_CHARS]
 
 
 class Refused(ValueError):
@@ -229,6 +234,8 @@ class Directory:
                         if data['status'] not in ('busy', 'idle'):
                             raise Refused('status must be busy or idle')
                         entry['status'] = data['status']
+                        if data['status'] == 'idle' and entry.get('stop', {}).get('state') == 'asked':
+                            del entry['stop']   # the turn is over: it must not end the next one
                     entry['last_beat'] = self.clock()
                     return self._beat_messages(entry, data)
                 elif path == '/v1/deregister':
@@ -369,6 +376,35 @@ class Directory:
                 entry['messages'] = messages
             return dict(ok=True, id=mid, state=message['state'], interrupt='asked')
 
+    def stop(self, name):
+        """End the agent's turn, with no message for it. Action-gated like queue_message.
+
+        Like an interrupt, this only marks it and the agent's client acts on its next beat (_beat_messages). It is
+        kept in memory: after a restart of the directory nobody should lose a turn to an old click."""
+        with self.lock:
+            self.reap()
+            entry = self.entries.get(name)
+            if entry is None:
+                raise Refused('agent not found', 404)
+            if not self._can_stop(entry):
+                raise Refused('this agent cannot be stopped from here', 403)
+            if entry['status'] != 'busy':
+                return dict(ok=True, state='idle')
+            if self._stop(entry).get('state') != 'asked':
+                entry['stop'] = dict(state='asked', at=self.clock())
+            return dict(ok=True, state='asked')
+
+    @staticmethod
+    def _can_stop(entry):
+        return 'steer-pull' in entry['caps'] and 'interrupt' in entry['caps'] and bool(entry.get('stops'))
+
+    def _stop(self, entry):
+        """The last stop of this turn, {} without one. Nobody answered in time: it failed."""
+        stop = entry.get('stop', {})
+        if stop.get('state') == 'asked' and self.clock() - stop['at'] >= INTERRUPT_S:
+            stop.update(state='failed', note='no answer from the agent')
+        return stop
+
     def _wake(self, name, kid, batch, channel, fallback):
         """Send messages saved as waking, in one wake, and save how that went. Returns the kid's messages.
 
@@ -468,14 +504,25 @@ class Directory:
                 not all(isinstance(r, dict) and type(r.get('ok')) is bool and isinstance(r.get('note', ''), str)
                         for r in interrupted.values())):
             raise Refused('invalid interrupt report')
+        # Not a cap: a directory from before this refuses caps it does not know, and ignores a field like this.
+        entry['stops'] = data.get('steer_stops', entry.get('stops')) is True
+        stopped = data.get('steer_stopped')
+        if stopped is not None:
+            if (not isinstance(stopped, dict) or type(stopped.get('ok')) is not bool or
+                    not isinstance(stopped.get('note', ''), str)):
+                raise Refused('invalid stop report')
+            if stopped['ok']:
+                entry.pop('stop', None)
+            elif self._stop(entry).get('state') == 'asked':
+                entry['stop'].update(state='failed', note=one_line(stopped.get('note', '')))
         messages = [dict(m) for m in entry['messages']]
         for message in messages:
             result = interrupted.get(message['id'])
             if result and message.get('interrupt') == 'asked':
                 message.update(interrupt='done' if result['ok'] else 'failed')
-                note = ' '.join(''.join(c if c.isprintable() else ' ' for c in result.get('note', '')).split())
+                note = one_line(result.get('note', ''))
                 if note:
-                    message['note'] = note[:NOTE_CHARS]
+                    message['note'] = note
             if (message['id'] in reports['steer_delivered'] and
                     (message['state'] != 'not_delivered' or message.get('reason') in DOUBTFUL)):
                 message['state'] = 'delivered'
@@ -507,6 +554,8 @@ class Directory:
             reply['steer'] = pending
         if asked:
             reply['steer_interrupt'] = asked
+        elif self._stop(entry).get('state') == 'asked':
+            reply['steer_stop'] = True
         if withdraw:
             reply['steer_withdraw'] = withdraw
         if (entry['status'] == 'idle' and not (channel or fallback) and 'interrupt' in entry['caps'] and
@@ -556,7 +605,7 @@ class Directory:
             now = self.clock()
             result = []
             for entry in sorted(self.entries.values(), key=lambda e: e['name']):
-                public = {k: v for k, v in entry.items() if k not in ('kid', 'view_url', 'messages')}
+                public = {k: v for k, v in entry.items() if k not in ('kid', 'view_url', 'messages', 'stops', 'stop')}
                 public['steer_messages'] = [{k: m[k] for k in ('id', 'state', 'via', 'reason', 'interrupt', 'note')
                                              if k in m}
                                             for m in self._aged(entry['messages'])]
@@ -571,6 +620,9 @@ class Directory:
                 public['can_steer'] = 'steer' in entry['caps']
                 public['can_steer_pull'] = 'steer-pull' in entry['caps']
                 public['can_interrupt'] = 'steer-pull' in entry['caps'] and 'interrupt' in entry['caps']
+                public['can_stop'] = self._can_stop(entry)
+                if self._stop(entry):
+                    public['stop'] = {k: v for k, v in entry['stop'].items() if k != 'at'}
                 public['can_dm'] = bool(self.dm_channels.get(entry['name']) or entry['wake'])
                 public['can_tail'] = transcripts.can_tail(entry)
                 context = entry['name'] in self.tails and self.tails[entry['name']].context

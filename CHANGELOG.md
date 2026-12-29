@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The Agents page has a live line above the message box, in the quick view too: what the agent is doing, for how long, and
+  **Stop**, which now also works for Claude Code agents with an interrupt command. A turn that starts or ends shows within
+  about a second instead of five. The live state in the header moved there. See
+  [docs/agent-directory.md](docs/agent-directory.md#stop).
 - The dashboard header and the browser tab show the ticket icon from `assets/icon/` instead of the old two-bar square. The icon set is now blue, like the page.
 - The Agents page can interrupt a busy Claude Code agent: **Interrupt now** on a waiting message, or **Interrupt** next to
   Send, ends its turn and delivers the message right away. Off until the agent registers with `--interrupt-command`.

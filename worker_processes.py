@@ -21,6 +21,10 @@ log = logging.getLogger("eph-broker.worker_processes")
 MARK_ENV = "EPH_WORKER_MARK"
 END_TIMEOUT_S = 10      # how long end() waits for killed processes to be gone
 
+# {(pid, start time): mark} of what an end() is killing. An exiting process loses its environment, and with it the
+# mark, before it is gone, so a second end() of the same run can only learn here that it still has to wait.
+_ending = {}
+
 
 def new_mark():
     return uuid.uuid4().hex
@@ -94,6 +98,7 @@ def _kill(process):
 
 def end(mark, key=""):
     """End the processes of the run with this mark and wait until they are gone. Returns how many there were.
+    Two threads may call it for one run: each waits also for what the other is killing.
 
     Call it only when the run is over: a warm worker's background commands may live on between its turns."""
     if not mark:
@@ -101,8 +106,9 @@ def end(mark, key=""):
     ended, clean, deadline = set(), 0, time.monotonic() + END_TIMEOUT_S
     try:
         while clean < 2:                        # twice: a process may fork and exit while one scan runs
-            found = _find(mark) | {p for p in ended if _alive(p)}
+            found = _find(mark) | {p for p, m in list(_ending.items()) if m == mark and _alive(p)}
             ended |= found
+            _ending.update(dict.fromkeys(found, mark))      # before the kill, which can wake the other thread
             clean = 0 if found else clean + 1
             if found and time.monotonic() >= deadline:
                 log.warning("worker processes: key=%s still running after %ss: %s", key, END_TIMEOUT_S,
@@ -114,6 +120,9 @@ def end(mark, key=""):
                 time.sleep(0.02)
     except OSError as e:
         log.warning("worker processes: key=%s could not look for leftover processes: %s", key, e)
+    for process in ended:
+        if not _alive(process):
+            _ending.pop(process, None)
     if ended:
         log.info("worker processes: key=%s ended %d process(es) of the finished run", key, len(ended))
     return len(ended)

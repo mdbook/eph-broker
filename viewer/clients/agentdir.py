@@ -114,6 +114,9 @@ class Client:
         if asked:
             self.interrupt(asked)
             return True
+        if reply.get('steer_stop'):
+            self.stop()
+            return True
         return bool(reply.get('steer_resume')) and self.resume()
 
     def resume(self):
@@ -139,10 +142,33 @@ class Client:
         return True
 
     def interrupt(self, asked):
-        """End the agent's turn and start a new one that reads its waiting messages.
+        """End the agent's turn and start a new one that reads its waiting messages."""
+        taken = self.take_inbox()
+        ended, ok, note = False, True, ''
+        if {message['id'] for message in taken} & set(asked):   # else the hook has them, and there is nothing to end
+            ended, note = self.run_interrupt('stop')
+            self.fill_inbox()
+            ok = ended
+            if ended:
+                ok, note = self.run_interrupt('resume')
+        report = {'steer_interrupted': {mid: {'ok': ok, 'note': note} for mid in asked}}
+        if ended and not ok:
+            report['status'] = 'idle'   # its turn is over and no hook says so
+        self.call('beat', report)
 
-        The inbox files are taken away first: a hook that runs just as its turn is cut off would confirm a message
-        the agent never sees. They come back before the new turn starts, or when the turn could not be ended."""
+    def stop(self):
+        """End the agent's turn. A message that waits stays, and starts the next one (resume)."""
+        self.take_inbox()
+        ok, note = self.run_interrupt('stop')
+        self.fill_inbox()
+        report = {'steer_stopped': {'ok': ok, 'note': note}}
+        if ok:
+            report['status'] = 'idle'   # no hook says so
+        self.call('beat', report)
+
+    def take_inbox(self):
+        """Take the inbox files away before a turn is cut off, until fill_inbox: a hook that runs just then would
+        confirm a message the agent never sees. Returns the messages the hook had not taken."""
         with self.locked():
             messages, path = self.state.setdefault('steer_pending', {}), self.state['steer_dir']
             for message in messages.values():
@@ -154,19 +180,12 @@ class Client:
             for message in taken:
                 message['state'] = 'pending'
             self.save()
-        ended, ok, note = False, True, ''
-        if {message['id'] for message in taken} & set(asked):   # else the hook has them, and there is nothing to end
-            ended, note = self.run_interrupt('stop')
-            with self.locked():
-                inbox.sync(path, self.state.setdefault('steer_pending', {}))
-                self.save()
-            ok = ended
-            if ended:
-                ok, note = self.run_interrupt('resume')
-        report = {'steer_interrupted': {mid: {'ok': ok, 'note': note} for mid in asked}}
-        if ended and not ok:
-            report['status'] = 'idle'   # its turn is over and no hook says so
-        self.call('beat', report)
+            return taken
+
+    def fill_inbox(self):
+        with self.locked():
+            inbox.sync(self.state['steer_dir'], self.state.setdefault('steer_pending', {}))
+            self.save()
 
     def run_interrupt(self, step):
         """(worked, the first line it printed) for one call of the configured command."""
@@ -205,6 +224,7 @@ class Client:
             messages = self.state.setdefault('steer_pending', {})
             inbox.sync(self.state['steer_dir'], messages)
             self.save()
+            data['steer_stops'] = bool(self.state.get('interrupt_command'))
             data['steer_queued'] = [mid for mid, m in messages.items() if m['state'] == 'queued']
             delivered = [mid for mid, m in messages.items() if m['state'] == 'delivered']
             data['steer_delivered'] = list(dict.fromkeys(data.get('steer_delivered', []) + delivered))

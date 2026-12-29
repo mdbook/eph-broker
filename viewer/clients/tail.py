@@ -239,6 +239,7 @@ class Pusher:
 
 
 PULL_SECONDS = 5  # how long a message from the Agents tab may wait before the hook can see it
+BUSY_PULL_S = 1   # while a turn runs that can be stopped from there: somebody may be waiting for that
 
 
 def follow(client, path, alive, interval=0.5, lines=2000, pull_every=PULL_SECONDS):
@@ -270,7 +271,8 @@ def follow(client, path, alive, interval=0.5, lines=2000, pull_every=PULL_SECOND
             # Only a beat carries operator messages, and an agent that tails has no other beat process. It has its
             # own try: a refused transcript push must not hold messages back, nor a bad inbox end the transcript.
             if client.state.get('steer_dir') and time.monotonic() >= pull:
-                pull = time.monotonic() + min(idle, pull_every)
+                hurry = client.state.get('status') == 'busy' and client.state.get('interrupt_command')
+                pull = time.monotonic() + min(idle, pull_every, BUSY_PULL_S if hurry else pull_every)
                 try:
                     if client.interrupts(client.call('beat')):
                         pull = time.monotonic() + 1   # the hook reads the message now: show that soon

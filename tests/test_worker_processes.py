@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -44,7 +45,7 @@ print(json.dumps({"session_id": "s", "result": json.dumps({"status": "done", "su
 
 def alive(pid):
     stat = worker_processes._stat(pid)
-    return stat is not None and stat[0] != b"Z"
+    return stat is not None and stat[0] not in (b"Z", b"X")     # both are dead: unreaped, and being reaped
 
 
 def wait_for(condition, what, timeout=20):
@@ -217,6 +218,40 @@ class ProcessTests(unittest.TestCase):
             parent.kill()
             parent.wait()
             parent.stdout.close()
+
+    def test_a_second_end_waits_for_what_the_first_one_is_killing(self):
+        """An exiting process loses its environment, so its mark, and closes its pipes before it is gone. The pipes
+        wake the worker thread, whose own end() then runs next to the one in teardown()."""
+        mark = worker_processes.new_mark()
+        process = subprocess.Popen(["sleep", "300"], env={**os.environ, worker_processes.MARK_ENV: mark})
+        exiting, may_die, alive_after = threading.Event(), threading.Event(), []
+        marked, kill = worker_processes._marked, worker_processes._kill
+
+        def slow_kill(target):
+            exiting.set()
+            may_die.wait(20)
+            kill(target)
+
+        def second_end():
+            worker_processes.end(mark)
+            alive_after.append(alive(process.pid))
+        first, second = threading.Thread(target=worker_processes.end, args=(mark,)), threading.Thread(target=second_end)
+        try:
+            with patch.object(worker_processes, "_kill", slow_kill), \
+                    patch.object(worker_processes, "_marked", lambda *a: not exiting.is_set() and marked(*a)):
+                first.start()
+                self.assertTrue(exiting.wait(20))
+                second.start()
+                second.join(0.5)                        # without the wait it is back within this time
+                may_die.set()
+                first.join(20)
+                second.join(20)
+            self.assertEqual(alive_after, [False])
+            self.assertEqual(worker_processes._ending, {}, "nothing is remembered once it is gone")
+        finally:
+            may_die.set()
+            process.kill()
+            process.wait()
 
     def test_without_pidfd_and_without_a_mark(self):
         mark = worker_processes.new_mark()

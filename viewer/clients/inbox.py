@@ -15,6 +15,7 @@ from pathlib import Path
 from .. import steer
 
 CLAIM_GRACE = 30
+PICTURE_KEEP_S = 7 * 86400   # the agent may look at one again later in its work
 FLAGS = os.O_NOFOLLOW | os.O_CLOEXEC
 
 
@@ -78,6 +79,25 @@ def info_at(fd, name):
     if not stat.S_ISREG(info.st_mode):
         raise ValueError('steer inbox entries must be regular files')
     return info
+
+
+def store_picture(path, mid, number, ext, data):
+    """Write a picture the agent opens by its path, and drop the ones older than PICTURE_KEEP_S."""
+    if not re.fullmatch('[a-f0-9]{16}', mid) or ext not in ('png', 'jpg', 'gif', 'webp'):
+        raise ValueError('invalid picture')
+    folder = private_directory(Path(path) / 'pictures')
+    try:
+        for old in os.listdir(folder):
+            info = info_at(folder, old)
+            if info and time.time() - info.st_mtime > PICTURE_KEEP_S:
+                os.unlink(old, dir_fd=folder)
+        name = '%s-%d.%s' % (mid, number, ext)
+        target = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | FLAGS, 0o600, dir_fd=folder)
+        with os.fdopen(target, 'wb') as stream:
+            stream.write(data)
+        return str(Path(os.path.abspath(path)) / 'pictures' / name)
+    finally:
+        os.close(folder)
 
 
 def sync(path, messages):

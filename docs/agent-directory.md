@@ -251,6 +251,31 @@ Protocol and recovery:
   deliveries first. Treat both state directories as private message storage and remove
   obsolete local steer directories when retiring an agent.
 
+### Skills, files and pictures
+
+Type `/` at the start of a message to pick one of the agent's skills, or `@` anywhere to pick a file in the folder it works
+in. Arrow keys move, Enter or Tab takes the entry, Escape closes the list. Both lists come from a client that
+[tails](#transcript-tail-claude-code-codex-and-other-harnesses) the session, and it only looks when somebody uses the message box, so the first list can take a
+few seconds. The skills are the ones the session itself was given. Built-in commands such as `/clear` are not
+listed: a message reaches the agent as text, and only its own prompt runs those. Files are what git tracks or does not
+ignore, or a short walk of a folder without git.
+
+Pictures (PNG, JPEG, GIF, WebP) go with a message through the clip button or by pasting, up to four at a time. The page
+draws a picture over 700 KB smaller before it sends it. The agent's client saves each one under `pictures/` in the steer
+directory and puts its path at the start of the message, so the agent has to be able to read that folder. This needs an
+[interrupt command](#interrupt-now), because an idle agent gets a message with pictures by starting a turn: a wake, a DM and
+the pane server carry text only. Leaving the agent's page drops pictures that were not sent yet.
+
+* Clients say what they can do in `steer_box: ["lists", "pictures"]` on a beat; the agent list shows it as `can_list` and
+  `can_attach`. With clients from before this, both stay off.
+* Action-gated `GET /api/agents/NAME/lists` returns `{ok, ready, commands: [{name, note}], files: [...]}`. While `ready` is
+  false the beat response carries `want_lists: true`, and the client answers with a signed `POST /v1/lists`
+  `{commands, files}`, at most 256 KB. The lists stay in memory and are asked for again after 30 seconds.
+* Action-gated `POST /api/agents/NAME/picture` takes `{data: "<base64>"}` and returns `{ok, id}`. `POST .../steer` then names
+  them in `pictures: [id]`. The type comes from the first bytes. The client fetches each with a signed `POST /v1/picture`
+  `{id}`. The directory deletes a picture once its message is read or has failed, and after ten minutes if no message
+  took it; the client deletes its copy after seven days.
+
 ### Interrupt now
 
 A message to a busy agent waits for its next tool call. During a long command that can take minutes. With an interrupt
@@ -674,7 +699,7 @@ The command can reach agents on any box, so one server can take messages for age
 ## Listeners and authentication
 
 * Agent API: `AGENTDIR_AGENT_BIND`, default `127.0.0.1:8790`. Only POST `/v1/enroll`,
-  `/v1/register`, `/v1/beat`, `/v1/events`, `/v1/deregister` exist. Enrollment authenticates the signed
+  `/v1/register`, `/v1/beat`, `/v1/events`, `/v1/lists`, `/v1/picture`, `/v1/deregister` exist. Enrollment authenticates the signed
   one-use token; all other requests require per-agent HMAC. `--server URL` or `AGENTDIR_SERVER`
   changes the client target. Never expose plaintext credentials over a network: use a TLS proxy.
   Connections have a 10-second socket idle timeout, including request lines, headers, bodies and
@@ -739,7 +764,7 @@ Signing headers: `X-Agentdir-Kid`, `X-Agentdir-Ts` (Unix seconds, fractional sec
 `X-Agentdir-Sig` (hex HMAC-SHA256 of `method|path|ts|sha256(body)` using the agent key).
 Skew must be within 60 seconds; timestamps must strictly increase. The CLI uses microsecond
 precision so consecutive commands work within one second. Bodies are limited to 16 KiB,
-`/v1/beat` and `/v1/events` to 64 KiB.
+`/v1/beat` and `/v1/events` to 64 KiB, `/v1/lists` to 256 KiB.
 Register includes `{name,kind,caps,ttl,view_url?,status?}` (`register --view-url URL` in the CLI); optional status is `busy` or `idle`
 and restores presence atomically with registration. Without it, a new entry starts as `live`.
 TTL is 3..86400 seconds. Allowed kinds are

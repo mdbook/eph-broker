@@ -1,5 +1,6 @@
 """Run with python3 -m viewer.clients.agentdir; credentials never printed except mint."""
 import argparse
+import base64
 import contextlib
 import fcntl
 import http.client
@@ -200,6 +201,17 @@ class Client:
             print('agentdir: interrupt command (%s): exit %d' % (step, done.returncode), file=sys.stderr)
         return done.returncode == 0, lines[0][:200] if lines else ''
 
+    def fetch(self, mid, number, picture):
+        """Store one picture of a message beside the inbox and return its path. No answer from the directory ends
+        this beat before the message is saved, so the next one brings it again."""
+        try:
+            reply = self._call('picture', {'id': picture['id']}, recover=False)
+        except APIError as exc:
+            if exc.status != 404:
+                raise
+            return '(a picture that is no longer there)'
+        return inbox.store_picture(self.state['steer_dir'], mid, number, reply['ext'], base64.b64decode(reply['data']))
+
     def call(self, action, data=None, recover=True):
         with self.locked():
             return self._call(action, data, recover)
@@ -225,6 +237,9 @@ class Client:
             inbox.sync(self.state['steer_dir'], messages)
             self.save()
             data['steer_stops'] = bool(self.state.get('interrupt_command'))
+            # What its message box can offer. Pictures need a way to start a turn: no wake carries them.
+            data['steer_box'] = (['lists'] if 'tail' in self.state.get('registration', {}).get('caps', []) else []) + (
+                ['pictures'] if self.state.get('interrupt_command') else [])
             data['steer_queued'] = [mid for mid, m in messages.items() if m['state'] == 'queued']
             delivered = [mid for mid, m in messages.items() if m['state'] == 'delivered']
             data['steer_delivered'] = list(dict.fromkeys(data.get('steer_delivered', []) + delivered))
@@ -268,6 +283,11 @@ class Client:
                 message['withdraw'] = mid in result.get('steer_withdraw', [])
             for message in result.get('steer', []):
                 if message['id'] not in messages:
+                    pictures = message.pop('pictures', [])
+                    if pictures:   # first, because the hook cuts a long text at its end
+                        paths = [self.fetch(message['id'], n, p) for n, p in enumerate(pictures, 1)]
+                        message['text'] = '\n'.join(['Pictures with this message, open them to see them:', *paths, '',
+                                                     message['text']]).rstrip()
                     messages[message['id']] = message = dict(message, state='pending')
                     # Relative on the wire, so the two hosts' clocks need not agree.
                     if 'expires_in' in message:

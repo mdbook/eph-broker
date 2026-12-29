@@ -13,7 +13,8 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from . import adapters, assets, transcripts
-from .directory import Refused
+from .directory import LISTS_BYTES, Refused
+from .pictures import PICTURE_BYTES
 
 ASSETS = Path(__file__).parent
 log = logging.getLogger('eph-broker.viewer')
@@ -219,13 +220,14 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
                 if not self.authorized():
                     return None
                 segments = urlsplit(self.path).path.split('/')
-                if len(segments) == 5 and segments[:3] == ['', 'api', 'agents'] and segments[4] in ('steer', 'interrupt', 'stop'):
+                if len(segments) == 5 and segments[:3] == ['', 'api', 'agents'] and segments[4] in ('steer', 'interrupt', 'stop', 'picture'):
                     self.close_connection = True
                     if not auth.can_act(self.headers):
                         return self.send(403, {'ok': False, 'error': 'read-only viewer'})
                     if self.headers.get('Content-Type', '').split(';')[0].strip().lower() != 'application/json':
                         return self.send(415, {'ok': False, 'error': 'send application/json'})
-                    body = self.body(65536)  # 4000 characters, including escaped surrogate pairs
+                    # 4000 characters, including escaped surrogate pairs; a picture is base64
+                    body = self.body(PICTURE_BYTES * 4 // 3 + 1024 if segments[4] == 'picture' else 65536)
                     if body is None:
                         return None
                     try:
@@ -237,19 +239,23 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
                             return self.send(200, directory.interrupt(name, data.get('id')))
                         if segments[4] == 'stop':
                             return self.send(200, directory.stop(name))
+                        if segments[4] == 'picture':
+                            return self.send(200, directory.add_picture(name, data.get('data')))
                         return self.send(200, directory.queue_message(
                             name, data.get('text'), auth.user(self.headers, self.peer()),
-                            interrupt=data.get('interrupt') is True, or_pane=data.get('or_pane') is True))
+                            interrupt=data.get('interrupt') is True, or_pane=data.get('or_pane') is True,
+                            picture_ids=data.get('pictures') or ()))
                     except (ValueError, RecursionError) as exc:
                         return self.send(getattr(exc, 'status', 400), {'ok': False, 'error': str(exc)})
                     except OSError:
                         return self.send(503, {'ok': False, 'error': 'steering queue storage unavailable'})
                 return self.agent_view('POST')
-            if self.path not in ('/v1/enroll', '/v1/register', '/v1/beat', '/v1/deregister', '/v1/events'):
+            if self.path not in ('/v1/enroll', '/v1/register', '/v1/beat', '/v1/deregister', '/v1/events', '/v1/lists', '/v1/picture'):
                 self.close_connection = True
                 return self.send(404, {'error': 'not found'})
             try:
-                limit = transcripts.BATCH_BYTES if self.path in ('/v1/events', '/v1/beat') else 16384
+                limit = {'/v1/events': transcripts.BATCH_BYTES, '/v1/beat': transcripts.BATCH_BYTES,
+                         '/v1/lists': LISTS_BYTES}.get(self.path, 16384)
                 length = int(self.headers.get('Content-Length', '-1'))
                 if (self.headers.get('Transfer-Encoding') or
                         len(self.headers.get_all('Content-Length', [])) != 1 or not 0 <= length <= limit):
@@ -277,6 +283,14 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
                 return None
             if path.startswith('/api/a/'):
                 return self.agent_view('GET')
+            box = path.split('/')
+            if len(box) == 5 and box[:3] == ['', 'api', 'agents'] and box[4] == 'lists':
+                if not auth.can_act(self.headers):   # it makes the agent's client look, and only a sender needs it
+                    return self.send(403, {'error': 'read-only viewer'})
+                try:
+                    return self.send(200, directory.lists(unquote(box[3])))
+                except Refused as exc:
+                    return self.send(exc.status, {'error': str(exc)})
             if path in SCRIPTS or path in VENDOR:
                 kind, keep = SCRIPTS.get(path) or VENDOR[path], 'private, max-age=31536000, immutable'
                 return self.send(200, (ASSETS / path[1:]).read_bytes(), kind, {'Cache-Control': keep} if path in VENDOR else None)

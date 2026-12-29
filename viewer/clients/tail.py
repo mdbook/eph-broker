@@ -16,6 +16,7 @@ from collections import deque
 
 from .. import transcripts
 from .errors import APIError
+from .lists import Session
 
 READ_BYTES = 1 << 20
 BACKFILL_BYTES = 8 << 20
@@ -128,6 +129,7 @@ class Follower:
         self.path, self.kind = None, kind
         self.lines = deque(maxlen=lines)
         self.calls = deque(maxlen=500)
+        self.session = Session()
         self.file, self.identity = None, None
         self.anchor = b''
         self.partial, self.discard = b'', False
@@ -175,8 +177,12 @@ class Follower:
             self.source, self.sequence = uuid.uuid4().hex, 0
             self.lines.clear()
             self.calls.clear()
+            self.session.reset()
             self.partial, self.discard = b'', False
             offset = max(0, info.st_size - BACKFILL_BYTES)
+            if offset:   # a session lists its skills near its start
+                for raw in os.pread(self.file.fileno(), READ_BYTES, 0).split(b'\n')[:-1]:
+                    self.session.see(raw)
             self.file.seek(offset)
             self.discard = offset > 0
         chunk = self.file.read(READ_BYTES)
@@ -191,6 +197,7 @@ class Follower:
                 continue
             if len(raw) > READ_BYTES:
                 continue
+            self.session.see(raw)
             line = transcripts.normalize(raw, self.kind, self.calls)
             if line is not None:
                 self.lines.append((self.sequence, line))
@@ -274,7 +281,10 @@ def follow(client, path, alive, interval=0.5, lines=2000, pull_every=PULL_SECOND
                 hurry = client.state.get('status') == 'busy' and client.state.get('interrupt_command')
                 pull = time.monotonic() + min(idle, pull_every, BUSY_PULL_S if hurry else pull_every)
                 try:
-                    if client.interrupts(client.call('beat')):
+                    reply = client.call('beat')
+                    if reply.get('want_lists'):
+                        client.call('lists', follower.session.report())
+                    if client.interrupts(reply):
                         pull = time.monotonic() + 1   # the hook reads the message now: show that soon
                     trouble = None
                 except (OSError, http.client.HTTPException, ValueError) as exc:

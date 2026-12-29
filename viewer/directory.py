@@ -1,4 +1,5 @@
 """In-memory presence with durable revocation and steering queues; clock injected for reaping."""
+import base64
 import hmac
 import json
 import logging
@@ -9,7 +10,7 @@ import time
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from . import adapters, auth, transcripts, wake
+from . import adapters, auth, pictures, transcripts, wake
 from .allowlist import Allowlist
 from .steer import TEXT_MAX_CHARS
 
@@ -25,6 +26,8 @@ DOUBTFUL = ('wake channel failed', EXPIRED)
 # frame, so it is history, not an outstanding message.
 TERMINAL = ('delivered', 'not_delivered', 'dm_sent')
 INTERRUPT_S = 60     # an interrupt or a stop the agent's client has not answered by then has failed
+LISTS_S = 30         # older than this, the lists of a message box are asked for again
+LISTS_BYTES = 262144
 NOTE_CHARS = 120     # its one-line answer, shown next to the message
 WAKE_HOLD_S = 3600   # a wake without a receipt holds its place in the queue this long
 # The supervisor status file (SUPERVISOR_STATUS_PATH) is rewritten every sweep; older than this, its pane readings
@@ -156,6 +159,7 @@ class Directory:
             self.seen = seen
         except FileNotFoundError:
             pass
+        self.pictures = pictures.Pictures(Path(state_dir) / 'pictures', clock)
         self.steering_path = Path(state_dir) / 'steering.json'
         try:
             self.steering = json.loads(auth.private_read(self.steering_path))
@@ -165,6 +169,7 @@ class Directory:
                 raise ValueError('invalid steering queue file')
         except FileNotFoundError:
             self.steering = {}
+        self.pictures.sweep(self._wanted_pictures())
 
     def reap(self):
         with self.lock:
@@ -238,6 +243,11 @@ class Directory:
                             del entry['stop']   # the turn is over: it must not end the next one
                     entry['last_beat'] = self.clock()
                     return self._beat_messages(entry, data)
+                elif path in ('/v1/lists', '/v1/picture'):
+                    entry = self.entries.get(name)
+                    if entry is None or entry['kid'] != kid:
+                        raise Refused('register first', 409)
+                    return self._take_lists(entry, data) if path == '/v1/lists' else self._give_picture(entry, data)
                 elif path == '/v1/deregister':
                     # {"revoke": false} only removes the entry, for agents that restart with their key.
                     if type(data.get('revoke', True)) is not bool:
@@ -299,10 +309,71 @@ class Directory:
             self.entries[name] = dict(name=name, kid=kid, kind=data['kind'], caps=caps,
                                       view_url=url, ttl=ttl,
                                       status=data.get('status', previous['status'] if previous else 'live'),
-                                      last_beat=self.clock(), messages=messages, wake=self.wake_channels.get(name))
+                                      last_beat=self.clock(), messages=messages, wake=self.wake_channels.get(name),
+                                      **{k: previous[k] for k in ('box', 'lists', 'want_lists') if previous and k in previous})
         return {'ok': True}
 
-    def queue_message(self, name, text, doer, interrupt=False, or_pane=False):
+    def _box(self, name, what):
+        """The entry of an agent whose client can do `what` for its message box: 'lists' or 'pictures'."""
+        self.reap()
+        entry = self.entries.get(name)
+        if entry is None:
+            raise Refused('agent not found', 404)
+        if not self._offers(entry, what):
+            raise Refused('this agent does not offer ' + what, 403)
+        return entry
+
+    @staticmethod
+    def _offers(entry, what):
+        return 'steer-pull' in entry['caps'] and what in entry.get('box', ()) and (
+            what != 'pictures' or 'interrupt' in entry['caps'])
+
+    def lists(self, name):
+        """The skills and files the message box completes. Only somebody typing asks, so only then does the agent's
+        client look: this answers with what is known and `ready` false while newer lists are on their way."""
+        with self.lock:
+            entry = self._box(name, 'lists')
+            known = entry.get('lists')
+            ready = bool(known) and self.clock() - known['at'] < LISTS_S
+            if not ready:
+                entry['want_lists'] = True
+            return dict(ok=True, ready=ready, commands=known['commands'] if known else [], files=known['files'] if known else [])
+
+    def _take_lists(self, entry, data):
+        commands, files = data.get('commands'), data.get('files')
+        if (not isinstance(commands, list) or not isinstance(files, list) or not all(isinstance(f, str) for f in files) or
+                not all(isinstance(c, dict) and isinstance(c.get('name'), str) and isinstance(c.get('note'), str)
+                        for c in commands)):
+            raise Refused('invalid lists')
+        entry['lists'] = dict(at=self.clock(), files=files, commands=[
+            dict(name=c['name'], note=transcripts._redact_secretish(c['note'])) for c in commands])
+        entry.pop('want_lists', None)
+        return {'ok': True}
+
+    def _wanted_pictures(self):
+        return {p['id'] for messages in self.steering.values() for m in messages
+                if m['state'] in ('pending', 'queued') for p in m.get('pictures', [])}
+
+    def add_picture(self, name, data):
+        """Keep a picture for the next message to this agent. Action-gated like queue_message."""
+        try:
+            data = base64.b64decode(data, validate=True) if isinstance(data, str) else b''
+        except ValueError:
+            data = b''
+        with self.lock:
+            entry = self._box(name, 'pictures')
+            return dict(ok=True, id=self.pictures.add(entry['kid'], data, self._wanted_pictures())['id'])
+
+    def _give_picture(self, entry, data):
+        found = next((p for m in entry['messages'] for p in m.get('pictures', []) if p['id'] == data.get('id')), None)
+        try:
+            if found:
+                return dict(ok=True, ext=found['ext'], data=base64.b64encode(auth.private_read(self.pictures.path(found))).decode())
+        except FileNotFoundError:
+            pass
+        raise Refused('picture not found', 404)
+
+    def queue_message(self, name, text, doer, interrupt=False, or_pane=False, picture_ids=()):
         """Called only by the action-gated module listener. IDs belong to this registration, not the browser.
 
         interrupt: also end the turn a busy agent is in, so that it reads this now. An idle agent has none.
@@ -318,7 +389,10 @@ class Directory:
                 raise Refused('this agent does not accept pull steering', 403)
             if interrupt and 'interrupt' not in entry['caps']:
                 raise Refused('this agent cannot be interrupted from here', 403)
-            if not isinstance(text, str) or not text.strip() or len(text) > TEXT_MAX_CHARS:
+            attached = []
+            if picture_ids:
+                attached = self.pictures.take(self._box(name, 'pictures')['kid'], picture_ids)
+            if not isinstance(text, str) or not (text.strip() or attached) or len(text) > TEXT_MAX_CHARS:
                 raise Refused('message must contain 1..4000 characters')
             # A lone surrogate is valid JSON but cannot be encoded for the wake transport or the agent's own API.
             text = re.sub('[\ud800-\udfff]', '\ufffd', text)
@@ -328,11 +402,13 @@ class Directory:
             message = dict(id=steer.new_id(), ns=str(time.time_ns()), text=text,
                            doer=str(doer)[:64], state='pending', at=self.clock())
             idle = entry['status'] == 'idle'
-            channel = entry['wake'] if idle else None
+            if attached:
+                message['pictures'] = attached
+            channel = entry['wake'] if idle and not attached else None
             # When the wake cannot be sent, the text goes as a plain DM to the agent's bot.
-            fallback = (self.dm_channels.get(name) or channel) if idle else None
+            fallback = (self.dm_channels.get(name) or channel) if idle and not attached else None
             if idle and not (channel or fallback):
-                if or_pane:
+                if or_pane and not attached:
                     return dict(ok=True, state='idle')
                 if 'interrupt' not in entry['caps']:   # else its client starts a turn for it (_beat_messages)
                     message.update(state='not_delivered', via='wake', reason='agent idle, no wake channel')
@@ -346,6 +422,7 @@ class Directory:
             while len(messages) > MESSAGE_LIMIT:
                 messages.remove(next(m for m in messages if not self._holds(m)))
             self._save_messages(entry['kid'], messages)
+            self.pictures.taken(attached)
             entry['messages'] = messages
             kid = entry['kid']
         if channel or fallback:
@@ -478,6 +555,7 @@ class Directory:
             updated.pop(kid, None)
         auth.private_write(self.steering_path, json.dumps(updated).encode())
         self.steering = updated
+        self.pictures.sweep(self._wanted_pictures())
 
     def _beat_messages(self, entry, data):
         """Take the client's receipts and answer with what it has to do.
@@ -506,6 +584,8 @@ class Directory:
             raise Refused('invalid interrupt report')
         # Not a cap: a directory from before this refuses caps it does not know, and ignores a field like this.
         entry['stops'] = data.get('steer_stops', entry.get('stops')) is True
+        box = data.get('steer_box', entry.get('box', []))
+        entry['box'] = [what for what in ('lists', 'pictures') if isinstance(box, list) and what in box]
         stopped = data.get('steer_stopped')
         if stopped is not None:
             if (not isinstance(stopped, dict) or type(stopped.get('ok')) is not bool or
@@ -535,7 +615,8 @@ class Directory:
         channel = entry['wake']
         fallback = self.dm_channels.get(entry['name']) or channel
         wakes = entry['status'] == 'idle' and bool(channel or fallback)
-        waking = [m for m in messages if wakes and m['state'] == 'pending']
+        # A wake is one text, so a message with pictures always goes through the client.
+        waking = [m for m in messages if wakes and m['state'] == 'pending' and not m.get('pictures')]
         for message in waking:
             message.update(state='waking', via='wake')
         if messages != entry['messages']:
@@ -545,10 +626,10 @@ class Directory:
             threading.Thread(target=self._wake_all, daemon=True, args=(
                 entry['name'], entry['kid'], [dict(m) for m in waking], channel, fallback)).start()
         reply = {'ok': True}
-        pending = [dict({k: m[k] for k in ('id', 'ns', 'text', 'doer')},
+        pending = [dict({k: m[k] for k in ('id', 'ns', 'text', 'doer', 'pictures') if k in m},
                         **({'expires_in': self._left(m)} if self.max_age else {}))
                    for m in messages if m['state'] == 'pending']
-        withdraw = [m['id'] for m in messages if wakes and m['state'] == 'queued']
+        withdraw = [m['id'] for m in messages if wakes and m['state'] == 'queued' and not m.get('pictures')]
         asked = [m['id'] for m in messages if m.get('interrupt') == 'asked' and m['state'] in ('pending', 'queued')]
         if pending:
             reply['steer'] = pending
@@ -558,9 +639,11 @@ class Directory:
             reply['steer_stop'] = True
         if withdraw:
             reply['steer_withdraw'] = withdraw
-        if (entry['status'] == 'idle' and not (channel or fallback) and 'interrupt' in entry['caps'] and
-                any(m['state'] in ('pending', 'queued') for m in messages)):
+        if (entry['status'] == 'idle' and 'interrupt' in entry['caps'] and
+                any(m['state'] in ('pending', 'queued') and (m.get('pictures') or not (channel or fallback)) for m in messages)):
             reply['steer_resume'] = True
+        if entry.get('want_lists') and self._offers(entry, 'lists'):
+            reply['want_lists'] = True
         return reply
 
     def _events(self, kid, name, data):
@@ -605,7 +688,8 @@ class Directory:
             now = self.clock()
             result = []
             for entry in sorted(self.entries.values(), key=lambda e: e['name']):
-                public = {k: v for k, v in entry.items() if k not in ('kid', 'view_url', 'messages', 'stops', 'stop')}
+                public = {k: v for k, v in entry.items() if k not in (
+                    'kid', 'view_url', 'messages', 'stops', 'stop', 'box', 'lists', 'want_lists')}
                 public['steer_messages'] = [{k: m[k] for k in ('id', 'state', 'via', 'reason', 'interrupt', 'note')
                                              if k in m}
                                             for m in self._aged(entry['messages'])]
@@ -621,6 +705,7 @@ class Directory:
                 public['can_steer_pull'] = 'steer-pull' in entry['caps']
                 public['can_interrupt'] = 'steer-pull' in entry['caps'] and 'interrupt' in entry['caps']
                 public['can_stop'] = self._can_stop(entry)
+                public['can_list'], public['can_attach'] = self._offers(entry, 'lists'), self._offers(entry, 'pictures')
                 if self._stop(entry):
                     public['stop'] = {k: v for k, v in entry['stop'].items() if k != 'at'}
                 public['can_dm'] = bool(self.dm_channels.get(entry['name']) or entry['wake'])

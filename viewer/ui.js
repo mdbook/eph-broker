@@ -226,6 +226,19 @@ const BASE_CSS = `
 .ov-acts > .ad-menu-w{display:none}
 .ov-cmore{width:var(--ctl);padding:0;background:transparent;color:var(--dim);border-color:var(--rule2);letter-spacing:.08em}
 .ov-acts .ad-menu{top:auto;bottom:calc(100% + 8px)}
+.ov-sug{position:absolute;z-index:6;left:0;right:0;bottom:calc(100% + 6px);max-height:16rem;overflow:auto;padding:4px;border:1px solid var(--rule);border-radius:10px;background:var(--ground);box-shadow:var(--pop)}
+.ov-sug button{display:flex;align-items:baseline;gap:12px;width:100%;min-height:var(--ctl);padding:8px 10px;border:0;border-radius:6px;background:none;color:var(--ink);font:14px var(--sans);text-align:left;cursor:pointer}
+.ov-sug button:hover,.ov-sug [aria-selected=true]{background:var(--panel)}
+.ov-sug b{flex:none;font:600 13px var(--mono)}.ov-sug span{color:var(--dim);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ov-boxw{position:relative;min-width:0}
+.ov-ups{display:flex;flex-wrap:wrap;gap:8px}
+.ov-up{display:flex;align-items:center;gap:8px;padding:4px 4px 4px 6px;border:1px solid var(--rule2);border-radius:8px;font-size:13px;color:var(--dim)}
+.ov-up img{width:44px;height:32px;object-fit:cover;border-radius:4px}
+.ov-up .ov-hb{min-width:32px;height:32px;padding:0}
+.ov-sug p{margin:0;padding:8px 10px;color:var(--dim);font:14px var(--sans)}
+.ov-mypics{display:flex;flex-wrap:wrap;gap:8px;margin:.35rem 0 .2rem}
+.ov-mypics img{display:block;max-width:min(100%,22rem);max-height:13rem;border:1px solid var(--rule);border-radius:8px}
+@media (pointer:coarse){.ov-up .ov-hb{min-height:44px;min-width:44px}}
 .ov-cnotes{margin:0;min-height:1.1em;color:var(--dim);font-size:.78rem}
 .ov-cnotes.ov-err{color:var(--bad)}
 
@@ -485,6 +498,7 @@ const ICONS = {
   spin: [['path', {d: 'M8 2.4a5.6 5.6 0 1 1-5.6 5.6'}]],
   check: [['path', {d: 'M3.4 8.4l3 3 6.2-6.6'}]],
   alert: [['path', {d: 'M8 2.6 14 13.2H2ZM8 6.6v3M8 11.5v.1'}]],
+  x: [['path', {d: 'm4 4 8 8M12 4l-8 8'}]],
   folder: [['path', {d: 'M2.5 3.5h4l1.5 1.5h5.5v7.5h-11ZM2.5 7h11'}]],
   search: [['circle', {cx: '7', cy: '7', r: '4.6'}], ['path', {d: 'M10.4 10.4 14 14'}]],
   attach: [['path', {d: 'M10.5 4.5 5.4 9.6a1.4 1.4 0 0 0 2 2l5.3-5.3a2.8 2.8 0 0 0-4-4L3.4 7.6a4.2 4.2 0 0 0 6 6l4.1-4.1'}]],
@@ -711,6 +725,8 @@ function popMenu(button, items) {
 
 // What is typed and queued for one agent, kept for this browser tab, so a reload or a look at another agent loses
 // nothing. Queued items are written one by one: a composer the reader left may still be finishing a send.
+const PICTURES = 4;     // with one message, as many as the directory takes (viewer/pictures.py)
+let sugs = 0;
 const SENT_KEPT = 32;   // as many as the directory reports on
 export function composeStore(name) {
   const key = 'agentdir.compose.' + name;
@@ -755,10 +771,73 @@ function composer(opts) {
   const moreBtn = el('button', 'ov-cb ov-cmore', '···');
   moreBtn.setAttribute('aria-label', 'More send options'); moreBtn.title = 'More send options';
   const more = popMenu(moreBtn, []);
-  // Image upload is not wired through the broker yet; the control stays where the mockup puts it.
-  attach.disabled = true; attach.title = 'Attaching images is not available here yet';
+  const boxw = el('div', 'ov-boxw'), sug = el('div', 'ov-sug'), ups = el('div', 'ov-ups'), file = el('input');
+  let files = [], hits = [], at = 0, lists = null, asking = false;
+  file.type = 'file'; file.accept = 'image/*'; file.multiple = true; file.hidden = true; file.tabIndex = -1;
+  attach.title = opts.attach ? 'Attach pictures, or paste them' : 'This agent does not take pictures from here';
+  attach.onclick = () => file.click();
+  function addFiles(all) {
+    const pictures = [...all].filter((f) => /^image\//.test(f.type));
+    why = pictures.length < all.length ? 'Only pictures can be attached.'
+      : files.length + pictures.length > PICTURES ? 'At most ' + PICTURES + ' pictures go with one message.' : '';
+    files = [...files, ...pictures.map((f) => ({name: f.name || 'picture.png', url: URL.createObjectURL(f), file: f}))].slice(0, PICTURES);
+    paintFiles(); paint();
+  }
+  file.onchange = () => { addFiles(file.files); file.value = ''; input.focus(); };
+  function paintFiles() {
+    ups.hidden = !files.length;
+    ups.replaceChildren(...files.map((f) => {
+      const one = el('span', 'ov-up'), img = el('img'), off = iconButton('ov-hb', 'x', 'Remove ' + f.name);
+      img.src = f.url; img.alt = ''; off.disabled = busy;
+      off.onclick = () => { files = files.filter((x) => x !== f); URL.revokeObjectURL(f.url); paintFiles(); input.focus(); };
+      one.append(img, el('span', 'ov-upn', f.name), off);
+      return one;
+    }));
+  }
+  // "/" at the start completes the agent's skills, "@" the files where it works. Its own client reads them once
+  // somebody is here to type, so the first answer can take a few seconds.
+  sug.id = 'ov-sug' + ++sugs; sug.hidden = true; sug.setAttribute('role', 'listbox'); sug.setAttribute('aria-label', 'Suggestions');
+  async function look(tries = 8) {
+    if (!opts.lists || asking || (lists && Date.now() - lists.at < 30000)) return;
+    asking = true;
+    try {
+      while (tries-- && !(opts.signal && opts.signal.aborted)) {
+        const got = await opts.lists();
+        if (got.ready || !lists) lists = {...got, at: got.ready ? Date.now() : 0};
+        if (!sug.hidden) suggest();
+        if (got.ready) break;
+        await new Promise((done) => setTimeout(done, 1500));
+      }
+    } catch (err) { /* the box works without them */ }
+    asking = false;
+    if (!sug.hidden) suggest();
+  }
+  function suggest() {
+    const head = input.value.slice(0, input.selectionStart), m = opts.lists && (/^(\/)([\w:.-]*)$/.exec(head) || /(?:^|\s)(@)([\w./-]*)$/.exec(head));
+    const want = m ? m[2].toLowerCase() : '';
+    const all = !m || !lists ? [] : m[1] === '/' ? lists.commands.map((c) => ({name: '/' + c.name, note: c.note})) : lists.files.map((f) => ({name: '@' + f, note: ''}));
+    const rank = (h) => { const n = h.name.slice(1).toLowerCase(), i = n.indexOf(want); return i < 0 ? -1 : i === 0 || n.slice(n.lastIndexOf('/') + 1).startsWith(want) ? 0 : 1; };
+    hits = [0, 1].flatMap((r) => all.filter((h) => rank(h) === r)).slice(0, 8);
+    const wait = m && !all.length && asking;
+    at = Math.min(at, Math.max(0, hits.length - 1)); sug.hidden = !hits.length && !wait;
+    sug.replaceChildren(...(wait ? [el('p', null, m[1] === '/' ? 'Getting its skills…' : 'Getting its files…')] : hits.map((h, i) => {
+      const b = el('button'); b.type = 'button'; b.id = sug.id + '-' + i; b.setAttribute('role', 'option'); b.setAttribute('aria-selected', String(i === at)); b.tabIndex = -1;
+      b.append(el('b', null, h.name)); if (h.note) b.append(el('span', null, h.note)); b.title = h.note || h.name;
+      b.onpointerdown = (e) => e.preventDefault();   // the text box keeps the focus
+      b.onclick = () => take(i);
+      return b;
+    })));
+    const on = hits.length && sug.children[at];
+    if (on) { input.setAttribute('aria-activedescendant', on.id); on.scrollIntoView({block: 'nearest'}); } else input.removeAttribute('aria-activedescendant');
+  }
+  function closeSuggest() { sug.hidden = true; hits = []; at = 0; input.removeAttribute('aria-activedescendant'); }
+  function take(i) {
+    const end = input.selectionStart, head = input.value.slice(0, end).replace(/[/@][\w:./-]*$/, '') + hits[i].name + ' ';
+    input.value = head + input.value.slice(end); input.setSelectionRange(head.length, head.length); input.focus();
+    store.draft(input.value); closeSuggest(); grow();
+  }
   input.rows = 1; input.maxLength = opts.max || 4000;
-  const long = 'Message ' + opts.name + (opts.slash ? ', or / for commands' : '');
+  const long = 'Message ' + opts.name + (opts.slash ? ', or / for commands' : opts.lists ? ', / for skills, @ for files' : '');
   const phone = typeof matchMedia === 'function' ? matchMedia('(max-width:720px)') : null;
   // Phones get a placeholder short enough for one line beside the buttons.
   const placeholder = () => { input.placeholder = phone && phone.matches ? 'Message ' + opts.name : long; };
@@ -774,7 +853,9 @@ function composer(opts) {
   qr.setAttribute('role', 'group'); qr.setAttribute('aria-label', 'Quick replies');
   queue.setAttribute('aria-label', 'Queued messages'); queue.setAttribute('aria-live', 'polite');
   hint.setAttribute('role', 'status');
-  cin.append(queue, qr, box, hint);
+  if (opts.lists) { input.setAttribute('aria-controls', sug.id); input.setAttribute('aria-autocomplete', 'list'); }
+  boxw.append(sug, box); ups.hidden = true;
+  cin.append(queue, qr, ups, boxw, hint, file);
   form.append(cin);
   let busy = false, canSend = false, replies = [], why = '', working = false, list = [];
   const mine = new Map();   // id -> {text, state, li}
@@ -782,6 +863,8 @@ function composer(opts) {
   const store = composeStore(opts.name);
   function paint() {
     for (const b of [input, send, force, ...qr.children]) b.disabled = !canSend || busy;
+    attach.disabled = !opts.attach || !canSend || busy;
+    for (const b of ups.querySelectorAll('button')) b.disabled = busy;
     const mode = sendMode(working && canSend, !!opts.interrupt, opts.name, opts.midTurn);
     force.hidden = !mode.force;
     send.textContent = mode.label;
@@ -814,21 +897,22 @@ function composer(opts) {
     catch (err) { if (rec.state === 'queued') { Object.assign(rec, {interrupt: 'failed', note: err.message}); receipt(id, rec); } }
   }
   // Not delivered: the same row goes out again, by whichever way reaches the agent now.
-  const failed = (rec) => canSend && rec.state === 'not_delivered';
+  // After a reload the page no longer has the pictures, so what is left cannot go out again.
+  const failed = (rec) => canSend && rec.state === 'not_delivered' && (rec.files || []).every((f) => f.file);
   async function doRetry(row) {
     const [id, rec] = byRow(row);
     if (!rec || !failed(rec) || busy) return;
-    await submit(rec.text, async (text) => {
-      const sent = await opts.send(text);
+    await submit(rec.text, async (text, pictures) => {
+      const sent = await opts.send(text, pictures);
       mine.delete(id);
       return sent;
-    }, {row, li: rec.li});
+    }, {row, li: rec.li}, rec.files);
   }
   function receipt(id, rec) {
     const sink = opts.sink && opts.sink(), row = rec.row || id;
     rec.urgent = urgent(rec); rec.retry = failed(rec);
     if (sink) sink({type: 'broker', subtype: 'web_message', id: row, state: rec.state, via: rec.via || 'tool',
-      reason: rec.reason, interrupt: rec.interrupt, note: rec.note, urgent: rec.urgent, retry: rec.retry, text: rec.text, timestamp: rec.at});
+      reason: rec.reason, interrupt: rec.interrupt, note: rec.note, urgent: rec.urgent, retry: rec.retry, text: rec.text, files: rec.files, timestamp: rec.at});
     if (rec.li) {
       const words = el('div', 'ov-sm');
       words.append(el('span', 'ov-qt', rec.text), statusLine({...rec, via: rec.via || 'tool'}, opts.name || 'the agent'));
@@ -839,14 +923,14 @@ function composer(opts) {
   }
   // The buttons on waiting messages come and go with the agent's turn.
   function offers() { for (const [id, rec] of mine) if (!!rec.urgent !== urgent(rec) || !!rec.retry !== failed(rec)) receipt(id, rec); }
-  async function submit(text, via, again) {
-    if (!canSend || busy || !text.trim()) return false;
+  async function submit(text, via, again, pictures = []) {
+    if (!canSend || busy || !(text.trim() || pictures.length)) return false;
     busy = true; why = ''; paint();
     try {
-      const result = await (via || opts.send)(text);
+      const result = await (via || opts.send)(text, pictures);
       const id = typeof result === 'string' ? result : result && result.id;
       if (typeof id === 'string') {
-        const rec = {text, state: 'queued', li: null, at: new Date().toISOString(), ...(typeof result === 'object' ? result : {}), ...again};
+        const rec = {text, files: pictures, state: 'queued', li: null, at: new Date().toISOString(), ...(typeof result === 'object' ? result : {}), ...again};
         mine.set(id, rec);
         keepSent();
         const sink = opts.sink && opts.sink();
@@ -863,14 +947,14 @@ function composer(opts) {
   }
   // The pane server's receipts stay out: nobody reports on them, and the agent's copy is in the transcript.
   function keepSent() {
-    store.sent([...mine].filter(([id]) => !id.startsWith('pane-')).map(([id, rec]) => ({id, row: rec.row, text: rec.text, at: rec.at})));
+    store.sent([...mine].filter(([id]) => !id.startsWith('pane-')).map(([id, rec]) => ({id, row: rec.row, text: rec.text, at: rec.at, files: (rec.files || []).map((f) => ({name: f.name}))})));
   }
   // After a reload: what this tab sent before, as far as the directory still knows it. Needs the transcript to paint in.
   function recall(states) {
     const known = new Map((states || []).map((m) => [m.id, m]));
-    for (const {id, row, text, at} of store.read().sent) {
+    for (const {id, row, text, at, files: had} of store.read().sent) {
       if (mine.has(id) || !known.has(id)) continue;
-      const m = known.get(id), rec = {li: null, ...m, row, text, at, state: m.state === 'pending' ? 'queued' : m.state};
+      const m = known.get(id), rec = {li: null, ...m, row, text, at, files: Array.isArray(had) ? had : [], state: m.state === 'pending' ? 'queued' : m.state};
       mine.set(id, rec); receipt(id, rec);
     }
   }
@@ -914,8 +998,11 @@ function composer(opts) {
     if (store.read().draft === text) store.draft('');
   }
   async function submitDraft(via) {
-    const text = input.value;
-    if (await track(store.key, submit(text, via))) { sentDraft(text); input.focus(); }
+    const text = input.value, pictures = files;
+    if (await track(store.key, submit(text, via, null, pictures))) {
+      files = files.filter((f) => !pictures.includes(f)); paintFiles();
+      sentDraft(text); input.focus();
+    }
   }
   // What an earlier page left here comes back unsent: the turn it waited for may be long over, so somebody decides.
   function restore() {
@@ -939,24 +1026,36 @@ function composer(opts) {
     finally { busy = false; paint(); }
   }
   async function doForce() {
-    if (!input.value.trim()) { if (opts.stop) return doStop(); input.focus(); return; }
+    if (!input.value.trim() && !files.length) { if (opts.stop) return doStop(); input.focus(); return; }
     await submitDraft(opts.interrupt);
   }
   async function sendNow() {
-    if (!canSend || busy || !input.value.trim()) return;
+    if (!canSend || busy || !(input.value.trim() || files.length)) return;
     if (sendMode(working && canSend, !!opts.interrupt, opts.name, opts.midTurn).split) { hold(input.value); sentDraft(input.value); input.focus(); return; }
     await submitDraft();
   }
   force.onclick = doForce;
   form.onsubmit = (e) => { e.preventDefault(); sendNow(); };
-  input.addEventListener('input', () => { grow(); store.draft(input.value); if (canSend && why) { why = ''; paint(); } });
+  input.addEventListener('focus', () => look());
+  input.addEventListener('blur', closeSuggest);
+  input.addEventListener('paste', (e) => {
+    const pasted = e.clipboardData ? e.clipboardData.files : [];
+    if (!opts.attach || !canSend || busy || !pasted.length || e.clipboardData.getData('text/plain')) return;   // text from an office program brings a picture of itself
+    e.preventDefault(); addFiles(pasted);
+  });
+  input.addEventListener('input', () => { look(); suggest(); grow(); store.draft(input.value); if (canSend && why) { why = ''; paint(); } });
   input.addEventListener('keydown', (e) => {
+    if (!sug.hidden && !e.isComposing) {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeSuggest(); return; }
+      if (hits.length && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) { e.preventDefault(); at = (at + (e.key === 'ArrowDown' ? 1 : hits.length - 1)) % hits.length; suggest(); return; }
+      if (hits.length && (e.key === 'Tab' || e.key === 'Enter') && !e.shiftKey) { e.preventDefault(); take(at); return; }
+    }
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !matchMedia('(pointer:coarse)').matches) {
       e.preventDefault(); form.requestSubmit();
     }
   });
   // The host leaves the agent on Escape, which would put away what is typed or queued here.
-  form.addEventListener('keydown', (e) => { if (e.key === 'Escape' && (input.value || held.length)) e.stopPropagation(); });
+  form.addEventListener('keydown', (e) => { if (e.key === 'Escape' && (input.value || held.length || files.length)) e.stopPropagation(); });
   restore();
   paint();
   return {form,
@@ -1015,14 +1114,13 @@ async function paneMessage(agent, text) {
 // the directory answers "idle" when the turn has ended since, and the message goes the other way. No send or stop is tied to
 // the page: leaving halfway through an interrupt would stop the turn and lose the message.
 function steerSend(base, name, current, interrupt = false) {
-  return async (text) => {
-    const agent = current(), or_pane = takesPane(agent);
-    if (viaPane(agent)) return paneMessage(agent, text);
-    const response = await viewFetch(base + 'api/agents/' + encodeURIComponent(name) + '/steer', {
-      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({text, ...(interrupt && {interrupt}), ...(or_pane && {or_pane})}),
-    });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || 'HTTP ' + response.status);
+  return async (text, pictures = []) => {
+    // The pane server sends text only: pictures always go through the directory, which starts a turn for them.
+    const agent = current(), or_pane = takesPane(agent) && !pictures.length;
+    if (or_pane && viaPane(agent)) return paneMessage(agent, text);
+    const ids = [];
+    for (const f of pictures) ids.push((await agentPost(base, name, 'picture', {data: await pictureData(f.file)})).id);
+    const data = await agentPost(base, name, 'steer', {text, ...(interrupt && {interrupt}), ...(or_pane && {or_pane}), ...(ids.length && {pictures: ids})});
     if (data.state === 'idle') return paneMessage(agent, text);
     return {...data, state: data.state === 'pending' ? 'queued' : data.state};
   };
@@ -1031,7 +1129,12 @@ function steerSend(base, name, current, interrupt = false) {
 // The composer's options for an agent that reads messages at its next tool call. Its client may also know how to end
 // the turn it is in (can_interrupt): then a message can go right away, from the composer or once it waits.
 function steerOpts(base, name, current) {
-  const agent = current(), opts = {send: steerSend(base, name, current), hint: steerHint(agent), midTurn: true};
+  const agent = current(), opts = {send: steerSend(base, name, current), hint: steerHint(agent), midTurn: true, attach: !!agent.can_attach};
+  if (agent.can_list) opts.lists = async () => {
+    const response = await viewFetch(base + 'api/agents/' + encodeURIComponent(name) + '/lists');
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    return response.json();
+  };
   if (agent.can_stop) opts.stop = () => agentPost(base, name, 'stop', {});
   if (!agent.can_interrupt) return opts;
   return {...opts, interrupt: steerSend(base, name, current, true), now: (id) => agentPost(base, name, 'interrupt', {id})};
@@ -1043,6 +1146,36 @@ async function agentPost(base, name, what, body) {
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data.error || 'HTTP ' + response.status);
+  return data;
+}
+
+// A picture as base64, small enough for one request through the broker: as it is, else redrawn with its longest side
+// at what models look at anyway. Also turns a type the agent cannot open into one it can.
+const PICTURE_BYTES = 700 * 1024, PICTURE_SIDES = [2000, 1400, 900];
+async function pictureData(file) {
+  let blob = file;
+  if (file.size > PICTURE_BYTES || !/^image\/(png|jpeg|gif|webp)$/.test(file.type)) {
+    const url = URL.createObjectURL(file), img = new Image();
+    try {
+      img.src = url;
+      await img.decode().catch(() => { throw new Error(file.name + ' cannot be opened as a picture'); });
+      blob = null;
+      for (const side of PICTURE_SIDES) {
+        const scale = Math.min(1, side / Math.max(img.naturalWidth, img.naturalHeight)), canvas = el('canvas'), ink = canvas.getContext('2d');
+        canvas.width = Math.max(1, Math.round(img.naturalWidth * scale)); canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+        ink.fillStyle = '#fff'; ink.fillRect(0, 0, canvas.width, canvas.height);   // JPEG has no transparency
+        ink.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const drawn = await new Promise((done) => canvas.toBlob(done, 'image/jpeg', .88));
+        if (drawn && drawn.size <= PICTURE_BYTES) { blob = drawn; break; }
+      }
+      if (!blob) throw new Error(file.name + ' is too large');
+    } finally { URL.revokeObjectURL(url); }
+  }
+  return new Promise((done, fail) => {
+    const reader = new FileReader();
+    reader.onload = () => done(String(reader.result).split(',')[1] || ''); reader.onerror = () => fail(new Error(file.name + ' cannot be read'));
+    reader.readAsDataURL(blob);
+  });
 }
 const interruptible = (agent) => !!agent.can_interrupt && agent.status === 'busy';
 
@@ -1460,6 +1593,14 @@ function fileChips(paths) {
   return box;
 }
 
+// Pictures sent from this page. After a reload only their names are left.
+function myPictures(files) {
+  if (!files.every((f) => f.url)) return fileChips(files.map((f) => f.name));
+  const box = el('div', 'ov-mypics');
+  for (const f of files) { const img = el('img'); img.src = f.url; img.alt = f.name; box.append(img); }
+  return box;
+}
+
 const isBot = (g) => /(^|[-_.])bot@/i.test(g.sender || '');
 
 // One non-step item as transcript rows: a message, a channel message, a batch divider or a system event.
@@ -1486,6 +1627,7 @@ function messageRows(g, o = {}) {
   const user = g.kind === 'user';
   if (user) {
     if (g.text) clamped(el('span', 'ov-tx', g.text), g.text, bd, g.key, o.open);
+    if (g.files) bd.append(myPictures(g.files));
     if (g.sent) {
       const words = el('div', 'ov-sm');
       words.append(...bd.childNodes, statusLine(g.sent, o.name || 'the agent'));
@@ -1498,7 +1640,7 @@ function messageRows(g, o = {}) {
   const r = rowEl(user ? 'ov-in' : 'ov-ag', gutter(g.who, g.source, g.ts), bd);
   if (g.id != null) r.dataset.mid = String(g.id);
   if (g.err) r.classList.add('ov-failed');
-  if (!user || g.text || g.sent) rows.push(r);
+  if (!user || g.text || g.sent || g.files) rows.push(r);
   if (user && g.reply) {
     const rb = el('div', 'ov-bd');
     clamped(replyNode(g.reply), g.reply, rb, g.key + '/reply', o.open);
@@ -2422,6 +2564,7 @@ function webItem(o, ts) {
   const state = ['sent', 'waking'].includes(o.state) ? 'queued' : String(o.state || 'queued');
   const item = {kind: 'user', key: 'w' + o.id, web: true, webId: String(o.id), who: 'you', source: 'web', ts,
     urgent: !!o.urgent, retry: !!o.retry, sent: {state, via: o.via, reason: o.reason, interrupt: o.interrupt, note: o.note}};
+  if (Array.isArray(o.files) && o.files.length) item.files = o.files;
   if (state === 'reply') item.reply = String(o.text || '');
   else if (o.text) item.text = String(o.text);
   return item;

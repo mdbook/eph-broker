@@ -228,6 +228,12 @@ class PanePageTest(BrowserTest):
     def shows(self, page, text):
         page.wait_for_function('(want) => (' + self.TEXT + ')().includes(want)', arg=text, timeout=8000)
 
+    def typed(self, page, last):
+        """What the program read, once it ends with `last`. Where one read stops and the next starts is up to the system."""
+        joined = "(" + self.TEXT + ")().replace(/^[^[]*/, '').trimEnd().replaceAll('][', '')"
+        page.wait_for_function('(last) => ' + joined + ".endsWith(last + ']')", arg=last, timeout=8000)
+        return page.evaluate(joined)[1:-1]
+
     def typing(self, page):
         return page.evaluate("document.querySelector('.ov-scr').classList.contains('on')")
 
@@ -249,20 +255,18 @@ class PanePageTest(BrowserTest):
             page.keyboard.type('hello')
             page.keyboard.press('Enter')
             page.keyboard.press('ArrowUp')
-            self.shows(page, '[\\x1b[A]')
-            text = page.evaluate(self.TEXT)
-            assert 'z' not in text and '[\\r]' in text, text
-            assert re.sub(r'\]\[', '', text.split('[', 1)[1]).startswith('hello'), text
+            text = self.typed(page, '\\x1b[A')
+            assert text == 'hello\\r\\x1b[A', text      # and no z from before the click
             self.shot(page, 'desktop-typing')
             page.click('.ov-sendkey > button')
             self.shot(page, 'desktop-keys')
             page.click('.ov-key:has-text("Ctrl W")')
-            self.shows(page, '[\\x17]')
+            self.typed(page, '\\x17')
             assert self.typing(page), 'the strip under the pane keeps the focus'
             page.keyboard.press('Escape')      # closes the key list, then belongs to the agent, never to the dashboard
             assert not page.locator('.ov-keypop').is_visible()
             page.keyboard.press('Escape')
-            self.shows(page, '[\\x1b]')
+            self.typed(page, '\\x1b')
             page.mouse.wheel(0, 300)
             page.keyboard.press('Shift+Escape')
             assert not self.typing(page)
@@ -537,15 +541,15 @@ class PanePageTest(BrowserTest):
             assert self.typing(page) and page.locator('.ov-key').first.is_visible()
             page.fill('.ov-pbox', 'hi there')
             page.tap('.ov-pline button:has-text("Type")')
-            self.shows(page, '[hi there]')
+            self.typed(page, 'hi there')
             page.tap('.ov-key:has-text("Tab")')
-            self.shows(page, '[\\t]')
+            self.typed(page, '\\t')
             page.fill('.ov-pbox', 'go')
             page.tap('.ov-pline button:has-text("Send")')
-            self.shows(page, '[go][\\r]')
+            self.typed(page, 'go\\r')
             page.tap('.ov-key[aria-pressed]')
             page.locator('.ov-pbox').press_sequentially('r')
-            self.shows(page, '[\\x12]')
+            self.typed(page, '\\x12')
             assert page.input_value('.ov-pbox') == ''
             self.shot(page, 'phone-typing')
             small = page.evaluate("""() => [...document.querySelectorAll('.ov-bar button,.ov-pfoot button,.ov-pfoot input')]

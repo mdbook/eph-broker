@@ -15693,6 +15693,7 @@ def test_dash_favicon_reuses_brand_mark():
         assert "#" not in m.group(1), "raw '#' would truncate the data URI as a fragment"
         with open(os.path.join(ROOT, "assets", "icon", name), encoding="utf-8") as f:
             assert urllib.parse.unquote(m.group(1)) == f.read().rstrip("\n"), where + " is not assets/icon/" + name
+        assert '<g transform="rotate(10 ' in urllib.parse.unquote(m.group(1)), where + " ticket is not tilted"
     # the old mark (a brand-blue tile with two bars) is gone
     assert ".logo::before" not in page and "rx='9'" not in page
     ok("dash.PAGE header and favicon carry the art from assets/icon/ as data: URIs")

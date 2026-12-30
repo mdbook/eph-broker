@@ -221,7 +221,7 @@ status color for chips and pills, 8% `--block` for the error banner, 16% for sta
 - In the dashboard header: `assets/icon/eph-broker-small.svg` at 24px, the same in light and dark, then the name at
   16px/650 (on phones the view title), then the instance label in 13px `--t2` and a 7px live dot (`--run`,
   `--block` when the state feed fails). The favicon is `assets/icon/favicon-16.svg`.
-- The icon set (`assets/icon/`) is a white ticket with a merge arrow on a tile in the brand blue. Use it everywhere: the
+- The icon set (`assets/icon/`) is a tilted blue ticket with a merge arrow on a dark tile. Use it everywhere: the
   dashboard, the README and packages. Its colors and the file to pick for each display size are in
   `assets/icon/README.md`.
 - The page embeds both icons as `data:` images, so their SVG ids cannot clash with ids on the page. The packages do

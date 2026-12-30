@@ -416,6 +416,21 @@ def for_main_agent(event):
     return isinstance(ev, dict) and not ev.get("agent_id")
 
 
+def compacting(sdir, on):
+    """Note for the page that the harness is summing up its context. A turn that was cut off meanwhile sends no
+    PostCompact, so every later event of the main agent takes the note away too."""
+    path = os.path.join(sdir, "compacting")
+    if on:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        os.utime(fd)
+        os.close(fd)
+    else:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+
 def main(argv):
     try:
         event = sys.stdin.read()
@@ -426,6 +441,9 @@ def main(argv):
     try:
         # As a UserPromptSubmit hook it hands over what still waits when a turn starts, for example after an interrupt.
         name = json.loads(event).get("hook_event_name")
+        compacting(argv[1], name == "PreCompact")
+        if name in ("PreCompact", "PostCompact"):
+            return 0                       # no output: Claude Code would take it as instructions for the summary
         deliver(argv[1], event=name if name == "UserPromptSubmit" else "PostToolUse")
     except Exception:
         return 0

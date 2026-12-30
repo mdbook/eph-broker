@@ -26,6 +26,7 @@ DOUBTFUL = ('wake channel failed', EXPIRED)
 # frame, so it is history, not an outstanding message.
 TERMINAL = ('delivered', 'not_delivered', 'dm_sent')
 INTERRUPT_S = 60     # an interrupt or a stop the agent's client has not answered by then has failed
+COMPACT_S = 300      # a compaction takes about half a minute; a note older than this was left behind
 LISTS_S = 30         # older than this, the lists of a message box are asked for again
 LISTS_BYTES = 262144  # one request: lists, a part of a picture, or a beat with a long question
 SHOWN_BYTES = 64 << 20   # pictures of transcripts kept in memory, all agents together
@@ -719,6 +720,11 @@ class Directory:
         else:
             entry.pop('ask', None)
             entry.pop('answer', None)
+        compacting = data.get('steer_compacting')
+        if type(compacting) in (int, float) and 0 <= compacting < COMPACT_S:
+            entry['compacting'] = self.clock() - compacting
+        else:
+            entry.pop('compacting', None)
         interrupted = data.get('steer_interrupted', {})
         if (not isinstance(interrupted, dict) or len(interrupted) > ACK_LIMIT or
                 not all(isinstance(r, dict) and type(r.get('ok')) is bool and isinstance(r.get('note', ''), str)
@@ -836,7 +842,8 @@ class Directory:
             result = []
             for entry in sorted(self.entries.values(), key=lambda e: e['name']):
                 public = {k: v for k, v in entry.items() if k not in (
-                    'kid', 'view_url', 'messages', 'stops', 'stop', 'box', 'lists', 'want_lists', 'shown', 'ask', 'answer')}
+                    'kid', 'view_url', 'messages', 'stops', 'stop', 'box', 'lists', 'want_lists', 'shown', 'ask', 'answer',
+                    'compacting')}
                 public['steer_messages'] = [{k: m[k] for k in ('id', 'state', 'via', 'reason', 'interrupt', 'note')
                                              if k in m}
                                             for m in self._aged(entry['messages'])]
@@ -847,6 +854,8 @@ class Directory:
                     public['pane'] = panes[entry['name']]
                 if public['status'] != 'grey' and self._ask(entry):
                     public['ask'] = self._ask(entry)
+                if public['status'] != 'grey' and 'compacting' in entry and now - entry['compacting'] < COMPACT_S:
+                    public['compacting'] = max(0, now - entry['compacting'])   # for how long, in seconds
                 adapter = adapters.get(entry['kind'])
                 public['can_view'] = bool(entry['view_url'] and 'view' in entry['caps'] and
                                           callable(getattr(adapter, 'view', None)))

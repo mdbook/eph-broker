@@ -97,8 +97,8 @@ fills the window exactly: the page never scrolls and has no title (the tab names
 transcript and a long agent list scroll, and the header and message box always stay on screen.
 
 Right above the message box one live line says what the agent is doing: a word that changes now and then, the call that
-runs and for how long, or "Idle since 10:46 AM", "Waiting for you at the pane", "Offline". While the agent works,
-[**Stop**](#stop) at its end ends the turn. Browsers set to reduced motion get a still line that always says "Working…".
+runs and for how long, or "Idle since 10:46 AM", "Compacting…", "Waiting for you at the pane", "Offline".
+While the agent works, [**Stop**](#stop) at its end ends the turn. Browsers set to reduced motion get a still line that always says "Working…".
 
 An agent that keeps a to-do list has a ring with "2 of 5 done" in the live line; a click opens the list. It is read from the
 transcript: Claude Code's task tools and its older `TodoWrite`, Codex plans, and Hermes' to-do tool. A finished list goes
@@ -214,6 +214,19 @@ not plain stdout (which is only visible in verbose mode). Hooks cannot create a 
 turn; the explicit attribution identifies who sent the feedback without claiming a higher
 instruction priority. Queue time comes from the inbox filename's nanosecond prefix and
 stays the same on retries; missing or invalid times are shown as `unknown`.
+
+To have the live line say "Compacting…" while Claude Code sums up its context, install the same command as the agent's
+**PreCompact** and **PostCompact** hooks too:
+
+```json
+{"hooks":{
+  "PreCompact":[{"matcher":"","hooks":[{"type":"command","command":"python3 -I /opt/eph-broker/viewer/steer.py /absolute/path/agentdir-state/demo-steer"}]}],
+  "PostCompact":[{"matcher":"","hooks":[{"type":"command","command":"python3 -I /opt/eph-broker/viewer/steer.py /absolute/path/agentdir-state/demo-steer"}]}]}}
+```
+
+The first leaves an empty file `compacting` in the steer directory and prints nothing, so the summary is not affected. The
+second removes it. So do the next tool call, the next prompt and `status idle`, because a compaction that is cut off may
+not reach PostCompact. Beats carry its age as `steer_compacting`, and after five minutes the page ignores it.
 
 The hook ignores subagent calls carrying `agent_id` and always exits successfully.
 Hermes sidecar Send and Interrupt controls are a separate mechanism;

@@ -387,7 +387,8 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
                     # The page polls the whole list every few seconds. Its open agent has a live line and a Stop
                     # button, so what changed about that one comes along here, within a second.
                     agent = next((a for a in self.agents() if a['name'] == name), None)
-                    now = agent and dict(agent, age=0, last_beat=0, context=None, ask=dict(agent.get('ask') or {}, age=0))
+                    now = agent and dict(agent, age=0, last_beat=0, context=None, ask=dict(agent.get('ask') or {}, age=0),
+                                              compacting='compacting' in agent)
                     if agent and now != told:
                         self.wfile.write(('event: presence\ndata: ' + json.dumps(agent) + '\n\n').encode())
                         told = now

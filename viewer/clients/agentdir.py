@@ -222,6 +222,8 @@ class Client:
             # Saved with the signing timestamp before I/O, so hooks and tail processes share
             # the latest explicit intent even after a lost reply or directory restart.
             self.state['status'] = data['status']
+            if data['status'] == 'idle' and self.state.get('steer_dir'):
+                inbox.compacted(self.state['steer_dir'])   # the turn is over, and so is what it was in
         if action == 'register':
             if self.state.get('status') in ('busy', 'idle'):
                 data['status'] = self.state['status']
@@ -244,6 +246,9 @@ class Client:
             if asked:
                 at = asked.pop('at')   # relative on the wire, so the two hosts' clocks need not agree
                 data['steer_ask'] = dict(asked, age=max(0, time.time() - at))
+            since = inbox.compacting(self.state['steer_dir'])
+            if since is not None:
+                data['steer_compacting'] = max(0, time.time() - since)
             data['steer_queued'] = [mid for mid, m in messages.items() if m['state'] == 'queued']
             delivered = [mid for mid, m in messages.items() if m['state'] == 'delivered']
             data['steer_delivered'] = list(dict.fromkeys(data.get('steer_delivered', []) + delivered))

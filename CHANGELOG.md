@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The live line on the Agents page says "Compacting…" while a Claude Code agent sums up its context, and for how long. Off
+  until the agent runs the `steer.py` hook on PreCompact and PostCompact too. See
+  [docs/agent-directory.md](docs/agent-directory.md#mid-turn-steering-posttooluse).
 - The Agents page can show what a Claude Code agent asks, in place of the message box: a command or an edit to allow, a
   question, or a plan. The people in `AGENTDIR_ANSWER_USERS` answer it there, by click, number key or in their own words, and a
   yes is for that one call only. With `--offer-rules` on an agent's hook the page also offers Claude Code's own "don't ask

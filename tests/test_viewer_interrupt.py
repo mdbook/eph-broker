@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -10,7 +11,7 @@ from fleetctl.runtime import PaneFacts
 from viewer import auth, steer
 from viewer.clients import tmux_turn
 from viewer.clients.agentdir import Client, main
-from viewer.directory import INTERRUPT_S, Directory, Refused
+from viewer.directory import COMPACT_S, INTERRUPT_S, Directory, Refused
 from viewer_support import KEY, ViewerTest
 
 PANES = Path(__file__).parent / 'fixtures' / 'panes' / 'claude-code'
@@ -53,6 +54,40 @@ class Interrupt(ViewerTest):
 
     def message(self, directory):
         return directory.snapshot()[0]['steer_messages'][-1]
+
+    def test_compacting_shows_until_any_sign_that_it_is_over(self):
+        directory, client = self.agent()
+        note = Path(client.state['steer_dir']) / 'compacting'
+
+        def shown():
+            client.call('beat')
+            return 'compacting' in directory.snapshot()[0]
+        assert not shown()
+        for over in ('PostCompact', 'PostToolUse', 'UserPromptSubmit'):
+            assert self.hook(client, 'PreCompact') == '', 'Claude Code would add it to the summary'
+            assert shown() and 0 <= directory.snapshot()[0]['compacting'] < 30
+            self.hook(client, over)
+            assert not shown(), over
+        # Cut off: the turn ends without a hook of its own.
+        self.hook(client, 'PreCompact')
+        client.call('beat', {'status': 'idle'})
+        assert not note.exists() and not shown()
+        # A message that waits is neither handed over nor lost meanwhile.
+        client.call('beat', {'status': 'busy'})
+        directory.queue_message('demo', 'after this', 'operator')
+        assert not shown()
+        assert self.hook(client, 'PreCompact') == '' == self.hook(client, 'PostCompact')
+        assert 'after this' in self.hook(client, 'PostToolUse')
+        # Left behind: it runs out, on the page and in the next beat.
+        self.hook(client, 'PreCompact')
+        assert shown()
+        self.now += 20
+        assert directory.snapshot()[0]['compacting'] >= 20
+        os.utime(note, (time.time() - COMPACT_S - 1,) * 2)
+        assert not shown()
+        for wrong in ('12', True, -1, float('nan'), None):
+            directory._beat_messages(directory.entries['demo'], {'steer_compacting': wrong})
+            assert 'compacting' not in directory.snapshot()[0], wrong
 
     def test_interrupt_delivers_every_waiting_message_once_oldest_first(self):
         directory, client = self.agent()

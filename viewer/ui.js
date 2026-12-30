@@ -736,7 +736,8 @@ export function shortModel(id) {
 // agent's own transcript when it has them, also when that says "not known right now" (after a clear or a compaction).
 export function describe(agent, summary) {
   let s = summary && typeof summary === 'object' ? summary : {};
-  const [state, label] = agent && agent.ask ? ['wait', 'Needs an answer'] : paneNeeds(agent) ? PANE_NEEDS : DIR_STATE[agent && agent.status] || ['off', 'Unknown'];
+  const [state, label] = agent && agent.ask ? ['wait', 'Needs an answer'] : paneNeeds(agent) ? PANE_NEEDS
+    : agent && agent.compacting != null ? ['run', 'Compacting'] : DIR_STATE[agent && agent.status] || ['off', 'Unknown'];
   if (needsYou(agent) && (s.state === 'run' || s.state === 'idle')) s = {...s, state: '', label: ''};
   const c = agent && agent.context && typeof agent.context === 'object' ? agent.context : null;
   return {state: STATES.has(s.state) ? s.state : state, label: typeof s.label === 'string' && s.label ? s.label : label,
@@ -1591,7 +1592,7 @@ const STOPPING_MS = 10000;   // a hermes agent that still works this long after 
 // The live line of one open agent. It uses the busy signal of the buttons under it, so the two never disagree.
 // o: {name, canAct, comp(): the composer or null, hermes(): whether its sidecar says what runs, working()}.
 function liveLine(o) {
-  let agent = null, doing = {}, asked = 0, posting = false, failed = null, open = {};
+  let agent = null, doing = {}, asked = 0, posting = false, failed = null, open = {}, packing = null;
   const line = liveRow(stop);
   async function stop() {
     const comp = o.comp();
@@ -1611,10 +1612,12 @@ function liveLine(o) {
     const stopping = posting || now.state === 'asked' || hermes && Date.now() - asked < STOPPING_MS;
     const ask = agent.ask;
     if (ask && ask.id !== open.id) open = {id: ask.id, since: Date.now() - ask.age * 1000};
+    packing = agent.compacting == null ? null : packing || Date.now() - agent.compacting * 1000;
     const can = o.canAct && !!o.comp() && (hermes ? agent.can_steer : agent.can_stop);
     const state = agent.status === 'grey' ? {state: 'off', label: 'Offline', what: agent.age != null ? 'Last seen ' + ago(agent.age) : ''}
       : ask ? {state: 'wait', label: ask.can && ask.options.length ? 'Waiting for your answer' : 'Waiting for an answer', since: open.since}
       : paneNeeds(agent) ? {state: 'wait', label: 'Waiting for you at the pane'}
+      : packing ? {state: 'run', label: 'Compacting…', what: 'Summing up earlier turns to free context', since: packing}
       : busy && stopping ? {state: 'run', label: 'Stopping…', stop: can, stopping}
       : busy ? {state: 'run', what: doing.what, since: doing.since || doing.turn, turn: doing.turn, stop: can}
       : {state: 'idle', label: 'Idle' + (doing.last ? ' since ' + clock(doing.last) : '')};

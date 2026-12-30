@@ -43,6 +43,21 @@ def private_directory(path):
         raise
 
 
+def compacting(root):
+    """Since when the agent sums up its context, or None. Its hook leaves the note (steer.compacting)."""
+    try:
+        return os.lstat(os.path.join(root, 'compacting')).st_mtime
+    except OSError:
+        return None
+
+
+def compacted(root):
+    try:
+        steer.compacting(root, False)
+    except OSError:
+        pass
+
+
 def read_log(fd):
     try:
         source = os.open('log.jsonl', os.O_RDONLY | os.O_NONBLOCK | FLAGS, dir_fd=fd)

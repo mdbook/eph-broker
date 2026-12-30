@@ -43,6 +43,14 @@ def request(directory, path, headers='', agent_api=False, method='GET', body=b''
     return int(head.split()[1]), data
 
 
+def posted(page, posts, count, seconds=10):
+    """Wait until the request handler has filled posts up to count: the page shows a click before its request arrives."""
+    deadline = time.monotonic() + seconds
+    while len(posts) < count and time.monotonic() < deadline:
+        page.wait_for_timeout(10)   # lets the handler run
+    assert len(posts) >= count, '%d of %d requests after %s seconds: %r' % (len(posts), count, seconds, posts)
+
+
 @contextlib.contextmanager
 def agent_listener(directory, timeout=10):
     started, finished = threading.Event(), threading.Event()
@@ -1419,6 +1427,7 @@ class Pages(BrowserTest):
             assert panel.is_hidden()
             stop.click()
             page.wait_for_function("document.querySelector('.ov-ltx b').textContent === 'Stopping…'")
+            posted(page, posts, 1)
             page.clock.run_for(100)
             assert posts == [('stop', {})] and stop.is_disabled()
             tell(last_beat=101, stop={'state': 'asked'})
@@ -1429,6 +1438,7 @@ class Pages(BrowserTest):
             assert page.inner_text('.ov-cnotes') == 'Could not stop: a question is open in its pane'
             stop.click()
             page.wait_for_function("document.querySelector('.ov-ltx b').textContent === 'Stopping…'")
+            posted(page, posts, 2)
             page.clock.run_for(100)
             assert len(posts) == 2
             tell(last_beat=103, status='idle')
@@ -1530,6 +1540,7 @@ class Pages(BrowserTest):
                 page.clock.resume()
                 picks.first.click()
             page.wait_for_function("document.querySelector('.ov-qo').disabled")
+            posted(page, posts, 1)
             page.clock.run_for(100)
             assert posts == [('answer', {'id': 'a' * 16, 'pick': 0})]
             page.keyboard.press('2')
@@ -1545,12 +1556,14 @@ class Pages(BrowserTest):
             refuse.append('it no longer asks this')
             page.keyboard.press('Enter')
             page.wait_for_function("document.querySelector('.ov-qe').textContent !== ''")
+            posted(page, posts, 2)
             assert posts[1:] == [('answer', {'id': 'a' * 16, 'text': '1 use uptime'})]
             assert note.inner_text() == 'Could not answer: it no longer asks this' and own.input_value() == '1 use uptime' and own.is_enabled()
             refuse.clear()
             own.fill('')
             page.keyboard.press('Enter')
             page.wait_for_function("document.querySelector('.ov-qo').disabled")
+            posted(page, posts, 3)
             assert posts[2:] == [('answer', {'id': 'a' * 16, 'pick': 1})]
             # Another question: nothing of the last one stays, and the wait starts again.
             page.clock.pause_at(page.evaluate('Date.now()') / 1000 + 5)
@@ -1564,6 +1577,7 @@ class Pages(BrowserTest):
             own.fill('Neither')
             page.locator('.ov-qf button').click()
             page.wait_for_function("document.querySelector('.ov-qo').disabled")
+            posted(page, posts, 4)
             assert posts[3:] == [('answer', {'id': 'b' * 16, 'text': 'Neither'})]
             # Answered, here or in the pane: the message box is back with what was in it.
             tell()
@@ -1607,6 +1621,7 @@ class Pages(BrowserTest):
             else:
                 page.keyboard.press('1')
             page.wait_for_function("document.querySelector('.ov-qo').disabled")
+            posted(page, posts, sent + 1)
             assert posts[sent:] == [('answer', {'id': 'd' * 16, 'pick': 0})]
             # So for a plan, and with nothing of it left out or off to the side.
             steps = ''.join('%d. Step\n' % n for n in range(1, 30))
@@ -1660,6 +1675,7 @@ class Pages(BrowserTest):
             page.clock.resume()
             page.evaluate(press)
             page.wait_for_function("document.querySelector('.ov-qo').disabled")
+            posted(page, posts, sent + 2)
             assert posts[sent + 1:] == [('answer', {'id': '9' * 16, 'pick': 1})]
             tell()
             tell(dict(command, masked=True, options=[], pane='Part of this is hidden.', cmd='', diff=True, detail='-a <i>\n+b'))
@@ -1731,6 +1747,7 @@ class Pages(BrowserTest):
             page.clock.run_for(100)
             assert page.evaluate("document.activeElement.classList.contains('ov-now')")
             page.keyboard.press('Enter')
+            posted(page, posts, 2)
             page.clock.run_for(100)
             assert posts[1:] == [('interrupt', {'id': 'm1'})]
             assert chip.inner_text() == 'Stopping what kestrel is doing…' and now.count() == 0
@@ -1770,7 +1787,9 @@ class Pages(BrowserTest):
             page.clock.run_for(5200)
             assert chip.all_inner_texts() == ['Read', 'Waiting for the next tool call'] and now.count() == 1
             assert page.locator('.ov-row.ov-in, .ov-row.ov-ag').first.inner_text().endswith('Still going.')
+            sent = len(posts)
             now.click()
+            posted(page, posts, sent + 1)
             page.clock.run_for(100)
             assert posts[-1] == ('interrupt', {'id': 'm%d' % (len(posts) - 1)}), posts
             # What the interrupt leaves in the transcript: a stopped call, one quiet line, nothing nobody typed.

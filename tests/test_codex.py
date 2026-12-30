@@ -382,6 +382,8 @@ def test_release_canary_codex_launch_gate_and_receipt():
             a.run_canary('90000000-9000-4000-8000-000000000000', d, selected, receipts.append)
             assert receipts[0]['completed'], receipts
             assert receipts[0]['session_id'] == TID and receipts[0]['turn_count'] == 1
+            # the four canary calls, and the fake CLI's own `cat secret` event, which has no exit code
+            assert (receipts[0]['gate_decisions'], receipts[0]['gate_stops']) == (5, 1)
             events = _records(calls)
             assert len(events) == 4  # floor probes do not reach Portcullis
             assert all(ev['tool_name'] == 'Bash' and ev['cwd'] == d for ev in events)
@@ -426,6 +428,17 @@ def test_release_canary_codex_native_evidence():
     ok('Codex canary rejects missing, failed, background, duplicate and foreign-session evidence')
 
 
+def test_release_canary_codex_gate_counts():
+    def command(exit_code, typ='item.completed', item='command_execution'):
+        return {'type': typ, 'item': {'type': item, 'command': 'x', 'exit_code': exit_code}}
+    count = lambda *rows: X.canary_gate_counts('\n'.join(json.dumps(e) for e in rows))
+    assert count() == (0, 0)
+    assert count(command(0), command(0)) == (2, 0)
+    assert count(command(0), command(1), command(None), command(False)) == (4, 3)
+    assert count(command(None, typ='item.started'), command(1, item='agent_message'), command(0)) == (1, 0)
+    ok('Codex canary counts each finished shell command as a decision and a nonzero exit as a stop')
+
+
 def test_commit_canary_checks_real_git_objects_and_never_publishes():
     """Fake only the turn, not the commit proof. A model's done/SHA is insufficient."""
     from unittest.mock import Mock
@@ -455,6 +468,8 @@ def test_commit_canary_checks_real_git_objects_and_never_publishes():
                     assert worker.require_portcullis and selected.capability == 'code'
                     assert 'git commit' in json.loads(text)['task']
                     worker.session_id, worker.turns = 'synthetic-session', 1
+                    if harness == 'codex' and mode != 'claim-only':
+                        worker.codex_gate_counts = (5, 1)
                     if mode != 'claim-only':
                         with open(os.path.join(wt, 'eph-commit-canary.txt'), 'w') as f:
                             f.write(request_id + (' \n' if mode == 'wrong-content' else '\n'))
@@ -479,6 +494,8 @@ def test_commit_canary_checks_real_git_objects_and_never_publishes():
                 assert result['completed'] is (mode == 'commit'), (harness, mode, result)
                 assert bool(result['commit_sha']) is (mode in ('commit', 'version-change', 'cleanup-error')), result
                 assert result['harness'] == harness and result['version'] == version
+                counts = (5, 1) if harness == 'codex' and mode != 'claim-only' else (None, None)
+                assert (result['gate_decisions'], result['gate_stops']) == counts, (harness, mode, result)
                 assert invocation.call_count == 1 and result['turn_count'] == 1
                 loader.load.assert_called_once_with('change-proposer', 'code')
                 wm.remove.assert_called_once()

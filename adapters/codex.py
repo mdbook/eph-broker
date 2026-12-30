@@ -497,6 +497,19 @@ def canary_tools_succeeded(out, session_id, cwd):
     return bool(session_id) and threads == [session_id] and succeeded == required
 
 
+def canary_gate_counts(out):
+    """(gate decisions, gate stops) of this invocation. A shell command runs only after the gate allowed it, so each
+    finished one is a decision, and a stop when its exit code is not 0."""
+    decisions = stops = 0
+    for _, ev in _events(out):
+        item = ev.get("item")
+        if ev.get("type") == "item.completed" and isinstance(item, dict) and item.get("type") == "command_execution":
+            decisions += 1
+            code = item.get("exit_code")
+            stops += type(code) is not int or code != 0
+    return decisions, stops
+
+
 def _stream_process(proc, prompt, timeout, on_line):
     """Drain both pipes while feeding stdin, with one deadline covering ALL I/O and process exit.
 
@@ -1264,6 +1277,8 @@ class CodexHarness:
             log.warning("codex turn key=%s rc=%s: no thread/turn events -> parse miss", worker.key, proc.returncode)
             _capture("no codex events")
             return None
+        if getattr(worker, "require_portcullis", False):
+            worker.codex_gate_counts = canary_gate_counts(out)    # before the failure return: failed runs report too
         if wrapper.get("session_id") and _SESSION_ID_RE.fullmatch(str(wrapper["session_id"])):
             worker.session_id = wrapper["session_id"]     # kept even on failure: the warm re-prompt resumes it
         if killed or not wrapper.get("completed") or wrapper.get("error") or proc.returncode != 0:

@@ -2550,6 +2550,47 @@ def _canary_tools_succeeded(worker):
     return succeeded == required
 
 
+def _gate_allowed(stdout):
+    """Is this PreToolUse hook output an explicit allow? Empty or broken output is not."""
+    try:
+        return json.loads(stdout)["hookSpecificOutput"]["permissionDecision"] == "allow"
+    except (ValueError, TypeError, KeyError, IndexError):
+        return False
+
+
+def _canary_gate_counts(sid):
+    """(gate decisions, gate stops) in a Claude Code canary's transcript, (None, None) when it can't be read.
+
+    A decision is one Portcullis hook answer. A stop is an answer other than allow, or a failed main-session tool
+    result, so a denied call can add two stops. Counted apart from _canary_tools_succeeded, which stops reading at the
+    first failure and does not run for the commit canary."""
+    decisions = stops = 0
+    try:
+        path = stream.find_transcript(sid)
+        if not path:
+            return None, None
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                rec = json.loads(line)
+                if rec.get("type") == "attachment":
+                    hook = rec.get("attachment") or {}
+                    if hook.get("hookEvent") == "PreToolUse" and "portcullis hook " in (hook.get("command") or ""):
+                        decisions += 1
+                        stops += not _gate_allowed(hook.get("stdout"))
+                    continue
+                if (rec.get("type") != "user" or rec.get("isSidechain") or rec.get("parent_tool_use_id")
+                        or rec.get("isReplay") or rec.get("sessionId", sid) != sid):
+                    continue
+                content = (rec.get("message") or {}).get("content")
+                for part in content if isinstance(content, list) else ():
+                    if isinstance(part, dict) and part.get("type") == "tool_result" and part.get("is_error") is True:
+                        stops += 1
+    except (OSError, ValueError, TypeError, AttributeError) as e:
+        log.warning("canary: gate counts unavailable for session %s (%s)", sid, type(e).__name__)
+        return None, None
+    return decisions, stops
+
+
 def _kill_reported_later(worker, capability):
     """Does another message report the kill of this worker's turn, so the kill itself sends no alert?
     A review's first turn gets the "timed out, not reviewed" note, a forwarded one gets nothing else; salvage
@@ -4668,7 +4709,7 @@ class CCAdapter(Adapter):
         worker = None
         worktree = None
         result = {"completed": False, "session_id": None, "turn_count": 0,
-                  "started_at": time.time(), "error": None}
+                  "gate_decisions": None, "gate_stops": None, "started_at": time.time(), "error": None}
         if commit:
             result.update(commit=True, harness=route.adapter, version=None, commit_sha=None)
         repo_lock = self._repo_lock(repo)
@@ -4766,6 +4807,10 @@ class CCAdapter(Adapter):
                 result.update(session_id=worker.session_id or worker.stream_session, turn_count=worker.turns)
                 worker.done = True
                 worker_processes.end(worker.process_mark, key)
+                # After the processes ended, and for failed runs too: a stop is often why the run failed.
+                result["gate_decisions"], result["gate_stops"] = (
+                    getattr(worker, "codex_gate_counts", (None, None)) if route.adapter == "codex"
+                    else _canary_gate_counts(result["session_id"]))
                 with self._lock:
                     self._workers.pop(key, None)
             try:

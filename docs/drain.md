@@ -186,6 +186,8 @@ the machine-readable result to save and feed into the release-side verdict check
   "completed": true,
   "session_id": "90000000-9000-4000-8000-000000000000",
   "turn_count": 1,
+  "gate_decisions": 4,
+  "gate_stops": 0,
   "requested_at": 1807000000.0,
   "started_at": 1807000001.0,
   "finished_at": 1807000010.0,
@@ -200,6 +202,21 @@ without replaying it. Session ID may be null if the harness never launched or
 could not report it. `turn_count` counts broker harness invocations, not internal
 model/tool steps. This probe makes exactly one invocation, with no fallback,
 warm continuation or envelope repair turn.
+
+`gate_decisions` is how many tool calls the Portcullis gate answered in the run, and
+`gate_stops` how many stops it had. Both kinds of canary report them, failed runs too.
+They are null until the run is finished, and when the transcript cannot be read. They do
+not affect `completed`.
+
+| Harness | One decision | One stop |
+|---|---|---|
+| Claude Code | One answer of the `portcullis hook` command (Portcullis 0.3) before a tool call | An answer that is not an explicit allow (empty or broken output included), or a main-session tool result marked as an error |
+| Codex | One finished shell command, because the broker runs it only after the gate allowed it | An exit code other than 0, or none reported |
+
+On Claude Code a denied call can count as two stops: the answer and the failed tool result.
+So read `gate_stops` as zero or not zero, not as an exact number of denied calls. A 0.2 gate
+(`CODE_PORTCULLIS_HOOK`) is not counted there unless its command contains `portcullis hook`.
+On Codex a call the gate denied never runs, so it may be in neither number.
 
 The worker cuts its own charter-free worktree using the normal worktree manager.
 Its brief requests separate `git status --short`, `git log -1 --oneline`,
@@ -237,10 +254,9 @@ launch instead of falling back to legacy grants. Normal prompt approval still
 applies; no new signed prompt is introduced.
 
 During setup, execution and cleanup, health counts the canary as a live worker,
-and drain cannot be lifted. After the terminal receipt, use `session_id` to count
-Portcullis asks/denies from the live gate's `decisions.jsonl`. A completed receipt
-alone is not a gate verdict: require the release-side verdict check with those
-session-scoped counts before lifting drain. Tests use synthetic process/gate
+and drain cannot be lifted. After the terminal receipt, read `gate_decisions` and
+`gate_stops`. A completed receipt alone is not a gate verdict: require the release-side
+verdict check with those counts before lifting drain. Tests use synthetic process/gate
 fixtures to verify wiring and refusal boundaries; deployment acceptance still
 requires this real authenticated probe with drain on and inspection of live gate
 evidence. This source change does not execute a production canary.

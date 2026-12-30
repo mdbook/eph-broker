@@ -35711,6 +35711,7 @@ def test_release_canary_uses_real_code_launch_policy_and_env():
         assert result['completed'] and result['session_id'] == argv[argv.index('--session-id') + 1]
         assert result['turn_count'] == 1
         assert result['started_at'] <= result['finished_at'] and result['error'] is None
+        assert (result['gate_decisions'], result['gate_stops']) == (0, 0)
         assert all(call.args == ('read-report', 'ansible') for call in loader.load.call_args_list)
         wm.make.assert_called_once()
         assert wm.make.call_args.kwargs['base_repo'] == d
@@ -35795,6 +35796,69 @@ def test_release_canary_failure_receipts_never_retry_or_publish():
             wm.remove.assert_called_once_with('canary:test-canary')
             assert not wm.publish.called and not wm.publish_mr.called and not a._workers
     ok('canary failure, cap, timeout, journal and cleanup receipts stay false with no retries or publication')
+
+
+def test_release_canary_reports_gate_decisions_and_stops():
+    from unittest.mock import Mock
+    allow = json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'allow'}})
+    deny = allow.replace('allow', 'deny')
+
+    def hook(stdout, command='/opt/bin/portcullis hook --agent example || exit 2', event='PreToolUse'):
+        return {'type': 'attachment', 'attachment': {
+            'type': 'hook_success', 'hookEvent': event, 'command': command, 'stdout': stdout}}
+
+    def tool_result(is_error, **extra):
+        return {'type': 'user', 'message': {'content': [
+            {'type': 'tool_result', 'tool_use_id': 'x', 'content': 'synthetic', 'is_error': is_error}]}, **extra}
+
+    clean = [hook(allow), tool_result(False), hook(allow), {'type': 'user', 'message': {'content': 'text'}}]
+    cases = {
+        'clean': (clean, (2, 0)),
+        'denied': (clean + [hook(deny)], (3, 1)),
+        'denied, with its failed result': (clean + [hook(deny), tool_result(True)], (3, 2)),
+        'empty output': (clean + [hook('')], (3, 1)),
+        'no output field': (clean + [hook(None)], (3, 1)),
+        'broken output': (clean + [hook('{"hookSpecificOutput"')], (3, 1)),
+        'other JSON': (clean + [hook('[]'), hook('{}'), hook('{"hookSpecificOutput": null}')], (5, 3)),
+        'failed tool': (clean + [tool_result(True)], (2, 1)),
+        'failed subagent tool': (clean + [tool_result(True, isSidechain=True)], (2, 0)),
+        'other hooks': (clean + [hook('', command='python3 floor_guard.py'), hook('', event='PostToolUse')], (2, 0)),
+        'no gate calls': ([], (0, 0)),
+        'broken transcript': (None, (None, None)),
+        'missing transcript': (None, (None, None)),
+    }
+    with tempfile.TemporaryDirectory(dir=ROOT) as d, \
+            patch.dict(os.environ, {'WORKER_SANDBOX': 'off', 'CODE_TEST_DEPS_CONFIG': ''}), \
+            patch.object(cc, 'resolve_default_branch', return_value='main'), \
+            patch.object(cc.repo_companions, 'cut', return_value=[]), \
+            patch.object(cc.stream, 'PROJECTS_DIR', d):
+        os.mkdir(os.path.join(d, 'project'))
+        route = Route(domain='code', repo='', prompt_class='change-proposer', agent='code', capability='code',
+                      publish={'worktree_base': d, 'mr_target_ref': 'main'})
+        for commit in (False, True):
+            for name, (records, want) in cases.items():
+                wm, loader, receipts = Mock(), Mock(), []
+                wm.make.return_value = d
+                wm.head_sha.return_value = 'a' * 40
+                loader.load.return_value = 'signed prompt'
+                a = CCAdapter(router=None, worktree_mgr=wm, prompt_loader=loader, envelope_parser=EnvelopeParser())
+
+                def turn(worker, *args):
+                    worker.turns, worker.stream_session = 1, str(uuid.uuid4())
+                    path = pathlib.Path(d, 'project', worker.stream_session + '.jsonl')
+                    if records is not None:
+                        path.write_text(''.join(json.dumps(r) + '\n' for r in records))
+                    elif name == 'broken transcript':
+                        path.write_text(json.dumps(hook(allow)) + '\n{"type":')
+                    return None                          # a run that fails still reports its counts
+
+                with patch.object(a, '_one_turn', side_effect=turn), \
+                        patch.object(a, 'canary_version', return_value='cc test'):
+                    a.run_canary('test-canary', d, route, receipts.append, commit=commit)
+                got = receipts[0]['gate_decisions'], receipts[0]['gate_stops']
+                assert got == want and all(type(n) in (int, type(None)) for n in got), (commit, name, got)
+                assert receipts[0]['completed'] is False
+    ok('both canary kinds report gate decisions and stops, null without a readable transcript')
 
 
 def test_release_canary_refuses_unarmed_gate_unapproved_prompt_and_wrong_route():

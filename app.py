@@ -1012,7 +1012,8 @@ class Broker:
             except ValueError as e:
                 return 400, {"ok": False, "error": str(e)}
             result = {"request_id": request_id, "repo": repo, "completed": False,
-                      "session_id": None, "turn_count": 0, "requested_at": time.time(),
+                      "session_id": None, "turn_count": 0, "gate_decisions": None, "gate_stops": None,
+                      "requested_at": time.time(),
                       "started_at": None, "finished_at": None, "error": None}
             if commit:
                 result.update(commit=True, harness=body["harness"], commit_sha=None, version=None)

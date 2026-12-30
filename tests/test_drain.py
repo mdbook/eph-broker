@@ -598,6 +598,7 @@ class CanaryTests(unittest.TestCase):
             entered.set()
             assert finish.wait(30)
             report({'completed': True, 'session_id': 'synthetic-session', 'turn_count': 1,
+                    'gate_decisions': 4, 'gate_stops': 0,
                     'started_at': time.time(), 'finished_at': time.time(), 'error': None})
 
         with patch.dict(os.environ, {app.RERUN_TOKEN_ENV: 'synthetic-admin'}), \
@@ -611,6 +612,8 @@ class CanaryTests(unittest.TestCase):
                 assert self.handler(b, '/canary', request, hdr).do_POST()[0] == 202
                 assert entered.wait(30)
                 assert b.drain_status()['live_workers'] == 1 and not b.drain_status()['idle']
+                pending = b.canary_result(request['request_id'])[1]['canary']
+                assert pending['gate_decisions'] is None and pending['gate_stops'] is None
                 assert b.start_canary(request)[0] == 200  # retries cannot spawn a second turn
                 assert b.start_canary(self.request())[0] == 409
                 code, error = b.start_canary({**request, 'repo': '/other/repo'})
@@ -628,6 +631,7 @@ class CanaryTests(unittest.TestCase):
         result = receipt['canary']
         assert code == 200 and result['completed'] is True
         assert result['session_id'] == 'synthetic-session' and result['turn_count'] == 1
+        assert result['gate_decisions'] == 4 and result['gate_stops'] == 0
         assert result['requested_at'] <= result['started_at'] <= result['finished_at']
         assert b.drain_status()['enabled'] and b.drain_status()['idle']
         b = self.restart(b)

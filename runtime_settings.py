@@ -191,10 +191,10 @@ def _routing_parse(name, value):
 
 def _runner_map(value):
     import routing
-    from adapters.cc import _CODE_TEST_RUNNERS
+    from adapters.cc import CODE_TEST_RUNNER_KEYS
     for item in csv(value):
         path, sep, key = item.partition("=")
-        if not sep or not os.path.isabs(path.strip()) or key.strip() not in _CODE_TEST_RUNNERS:
+        if not sep or not os.path.isabs(path.strip()) or key.strip() not in CODE_TEST_RUNNER_KEYS:
             raise ValueError("invalid repo runner map")
     return {**routing._CODE_REPO_RUNNER_SEEDS, **routing.parse_repo_runner_map(text(value))}
 
@@ -386,8 +386,8 @@ class RuntimeSettings:
             runner = {"CODE_CHANGE": "CODE", "CODE_UI": "CODE_UI", "ISSUE_CODE": "ISSUE_CODE",
                       "INFRA": "INFRA"}.get(backend)
             if runner:
-                from adapters.cc import _CODE_TEST_RUNNERS
-                fields[runner + "_TEST_RUNNER"] = ("test_runner", choice("", *_CODE_TEST_RUNNERS))
+                from adapters.cc import CODE_TEST_RUNNER_KEYS
+                fields[runner + "_TEST_RUNNER"] = ("test_runner", choice("", *CODE_TEST_RUNNER_KEYS))
             if backend == "GENERAL":
                 fields[backend + "_SETTING_SOURCES"] = ("setting_sources", text)
             self.rows[id(route)] = (route, fields)

@@ -940,6 +940,32 @@ def test_live_settings_bad_file_and_bad_values_keep_last_good():
     ok("parse errors and invalid runtime values log and keep the whole last-good settings block")
 
 
+def test_live_reload_takes_every_test_runner_key():
+    import app
+    from adapters import cc
+    # A runner added to the hints but not to the shared key list would be refused on a live reload again.
+    assert set(cc.CODE_TEST_RUNNER_KEYS) == set(cc._CODE_TEST_HINTS) | {"none"}
+    rows = {"CODE_TEST_RUNNER": routing._CODE_ROW, "CODE_UI_TEST_RUNNER": routing._CODE_UI_ROW,
+            "ISSUE_CODE_TEST_RUNNER": routing._ISSUE_CODE_ROW}
+    with _live_broker() as (b, path):
+        for key in cc.CODE_TEST_RUNNER_KEYS:
+            _reload(b, path, {"CODE_REPO_RUNNERS": "/srv/git/app=" + key, **dict.fromkeys(rows, key)})
+            assert routing.CODE_REPO_RUNNERS.get("/srv/git/app") == key, key
+            for name, row in rows.items():
+                assert row.with_model().test_runner == key, (name, key)
+        _reload(b, path, {"CONCURRENCY": 2, "CODE_REPO_RUNNERS": "/srv/git/app=repo-test,/srv/git/lib=venv"})
+        good = dict(routing.CODE_REPO_RUNNERS)
+        assert (good["/srv/git/app"], good["/srv/git/lib"]) == ("repo-test", "venv"), good
+        assert b.semaphore.limit == app.CONCURRENCY == 2
+        for bad in ({"CODE_REPO_RUNNERS": "/srv/git/app=pytest,/srv/git/lib=typo"}, {"CODE_TEST_RUNNER": "typo"}):
+            with patch.object(logging.getLogger("eph-broker.settings"), "error") as error:
+                _reload(b, path, {"CONCURRENCY": 4, **bad})
+                assert error.called, bad
+            assert b.semaphore.limit == app.CONCURRENCY == 2 and routing.CODE_REPO_RUNNERS == good, bad
+    ok("a live reload takes every runner key, repo-test and venv included, with the other settings; an unknown "
+       "runner keeps the whole last-good block")
+
+
 def test_live_write_grant_codex_fallback_reload_and_removal():
     with _live_broker() as (b, path):
         name = "EPH_WRITE_GRANT_CODEX_FALLBACK"

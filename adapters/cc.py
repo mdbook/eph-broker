@@ -1201,6 +1201,9 @@ _CODE_TEST_RUNNERS = {
     # embedded and is unused). Both are still explicit KEY entries: only a CODE_REPO_RUNNERS map can select
     # them, never marker detection.
 }
+# Every valid runner KEY: the table plus the two built in _code_test_bash. Check a setting against this, never
+# against the table alone.
+CODE_TEST_RUNNER_KEYS = (*_CODE_TEST_RUNNERS, "venv", "repo-test")
 
 # What the worker is told to run (the signed prompt says "your runtime brief names it"). Seed brief only.
 _CODE_TEST_HINTS = {

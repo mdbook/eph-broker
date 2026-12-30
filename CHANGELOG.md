@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A live settings reload accepts the `repo-test` and `venv` test runners, in `CODE_REPO_RUNNERS` and in the
+  `*_TEST_RUNNER` settings. It used to refuse them and drop every other change saved at the same time.
 - The broker can sign people in itself with any OpenID Connect provider: `BROKER_AUTH_MODE=oidc`. The dashboard, transcripts,
   modules and actions then need a session, and identity headers are ignored. Scripts can read `/state` with a token each.
   Off by default: a proxy that sets the user and group headers keeps working as it did. See

@@ -28,6 +28,10 @@
   transcript closes when the right to it ends. Upgrade the viewer together with the broker: an older viewer stays closed to
   people with limited rules. Other modules can do the same, see [docs/modules.md](docs/modules.md#module-server-contract).
   `AGENTDIR_ANSWER_USERS` does not count while there are rules, the permission `agents.answer` does.
+- With access rules, the live terminal can follow them too, agent by agent: watching, typing and messages each take their own
+  right, and an open terminal closes within a minute after the right to it is gone. Set `BROKER_PANE_PASS_KEY_ENV` on the
+  broker and `auth.pass_key_file` on each pane server. Without the key a pane server goes by its group, as before. See
+  [docs/agent-directory.md](docs/agent-directory.md#passes-from-the-broker).
 - Signing in through the broker: the dashboard has a sign-out link, and says so when a transcript stops because you are
   signed out. A sessions file that can't be read for a moment no longer signs everybody out, and a broken one is kept as
   `oidc-sessions.json.unreadable`. While the provider does not answer, or what is in front of it

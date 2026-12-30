@@ -752,7 +752,7 @@ box and under the accounts that own them.
 | Setting | Default | Meaning |
 |---|---|---|
 | `listen` | required | `{"socket": PATH}` for a 0600 unix socket (add `"mode": "0660"` to share it with a local proxy in this server's group), or `host`, `port` and `allow`, the source networks that may connect. `X-Forwarded-For` is ignored. The port speaks plain HTTP, so keep it on a trusted network or put TLS in front. |
-| `auth` | required | Header names the proxy sets, the group that gets in, and a file with a shared secret of 32 or more characters that only this server's account can read. `separator` splits the groups header (`,` by default). |
+| `auth` | required | Header names the proxy sets, the group that gets in, and a file with a shared secret of 32 or more characters that only this server's account can read. `separator` splits the groups header (`,` by default). `pass_key_file`: see [Passes from the broker](#passes-from-the-broker). |
 | `targets` | required | Rules tried in order. `match` must match the whole agent name. `{name}` is filled into `attach` and `size`, which run without a shell and get only `PATH`, `HOME`, `USER`, `LOGNAME` and the locale from this server's environment. |
 | `targets[].size` | unset | Prints `cols rows`, and optionally tmux's `status` value. Without it, `cols` and `rows` are used (120 by 40). |
 | `max_panes` | `16` | Open panes at once, 1 to 256. |
@@ -782,7 +782,39 @@ page.
 A computer with a mouse or trackpad types straight into the pane, and **Send a key** has the shortcuts the browser
 keeps for itself. A touch device gets a text box and a row of keys. Text that may not have arrived goes back into that
 box, so look at the pane before you send it again. The switch shows only for people with the
-broker's actions permission, and the pane server makes its own check on top.
+broker's actions permission, and the pane server makes its own check on top. With
+[access rules](configuration.md#access-rules) it shows for people with `agents.pane` on that agent. Without `agents.type`
+they can only watch.
+
+### Passes from the broker
+
+By default everybody in the group opens every pane here. With [access rules](configuration.md#access-rules) the pane server
+can follow the same rules, agent by agent. It then wants a pass that the broker signs for one person and one agent:
+
+1. Make a random key of at least 32 characters. Put it in the broker's environment file as `BROKER_PANE_PASS_KEY`, set
+   `BROKER_PANE_PASS_KEY_ENV=BROKER_PANE_PASS_KEY` in `config/site.conf`, and restart the broker.
+2. Upgrade the viewer and reload every open dashboard page. Check that `/access/pane-pass` reaches the broker through your
+   proxy the way `/actions/...` does, with the proxy secret.
+3. On each box with panes, put the same key in a file that only the pane server's account can read, and add it to `auth`:
+   `"pass_key_file": "/etc/agent-panes/pass-key"`. Restart the pane server. The key must not be the proxy secret.
+
+| Right | What it allows here |
+|---|---|
+| `agents.pane` | Open the pane and watch |
+| `agents.type` | Type into it |
+| `agents.message` | `POST /NAME/message` |
+
+The page does the rest. It gets a new pass every 30 seconds while a pane is open, and the server closes a pane whose last
+pass has run out. So a right that is taken away ends in an open pane within a minute. The same happens when the broker is
+down for that long. The clocks of the broker and the pane server have to agree to within a few seconds.
+
+The proxy secret and the same-origin checks stay as they are, and the user header must name the person in the pass. While
+the broker has no rules file its passes hold no rights and `group` still decides, so keep it in the config until you have
+rules. With the broker's own sign-in no proxy sets a user header: leave out `user_header`, `groups_header` and `group`, and
+the name comes from the pass. That needs a rules file.
+
+With a key `message.users` can be left out. A list that is there still counts. Leave your name out of `message.prefix` when
+several people may send.
 
 ### In front of it
 
@@ -796,7 +828,7 @@ Put it behind the same sign-in as the dashboard, on the same hostname, under a p
   can now and then be sent into a connection that is just closing.
 
 A connection from an address that is not allowed is cut off without an answer. A request is refused unless it
-carries the secret, names a user in the group, and was sent by a page on the same origin (`Sec-Fetch-Site`, which
+carries the secret, names a user in the group (or has a [pass](#passes-from-the-broker)), and was sent by a page on the same origin (`Sec-Fetch-Site`, which
 browsers only send over HTTPS or to localhost). The browser gets a plain 403 and the reason goes to the log.
 
 After a crash or `kill -9` the unix socket file is left behind and the next start fails until it is removed. With
@@ -804,12 +836,14 @@ systemd, put the socket in a `RuntimeDirectory`, which is emptied between runs.
 
 | Request | What it does |
 |---|---|
-| `GET /NAME/stream` | Server-sent events: `open` `{id, cols, rows}`, `out` (base64 terminal output), `size` `{cols, rows}`, `ping` every 10 seconds, `end` `{reason}`. `ended` means the attach command left. `renew` comes after an hour: connect again, which checks the sign-in again. The old id keeps working until you hang up, for at most 5 seconds, so keys already on their way still arrive. |
+| `GET /NAME/stream` | Server-sent events: `open` `{id, cols, rows}`, `out` (base64 terminal output), `size` `{cols, rows}`, `ping` every 10 seconds, `end` `{reason}`. `ended` means the attach command left. `pass` means the last pass ran out; with passes, `open` also has `pass: true`. `renew` comes after an hour: connect again, which checks the sign-in again. The old id keeps working until you hang up, for at most 5 seconds, so keys already on their way still arrive. |
 | `POST /NAME/input` | `{"id", "data"}`. The id comes from `open` and only works for the user who opened it. Send one request at a time to keep keys in order. |
 | `POST /NAME/message` | `{"text"}`, up to 4000 characters. |
+| `POST /NAME/renew` | `{"id"}`, with a new pass for that open pane. Only on a server with a key. |
 | `GET /healthz` | Answers without a sign-in. |
 
-POSTs need `Content-Type: application/json` and `X-Broker-Action: 1`. The log says who opened and closed which
+POSTs need `Content-Type: application/json` and `X-Broker-Action: 1`. On a server with a key every request but `/healthz`
+needs a pass in `X-Pane-Pass`. A pass counts once: for one message, or for one pane with its keys and renewals. The log says who opened and closed which
 pane, and never what was typed or shown.
 
 ### Messages to an idle agent

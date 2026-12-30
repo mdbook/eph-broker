@@ -25,14 +25,17 @@ import actions
 import app
 import identity
 import oidc
+import pane_pass
 import repo_catalog
 import routing
 import sandbox
 import stream
+from viewer import panes
 
 PASS = []
 PROXY = {"X-Broker-Proxy-Secret": "synthetic-proxy-secret"}
 TOKEN = "synthetic-wall-token"
+PANE_KEY = "synthetic-pane-key-" + "k" * 20
 ACT = {"X-Broker-Action": "1", "Content-Type": "application/json", "Sec-Fetch-Site": "same-origin"}
 KEY, MADE_UP = "vikunja:task:9001", "vikunja:task:9777"
 SID = "3f2b8c1e-9a4d-4e6f-8b7a-1c2d3e4f5a6b"
@@ -85,6 +88,7 @@ class Broker:
                "BROKER_ACTIONS_PROXY_SECRET": PROXY["X-Broker-Proxy-Secret"], "BROKER_STREAM_ENABLED": "1",
                "BROKER_STREAM_GROUP": "ops", "BROKER_STREAM_USER_HEADER": "X-Auth-User",
                "BROKER_STREAM_GROUPS_HEADER": "X-Auth-Groups", "BROKER_STREAM_MAX_S": "0.01",
+               "BROKER_PANE_PASS_KEY_ENV": "PANE_KEY", "PANE_KEY": PANE_KEY,
                "BROKER_MODULE_AGENTS_GROUP": "viewers", "WORKER_SANDBOX": "off", **self.env}
         live, row = {KEY: {"state": "open_running"}}, "code"
         worker = SimpleNamespace(stream_session=SID, repo="/srv/checkouts/garden-site")
@@ -520,6 +524,7 @@ CASES = (
     ("POST", "/actions/setup-undo", {}, (401, 401, 403, 403, 403, 403, 409, 403)),
     ("POST", "/actions/setup-import", {}, (401, 401, 403, 403, 403, 403, 409, 403)),
     ("POST", "/actions/made-up", {}, (404,) * 8),
+    ("POST", "/access/pane-pass", {"agent": "willow"}, (401, 401, 403, 403, 403, 200, 200, 404)),
     ("POST", "/event", {"source": "x"}, OWN),
     ("POST", "/webhooks/gitlab", {}, OWN),
     ("POST", "/webhooks/github", {}, OWN),
@@ -712,6 +717,84 @@ def test_the_page_says_why():
         assert json.loads(b.open("/state", CALLERS["nobody"])[1]) == access_gate.NOT_SIGNED_IN
         assert b.code("/state", {**stranger, "Accept": "text/html"}) == 401
     ok("401: a page says to ask an admin, a script gets JSON")
+
+
+# ---------------------------------------------------------------- passes for the terminal
+
+def may_of(answer):
+    """What a pass says, read by the pane server's own reader."""
+    assert answer[0] == 200, answer
+    return panes.read_pass(json.loads(answer[1])["pass"], PANE_KEY.encode())
+
+
+def test_pane_pass():
+    path = "/access/pane-pass"
+    ask = lambda b, headers, agent, **kw: b.open(path, headers, method="POST", body={"agent": agent}, **kw)[:2]
+    roles = {"version": 1, "roles": [{"id": "watcher", "may": ["agents.pane"]}, {"id": "typist", "may": ["agents.type"]},
+                                     {"id": "looker", "may": ["agents.read"]}]}
+    staff = CALLERS["operator"]
+    with Broker(FILE) as b:
+        got = may_of(ask(b, CALLERS["admin"], "atlas"))
+        assert (got.person, got.agent, got.may) == ("sam", "atlas", ["message", "pane", "type"])
+        assert 50 < got.until - time.monotonic() <= 60 and got.id != may_of(ask(b, CALLERS["admin"], "atlas")).id
+        assert may_of(ask(b, staff, "atlas")).may == ["message"], "an operator can't watch"
+        with patch.dict(os.environ, {"BROKER_ACTIONS_ENABLED": ""}):
+            assert may_of(ask(b, CALLERS["admin"], "atlas")).may == ["pane"], "actions are off: only looking"
+            assert ask(b, staff, "atlas")[0] == 403
+        for bad in ({"X-Broker-Action": "0"}, {"Content-Type": "text/plain"}, {"Sec-Fetch-Site": "cross-site"}):
+            assert ask(b, {**CALLERS["admin"], **bad}, "atlas")[0] == 403, bad
+        for body in ({}, {"agent": ""}, {"agent": 7}, {"agent": ["atlas"]}):
+            assert b.code(path, CALLERS["admin"], method="POST", body=body) == 400, body
+        b.save(text(roles, KEEPER, {"group": "staff", "role": "watcher", "where": {"agents": ["atlas"]}},
+                    {"group": "staff", "role": "typist", "where": {"agents": ["maple"]}},
+                    {"group": "staff", "role": "looker", "where": {"agents": ["birch"]}}))
+        assert may_of(ask(b, staff, "atlas")).may == ["pane"] and may_of(ask(b, staff, "maple")).may == ["pane", "type"]
+        assert ask(b, staff, "birch")[0] == 403, "seen, but neither pane nor message"
+        assert ask(b, staff, "willow") == ask(b, staff, "made-up") == (404, b'{"ok": false, "error": "not found"}')
+        refused = [r for r in b.log() if r["what"] == "refused" and r["route"] == "POST " + path]
+        assert refused and PANE_KEY not in str(b.log()), "in the access log"
+        for env in ({"BROKER_PANE_PASS_KEY_ENV": ""}, {"PANE_KEY": ""}, {"PANE_KEY": "k" * 31}):
+            with patch.dict(os.environ, env), patch.object(pane_pass, "_warned", set()), \
+                    patch.object(pane_pass.log, "error") as error:
+                assert ask(b, CALLERS["admin"], "atlas")[0] == ask(b, staff, "made-up")[0] == 404, env
+                assert error.call_count == ("PANE_KEY" in env), "said once"
+    ok("pane pass: per agent, only what the rules give, hidden like made up, and none without a good key")
+
+
+def test_pane_pass_by_box():
+    with Broker(text({"version": 1, "roles": [{"id": "watcher", "may": ["agents.pane"]}]}, KEEPER,
+                     {"group": "staff", "role": "watcher", "where": {"agents": ["box:cellar"]}})) as b:
+        registry = os.path.join(b.tmp.name, "registry.json")
+        with open(registry, "w") as f:
+            json.dump([{"name": n, "cwd": "/srv", "launch_cmd": "x", "host": h}
+                       for n, h in (("atlas", "cellar"), ("maple", "attic"))], f)
+        with patch.dict(os.environ, {"FLEETCTL_REGISTRY_PATH": registry, "BROKER_HOST": "cellar", "FLEET_STATUS_PATH": ""}):
+            codes = [b.code("/access/pane-pass", CALLERS["operator"], method="POST", body={"agent": n})
+                     for n in ("atlas", "maple", "made-up")]
+        assert codes == [200, 404, 404], codes
+    ok("pane pass: a rule for a box covers the agents known to be on it")
+
+
+def test_pane_pass_without_rules_and_with_a_session():
+    ask = lambda b, headers: b.open("/access/pane-pass", headers, method="POST", body={"agent": "atlas"})[:2]
+    with Broker() as b:
+        got = may_of(ask(b, person("anything")))
+        assert got.may is None and got.person == "sam", "no rights in it, the pane server asks its group"
+        for headers in ({}, PROXY, {"X-Auth-User": "sam"}, {**person("ops"), "X-Broker-Action": "0"}, CALLERS["token"]):
+            assert ask(b, headers)[0] == 403, headers
+        with patch.dict(os.environ, {"BROKER_PANE_PASS_KEY_ENV": ""}):
+            assert ask(b, person("anything"))[0] == ask(b, {})[0] == 404
+    left = [600]
+    with patch.object(oidc, "session", lambda h: ({"user": "sam", "groups": ["staff"]}, left[0]) if "Cookie" in h else (None, 0)):
+        for rules, may in ((None, None), (FILE, ["message"])):
+            with Broker(rules, BROKER_AUTH_MODE="oidc") as b:
+                me = {"Cookie": oidc.SESSION_COOKIE + "=x"}
+                left[0] = 600
+                assert may_of(ask(b, me)).may == may
+                left[0] = 20
+                assert may_of(ask(b, me)).until - time.monotonic() < 21, "never longer than the session"
+                assert ask(b, {})[0] == 401
+    ok("pane pass: without rules it only says who asks; with a session it ends with it")
 
 
 # ---------------------------------------------------------------- the log

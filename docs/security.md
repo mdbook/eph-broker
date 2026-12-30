@@ -121,7 +121,10 @@ and a path without a line is a 404 for everybody. Without a rules file the looku
   copy of that header is dropped. A module that does not say it can do this is open only to who may read every agent. The
   broker learns that from the health check every 10 seconds, so don't replace an external module by an older version
   while limited people use it: stop it first.
-- **The live terminal is not under these rules yet.** The pane server's own group decides.
+- **The live terminal follows the rules once the pane server has a key** ([setup](agent-directory.md#passes-from-the-broker)).
+  It then wants a pass that the broker signed, for one person and one agent. A pass ends within a minute and counts once.
+  Whoever has the key can make passes for everybody, so it belongs to the broker and the pane servers only, never to the
+  proxy. Without a key the pane server's own group decides, whatever the rules say.
 - **Repos go by their folder's name**, so two checkouts with the same name are one repo to the rules.
 - **The access log** (`access/access-log.jsonl` beside the journal) has every change of the rules, every action and refused
   tries. It names agents and people, and never holds a message text or a token.

@@ -18,6 +18,8 @@ const CHUNK = 10000;        // characters per POST: fits the server's 64 KB body
 const KEY_MS = 15000;       // for one key POST; the server itself gives up sooner
 const DRAIN_MS = 2000;      // after leaving the pane, for keys still on their way
 const SILENT_MS = 25000;    // the server pings every 10 s
+const PASS_MS = 30000;      // a pass lasts a minute, and the pane server closes the pane when the last one runs out
+const PASS_RETRY_MS = 5000; // when the broker or the pane server did not answer
 const HIDDEN_MS = 60000;    // in a background tab: then the pane is closed, so it does not use up max_panes
 const FONT = '"JetBrains Mono","SF Mono",Menlo,"Cascadia Mono","DejaVu Sans Mono",Consolas,monospace';
 // Mouse reporting and focus reporting. Never turned on: a drag or a scroll here would put a shared tmux pane into copy
@@ -175,13 +177,14 @@ const PANE_CSS = `
 const BLANK = {
   none: (name) => ['There is no pane for ' + name + ' right now', 'It may be stopped, or just starting. This page keeps looking. ' +
     'The transcript still has what it did.', 'Open the transcript'],
-  denied: () => ['You cannot open this pane', 'Live panes are limited to one group of people, and the server did not let this page in.',
+  denied: () => ['You cannot open this pane', 'Live panes are limited to some people, and the server did not let this page in.',
     'Open the transcript'],
   signin: () => ['Your sign-in ran out', 'Reload the page to sign in again.', 'Reload'],
   broken: () => ['The terminal did not load', 'Reload the page to try again.', 'Reload'],
 };
 
-// o: {name, url (this agent's pane, ending in /), assets (where the vendor files are), onTranscript(), onChange(),
+// o: {name, url (this agent's pane, ending in /), canType (or only watch), open(signal) (asks for the stream, gives [response,
+// the pass it went with or '']), pass(signal) (a new pass, '' when there is none), assets (where the vendor files are), onTranscript(), onChange(),
 // onUnsent() (the pane was left, and its last keys may not have arrived)}.
 export function paneView(o) {
   const root = el('div', 'ov-pane'), stopAll = new AbortController(), {signal} = stopAll;
@@ -191,7 +194,7 @@ export function paneView(o) {
   const foot = el('div', 'ov-pfoot'), blank = el('div', 'ov-blank');
   notice.setAttribute('role', 'status'); blank.hidden = true;
   scr.setAttribute('role', 'group'); scr.tabIndex = 0; root.tabIndex = -1;
-  scr.setAttribute('aria-label', o.name + ' live pane. Click or press Enter to type, press Shift Escape to stop.');
+  scr.setAttribute('aria-label', o.name + ' live pane. ' + (o.canType ? 'Click or press Enter to type, press Shift Escape to stop.' : 'You can watch it, not type.'));
   scr.append(grid);
   root.append(el('style', null, PANE_CSS), css, notice, scr, foot, blank);
 
@@ -199,6 +202,7 @@ export function paneView(o) {
   let realKeys = false, box = null, hint = null, line = null, pop = null, missed = false, stream = null, fresh = false;
   let posting = null, entered = false;
   let sent = '';   // from the text box, on its way
+  let pass = '';   // the broker's, when the pane server wants one
 
   // ---- keyboard or touch
   const mouse = matchMedia('(hover:hover) and (pointer:fine)');
@@ -219,11 +223,12 @@ export function paneView(o) {
   }
 
   // ---- sending
+  const headers = (own) => ({'Content-Type': 'application/json', 'X-Broker-Action': '1', ...(own && {'X-Pane-Pass': own})});
   const keys = sender(async (data) => {
     const mine = posting = new AbortController(), late = setTimeout(() => mine.abort(), KEY_MS);
     try {
       const r = await fetch(o.url + 'input', {method: 'POST', credentials: 'same-origin', redirect: 'manual', signal: mine.signal,
-        headers: {'Content-Type': 'application/json', 'X-Broker-Action': '1'}, body: JSON.stringify({id, data})});
+        headers: headers(pass), body: JSON.stringify({id, data})});
       if (!r.ok) throw new Error('HTTP ' + r.status);
       if (sent.startsWith(data)) sent = sent.slice(data.length);
     } finally { clearTimeout(late); }
@@ -270,7 +275,11 @@ export function paneView(o) {
   }
   function buildFoot() {
     box = hint = line = pop = null; ctrl = false;
-    if (keyboard()) {
+    if (!o.canType) {
+      const row = el('div', 'ov-prow');
+      hint = el('span', 'ov-ptxt'); hint.setAttribute('role', 'status');
+      row.append(hint); foot.replaceChildren(row);
+    } else if (keyboard()) {
       const row = el('div', 'ov-prow'), wrap = el('div', 'ov-sendkey');
       hint = el('span', 'ov-ptxt'); hint.setAttribute('role', 'status');
       const open = button('ov-cb ov-sec', 'Send a key', () => {
@@ -318,7 +327,7 @@ export function paneView(o) {
 
   // ---- drawing
   function setTyping(on) {
-    if (typing === on || (on && state !== 'live')) return;
+    if (typing === on || (on && (state !== 'live' || !o.canType))) return;
     typing = on;
     if (on) missed = false;
     paint();
@@ -337,7 +346,7 @@ export function paneView(o) {
     for (const n of foot.querySelectorAll('button,input')) n.disabled = !live || (missed && n !== box);
     if (hint) {
       hint.classList.toggle('on', typing && live);
-      const [b, rest] = !live ? ['Keys are off', ' until the connection is back.']
+      const [b, rest] = !o.canType ? ['Watching.', ' You may not type into this pane.'] : !live ? ['Keys are off', ' until the connection is back.']
         : missed ? ['The last keys may not have arrived.', ' Check the pane, then click it to type again.']
           : typing ? ['Typing to ' + o.name + '.', ' Click outside the pane or press Shift+Esc to stop.'] : ['Watching.', ' Click the pane to type.'];
       hint.replaceChildren(el('b', null, b), rest);
@@ -403,6 +412,27 @@ export function paneView(o) {
     const t = ms == null ? 0 : setTimeout(end, ms);
     document.addEventListener('visibilitychange', seen); signal.addEventListener('abort', end);
   });
+  // Until this connection ends: a new pass now and then. One that is refused changes nothing here, the pane server closes
+  // the pane when the last good one runs out.
+  function keepPass(pane, ends) {
+    let timer = 0;
+    const next = (ms) => { timer = setTimeout(renew, ms); };
+    async function renew() {
+      let wait = PASS_MS;
+      try {
+        const got = await o.pass(ends);
+        if (got) {
+          const r = await fetch(o.url + 'renew', {method: 'POST', credentials: 'same-origin', redirect: 'manual', signal: ends,
+            headers: headers(got), body: JSON.stringify({id: pane})});
+          if (r.ok) pass = got;
+          else if (r.status >= 500) wait = PASS_RETRY_MS;
+        }
+      } catch (err) { wait = PASS_RETRY_MS; }
+      if (!ends.aborted) next(wait);
+    }
+    ends.addEventListener('abort', () => clearTimeout(timer));
+    next(PASS_MS);
+  }
   // One connection, start to finish. Resolves to [state, reason] for what to show until the next one.
   async function connect() {
     const lost = ['lost', 'Connection dropped.'];
@@ -417,7 +447,7 @@ export function paneView(o) {
     document.addEventListener('visibilitychange', hide, {signal: mine.signal});
     hide();
     try {
-      const r = await fetch(o.url + 'stream', {credentials: 'same-origin', redirect: 'manual', cache: 'no-store', signal: mine.signal});
+      const [r, first] = await o.open(mine.signal);
       if (r.type === 'opaqueredirect' || r.status === 401) return ['signin'];
       if (r.status === 403) return ['denied'];
       if (r.status === 404) return ['none'];
@@ -429,7 +459,7 @@ export function paneView(o) {
         if (name === 'out') term.write(bytes(data), () => { follow(); });
         else if (name === 'open' || name === 'size') {
           const at = JSON.parse(data);
-          if (name === 'open') { term.reset(); id = at.id; fresh = true; setTimeout(() => { fresh = false; }, 1000); setState('live'); keys.release(); }
+          if (name === 'open') { term.reset(); id = at.id; pass = first; if (at.pass) keepPass(at.id, mine.signal); fresh = true; setTimeout(() => { fresh = false; }, 1000); setState('live'); keys.release(); }
           term.resize(at.cols, at.rows); fit();
         } else if (name === 'end') ended = JSON.parse(data).reason;
       });
@@ -443,6 +473,7 @@ export function paneView(o) {
       }
       return ended === 'ended' ? ['none'] : ended === 'renew' ? ['renew'] : lost;
     } catch (err) {
+      if (err.signin) return ['signin'];
       return ended === 'away' ? ['away', 'The pane was closed while this page was in the background.'] : lost;
     } finally {
       clearInterval(watch); clearTimeout(hiding); mine.abort();
@@ -497,7 +528,7 @@ export function paneView(o) {
   on(foot, 'mousedown', (e) => {
     if (e.target === box) return;
     e.preventDefault();
-    if (keyboard() && term && state === 'live' && !missed) term.focus();
+    if (o.canType && keyboard() && term && state === 'live' && !missed) term.focus();
   });
   on(document, 'keydown', noteKey, {capture: true});
   on(root, 'keydown', (e) => {
@@ -510,7 +541,7 @@ export function paneView(o) {
     if (!keyboard() && !root.contains(e.target)) { setTyping(false); if (box) box.blur(); }
   });
   on(scr, 'click', () => {
-    if (keyboard() && term) term.focus();
+    if (o.canType && keyboard() && term) term.focus();
     setTyping(true);   // on touch the keys come up; the text box opens the keyboard
   });
   // On release, so an Enter held a little long does not go on into the pane.
@@ -518,7 +549,7 @@ export function paneView(o) {
   on(scr, 'keyup', (e) => {
     if (e.target !== scr || e.key !== 'Enter' || !entered) return;
     entered = false;
-    if (keyboard() && term) term.focus();
+    if (o.canType && keyboard() && term) term.focus();
     setTyping(true);
   });
   on(grid, 'paste', (e) => {

@@ -313,6 +313,7 @@ BROKER_OIDC_SESSIONS_PATH | text | ~ oidc-sessions.json next to the journal | re
 BROKER_ACCESS_FILE | text | ~ access.json in CONFIG_DIR | restart | sign
 BROKER_ACCESS_ADMIN | text | - | restart | sign
 BROKER_ACCESS_TOKENS | text | - | restart | secret
+BROKER_PANE_PASS_KEY_ENV | text | - | restart | secret
 
 # Live transcripts and the dashboard
 BROKER_STREAM_ENABLED | flag | off | live | all

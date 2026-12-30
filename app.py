@@ -60,6 +60,7 @@ import access_file      # the rules file (BROKER_ACCESS_FILE)
 import access_gate      # the check in front of every route, from access.ROUTES
 import identity         # who is asking: trusted proxy headers, or the broker's own OIDC session
 import oidc             # that sign-in (BROKER_AUTH_MODE=oidc)
+import pane_pass        # passes for the live terminal (BROKER_PANE_PASS_KEY_ENV)
 import modhost          # optional UI subprocesses, isolated from worker dispatch
 import fleet_launcher    # interactive agents on another box (LAUNCHER_BACKEND=fleet)
 import zulip_wake        # Zulip DM wake and retired-agent auto-reply (ZULIP_WAKE_ENABLED / ZULIP_AUTOREPLY_ENABLED)
@@ -2564,6 +2565,9 @@ class Handler(BaseHTTPRequestHandler):
         return actions.serve(self, BROKER, asked.rest_of_action())
 
     _route_unknown_action = _route_action       # it answers what the actions are
+
+    def _route_pane_pass(self, asked):
+        return pane_pass.serve(self, asked)
 
     def _route_webhook_gitlab(self, asked):
         return self._forge_gitlab()

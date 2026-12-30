@@ -370,12 +370,14 @@ UNKNOWN = "unknown"             # there is no such thing: 404
 #   run        the rest of the path is a subject key;    session   the same, then /<session>
 #   task       the rest of the path is a ticket id;      body      subject_key or task_id in the JSON body
 #   module     the first part of the rest of the path
+#   agent      agent in the JSON body. One of the permissions is enough, for the others all of them are needed
 # `today` says who gets in without a rules file:
 #   open, own  everybody
 #   status     everybody; with the broker's own login, somebody signed in or a token
 #   session    everybody; with the broker's own login, somebody signed in
 #   login      these exist only with the broker's own login
 #   stream, module, view, action   their group settings (access_gate.py)
+#   pane       somebody signed in, from the page; the pane server then asks its own group
 #   setup      only the people in BROKER_ACCESS_ADMIN
 # `query`: a query string is allowed. `switch`: the feature that has to be on.
 Route = collections.namedtuple("Route", "method path name needs on today query switch")
@@ -422,6 +424,7 @@ ROUTES = (
     _route("POST", "/actions/setup-undo", "setup_change", ("broker.setup",), today="setup", switch="actions"),
     _route("POST", "/actions/setup-import", "setup_change", ("broker.setup",), today="setup", switch="actions"),
     _route("POST", "/actions/{rest}", "unknown_action", UNKNOWN, today="action", switch="actions"),
+    _route("POST", "/access/pane-pass", "pane_pass", ("agents.pane", "agents.message"), "agent", "pane", switch="panes"),
     _route("POST", "/event", "event", OWN),
     _route("POST", "/webhooks/gitlab", "webhook_gitlab", OWN),
     _route("POST", "/webhooks/github", "webhook_github", OWN),

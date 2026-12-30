@@ -1241,9 +1241,31 @@ function composer(opts) {
 let paneSent = 0;
 let paneLeft = null;   // settles when the pane left last has no keys on their way
 let paneNote = null;   // shows a line in the tab as it is mounted now: the host mounts it again on every route change
+const JSON_POST = {'Content-Type': 'application/json', 'X-Broker-Action': '1'};
+// The pane servers that want a pass from the broker. Each says so once, when it is asked without one.
+const wantsPass = new Set();
+// A pass for one agent, or '' when the broker gives none. Then the pane server refuses, and its answer is what counts.
+async function panePass(name, signal) {
+  const r = await fetch('/access/pane-pass', {method: 'POST', credentials: 'same-origin', redirect: 'manual', cache: 'no-store', signal,
+    headers: JSON_POST, body: JSON.stringify({agent: name})});
+  if (r.type === 'opaqueredirect' || r.status === 401) throw Object.assign(new Error('your sign-in ran out, reload the page'), {signin: true});
+  if (r.status >= 500) throw new Error('HTTP ' + r.status);
+  const data = await r.json().catch(() => ({}));
+  return r.ok && data.pass || '';
+}
+// A request to an agent's pane server, as [response, the pass it went with]. A refusal for want of a pass did nothing yet,
+// so that request goes out a second time.
+async function paneFetch(agent, route, init) {
+  for (;;) {
+    const asked = wantsPass.has(agent.pane_url), pass = asked ? await panePass(agent.name, init.signal) : '';
+    const r = await fetch(paneBase(agent) + route, {...init, credentials: 'same-origin', redirect: 'manual',
+      headers: {...init.headers, ...(pass && {'X-Pane-Pass': pass})}});
+    if (asked || r.status !== 403 || !(await r.clone().json().catch(() => ({}))).pass) return [r, pass];
+    wantsPass.add(agent.pane_url);
+  }
+}
 async function paneMessage(agent, text) {
-  const r = await fetch(paneBase(agent) + 'message', {method: 'POST', credentials: 'same-origin', redirect: 'manual',
-    headers: {'Content-Type': 'application/json', 'X-Broker-Action': '1'}, body: JSON.stringify({text})});
+  const [r] = await paneFetch(agent, 'message', {method: 'POST', headers: JSON_POST, body: JSON.stringify({text})});
   if (r.type === 'opaqueredirect') throw new Error('your sign-in ran out, reload the page');
   const data = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(data.error || 'HTTP ' + r.status);
@@ -2991,7 +3013,8 @@ export function mount(el0, ctx = {}) {
       const {paneView} = await import(new URL(base + 'pane.js' + new URL(import.meta.url).search, location.href).href);
       await paneLeft;   // or keys typed now could overtake the last ones
       if (stopped || shell !== mine || pane || !mine.ov.classList.contains('v-pane')) return;
-      pane = paneView({name: agent.name, url: paneBase(agent),
+      pane = paneView({name: agent.name, url: paneBase(agent), canType: mayDo(agent, 'type', true),
+        open: (signal) => paneFetch(agent, 'stream', {cache: 'no-store', signal}), pass: (signal) => panePass(agent.name, signal),
         assets: new URL(base, location.href).href, onTranscript: () => mine.setPane(false),
         onUnsent: () => paneNote('The last keys typed to ' + agent.name + ' may not have arrived. Check its pane.'),
         onChange: () => { if (pane) mine.paintPane(); }});

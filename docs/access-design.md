@@ -9,8 +9,9 @@ The check (`access.py`), the rules file with its last good copy and the log (`ac
 (`identity.caller`), the lookup in `access.ROUTES` before every broker route that exists today (`access_gate.py`), the
 filter for lists, counts, errors and free text in the broker's own answers (`access_view.py`), the kind and repo of every
 run (`places.py`, and `stream.py` for the history), the header for modules with the filter in the Agents module
-(`access.for_module`, `viewer/access.py`), and open streams that end with the right to them (`Request.still_valid`). Not yet:
-the `/access` routes and the page, "View as", and passes for the terminal.
+(`access.for_module`, `viewer/access.py`), open streams that end with the right to them (`Request.still_valid`), and passes
+for the terminal (`pane_pass.py`, checked in `viewer/panes.py`). Not yet: the other `/access` routes and the page, and
+"View as".
 
 Until then, with a rules file:
 
@@ -24,8 +25,8 @@ Until then, with a rules file:
   left out for everybody who can't see all agents.
 - **The fleet view stops at 200 agents**, before the filter. In a bigger fleet somebody with limited rules can miss agents
   they may see.
-- **The live terminal** goes by the pane server's own group. `agents.pane` only decides whether the page shows the switch,
-  and `agents.message` whether it offers to send through that server. The server itself doesn't know the rules yet.
+- **A pane server without a key** still goes by its own group. There `agents.pane` only decides whether the page shows the
+  switch, and `agents.message` whether it offers to send through that server.
 - **The access log has no line for what a module refuses**, only for what the broker does.
 - **A rule that ends while the broker is off** is not in the log. One that ended before is logged a second time after a
   restart while the file is broken or gone, because the broker then only has the copy.
@@ -343,6 +344,16 @@ The pane server is a process of its own and may be on another box, so it can't r
 So access that is taken away ends in an open terminal within a minute. The proxy secret, the user header (it must match
 the pass) and the browser protections stay. In login mode there is no user header, and the name comes from the pass.
 Without a key in its config the pane server uses its group, as today.
+
+- **A pass counts once:** for one message, or for one terminal, the keys typed into it and its renewal. So a copied pass
+  opens nothing. The pane server remembers used passes for two minutes, and forgets them when it restarts.
+- **Without a rules file** a pass has no list of rights, only the person and the agent. The pane server then asks its group
+  too, so the key can be set up before the first rules. For that it needs both headers and the group in its config.
+- `message.users` of the pane server becomes optional. A list that is there still counts, on top of the pass.
+- A pass never outlasts the session behind it, and with `BROKER_ACTIONS_ENABLED` off it only allows watching.
+- The page learns that a pane server wants passes from its first refusal, so one without a key costs no extra request.
+- While the broker is down there are no new passes, so open terminals close within a minute.
+- The clocks of both boxes have to agree. A pass that ends more than 65 seconds ahead is refused, and the log says why.
 
 ## Where names could leak
 

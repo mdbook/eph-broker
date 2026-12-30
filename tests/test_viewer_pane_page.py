@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import dash
+import pane_pass
 from viewer import directory, panes
 from viewer.server import SCRIPTS, VENDOR
 from viewer_support import BrowserTest, shot
@@ -128,10 +129,11 @@ class PanePageTest(BrowserTest):
         loaded = panes.load(str(config))
         self.panes = panes.Panes(loaded)
         pane_handler, test = panes.handler(self.panes), self
-        self.pane_needs, self.signed_in, self.can = None, True, True
+        self.pane_needs, self.signed_in, self.can, self.may = None, True, True, None
         self.status, self.steered, self.pane_open = 'idle', [], True
         self.got, self.fault, into_pane = [], lambda data: None, self.panes.type
         self.before = lambda path: None
+        self.rights, self.passes = None, 0     # what the broker's passes say; None: it has no key
 
         def type_keys(name, user, data):
             self.fault(data['data'])
@@ -154,8 +156,8 @@ class PanePageTest(BrowserTest):
 
         class Host(pane_handler):
             """The page, the directory and the pane path on one origin, as the sign-in proxy serves them."""
-            def serve(self, body, kind):
-                self.send_response(200)
+            def serve(self, body, kind, status=200):
+                self.send_response(status)
                 self.send_header('Content-Type', kind)
                 self.send_header('Content-Length', str(len(body)))
                 self.end_headers()
@@ -176,6 +178,13 @@ class PanePageTest(BrowserTest):
                 if self.path == BASE + 'api/agents/kestrel/steer':
                     test.steered.append(json.loads(self.rfile.read(int(self.headers['Content-Length'])))['text'])
                     return self.serve(b'{"ok": true, "id": "0123456789abcdef", "state": "pending"}', 'application/json')
+                if self.path == '/access/pane-pass' and test.rights is not None:
+                    test.passes += 1
+                    name = json.loads(self.rfile.read(int(self.headers['Content-Length'])))['agent']
+                    if not test.rights:
+                        return self.serve(b'{"ok": false}', 'application/json', 404)
+                    return self.serve(json.dumps({'ok': True, 'pass': pane_pass.issue('kim', name, test.rights)}).encode(),
+                                      'application/json')
                 return self.proxied(pane_handler.do_POST)
 
             def do_GET(self):
@@ -188,7 +197,8 @@ class PanePageTest(BrowserTest):
                 if path == BASE + 'api/agents':
                     agents = [{'name': n, 'kind': 'claude-code', 'status': test.status, 'age': 5, 'pane': test.pane_needs,
                                'can_steer_pull': n != 'atlas', 'pane_messages': n != 'atlas', 'pane_open': n != 'atlas' and test.pane_open,
-                               'pane_url': '/pane/box' if n != 'atlas' else None} for n in ('atlas', 'juniper', 'kestrel')]
+                               'pane_url': '/pane/box' if n != 'atlas' else None,
+                               **({} if test.may is None else {'may': test.may})} for n in ('atlas', 'juniper', 'kestrel')]
                     return self.serve(json.dumps({'agents': agents}).encode(), 'application/json')
                 file = path[len(BASE) - 1:] if path.startswith(BASE) else ''
                 if file in SCRIPTS or file in VENDOR:
@@ -641,6 +651,72 @@ class PanePageTest(BrowserTest):
             page.click('.ov-seg button:has-text("Pane")')
             page.wait_for_selector('.ov-blank h3:has-text("sign-in ran out")')
         self.browse(run)
+
+    def with_passes(self, *rights):
+        """From here on the pane server wants passes, and the broker gives them for these rights."""
+        env = patch.dict('os.environ', {'BROKER_PANE_PASS_KEY_ENV': 'PANE_KEY', 'PANE_KEY': 'k' * 40})
+        env.start()
+        self.addCleanup(env.stop)
+        self.panes.config['auth']['pass_key'] = b'k' * 40
+        self.rights = ['agents.' + r for r in rights]
+
+    def quick(self, page):
+        """Passes that last 3 seconds, and a page that gets a new one every second."""
+        source = (VIEWER / 'pane.js').read_text()
+        assert 'PASS_MS = 30000' in source
+        page.route('**/pane.js?*', lambda route: route.fulfill(
+            body=source.replace('PASS_MS = 30000', 'PASS_MS = 1000'), content_type='text/javascript'))
+
+    def test_an_open_terminal_ends_with_the_right(self):
+        self.with_passes('pane', 'type', 'message')
+
+        def run(page):
+            self.quick(page)
+            self.open(page)
+            self.shows(page, 'demo harness')
+            first = list(self.panes.open)
+            page.click('.ov-scr')
+            page.keyboard.type('one')
+            self.typed(page, 'one')
+            page.wait_for_timeout(4500)
+            assert list(self.panes.open) == first and self.passes >= 4, 'new passes keep the same terminal open'
+            page.keyboard.type('two')          # with a pass that came later than the terminal
+            self.typed(page, 'onetwo')
+            self.rights = []
+            page.wait_for_selector('.ov-blank h3:has-text("You cannot open this pane")', timeout=10000)
+            self.wait(lambda: not self.panes.open)
+            self.shot(page, 'pass-gone')
+        with patch.object(pane_pass, 'PASS_S', 3):
+            self.browse(run)
+
+    def test_a_message_goes_with_a_pass(self):
+        self.with_passes('message')
+
+        def run(page):
+            page.goto(self.url + 'kestrel')
+            page.wait_for_selector('.ov-cin textarea:enabled')
+            for text in ('first', 'second'):
+                page.fill('.ov-cin textarea', text)
+                page.click('.ov-cin button[type=submit]')
+                self.wait(lambda: (self.tmp_path / 'sent').exists() and (self.tmp_path / 'sent').read_text().endswith(text + '|'))
+            assert (self.tmp_path / 'sent').read_text() == 'first|second|' and self.passes == 2, 'one pass each'
+        self.browse(run)
+
+    def test_watching_without_typing(self):
+        self.with_passes('pane')
+        self.may = ['agents.pane', 'agents.read', 'agents.see']
+
+        def run(page, touch=False):
+            self.open(page)
+            self.shows(page, 'demo harness')
+            page.click('.ov-scr')
+            page.keyboard.type('zz')
+            self.hint(page, 'You may not type into this pane')
+            page.wait_for_timeout(300)
+            assert not self.typing(page) and not self.got and not page.locator('.ov-pfoot button, .ov-pfoot input').count()
+            self.shot(page, 'watch-only-touch' if touch else 'watch-only')
+        self.browse(run, 1440, 900)
+        self.browse(lambda page: run(page, True), 390, 844, touch=True)
 
     def test_messages_to_an_idle_agent_go_through_the_pane_server(self):
         def send(page, text):

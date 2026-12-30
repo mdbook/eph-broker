@@ -1156,7 +1156,8 @@ sees half of one. At least one rule without an end date has to make a person or 
 - **The Agents tab follows the same rules**, for each agent and each button. Its own group (`BROKER_MODULE_AGENTS_GROUP`)
   still decides who gets the tab at all, and `AGENTDIR_ANSWER_USERS` is not used any more: give `agents.answer`. Upgrade the
   viewer together with the broker. An older one, or [another module](modules.md#module-server-contract) that can't filter,
-  stays closed to people with limited rules. The live terminal still goes by the pane server's own group.
+  stays closed to people with limited rules. The live terminal follows them too once its server has a
+  [key for passes](agent-directory.md#passes-from-the-broker). Until then the pane server's own group decides.
 - **An open transcript closes within seconds** when the right to it ends.
 - `BROKER_STREAM_GROUP` and `BROKER_ACTIONS_GROUP` are not used any more, the log says so once. A module's own group still
   counts on top of the rules.

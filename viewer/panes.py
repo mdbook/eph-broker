@@ -8,6 +8,9 @@ shell as that agent, so everything fails closed:
 
 - the listener is a private unix socket, or a TCP port that only answers listed source networks;
 - every request needs the proxy's shared secret, one copy of each identity header, and the configured group;
+- with auth.pass_key_file it needs a pass from the broker (pane_pass.py) instead of the group. A pass is for one person
+  and one agent, says what they may do there and ends within a minute. It counts once: for one message, or for one
+  terminal and the keys typed into it. A terminal closes when its last pass has run out;
 - every request must come from a page on the same origin, and POSTs must be JSON with X-Broker-Action: 1.
 
 It logs who opened and closed which pane, never what was typed or shown. The config format is in
@@ -16,7 +19,9 @@ of its own.
 """
 import argparse
 import base64
+import collections
 import fcntl
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -54,12 +59,20 @@ STREAM_S = 3600   # then the page reconnects, so the sign-in is checked again
 SLOT_S = 1        # a page that reconnects may be a moment ahead of its old pane closing
 RENEW_S = 5       # for keys already on their way; the page hangs up as soon as they have arrived
 SPARE_REQUESTS = 32
+PASS_HEADER = 'X-Pane-Pass'
+PASS_S = 60       # the longest that a pass counts here
+SKEW_S = 5        # how far this clock may be behind the broker's
+# What each request takes, by the names in a pass.
+NEEDS = {'stream': 'pane', 'renew': 'pane', 'input': 'type', 'message': 'message'}
+
+# may: None when the broker has no rules, so the group decides. until: when it runs out, on the monotonic clock.
+Pass = collections.namedtuple('Pass', 'person agent may until id')
 
 
 class Refused(Exception):
-    def __init__(self, status, message):
+    def __init__(self, status, message, wants_pass=False):
         super().__init__(message)
-        self.status = status
+        self.status, self.wants_pass = status, wants_pass
 
 
 # ---- config ----
@@ -92,15 +105,16 @@ def _number(value, where, low, high):
     return value
 
 
-def read_secret(path):
-    """The proxy's shared secret. The file may be 0600 or 0400 (systemd credentials), never open to anyone else."""
+def read_secret(path, setting='auth.secret_file'):
+    """The proxy's shared secret, or the key for passes. The file may be 0600 or 0400 (systemd credentials), never open to
+    anyone else."""
     with open(path, 'rb') as source:
         mode = os.fstat(source.fileno()).st_mode
         if not stat.S_ISREG(mode) or stat.S_IMODE(mode) & 0o077:
-            raise ValueError('auth.secret_file must be a regular file only its owner can read')
+            raise ValueError('%s must be a regular file only its owner can read' % setting)
         secret = source.read().strip()
     if len(secret) < SECRET_MIN:
-        raise ValueError('auth.secret_file must hold at least %d characters' % SECRET_MIN)
+        raise ValueError('%s must hold at least %d characters' % (setting, SECRET_MIN))
     return secret
 
 
@@ -121,11 +135,19 @@ def load(path):
                   'port': _number(listen['port'], 'listen.port', 0, 65535),
                   'allow': [ipaddress.ip_network(v) for v in _strings(listen['allow'], 'listen.allow')]}
 
-    auth = _keys(raw['auth'], 'auth', ('user_header', 'groups_header', 'group', 'secret_header', 'secret_file'),
-                 ('separator',))
+    # With passes the name can come from the pass, and the group only counts while the broker has no rules.
+    who, keyed = ('user_header', 'groups_header', 'group'), isinstance(raw['auth'], dict) and 'pass_key_file' in raw['auth']
+    auth = _keys(raw['auth'], 'auth', ('secret_header', 'secret_file') + (() if keyed else who),
+                 ('separator',) + (('pass_key_file',) + who if keyed else ()))
+    if ('group' in auth) != ('groups_header' in auth) or 'group' in auth and 'user_header' not in auth:
+        raise ValueError('auth: group needs groups_header and user_header')
     auth = {k: _text(v, 'auth.' + k) for k, v in auth.items()}
     auth.setdefault('separator', ',')
     auth['secret'] = read_secret(auth.pop('secret_file'))
+    if keyed:
+        auth['pass_key'] = read_secret(auth.pop('pass_key_file'), 'auth.pass_key_file')
+        if auth['pass_key'] == auth['secret']:
+            raise ValueError('auth.pass_key_file must not hold the proxy secret: the proxy could then make passes')
 
     if not isinstance(raw['targets'], list) or not raw['targets']:
         raise ValueError('targets must be a non-empty list')
@@ -142,12 +164,12 @@ def load(path):
 
     message = raw.get('message')
     if message is not None:
-        _keys(message, 'message', ('command', 'to', 'users'), ('prefix',))
+        _keys(message, 'message', ('command', 'to') + (() if keyed else ('users',)), ('prefix', 'users'))
         if not isinstance(message['to'], dict) or not all(name_ok(k) for k in message['to']):
             raise ValueError('message.to must map agent names to recipients')
         message = {'command': _strings(message['command'], 'message.command'),
                    'to': {k: _text(v, 'message.to') for k, v in message['to'].items()},
-                   'users': _strings(message['users'], 'message.users'),
+                   'users': _strings(message['users'], 'message.users') if 'users' in message else None,
                    'prefix': _text(message['prefix'], 'message.prefix') if 'prefix' in message else ''}
     return {'listen': listen, 'auth': auth, 'targets': targets, 'message': message,
             'max_panes': _number(raw.get('max_panes', 16), 'max_panes', 1, 256)}
@@ -197,6 +219,7 @@ class Pane:
     def __init__(self, target, name, user):
         self.target, self.name, self.user = target, name, user
         self.id = secrets.token_urlsafe(24)
+        self.until = None              # when its last pass runs out; None without passes
         self.lock = threading.Lock()   # guards the fd: a late key must never reach a reused descriptor
         self.size = pane_size(target, name)
         if self.size is None:
@@ -278,35 +301,99 @@ def allowed(listen, peer):
     return listen.get('allow') is None or any(ipaddress.ip_address(peer) in net for net in listen['allow'])
 
 
+def read_pass(text, key):
+    """The Pass in a header value, or Refused. Nothing in it is looked at before its signature is known to be good."""
+    text, _, signature = text.partition('.')
+    good = hmac.new(key, text.encode('utf-8', 'replace'), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(good.encode(), signature.encode('utf-8', 'replace')):
+        raise Refused(403, 'a pass that was changed, or made with another key')
+    try:
+        data = json.loads(base64.urlsafe_b64decode(text))
+        person, agent, may, ends, name = (data[k] for k in ('person', 'agent', 'may', 'ends', 'id'))
+        left = ends - time.time()
+        if data['v'] != 1 or not all(isinstance(v, str) and v for v in (person, agent, name)) or \
+                may is not None and not isinstance(may, list):
+            raise ValueError
+    except (ValueError, TypeError, KeyError):
+        raise Refused(403, 'a pass in a format that is not known here') from None
+    if not left > 0:
+        raise Refused(403, 'a pass that has run out')
+    if left > PASS_S + SKEW_S:
+        raise Refused(403, 'a pass that ends too late: compare the clock here with the broker\'s')
+    return Pass(person, agent, may, time.monotonic() + min(left, PASS_S), name)
+
+
 class Panes:
     def __init__(self, config):
         self.config = config
         self.slots = threading.BoundedSemaphore(config['max_panes'])
         self.lock = threading.Lock()
         self.open = {}
+        self.used = {}   # id of a pass -> (when to forget it, the terminal it is for or None)
+
+    def in_group(self, headers):
+        auth = self.config['auth']
+        return 'group' in auth and auth['group'] in [
+            g.strip() for g in headers[auth['groups_header']].split(auth['separator'])]
 
     def check(self, headers, peer, post):
-        """The signed-in user, or Refused. Pure over its arguments, so tests can drive it directly."""
+        """The signed-in user, or Refused. Pure over its arguments, so tests can drive it directly. With passes admit() has
+        the rest of the check, and the user is '' when no header is set up to name one."""
         if not allowed(self.config['listen'], peer):
             raise Refused(403, 'source address')
         auth = self.config['auth']
         values = {}
-        for key in ('secret_header', 'user_header', 'groups_header'):
+        for key in [k for k in ('secret_header', 'user_header', 'groups_header') if k in auth]:
             found = headers.get_all(auth[key]) or []
             if len(found) != 1:   # a proxy that appends would let a client's own copy through
                 raise Refused(403, 'missing or repeated ' + key)
             values[key] = found[0].strip()
         if not hmac.compare_digest(values['secret_header'].encode('utf-8', 'replace'), auth['secret']):
             raise Refused(403, 'proxy secret')
-        if not values['user_header'] or auth['group'] not in [
-                g.strip() for g in values['groups_header'].split(auth['separator'])]:
+        if 'user_header' in auth and not values['user_header'] or 'pass_key' not in auth and not self.in_group(headers):
             raise Refused(403, 'user or group')
         if headers.get_all('Sec-Fetch-Site') != ['same-origin']:
             raise Refused(403, 'not same-origin')
         kinds = [v.split(';')[0].strip().lower() for v in headers.get_all('Content-Type') or []]
         if post and (headers.get_all('X-Broker-Action') != ['1'] or kinds != ['application/json']):
             raise Refused(403, 'not a page action')
-        return values['user_header']
+        return values.get('user_header', '')
+
+    def admit(self, headers, user, name, action):
+        """(user, their Pass) for a request that passed check(), or Refused. The Pass is None without a key."""
+        key = self.config['auth'].get('pass_key')
+        if key is None:
+            return user, None
+        found = headers.get_all(PASS_HEADER) or []
+        if len(found) != 1:
+            raise Refused(403, 'no pass, or more than one', wants_pass=not found)
+        got = read_pass(found[0].strip(), key)
+        if user and user != got.person:
+            raise Refused(403, 'a pass for another person')
+        if got.agent != name:
+            raise Refused(403, 'a pass for another agent')
+        if not self.in_group(headers) if got.may is None else NEEDS[action] not in got.may:
+            raise Refused(403, 'a pass without the right to this')
+        return got.person, got
+
+    def claim(self, got, pane_id=None):
+        """Use a pass: once, or again for the terminal that it was used for."""
+        if got is None:
+            return
+        now = time.monotonic()
+        with self.lock:
+            self.used = {k: v for k, v in self.used.items() if v[0] > now}
+            if got.id in self.used and (pane_id is None or self.used[got.id][1] != pane_id):
+                raise Refused(403, 'a pass that was used before')
+            self.used[got.id] = now + 2 * PASS_S, pane_id
+
+    def extend(self, pane, got):
+        """Let a terminal stay open for as long as this pass lasts."""
+        if got is None:
+            return
+        with self.lock:
+            self.used[got.id] = time.monotonic() + 2 * PASS_S, pane.id
+            pane.until = max(pane.until or 0, got.until)
 
     def attach(self, name, user):
         target = next((t for t in self.config['targets'] if t['match'].fullmatch(name)), None)
@@ -331,14 +418,24 @@ class Panes:
         finally:
             self.slots.release()
 
+    def find(self, name, user, pane_id):
+        with self.lock:
+            pane = self.open.get(pane_id)
+        if pane is None or pane.name != name or pane.user != user:
+            raise Refused(410, 'this pane is closed')
+        return pane
+
+    def renew(self, name, user, data, got):
+        """A new pass for an open terminal."""
+        if not isinstance(data.get('id'), str):
+            raise Refused(400, 'send id')
+        self.extend(self.find(name, user, data['id']), got)
+
     def type(self, name, user, data):
         text = data.get('data')
         if not isinstance(text, str) or not text or not isinstance(data.get('id'), str):
             raise Refused(400, 'send id and data')
-        with self.lock:
-            pane = self.open.get(data['id'])
-        if pane is None or pane.name != name or pane.user != user:
-            raise Refused(410, 'this pane is closed')
+        pane = self.find(name, user, data['id'])
         pane.write(text.encode('utf-8', 'replace'))
 
     def message(self, name, user, data):
@@ -346,7 +443,7 @@ class Panes:
         config = self.config['message']
         if config is None or name not in config['to']:
             raise Refused(404, 'messages are not set up for this agent')
-        if user not in config['users']:
+        if config['users'] is not None and user not in config['users']:
             raise Refused(403, 'you cannot send messages')
         text = data.get('text')
         if not isinstance(text, str) or not text.strip() or len(text) > MESSAGE_CHARS:
@@ -388,18 +485,27 @@ def handler(panes):
             self.end_headers()
             self.wfile.write(data)
 
-        def route(self, post):
-            peer = self.client_address[0] if isinstance(self.client_address, tuple) else ''
+        def refuse(self, exc):
+            """Send a Refused. A page that has no pass is told that it needs one."""
+            self.reply(exc.status, dict({'ok': False, 'error': str(exc)}, **({'pass': True} if exc.wants_pass else {})))
+
+        def guard(self, check, *args):
             try:
-                user = panes.check(self.headers, peer, post)
+                return check(*args)
             except Refused as exc:
                 log.warning('panes: refused a request: %s', exc)
-                raise Refused(403, 'forbidden') from None   # the reason is for the log only
+                raise Refused(403, 'forbidden', exc.wants_pass) from None   # the reason is for the log only
+
+        def route(self, post):
+            peer = self.client_address[0] if isinstance(self.client_address, tuple) else ''
+            user = self.guard(panes.check, self.headers, peer, post)
             parts = urlsplit(self.path).path.split('/')
             name = unquote(parts[1]) if len(parts) == 3 else ''
-            if not name_ok(name):
+            actions = ('input', 'message') + (('renew',) if 'pass_key' in panes.config['auth'] else ()) if post else ('stream',)
+            if not name_ok(name) or parts[2] not in actions:
                 raise Refused(404, 'not found')
-            return user, name, parts[2]
+            user, got = self.guard(panes.admit, self.headers, user, name, parts[2])
+            return user, name, parts[2], got
 
         def take(self, seconds, keep=True):
             """What arrives of the unread body before a total deadline. The socket timeout alone is per read, so a
@@ -440,27 +546,30 @@ def handler(panes):
                       re.fullmatch('[0-9]{1,6}', length[0]))
             self.unread = int(length[0]) if framed else 0
             try:
-                user, name, action = self.route(True)
-                if action not in ('input', 'message'):
-                    raise Refused(404, 'not found')
+                user, name, action, got = self.route(True)
                 if not framed or self.unread > BODY_BYTES:
                     raise Refused(413, 'body must have Content-Length, at most %d bytes' % BODY_BYTES)
-                (panes.type if action == 'input' else panes.message)(name, user, self.body())
+                data = self.body()
+                self.guard(panes.claim, got, None if action == 'message' else data.get('id'))
+                if action == 'renew':
+                    panes.renew(name, user, data, got)
+                else:
+                    (panes.type if action == 'input' else panes.message)(name, user, data)
                 self.reply(200, {'ok': True})
             except Refused as exc:
-                self.reply(exc.status, {'ok': False, 'error': str(exc)})
+                self.refuse(exc)
                 self.take(DRAIN_S, keep=False)   # closing on a body still under way can lose the answer
 
         def do_GET(self):
             if self.path == '/healthz':
                 return self.reply(200, {'ok': True})
             try:
-                user, name, action = self.route(False)
-                if action != 'stream':
-                    raise Refused(404, 'not found')
+                user, name, _, got = self.route(False)
+                self.guard(panes.claim, got)
                 pane = panes.attach(name, user)
             except Refused as exc:
-                return self.reply(exc.status, {'ok': False, 'error': str(exc)})
+                return self.refuse(exc)
+            panes.extend(pane, got)
             log.info('panes: %r opened %s', user, name)
             reason = 'closed'
             try:
@@ -486,10 +595,13 @@ def handler(panes):
 
             def size():
                 return {'cols': pane.size[0], 'rows': pane.size[1]}
-            self.event('open', json.dumps(dict(size(), id=pane.id)))
+            self.event('open', json.dumps(dict(size(), id=pane.id, **({} if pane.until is None else {'pass': True}))))
             start = ping = sized = time.monotonic()
             while True:
                 now = time.monotonic()
+                if pane.until is not None and now >= pane.until:
+                    self.event('end', json.dumps({'reason': 'pass'}))
+                    return 'the pass ran out'
                 if now - start >= STREAM_S:
                     self.event('end', json.dumps({'reason': 'renew'}))
                     select.select([self.connection], [], [], RENEW_S)

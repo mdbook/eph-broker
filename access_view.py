@@ -123,13 +123,29 @@ class View:
         acts = actions.enabled()
         return sorted(p for p in access.AGENT_PERMISSIONS if (p in LOOKING or acts) and self.can_agent(p, name, hosts))
 
+    @staticmethod
+    def _hosts():
+        """{agent: the boxes that the fleet status names for it}"""
+        import dash
+        return {row["name"]: row.get("hosts") or () for row in dash.fleet_snapshot().get("agents") or ()}
+
+    def agent_rights(self, name):
+        """What the caller may do with the agent of this name, for a request that only has the name. One that nobody knows
+        is on no known box, as for module_access()."""
+        import actions
+        hosts = self._hosts()
+        known = name in self._agents() or name in hosts
+        if known:
+            return self.may_agent(name, hosts.get(name, ()))
+        acts = actions.enabled()
+        return sorted(p for p in access.AGENT_PERMISSIONS if (p in LOOKING or acts) and self.asked.can(p, agent=name))
+
     def module_access(self):
         """What a module that knows X-Viewer-Access is told, the same as may_agent() says for each agent."""
         import actions
 
         def agents():
-            import dash
-            hosts = {row["name"]: row.get("hosts") or () for row in dash.fleet_snapshot().get("agents") or ()}
+            hosts = self._hosts()
             return {name: self._on(name, hosts.get(name, ())) for name in {*self._agents(), *hosts}}
         may = access.AGENT_PERMISSIONS if actions.enabled() else access.AGENT_PERMISSIONS & LOOKING
         return access.for_module(self.asked.caller, self.asked.rules, agents, may)

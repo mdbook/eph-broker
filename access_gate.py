@@ -17,6 +17,7 @@ import access_file
 import access_view
 import identity
 import oidc
+import pane_pass
 import tickets
 
 log = logging.getLogger("eph-broker.access")
@@ -47,6 +48,7 @@ def check_config():
     """Called once at startup, before any worker. ValueError for a bad BROKER_ACCESS_ADMIN; a broken rules file never stops
     the broker."""
     access.emergency_admins(os.getenv("BROKER_ACCESS_ADMIN") or "")
+    pane_pass.enabled()                         # logs a key that is no good
     try:
         access_file.make_folder()
     except OSError as e:
@@ -194,7 +196,7 @@ class Request:
         if self.route is None or label == "login" and identity.mode() != "oidc":
             return self._not_found()
         ask = {"stream": self._today_stream, "module": self._today_module, "view": self._today_view,
-               "action": self._today_action, "setup": self._today_setup}.get(label)
+               "action": self._today_action, "setup": self._today_setup, "pane": self._today_pane}.get(label)
         return ask() if ask else None
 
     def _today_stream(self):
@@ -219,6 +221,19 @@ class Request:
         allowed, self.user, why = actions.check(self.headers)
         return None if allowed else _refusal(403, NO_ACTION, lambda: self._reject(self.user, self.rest_of_action(), why),
                                              read_body=True)
+
+    def _today_pane(self):
+        """A pass without rules has no rights in it: the pane server still asks for its own group."""
+        import actions
+        if not pane_pass.enabled():
+            return self._not_found()
+        self.user = self.caller.name
+        why = identity.refusal(self.headers) or actions.not_from_the_page(self.headers) \
+            or ("" if self.caller.kind == "person" else "identity")
+        if not why:
+            return None
+        return _refusal(*((401, NOT_SIGNED_IN) if why == "no-session" else (403, NO_ACTION)),
+                        lambda: self._reject(self.user, self._verb(), why), read_body=True)
 
     def _today_setup(self):
         """Without rules nobody has broker.setup but the emergency admins: the actions group never could do that much. The
@@ -270,7 +285,7 @@ class Request:
         self.user = self.caller.name
         if not access.rules_for(self.caller, self.rules):
             return self._denied(401, NO_ACCESS if self.caller.kind == "person" else NOT_SIGNED_IN, "no-rule")
-        if route.switch and not {"stream": stream, "actions": actions}[route.switch].enabled():
+        if route.switch and not {"stream": stream, "actions": actions, "panes": pane_pass}[route.switch].enabled():
             return _refusal(404, {"error": "not found"})
         if self.method == "POST":
             why = actions.not_from_the_page(self.headers)
@@ -285,6 +300,8 @@ class Request:
                 else self._denied(403, NOT_HERE, "no-permission")
         if route.on == "body":                  # refused_in() asks again once the body says which run
             allowed = all(access.somewhere(self.caller, p, self.rules) for p in route.needs)
+        elif route.on == "agent":               # refused_agent() asks again once the body says which agent
+            allowed = any(access.somewhere(self.caller, p, self.rules) for p in route.needs)
         elif route.on:
             return self.refused_on(self.subject, place=self._session_place() if route.on == "session" else None)
         else:
@@ -316,6 +333,15 @@ class Request:
             key = None
         return self.refused_on(key, () if body.get("model") is None else ("work.model",))
 
+    def refused_agent(self, name):
+        """The refusal for one agent, whose name is in the JSON body, or None. One of the permissions is enough."""
+        if self.rules is None:
+            return None
+        rights = self.view.agent_rights(name)
+        if "agents.see" not in rights:
+            return self._denied(404, {"ok": False, "error": "not found"}, "hidden", name)
+        return None if set(rights) & set(self.route.needs) else self._denied(403, NOT_HERE, "no-permission", name)
+
     def _made_up(self, key):
         """(code, body) that this route gives for a run that does not exist."""
         import dash
@@ -342,8 +368,8 @@ class Request:
         def note():
             access_file.LOG.refused(who, permission, self.method + " " + self.route.path, thing or self.subject or self.rest)
             if self.method == "POST":
-                self._reject(self.user, "module_post" if self.route.on == "module" else self.rest_of_action(), why)
-        return _refusal(code, body, note, read_body=self.route.name in ("action", "setup_change"))
+                self._reject(self.user, self._verb(), why)
+        return _refusal(code, body, note, read_body=self.route.name in ("action", "setup_change", "pane_pass"))
 
     # ------------------------------------------------------------ for the handlers
 
@@ -399,6 +425,10 @@ class Request:
 
     def time_left(self):
         return identity.time_left(self.headers) if self._has_session() else math.inf
+
+    def _verb(self):
+        """What the log of refused actions calls this POST."""
+        return {"module": "module_post", "agent": "pane_pass"}.get(self.route.on) or self.rest_of_action()
 
     def rest_of_action(self):
         return self.path[len("/actions/"):]

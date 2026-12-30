@@ -248,11 +248,24 @@ def _ts(v):
     return None
 
 
+class Cut(str):
+    """A text that was cut for the page. `whole` is what it was cut from, so that access_view.View.text() finds a name that
+    the cut left out or left half of."""
+
+
+def _cut(text, limit):
+    if len(text) <= limit:
+        return text
+    out = Cut(text[:limit])
+    out.whole = text
+    return out
+
+
 def _scalar(v):
     """Agent-controlled values ride /state as plain scalars only (the page escapes them all)."""
     if v is None or isinstance(v, (bool, int, float)):
         return v
-    return str(v)[:200]
+    return _cut(str(v), 200)
 
 
 def _first(a, *names):
@@ -332,7 +345,7 @@ def ledger_excerpt(s):
     s = re.sub(r"^\s*(?:[-*>]\s+)+", "", str(s)).strip()
     if len(s) > 2 and s[0] == s[-1] == "_":         # a whole-line _italic_ note
         s = s[1:-1].strip()
-    return s[:200] or None
+    return _cut(s, 200) or None
 
 
 def _ledger_age(cwd, now):
@@ -761,10 +774,11 @@ def hist_param(path):
     return min(max(int(m.group(1)), HISTORY_PAGE), stream.HISTORY_MAX) if m else HISTORY_PAGE
 
 
-def snapshot(broker, cap=None, hist=HISTORY_PAGE):
+def snapshot(broker, cap=None, hist=HISTORY_PAGE, view=None):
     """Build the JSON-safe state view. Pure read: takes each lock briefly and NEVER holds two at once
     (coalescer.lock and adapter._lock are acquired in separate blocks; holding both would deadlock
-    against any path that takes them in the other order)."""
+    against any path that takes them in the other order). `view` (access_view.View) leaves out what the caller may not see,
+    before anything is counted or cut, and gives every row its `may`."""
     now = time.time()
 
     with broker.coalescer.lock:
@@ -784,8 +798,16 @@ def snapshot(broker, cap=None, hist=HISTORY_PAGE):
     for row in live:
         row["route"] = _scalar(stamps.get(row["key"])) or None
 
-    hist_all = stream.history() if stream.enabled() else []
-    return {
+    hist_all = stream.history() if stream.enabled() and not view else []
+    fleet, drain, queue = fleet_snapshot(now), _drain_view(broker), _queue_view(broker, now)   # the fleet is fail-soft, cached
+    front = getattr(getattr(broker, "semaphore", None), "front", None)
+    if view:
+        fleet, drain = view.fleet(fleet), view.drain(drain)
+        hist_all = view.placed(stream.placed_history()) if stream.enabled() else []
+        live, workers, stopped = view.runs(live), view.runs(workers), view.runs(stopped)
+        pending, queue = view.runs(pending, waits=True), view.runs(queue, waits=True)
+        front = front if front is not None and view.sees_key(front) else None
+    out = {
         "ok": True,
         "now": now,
         "stream_enabled": stream.enabled(),      # page shows per-row stream links only when on
@@ -807,15 +829,18 @@ def snapshot(broker, cap=None, hist=HISTORY_PAGE):
             "echo_dropped": getattr(broker.echo_guard, "dropped", 0),
             "allowlist_rejected": getattr(broker, "rejected", 0),
         },
-        "fleet": fleet_snapshot(now),   # fail-soft, cached
-        "drain": _drain_view(broker),
+        "fleet": fleet,
+        "drain": drain,
         # Page labels from site config: the instance name beside the logo and the ticket link template
         # (TICKET_URL_TEMPLATE, `{}` = ticket id; the page links only http(s) templates).
         "instance": os.getenv("DASH_INSTANCE_NAME", "")[:60],
         "ticket_url": os.getenv("TICKET_URL_TEMPLATE", "")[:300],
-        "queue": _queue_view(broker, now),
-        "next_subject": getattr(getattr(broker, "semaphore", None), "front", None),
+        "queue": queue,
+        "next_subject": front,
     }
+    if view and not view.all_work:
+        del out["counters"]                      # they count the whole broker
+    return out
 
 
 QUEUE_SCAN = 500   # intake rows read per poll; the page lists distinct subjects from these, oldest first
@@ -863,7 +888,7 @@ def _event_title(events):
     """Use titles already carried by intake; never fetch ticket data during a state poll."""
     for event in reversed(events):
         if isinstance(event, dict) and isinstance(event.get("title"), str) and event["title"].strip():
-            return event["title"][:300]
+            return _cut(event["title"], 300)
     return None
 
 
@@ -935,11 +960,12 @@ def unknown_run(key):
     return 404, {"ok": False, "subject_key": key, "status": "unknown"}
 
 
-def run_status(broker, key):
+def run_status(broker, key, view=None):
     """(http code, body) for GET /runs/<key>. Pure read, same lock discipline as snapshot (one lock at a time).
     status: pending (collecting a burst), waiting (repo lock / turn cap), running / idle / closing (live), stopped (the
     try limit stopped it, with reason and last failure), completed (finished cleanly
-    and not re-armed since), else 404 unknown. completed_at is kept for the last MAX_COMPLETED subjects only."""
+    and not re-armed since), else 404 unknown. completed_at is kept for the last MAX_COMPLETED subjects only.
+    `view` (access_view.View) leaves out what the caller may not see; the run itself is one they may."""
     if not isinstance(key, str) or not _RUN_KEY_RE.fullmatch(key):
         return unknown_run(key)
     now = time.time()
@@ -950,9 +976,13 @@ def run_status(broker, key):
         pend = _pending_view(key, p, now, c.pending_held_by().get(key)) if p else None
         stopped = next((s for s in (c.stopped_view() if hasattr(c, "stopped_view") else []) if s["key"] == key), None)
     worker = next((_worker_view(k, wk, now) for k, wk in _worker_items(broker) if k == key), None)
+    if view:
+        live, worker, stopped = (next(iter(view.runs([row])), None) if row else None for row in (live, worker, stopped))
+        pend = next(iter(view.runs([pend], waits=True)), None) if pend else None
     if live:
         status = _RUN_STATUS.get(live["state"], live["state"])
         reason = _waiting_items(broker).get(key)
+        reason = view.text(reason) if view else reason
         if reason and live["state"] in ("open_running", "open_idle"):
             live["waiting"], status = reason, "waiting"
     elif pend:
@@ -1120,6 +1150,7 @@ PAGE = r"""<!DOCTYPE html>
   @media (prefers-reduced-motion:reduce){.sw,.sw::after{transition:none}}
   .lnk{color:var(--brand);font-weight:600;text-decoration:none;background:none;border:0;padding:0;cursor:pointer;font-size:14px}
   .lnk:hover{text-decoration:underline}
+  .signout{font-size:inherit;display:inline-block;padding:12px 8px}
 
   /* ---- status icons: shape + colour, always next to a word */
   .st{width:16px;height:16px;flex:none;display:inline-grid;place-items:center;border-radius:50%;font:700 10px/1 system-ui,sans-serif}
@@ -1965,10 +1996,10 @@ function needsYou(d){
   const dr = d.drain || {}, out = [];
   if(dr.error) out.push({k: 'block', key: null, head: 'The intake journal reports an error',
     sub: String(dr.error) + '. New runs cannot start until it is fixed.'});
-  for(const key of dr.recovery_subjects || []) out.push({k: 'block', key: String(key),
+  for(const key of dr.recovery_subjects || []) out.push({k: 'block', key: String(key), may: (dr.recovery_may || {})[key],
     head: 'Launch outcome unknown after a restart', sub: 'New runs are blocked until you settle this one.'});
   // A ticket the try limit stopped never starts again on its own: rewrite, fix or drop it.
-  for(const s of d.stopped || []) out.push({k: 'block', key: String(s.key), stopped: true, head: String(s.reason),
+  for(const s of d.stopped || []) out.push({k: 'block', key: String(s.key), may: s.may, stopped: true, head: String(s.reason),
     sub: 'Last try: ' + (s.last || 'unknown') + '. Rewrite, fix or drop the ticket, then reset and run it again.'});
   return out;
 }
@@ -1995,11 +2026,11 @@ function allRuns(d, D){
   const rows = [];
   for(const w of D.running){
     const t0 = D.started.get(w.key);
-    rows.push({key: w.key, w, live: true, k: w.in_turn ? 'run' : 'idle', word: w.in_turn ? 'Running' : 'Idle', grp: 'running',
+    rows.push({key: w.key, may: w.may, w, live: true, k: w.in_turn ? 'run' : 'idle', word: w.in_turn ? 'Running' : 'Idle', grp: 'running',
       model: w.model_label || w.model, started: t0, time: t0 != null ? d.now - t0 : w.turn_age, tokens: w.tokens});
   }
-  for(const x of D.waiting) rows.push({key: x.key, w: D.wk.get(x.key), k: 'wait', word: 'Waiting', why: x.why, grp: 'waiting', route: x.route});
-  for(const h of previous(d)) rows.push({key: h.key, past: h.session, k: 'off', word: 'Ended', grp: 'finished', started: h.ts,
+  for(const x of D.waiting) rows.push({key: x.key, may: x.may, w: D.wk.get(x.key), k: 'wait', word: 'Waiting', why: x.why, grp: 'waiting', route: x.route});
+  for(const h of previous(d)) rows.push({key: h.key, may: h.may, past: h.session, k: 'off', word: 'Ended', grp: 'finished', started: h.ts,
     model: h.model, harness: h.harness, tokens: h.tokens, ended: h.ended, time: h.ended != null ? h.ended - h.ts : null});
   return rows;
 }
@@ -2016,25 +2047,32 @@ function runCard(r, inView){
     ['Last activity', w.last_activity ? agoT(now - w.last_activity) : null]]
     .concat(showHarness ? [['Backend', w.backend], ['Steps', w.items], ['Session', r.past || w.session]] : [])
     .filter(p => p[1] !== null && p[1] !== undefined && p[1] !== '');
+  const model = !brokerMay || (settings && allowed(r, 'work.model'));    // the list of models comes with the settings
   const open = !inView && r.grp !== 'waiting'
     ? '<button class="btn' + (r.past ? '' : ' pri') + '" data-key="' + esc(r.key) + '"' + (r.past ? ' data-past="' + esc(r.past) + '"' : '') + '>'
       + (r.past ? 'Open transcript' : 'Watch live') + '</button>' : '';
-  const ctl = !can ? '' : r.live ? actBtn('Cancel run', 'cancel', {subject_key: r.key}, {bad: true, done: 'Cancelled ' + nm.ref,
+  const ctl = !allowed(r, r.live ? 'work.cancel' : 'work.rerun') ? '' : r.live ? actBtn('Cancel run', 'cancel', {subject_key: r.key}, {bad: true, done: 'Cancelled ' + nm.ref,
       confirm: 'Cancel ' + nm.ref + '? The worker stops now and the ticket will not start again on its own.'})
     : r.grp === 'finished' && tid(r.key) && !(lastState && lastState.live.some(l => l.key === r.key))
-      ? '<div class="rerun"><div class="rerun-controls">' + modelPick(r.key)
+      ? '<div class="rerun"><div class="rerun-controls">' + (model ? modelPick(r.key) : '')
         + actBtn('Run again', 'rerun', {task_id: Number(tid(r.key))}, {done: 'Queued ' + nm.ref + ' to run again', pickFor: r.key})
-        + '</div>' + rerunHint(r.key) + '</div>' : '';
+        + '</div>' + (model ? rerunHint(r.key) : '') + '</div>' : '';
   return (inView ? '<h3>Run</h3>' : '<div class="ref">' + esc(nm.ref) + '</div><h3>' + esc(nm.title || nm.ref) + '</h3>')
     + '<dl class="kv">' + kv.map(([k, v]) => '<dt>' + esc(k) + '</dt><dd>' + esc(v) + '</dd>').join('') + '</dl>'
     + (open || url || ctl ? '<div class="acts">' + open + (url ? '<a class="btn" href="' + esc(url) + '" target="_blank" rel="noopener">Open ticket</a>' : '') + ctl + '</div>' : '');
 }
+// What this viewer may press. With access rules every row of /state has `may` and GET /actions lists the broker-wide
+// permissions. Without them brokerMay stays null and `can` alone decides.
+let brokerMay = null;
+function allowed(row, permission){ return can && (!brokerMay || !!(row && row.may && row.may.includes(permission))); }
+function allowedHere(permission){ return can && (!brokerMay || brokerMay.includes(permission)); }
 function drainHead(dr, long){
-  const on = !!(dr && dr.enabled), durable = !!(dr && dr.durable);
+  // Somebody who can't see all work only gets `enabled`. The server still says so when pausing is not possible.
+  const on = !!(dr && dr.enabled), durable = !!(dr && (dr.durable || !('durable' in dr)));
   return '<div class="qhead"><div><b>Pause new runs</b><span class="sub">' + esc(!durable
       ? 'Unavailable: pausing needs the durable intake journal (BROKER_STATE_PATH).'
       : 'Queued tickets wait here instead of starting.' + (long ? ' Running work is not touched.' : '')) + '</span></div>'
-    + (can && durable ? '<button class="sw qstate" role="switch" aria-checked="' + on + '" aria-label="Pause new runs"'
+    + (allowedHere('broker.pause') && durable ? '<button class="sw qstate" role="switch" aria-checked="' + on + '" aria-label="Pause new runs"'
         + actAttrs('drain', {enabled: !on}, on ? 'New runs resumed' : 'New runs paused') + '></button>'
       : '<span class="qstate chip ' + (on ? 'wait' : 'mode') + '">' + (on ? 'On' : 'Off') + '</span>') + '</div>';
 }
@@ -2050,13 +2088,13 @@ function countBy(xs, f){
 }
 
 function needRow(n){
-  const url = n.key ? ticketUrl(n.key) : '';
+  const url = n.key ? ticketUrl(n.key) : '', act = allowed(n, 'work.rerun');
   return '<div>' + stIcon(n.k) + '<div><div class="h">' + (n.key ? '<span class="ref">' + esc(runName(n.key).ref) + '</span>' : '')
     + '<b>' + esc(n.head) + '</b></div><div class="s">' + esc(n.sub) + '</div></div><span></span>'
-    + '<span class="acts' + (can && n.key ? ' keep' : '') + '">' + (n.stopped ? (can && tid(n.key) ? actBtn('Reset and run again',
+    + '<span class="acts' + (act && n.key ? ' keep' : '') + '">' + (n.stopped ? (act && tid(n.key) ? actBtn('Reset and run again',
         'rerun', {task_id: Number(tid(n.key)), reset_tries: true}, {done: 'Queued ' + runName(n.key).ref + ' with a fresh try count',
         confirm: 'Run ' + runName(n.key).ref + ' again with a fresh try count? Rewrite or fix the ticket first.'}) : '')
-      : can && n.key ? actBtn('Retry', 'reconcile', {subject_key: n.key, decision: 'retry'},
+      : act && n.key ? actBtn('Retry', 'reconcile', {subject_key: n.key, decision: 'retry'},
         {done: 'Retrying ' + runName(n.key).ref,
         confirm: 'Retry ' + runName(n.key).ref + '? If the last launch did start, this runs it a second time.'})
       + actBtn('Abandon', 'reconcile', {subject_key: n.key, decision: 'abandon'}, {bad: true, done: 'Abandoned ' + runName(n.key).ref,
@@ -2089,7 +2127,7 @@ function stageRow(x, d, waiting, controls){
     + '</div><div class="s">' + esc((title(x.key).src || 'other') + ' · Age: ' + dur(x.arrived_age))
     + '</div><div class="s">' + esc(reason) + '</div></div><span></span><span class="acts">'
     + (url ? '<a class="btn ghost" href="' + esc(url) + '" target="_blank" rel="noopener">Open ticket</a>' : '')
-    + (controls && waiting && can && x.waiting === 'concurrency' ? actBtn('Move to front', 'move-to-front', {subject_key: x.key},
+    + (allowed(x, 'work.front') && controls && waiting && can && x.waiting === 'concurrency' ? actBtn('Move to front', 'move-to-front', {subject_key: x.key},
       {done: 'Selected ' + runName(x.key).ref + ' as next eligible'}) : '') + '</span></div>';
 }
 
@@ -2116,7 +2154,7 @@ function paint(d){
   $('n-needs-n').textContent = D.needs.length;
   $('n-needs').innerHTML = D.needs.length ? D.needs.map(needRow).join('') : '<p class="empty">Nothing needs you right now.</p>';
 
-  const free = D.cap == null ? null : Math.max(0, D.cap - D.used);
+  const free = D.cap == null || !d.counters ? null : Math.max(0, D.cap - D.used);
   $('n-run-n').textContent = D.cap != null ? D.running.length + ' of ' + D.cap : D.running.length;
   $('n-run').innerHTML = (D.running.length ? '<table class="tbl"><thead><tr><th>Run</th><th>Model</th><th>Time</th><th>Tokens</th><th aria-label="Actions"></th></tr></thead><tbody>'
     + D.running.map(w => runRow(w, D, d)).join('') + '</tbody></table>' : '<p class="empty">No workers running.</p>')
@@ -2143,7 +2181,8 @@ function paint(d){
     + '<div class="qmore"><a class="lnk" href="#runs" data-filter="finished">View history</a></div>'
     : '<p class="empty">No previous sessions recorded yet.</p>';
 
-  const c = d.counters;
+  const c = d.counters || {};
+  $('drawer').hidden = !d.counters;      // only for somebody who can see all work
   $('counters').innerHTML = [
     ['Deduped events', c.deduped], ['Dedup re-armed', c.dedup_cleared], ['Echoes dropped', c.echo_dropped],
     ['Allowlist rejected', c.allowlist_rejected], ['Queued intake events', D.drain ? D.drain.queued : null],
@@ -2195,7 +2234,7 @@ function paintQueue(d, D){
       + '<td class="m-hide">' + esc((title(q.key).src || '-') + (q.kind === 'rerun' ? ' (rerun)' : '')) + '</td>'
       + '<td class="num m-sub">' + esc(q.events + (q.events === 1 ? ' event' : ' events')) + '<div class="s2' + (queueWhy(q, d) === queueWhy({}, d) ? ' g' : '') + '">' + esc(queueWhy(q, d)) + '</div></td>'
       + '<td class="num m-end">' + esc(q.kind === 'slot' ? 'Waiting for slot' : agoT(q.arrived_age)) + '</td>'
-      + '<td>' + (q.key === d.next_subject ? '<span class="tag">Next eligible</span>' : can && q.movable
+      + '<td>' + (q.key === d.next_subject ? '<span class="tag">Next eligible</span>' : allowed(q, 'work.front') && q.movable
         ? actBtn('Move to front', 'move-to-front', {subject_key: q.key}, {done: 'Selected ' + runName(q.key).ref + ' as next eligible'}) : '')
       + '</td></tr>').join('')
     : '<tr><td colspan="6" class="empty">Nothing queued.</td></tr>';
@@ -2275,7 +2314,7 @@ function paintDetail(){
   $('d-badge').innerHTML = selectedPast ? badge('Previous session', 'done')
     : stateBadge(sessions(d).find(x => x.key === selected) || {key: selected, live: null, worker: null});
   if(!picking('d-stats')) $('d-stats').innerHTML = runCard(row, true);
-  $('d-msg').hidden = !(can && !selectedPast && d.live.some(l => l.key === selected));
+  $('d-msg').hidden = selectedPast || !d.live.some(l => l.key === selected && allowed(l, 'work.message'));
   const prev = (d.history || []).filter(h => h.key === selected);
   $('d-prev-w').hidden = prev.length < 2;   // one session is just this run
   $('d-prev').innerHTML = prev.map(h => '<button class="row" data-key="' + esc(h.key) + '" data-past="' + esc(h.session) + '"'
@@ -2326,14 +2365,16 @@ function openStream(key, past){
   };
 }
 // EventSource can't see the HTTP status of a refused connect, so ask /stream-status WHY and say it plainly
-// (403 not authorized / 503 over BROKER_STREAM_MAX / 404 worker already ended) instead of a red catch-all.
+// (401 signed out / 403 not authorized / 503 over BROKER_STREAM_MAX / 404 worker already ended) instead of a red catch-all.
 async function explainClose(key, past){
-  if(past){ svStatus('previous session unavailable', ''); return; }
-  let j = null;
-  try{ const r = await fetch('/stream-status/' + encodeURIComponent(key), {cache:'no-store'}); if(r.ok) j = await r.json(); }catch(e){}
-  if(key !== selected || selectedPast || es) return;   // the operator moved on while we asked
+  let j = null, out = false;
+  try{ const r = await fetch('/stream-status/' + encodeURIComponent(key), {cache:'no-store'});
+    out = r.status === 401; if(r.ok) j = await r.json(); }catch(e){}
+  if(key !== selected || selectedPast !== past || es) return;   // the operator moved on while we asked
   const st = j ? j.status : null;
-  if(st === 403) svStatus('not authorized', 'bad');
+  if(out || st === 401) svStatus('signed out: reload the page to sign in', 'bad');
+  else if(past) svStatus('previous session unavailable', '');
+  else if(st === 403) svStatus('not authorized', 'bad');
   else if(st === 503) svStatus('stream limit reached (' + j.max + ')', 'warn');
   else if(st === 404){
     const h = ((lastState && lastState.history) || []).find(x => x.key === key);
@@ -2351,8 +2392,9 @@ let can = false, settings = null;
 const rerunModel = {};       // subject key -> model picked for "Run again" (survives the 5-second repaint)
 const rerunOptions = new Map(); // current ticket row, not the row/model of a historical session
 async function loadCan(){
-  try{ const r = await fetch('/actions', {cache:'no-store'}); can = r.ok && (await r.json()).allowed === true; }catch(e){ can = false; }
-  if(can) await loadSettings();
+  try{ const r = await fetch('/actions', {cache:'no-store'}); const j = r.ok ? await r.json() : {};
+    can = j.allowed === true; brokerMay = Array.isArray(j.may) ? j.may : null; }catch(e){ can = false; }
+  if(allowedHere('broker.settings')) await loadSettings(); else paintSettings();
 }
 async function loadSettings(){
   try{ const r = await fetch('/actions/settings', {cache:'no-store'}); settings = r.ok ? await r.json() : null; }catch(e){ settings = null; }
@@ -2405,11 +2447,11 @@ function rerunHint(key){
       + '<button class="lnk" data-rerun-default="' + esc(key) + '">Use row default</button>' : '') + '</p>';
 }
 function paintSettings(){
-  const s = settings;
-  $('s-w').hidden = !(can && s);
-  $('s-unavailable').hidden = !!(can && s);
-  $('s-unavailable').textContent = can ? 'Worker and group settings could not be loaded.' : 'Worker and group settings require dashboard action access.';
-  if(!can || !s) return;
+  const s = settings, open = allowedHere('broker.settings');
+  $('s-w').hidden = !(open && s);
+  $('s-unavailable').hidden = !!(open && s);
+  $('s-unavailable').textContent = open ? 'Worker and group settings could not be loaded.' : 'Worker and group settings require dashboard action access.';
+  if(!open || !s) return;
   const backends = ['claude'].concat(s.models.filter(m => !NATIVE.includes(m)));
   const off = s.writable ? '' : ' disabled';
   $('s-sub').textContent = !s.writable ? 'Read-only: the broker cannot write its routing overrides file, so changes here cannot be saved.'
@@ -2439,7 +2481,7 @@ async function saveSetting(body, done){
   const j = r ? await r.json().catch(() => ({})) : {};
   if(r && r.ok && j.settings){ settings = j.settings; rerunOptions.clear(); toast(done); }
   else {
-    if(r && (r.status === 403 || r.status === 404)) can = false;
+    if(r && !brokerMay && (r.status === 403 || r.status === 404)) can = false;
     toast(j.error || 'Failed: ' + (r ? 'HTTP ' + r.status : 'network error'), true);
   }
   paintSettings();
@@ -2491,7 +2533,7 @@ async function act(verb, body, done){
       headers: {'Content-Type': 'application/json', 'X-Broker-Action': '1'}});
     const j = await r.json().catch(() => ({}));
     if(!r.ok){
-      if(r.status === 403 || r.status === 404){ can = false; paintSettings(); if(lastState) paint(lastState); }
+      if(!brokerMay && (r.status === 403 || r.status === 404)){ can = false; paintSettings(); if(lastState) paint(lastState); }
       toast(j.error || 'Failed: HTTP ' + r.status, true);
       return false;
     }
@@ -2724,11 +2766,17 @@ FILL_CSS = (
 ) % {"f": FILL}
 
 
-def module_page(modules):
+SIGN_OUT = '\n  <a class="lnk signout" href="/auth/logout">Sign out</a>'
+
+
+def module_page(modules, sign_out=False):
+    """The page with the given modules. `sign_out`: with the link for it, when the broker does the sign-in itself."""
+    foot = '<span id="foot">Read-only, refreshes every 5 seconds</span>'
+    page = PAGE.replace(foot, foot + SIGN_OUT) if sign_out else PAGE
     if not modules:
-        return PAGE
+        return page
     config = json.dumps(modules).replace("<", "\\u003c").replace("&", "\\u0026")
-    page = PAGE.replace("function route(){\n", "function route(){\n  if(moduleRoute()) return;\n")
+    page = page.replace("function route(){\n", "function route(){\n  if(moduleRoute()) return;\n")
     # A compact button at the right edge of the Agent column, level with the name. It is out of the text flow and every
     # row keeps its place free, so it never changes how a name wraps or how tall a row is.
     page = page.replace("</style>", ".ag{--qv:96px}\n"
@@ -2798,8 +2846,14 @@ function agentSummary(name){
     detail: [a.agent_type === 'tfa' ? 'Temporary' : '', HARNESS[a.runtime] || (a.runtime === 'claude' ? 'Claude Code' : a.runtime)]
       .filter(Boolean).join(' · ')};
 }
+// With access rules a module takes an action only from somebody with every permission on every agent.
+const AGENT_ACTS = ['agents.answer', 'agents.compact', 'agents.message', 'agents.pane', 'agents.read', 'agents.stop', 'agents.type'];
+function moduleActs(){
+  const agents = (lastState && lastState.fleet && lastState.fleet.agents) || [];
+  return can && (!brokerMay || (agents.length > 0 && agents.every(a => AGENT_ACTS.every(p => allowed(a, p)))));
+}
 function viewerContext(m, signal, agentName){
-  return {baseUrl: '/viewer/' + m.name + '/', canAct: can, signal, agentName, agentSummary,
+  return {baseUrl: '/viewer/' + m.name + '/', canAct: moduleActs(), signal, agentName, agentSummary,
     ticketUrl: n => ticketUrl('vikunja:task:' + n),
     openAgent: name => { location.hash = '#module/' + m.name + '/' + encodeURIComponent(name); }};
 }
@@ -2827,6 +2881,7 @@ function downViewer(m, s, error){
   card.appendChild(el('p', null, error || s.last_error || 'Waiting for the module.'));
   if(can && m.child){
     const b = el('button', 'btn', 'Reload');
+    b.hidden = !allowedHere('broker.modules');
     b.onclick = async () => { b.disabled = true; await act('module_reload', {name: m.name}, 'Reload requested'); await pollViewers(); };
     card.appendChild(b);
   }
@@ -2864,7 +2919,7 @@ async function renderViewer(m){
   if(r.section.hidden) return;
   let agentName;
   try{ agentName = decodeURIComponent(location.hash.split('/').slice(2).join('/')) || null; }catch(e){ agentName = null; }
-  const token = () => JSON.stringify([s.version, s.restarts, s.since, agentName, can]);
+  const token = () => JSON.stringify([s.version, s.restarts, s.since, agentName, moduleActs()]);
   if(r.token === token()) return;
   clearViewer(r); r.token = token(); r.abort = new AbortController();
   const abort = r.abort;
@@ -2951,6 +3006,7 @@ function paintModuleSettings(){
     row.append(el('span'), info, el('span'));
     if(can && m.child){
       const reload = el('button', 'btn', 'Reload');
+      reload.hidden = !allowedHere('broker.modules');
       reload.onclick = async () => { reload.disabled = true; await act('module_reload', {name: m.name}, 'Reload requested'); await pollViewers(); };
       row.appendChild(reload);
     }

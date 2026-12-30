@@ -47,6 +47,10 @@ class Refused(Exception):
     """A sign-in that must not succeed. The text goes to the log and never holds a secret."""
 
 
+class Unreachable(Refused):
+    """The provider, or what is in front of it, did not answer or is not up, so trying again later may help."""
+
+
 # ---------------------------------------------------------------- settings
 
 def _url_ok(url, allow_loopback_http):
@@ -138,26 +142,52 @@ def _digest(value):
 # ---------------------------------------------------------------- sessions
 
 class Sessions:
-    """digest of the session id -> {user, groups, created, issuer, client}, in memory and in sessions_path()."""
+    """digest of the session id -> {user, groups, created, issuer, client}, in memory and in sessions_path().
+
+    A file that is there but can't be read may be fine a moment later. Until then it is read again on every use and never
+    written, so nobody's session is lost: what happens meanwhile is kept in memory and added once the file can be read. A
+    file that is no sessions file is renamed to <name>.unreadable, for an admin to look at."""
 
     def __init__(self):
         self._lock = threading.Lock()
         self._path = None
-        self._all = None                        # loaded on first use
+        self._all = {}
+        self._loaded = False                    # on first use, and again while the file can't be read
+        self._ended = set()                     # digests signed out while it couldn't
+        self._told = False
 
     def _load(self):
-        if self._all is not None:
+        if self._loaded:
             return
-        self._path, self._all = sessions_path(), {}
+        self._path, found = sessions_path(), {}
         try:
             with open(self._path, encoding="utf-8") as f:
-                found = json.load(f)
-            self._all = {k: r for k, r in found.items() if self._valid(r)}
+                found = {k: r for k, r in json.load(f).items() if self._valid(r)}
         except FileNotFoundError:
             pass
-        except (OSError, ValueError, AttributeError) as e:
-            log.error("oidc: sessions file %s not readable (%s), everybody has to sign in again", self._path,
-                      type(e).__name__)
+        except OSError as e:
+            if not self._told:
+                log.error("oidc: sessions file %s not readable (%s). It is left alone and read again on the next request; "
+                          "until then the people in it are signed out", self._path, type(e).__name__)
+            self._told = True
+            return
+        except (ValueError, AttributeError, RecursionError) as e:
+            self._set_aside(e)
+        changed = bool(self._all or self._ended)
+        self._all = {**{k: r for k, r in found.items() if k not in self._ended}, **self._all}
+        self._loaded, self._ended = True, set()
+        if changed:
+            self._save()
+
+    def _set_aside(self, why):
+        aside = self._path + ".unreadable"
+        try:
+            os.replace(self._path, aside)
+            kept = "It is kept as " + aside
+        except OSError as e:
+            kept = "It could not be renamed (%s)" % type(e).__name__
+        log.error("oidc: sessions file %s is not one (%s), everybody has to sign in again. %s", self._path,
+                  type(why).__name__, kept)
 
     @staticmethod
     def _valid(r):
@@ -173,6 +203,8 @@ class Sessions:
         return max_age() - age if ours and age >= -CLOCK_SKEW_S else 0
 
     def _save(self):
+        if not self._loaded:
+            return                              # it would replace the sessions that could not be read
         tmp = None
         try:
             os.makedirs(os.path.dirname(self._path), mode=0o700, exist_ok=True)
@@ -195,11 +227,17 @@ class Sessions:
             self._load()
             self._all = {k: r for k, r in self._all.items() if self._left(r) > 0}
             if replaces:
-                self._all.pop(_digest(replaces), None)
+                self._forget(replaces)
             self._all[_digest(sid)] = {"user": user, "groups": groups, "created": time.time(), "issuer": issuer,
                                        "client": client}
             self._save()
         return sid
+
+    def _forget(self, sid):
+        """The record that is gone now, None when there was none."""
+        if not self._loaded and len(self._ended) < LOGINS_MAX:      # anyone can ask for a sign-out, so there is a limit
+            self._ended.add(_digest(sid))
+        return self._all.pop(_digest(sid), None)
 
     def find(self, sid):
         """(record, seconds left) of a session that is still good, else (None, 0)."""
@@ -213,7 +251,7 @@ class Sessions:
         """The user it belonged to, or None when there was no such session."""
         with self._lock:
             self._load()
-            record = self._all.pop(_digest(sid), None)
+            record = self._forget(sid)
             if record:
                 self._save()
         return record["user"] if record else None
@@ -250,9 +288,10 @@ def _fetch(url, data=None, headers=None):
         raise
     except urllib.error.HTTPError as e:
         with e:
-            raise Refused("the provider answered %d%s" % (e.code, _error_code(e))) from None
+            kind = Unreachable if e.code in (502, 503, 504) else Refused
+            raise kind("the provider answered %d%s" % (e.code, _error_code(e))) from None
     except Exception as e:                      # URLError, TLS, timeout, broken HTTP
-        raise Refused("no answer from the provider (%s)" % type(getattr(e, "reason", e)).__name__) from None
+        raise Unreachable("no answer from the provider (%s)" % type(getattr(e, "reason", e)).__name__) from None
     if len(raw) > MAX_ANSWER_BYTES:
         raise Refused("the provider's answer is too big")
     try:
@@ -289,7 +328,7 @@ def discover(cfg):
             _discovery.clear()
             _discovery[cfg.issuer] = (time.monotonic() + ttl, found)
     if isinstance(found, Refused):
-        raise Refused(str(found))
+        raise type(found)(str(found))
     return found
 
 
@@ -428,6 +467,9 @@ def serve(handler, route):
     """GET on one of ROUTES. The caller has checked that the mode is oidc."""
     try:
         return {LOGIN: _login, CALLBACK: _callback, LOGOUT: _logout}[route](handler)
+    except Unreachable as e:
+        log.warning("oidc: sign-in not possible: %s", e)
+        return _answer(handler, 503, "The sign-in provider does not answer. Open %s to try again in a moment." % HOME)
     except Refused as e:
         log.warning("oidc: sign-in refused: %s", e)
         return _answer(handler, 403, "Sign-in failed. Open %s to try again. The broker's log has the reason." % HOME)

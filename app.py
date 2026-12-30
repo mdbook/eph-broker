@@ -31,6 +31,7 @@ from echo_guard import EchoGuard, RunRegistry
 from routing import Router, NON_TRIGGERING_EVENTS
 import routing
 import provenance
+from places import Places
 from prompts import PromptLoader, warn_ignored_site_copies
 from runtime_settings import loosened_defaults
 from envelope import EnvelopeParser
@@ -635,6 +636,7 @@ class Broker:
                                 if time.time() - ts < RERUN_SEEN_TTL_S}
         self._rerun_lock = threading.Lock()
         self.adapter.state_store = self.state
+        self.places = self.adapter.places = Places(self.state)   # kind and repo of each subject's last run (access rules)
         self.adapter.results.attach(self.state)   # results an earlier process could not post are owed again
         from routing_overrides import OVERRIDES
         OVERRIDES.set_commit_canary_check(self.adapter.has_commit_canary)
@@ -2143,9 +2145,9 @@ class Broker:
         if busy:
             audit("refused-live-worker", key)
             if held_by:
-                return 409, {"ok": False, "error": "pending (held behind same-repo follow-up " +
+                return 409, {"ok": False, "error": C.HELD_BEHIND +
                              ", ".join(held_by) + ") on this subject (no double-spawn)"}
-            return 409, {"ok": False, "error": "a worker is live or pending on this subject (no double-spawn)"}
+            return 409, {"ok": False, "error": C.NO_DOUBLE_SPAWN}
         ticket = self._ticket(tickets.ref_from_key(key))
         if ticket is None or ticket.creator is None:
             audit("refused-ticket-unreadable", key)
@@ -2830,28 +2832,31 @@ class Handler(BaseHTTPRequestHandler):
     def _route_viewer_status(self, asked):
         if not asked.host:
             return self._reply(404, {"error": "not found"})
-        return self._reply(200, asked.host.status(self.headers, asked.opens))
+        status = asked.host.status(self.headers, asked.opens)
+        return self._reply(200, asked.view.modules(status) if asked.view else status)
 
     # Dashboard: READ-ONLY insight into what is running and its state. Its control verbs are a separate
     # POST path, actions.py. Every check is made IN THE APP (loopback :8787 is reachable by anything on the
     # host; the reverse-proxy IP guard is documented defense-in-depth only).
     def _route_state(self, asked):
         try:
-            return self._reply(200, dash.snapshot(BROKER, cap=CONCURRENCY, hist=dash.hist_param(self.path)))
+            return self._reply(200, dash.snapshot(BROKER, cap=CONCURRENCY, hist=dash.hist_param(self.path),
+                                                  view=asked.view))
         except Exception as e:
             log.exception("dash snapshot failed: %s", e)
-            return self._reply(500, {"ok": False, "error": str(e)})
+            return self._reply(500, {"ok": False, "error": "the state could not be read, see the broker's log"
+                                     if asked.view else str(e)})
 
     def _route_run(self, asked):
         """Read-only status of one subject (dash.run_status)."""
-        return self._reply(*dash.run_status(BROKER, asked.subject))
+        return self._reply(*dash.run_status(BROKER, asked.subject, asked.view))
 
     def _route_fleet_status(self, asked):
         """Read-only state of each standing agent (fleetctl/status.py)."""
         fleet = fleet_status.detail(*_fleet_parts())
         if fleet is None:
             return self._reply(404, {"ok": False, "error": "fleetctl is off"})
-        return self._reply(200, {"ok": True, **fleet})
+        return self._reply(200, {"ok": True, **(asked.view.fleet_status(fleet) if asked.view else fleet)})
 
     def _route_stream(self, asked):
         """Live transcript SSE (default OFF; key/uuid checks + cap live in stream.py)."""
@@ -2877,7 +2882,7 @@ class Handler(BaseHTTPRequestHandler):
     def _route_page(self, asked):
         b = dash.module_page([dict(name=n, label=m.config["label"], child=bool(m.config["cmd"]))
                               for n, m in asked.host.modules.items() if asked.opens(m)]
-                             if asked.host else []).encode()
+                             if asked.host else [], sign_out=identity.mode() == "oidc").encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(b)))
@@ -2895,7 +2900,7 @@ class Handler(BaseHTTPRequestHandler):
         healthy = not (drain["error"] or drain["recovery_required"] or drain["dispatching"])
         if not full:
             return self._reply(200 if healthy else 503, {"ok": healthy})
-        health = {"ok": healthy, "drain": drain,
+        health = {"ok": healthy, "drain": asked.view.recovery(drain) if asked.view else drain,
                   "pending": len(BROKER.coalescer.pending),
                   "live_workers": drain["live_workers"],
                   "echo_dropped": BROKER.echo_guard.dropped,
@@ -2909,10 +2914,11 @@ class Handler(BaseHTTPRequestHandler):
                   "issue_author_allowlist": sorted(routing.ISSUE_AUTHOR_ALLOWLIST)}
         # zulip counters, only while a zulip listener can run; getattr: a minimal/fake broker may lack it
         zh = BROKER.zulip_wake.health() if getattr(BROKER, "zulip_wake", None) else None
-        if zh and (zh.get("wake_enabled") or zh.get("autoreply_enabled")):
+        agents = asked.rules is None or asked.can("agents.see")
+        if agents and zh and (zh.get("wake_enabled") or zh.get("autoreply_enabled")):   # its listeners are named after them
             health["zulip"] = zh
         # information only: a stuck sweep shows here and never changes `ok` or the status code
-        fleet = fleet_status.summary(*_fleet_parts()) if asked.rules is None or asked.can("agents.see") else None
+        fleet = fleet_status.summary(*_fleet_parts()) if agents else None
         if fleet is not None:
             health["fleetctl"] = fleet
         return self._reply(200 if healthy else 503, health)

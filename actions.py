@@ -247,7 +247,7 @@ def serve(handler, broker, verb):
     if verb == "settings" and code < 300:     # audit what the file actually changed, not what the body claimed
         target = ",".join(out["changes"]) or "no-change"
     audit(user, verb, target, "ok" if code < 300 else f"refused-{code}")
-    return handler._reply(code, out)
+    return handler._reply(code, asked.view.reply(verb, out) if asked.view else out)
 
 
 def whoami(handler):

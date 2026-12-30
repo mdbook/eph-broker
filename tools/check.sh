@@ -84,6 +84,7 @@ run 2 python3 tools/check-packaging.py fleetctl.zulip_bus
 run 2 python3 tests/test_events.py
 run 2 python3 tests/test_oidc.py
 run 2 python3 tests/test_access.py
+run 2 python3 tests/test_access_lists.py
 run 2 python3 tests/test_config.py
 run 2 python3 tests/test_quickstart.py
 run 2 python3 -m unittest discover -v -s tests -p 'test_viewer_*.py'

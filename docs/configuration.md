@@ -1018,15 +1018,17 @@ provider. Your proxy then only has to do TLS, and identity headers count for not
 4. Restart the broker and open the dashboard. A wrong or missing setting stops the broker at startup and says which one.
 
 `BROKER_OIDC_ISSUER` has to match the `issuer` in the provider's `/.well-known/openid-configuration` exactly, also the
-slash at the end. When a sign-in fails, the page only says so. The reason is in the log, on a line that starts with
+slash at the end. When a sign-in fails, the page only says so (503 while the provider does not answer).
+The reason is in the log, on a line that starts with
 `oidc:`. A provider certificate from your own CA has to be in the system's trust store, or in the file `SSL_CERT_FILE`
 names.
 
 The groups work as before: `BROKER_STREAM_GROUP`, `BROKER_ACTIONS_GROUP` and `BROKER_MODULE_<NAME>_GROUP` each name one
 group. The header settings and the proxy secret are not used in this mode.
 
-A session lasts 12 hours (`BROKER_OIDC_SESSION_MAX_AGE_S`) and survives a restart. Open `/auth/logout` to end it. That
-signs you out of the broker, not of the provider. To sign everybody out, stop the broker, delete its sessions file
+A session lasts 12 hours (`BROKER_OIDC_SESSION_MAX_AGE_S`) and survives a restart. "Sign out" at the bottom of the
+page (`/auth/logout`) ends it. That signs you out of the broker, not of the provider. To sign
+everybody out, stop the broker, delete its sessions file
 (`BROKER_OIDC_SESSIONS_PATH`) and start it again.
 
 Scripts that read the broker's status can't sign in, so give each one a token. List them in `config/site.conf` as
@@ -1094,8 +1096,9 @@ sees half of one. At least one rule without an end date has to make a person or 
   or listing has, an agent or box that is not in the fleet registry. Look for these after an edit, above all in an `except`
   list, where a typo hides nothing.
 - **To go back to the group settings**, set `BROKER_ACCESS_FILE=off` and restart. Deleting the file is not enough.
-- **Limited rules show less than they will.** The broker can't filter its lists yet. Somebody whose rules leave out an
-  agent or some work gets a 403 for `/state`, so the dashboard stays empty for them, and modules stay closed.
+- **Limited rules hide without a trace.** Somebody whose rules leave out an agent or some work finds neither in any list,
+  count or error of the broker. A title or status line that names a hidden agent is left out. A ticket that waits has no
+  known repo yet, so with rules for some repos it shows up once its run starts. Modules stay closed for them.
 - `BROKER_STREAM_GROUP` and `BROKER_ACTIONS_GROUP` are not used any more, the log says so once. A module's own group still
   counts on top of the rules.
 

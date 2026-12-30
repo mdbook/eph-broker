@@ -6,17 +6,23 @@ a person without access can find out. Signing in is a separate piece: this desig
 ## What is built
 
 The check (`access.py`), the rules file with its last good copy and the log (`access_file.py`), who is asking
-(`identity.caller`), and the lookup in `access.ROUTES` before every broker route that exists today (`access_gate.py`). Not
-yet: the `/access` routes and the page, "View as", passes for the terminal, the header for modules, closing an open stream
-when the rules change, and filtering inside lists.
+(`identity.caller`), the lookup in `access.ROUTES` before every broker route that exists today (`access_gate.py`), the
+filter for lists, counts, errors and free text in the broker's own answers (`access_view.py`), and the kind and repo of
+every run (`places.py`, and `stream.py` for the history). Not yet: the `/access` routes and the page, "View as", passes for
+the terminal, the header for modules, and closing an open stream when the rules change.
 
 Until then, with a rules file:
 
-- **Lists are all or nothing.** `/state`, `/dash` and `/fleetctl/status` answer 403 to a caller who can't see everything in
-  them. The first two need `agents.see` on all agents and `work.see` on all work, the third `agents.see` on all agents.
-  `/viewer-status` needs `broker.modules`, because of `last_error`. `/health` gives the short answer instead of a 403.
-- **A run's repo is only known while its worker lives.** The broker doesn't record it yet. A run whose repo is not known is
-  covered by a plain `"all"` only. The repo is the name of the checkout's folder.
+- **A run that waits has no known repo**, because its ticket may name another one than last time. Neither has one that
+  ended before the broker recorded it. Only a plain `"all"` covers those. The repo is the name of the checkout's folder.
+- **A chat with an agent** (`zulip:<bot>:<sender>`) has the handle of the agent's bot in its key, so seeing it also takes
+  `agents.see` on that agent. The handle is looked up by the registry's `bot_env`, `name` and `bus_name`, each with and
+  without `-bot`. One that fits several agents takes the right on all of them, one that fits none takes it on every agent.
+- **An agent that could be on several boxes** is seen only with `agents.see` on all of them.
+- **While the fleet registry can't be read**, nobody knows the names of the hidden agents. Free text and chats are then
+  left out for everybody who can't see all agents.
+- **The fleet view stops at 200 agents**, before the filter. In a bigger fleet somebody with limited rules can miss agents
+  they may see.
 - **A module is closed** to everybody but those named under [Modules](#modules) for one that doesn't know the header.
 - **An open stream** keeps running after its rule is gone, until `BROKER_STREAM_MAX_S`.
 - **A rule that ends while the broker is off** is not in the log. One that ended before is logged a second time after a
@@ -335,11 +341,11 @@ Without a key in its config the pane server uses its group, as today.
 |---|---|
 | Lists: `live`, `pending`, `workers`, `stopped`, `history`, `queue`, fleet rows, `/api/agents` | Hidden rows are left out on the server, before anything is counted or cut to a page |
 | Counts: `history_total`, `in_use`, tab numbers, state counts | Counted from the rows that are left |
-| Whole-broker counters: `counters`, `drain`, `/health` | Only with `work.see` on all work. `drain` also names subjects in `recovery_subjects`. Others only get whether new work is paused |
+| Whole-broker counters: `counters`, `drain`, `/health` | Only with `work.see` on all work. `drain` also names subjects in `recovery_subjects`: a chat with a hidden agent is left out there and in `recovery_required`, also in the answers to `/actions/drain` and `/actions/reconcile`. The verdict and the status code of `/health` still count it. Others only get whether new work is paused |
 | `held_by`, `next_subject` | A hidden subject is left out. The run just says "waiting" |
 | Fleet `boxes`, `hosts`, flags | Only boxes that have an agent the caller sees |
 | Errors in the fleet block | Name no box or agent. The full text goes to the log |
-| Free text in lists: ticket title, "now" line, waiting reason, last failure | If it has the name of an agent hidden from the caller, as a whole word, the text is left out. The row looks like one that never had a title |
+| Free text in lists: ticket title, "now" line, waiting reason, last failure | If it has a name of an agent hidden from the caller (its bot's handle and its bus name too), as a whole word, the text is left out. That is checked before a text is cut to length. The row looks like one that never had a title |
 | Search | Runs in the browser over what `/state` sent, so it finds nothing hidden. A search on the server has to filter first |
 | Live streams | Checked on opening and while running, see above |
 | Error answers and response times | Same as for a made-up name |

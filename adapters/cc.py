@@ -56,6 +56,7 @@ from worktree import CutShaMismatch      # Review worktree could not be cut at t
 from worktree import push_home_repo      # fast-forward push of the inbox workers' own repo
 from worktree import LeftoverWorktree    # an earlier run's folder is in the way: no fetch or branch problem
 import inbox_accounts   # spawn-time fail-closed account gate (inbox_fact_block / UnknownInboxAccount)
+import places            # which kind and repo a run belongs to, for the access rules
 import routing   # general worker: spawn-time repo-allowlist gate (general_repo_allowed)
 from dispatch import PrioritySlots, RepoLock
 import repo_catalog  # Repo catalog (GitLab listing + clones) behind REPO_INFER_ENABLED
@@ -2873,6 +2874,7 @@ class Worker:
         # Dashboard labels: the ticket title from the spawn-time fetch and the routing domain. Display only.
         self.title = None
         self.route = None
+        self.place = None           # access.Place of this run, for the access rules
 
     def set_git_root(self, root):
         """Snapshot the git directories for the sandbox. Only before the first turn: a worker could redirect them."""
@@ -3153,6 +3155,7 @@ class CCAdapter(Adapter):
         self._inbox_push_alerts = {}              # inbox repo -> {failure cause: time of its last alert}; _push_inbox_repo
         self._review_refusals = {}                # MR review key -> refusal reason already on its ticket
         self._model_choice = {}                   # subject_key -> model for its next run (queue_model_choice)
+        self.places = None                        # places.Places, set by the broker (see _note_place)
         # The startup sweep used to run HERE (once per CCAdapter construction),
         # but the test suite constructs ~117 CCAdapter/Broker instances and every dev run shares the SAME
         # uid as the live broker process, so every `tools/check.sh` run was deleting a LIVE inbox-chat
@@ -3161,6 +3164,13 @@ class CCAdapter(Adapter):
 
     def set_coalescer(self, coalescer):
         self.coalescer = coalescer
+
+    def _note_place(self, key, route, repo):
+        """Say which kind and repo this run belongs to, for the access rules. `repo` is "" for work without one."""
+        where = places.place(getattr(route, "row_key", None), repo)
+        if self.places is not None:
+            self.places.note(key, where)
+        return where
 
     def dispatch_context(self, key, brief):
         """Advisory repo/class for pending admission; never authorizes a cut or runs inference.
@@ -4649,6 +4659,8 @@ class CCAdapter(Adapter):
         with self._lock:
             self._threads[key] = t
             self._unstarted.add(key)
+        if self.places is not None:
+            self.places.forget(key)                      # until this run's own repo is settled
         t.start()                                        # returns immediately -> tick() is never blocked
 
     def harness_binary(self, harness):
@@ -4861,6 +4873,7 @@ class CCAdapter(Adapter):
         mr_iteration = (brief.get("mr") or {}) if "mr.note" in brief.get("event_names", []) else None
         review_skipped = False                           # diff-unavailable skip: settle un-stamped (re-armable)
         code_repo = code_runner = None                   # code route's resolved repo + per-repo runner key
+        place = None                                     # access.Place, once the run's repo is settled
         choice = None                                   # one-run pick; retained in this setup's durable intent
         model_override = None                            # (backend, model) a `model:` label chose, if any
         adapter_override = None                          # model/harness choice, retained on resumed turns
@@ -5192,6 +5205,7 @@ class CCAdapter(Adapter):
                 attempted = True                          # Past the unknown-account gate -> really dispatching
                 inbox_account = account                   # Carried onto the Worker for the MCP config path
                 worker_cwd = route.repo
+                place = self._note_place(key, route, "")
             elif getattr(route, "capability", "read") in ("code", "general"):
                 # Capability alone picks this lane. An unset row repo (site.conf) used to skip it
                 # and fall into the ansible-default cut below with NO allowlist check; now every sub-path still
@@ -5381,6 +5395,7 @@ class CCAdapter(Adapter):
                 # (test_environment.prepare): an environment gap is verification evidence, not a reason to
                 # discard an otherwise useful change, so it is threaded into the brief, never a hard abort.
                 code_repo = target_repo
+                place = self._note_place(key, route, target_repo or None)
                 if defer_model and not select_model(target_repo):
                     return
                 if routing.code_judged_bash_enabled():
@@ -5504,6 +5519,7 @@ class CCAdapter(Adapter):
                     return
                 attempted = True                          # Wiki row has no spawn-time reject gate of its own
                 publish = pub
+                place = self._note_place(key, route, pub["wiki_repo_path"])
                 repo_lock = self._repo_lock(pub["wiki_repo_path"])
                 if getattr(route, "repo_lock_scope", "run") == "run":
                     self._acquire_wait(key, repo_lock, "repo_lock")
@@ -5530,6 +5546,7 @@ class CCAdapter(Adapter):
                     "mr-review route must be read_only + capability=mr-review (no-merge / builder!=acceptor)"
                 mr_review = brief.get("mr") or {}
                 repo_path = mr_review.get("repo_path") or route.repo
+                place = self._note_place(key, route, repo_path or None)
                 source_branch = mr_review.get("source_branch")
                 target_ref = mr_review.get("target_ref") or "main"
                 attempted = True                          # mr-review row has no spawn-time reject gate of its own
@@ -5642,8 +5659,11 @@ class CCAdapter(Adapter):
                     return
                 attempted = True
                 worker_cwd = wd                           # worktree stays None: nothing to remove
+                place = self._note_place(key, route, "")
             else:
                 attempted = True                          # ansible-default row has no spawn-time reject gate
+                place = self._note_place(key, route, (route.repo if getattr(route, "from_config", False)
+                                                      else getattr(self.worktree_mgr, "base_repo", None)) or None)
                 if getattr(route, "from_config", False):   # routes.json "read" row: its own repo
                     worktree = self.worktree_mgr.make(key, base_repo=route.repo)
                 else:
@@ -5659,6 +5679,7 @@ class CCAdapter(Adapter):
             steer.clear_inbox(key)                       # a previous run's undelivered message never leaks in
             worker.title = (getattr(ticket, "title", "") or "").strip()[:200] or None
             worker.route = getattr(route, "domain", None)
+            worker.place = place
             worker.repo, worker.test_runner = code_repo, code_runner   # None on every non-code route
             if getattr(route, "capability", "") == "code":
                 worker.companions = repo_companions.cut(worktree, code_repo)
@@ -6698,7 +6719,8 @@ class CCAdapter(Adapter):
             worker.stream_session = str(uuid.uuid4())
             stream_kw["session_uuid"] = worker.stream_session
             if stream.enabled():
-                stream.remember(worker.key, worker.stream_session, title=getattr(worker, "title", None))
+                stream.remember(worker.key, worker.stream_session, title=getattr(worker, "title", None),
+                                place=getattr(worker, "place", None))
         else:
             worker.stream_session = resume_session
         if test_runner == "venv":                        # same only-when-needed shape as session_uuid

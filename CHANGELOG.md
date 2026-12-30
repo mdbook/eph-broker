@@ -5,8 +5,16 @@
 - Access rules: a file, `access.json`, can say who sees and does what, with roles for people, groups and scripts, limits to
   some agents or repos, and end dates. The broker checks it on every route, and a broken or deleted file never opens
   anything. Named tokens (`BROKER_ACCESS_TOKENS`) work in both sign-in modes with it. Without the file nothing changes, except
-  that the log says once a day which scripts read `/state` or `/runs/<key>` without a name. Lists are not filtered yet, so
-  somebody with limited rules can't open them. See [docs/configuration.md](docs/configuration.md#access-rules).
+  that the log says once a day which scripts read `/state` or `/runs/<key>` without a name. See
+  [docs/configuration.md](docs/configuration.md#access-rules).
+- With access rules, somebody who may not see an agent or a ticket finds no trace of it: lists, counts, waiting reasons,
+  errors and titles are filtered for each caller. Every row in `/state` says in `may` what the caller can do with it, and the
+  dashboard draws its buttons from that. The broker now keeps the kind and repo of each run. Older history has neither, so
+  only a rule for all work shows it.
+- Signing in through the broker: the dashboard has a sign-out link, and says so when a transcript stops because you are
+  signed out. A sessions file that can't be read for a moment no longer signs everybody out, and a broken one is kept as
+  `oidc-sessions.json.unreadable`. While the provider does not answer, or what is in front of it
+  says 502, 503 or 504, a sign-in gives 503 instead of 403.
 - A live settings reload accepts the `repo-test` and `venv` test runners, in `CODE_REPO_RUNNERS` and in the
   `*_TEST_RUNNER` settings. It used to refuse them and drop every other change saved at the same time.
 - The broker can sign people in itself with any OpenID Connect provider: `BROKER_AUTH_MODE=oidc`. The dashboard, transcripts,

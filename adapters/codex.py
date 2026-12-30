@@ -740,7 +740,7 @@ class _LiveEvents:
                     view["thread_id"] = sid
                     if stream.enabled() and w.stream_session != sid:
                         w.stream_session = sid
-                        stream.remember(w.key, sid, title=getattr(w, "title", None))
+                        stream.remember(w.key, sid, title=getattr(w, "title", None), place=getattr(w, "place", None))
             elif typ == "turn.started":
                 w.turns = self.turns + 1          # one broker turn, not one per item / retry
             elif typ in ("item.started", "item.updated", "item.completed"):

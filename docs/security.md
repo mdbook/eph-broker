@@ -111,6 +111,8 @@ and a path without a line is a 404 for everybody. Without a rules file the looku
   token, until a rule names `local`. Every account and every process there counts as `local`, a named token is better.
 - **Tokens and `local` can only read**, whatever the file says. A rule that gives them more makes the file broken.
 - **What somebody may not see answers like a name that does not exist.** What they may see but not do is a 403.
+- **Lists are filtered on the server**, before anything is counted or cut to a page. Free text that names a hidden agent is
+  left out. Transcripts are not filtered: whoever may read one reads all of it.
 - **It fails closed.** A broken, unreadable or deleted file leaves the last good rules in force, also after a restart.
 - **Endpoints with a check of their own** (`/event`, `/webhooks/*`, `/rerun`, `/drain` and so on) never ask the rules.
   Whoever has the rerun token can act on every ticket.

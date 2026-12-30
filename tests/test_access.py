@@ -103,7 +103,7 @@ class Broker:
             reconcile_recovery=done, ops_rerun=Mock(side_effect=done), _ticket=lambda ref: SimpleNamespace(assignees=[], labels=[]),
             drain_status=lambda: {"error": "", "recovery_required": 0, "dispatching": False, "live_workers": 1,
                                   "recovery_subjects": [KEY]})
-        fleet = {"agents": [{"name": "willow"}]}
+        fleet = {"agents": {"willow": {"state": "alive", "context_state": None}}}
         self.patches = [
             patch.dict(os.environ, env), patch.object(app, "BROKER", self.fake), patch.object(access_file, "CHECK_S", 0),
             patch.object(access_file, "RULES", access_file.RulesFile()), patch.object(access_file, "LOG", access_file.Log()),
@@ -111,7 +111,7 @@ class Broker:
             patch.object(stream, "PROJECTS_DIR", self.tmp.name), patch.object(stream, "HISTORY_PATH", ""),
             patch.object(stream, "_hist", None), patch.object(stream, "POLL_S", 0.01),
             patch.object(app.dash, "snapshot", lambda *a, **kw: {"ok": True}),
-            patch.object(app.dash, "run_status", lambda broker, key: (200, {"ok": True, "subject_key": key})
+            patch.object(app.dash, "run_status", lambda broker, key, view=None: (200, {"ok": True, "subject_key": key})
                          if key in live else app.dash.unknown_run(key)),
             patch.object(app.fleet_status, "detail", lambda *a: fleet), patch.object(app.fleet_status, "summary", lambda *a: fleet),
             patch.object(app.modhost, "serve", lambda handler, host: handler._reply(200, {"ok": True})),
@@ -492,14 +492,14 @@ CASES = (
     ("GET", "/auth/callback", None, (404,) * 8),
     ("GET", "/auth/logout", None, (404,) * 8),
     ("GET", "/dash.html", None, (401, 401, 200, 200, 200, 200, 200, 200)),
-    ("GET", "/dash", None, (401, 401, 200, 200, 200, 200, 200, 403)),
-    ("GET", "/state", None, (401, 401, 200, 200, 200, 200, 200, 403)),
+    ("GET", "/dash", None, (401, 401, 200, 200, 200, 200, 200, 200)),
+    ("GET", "/state", None, (401, 401, 200, 200, 200, 200, 200, 200)),
     ("GET", "/runs/" + KEY, None, (401, 401, 200, 200, 200, 200, 200, 404)),
     ("GET", "/stream/" + KEY, None, (401, 401, 200, 403, 200, 200, 200, 404)),
     ("GET", "/stream-status/" + KEY, None, (401, 401, 200, 200, 200, 200, 200, 200)),
     ("GET", "/history/" + KEY + "/" + SID[:8], None, (401, 401, 200, 403, 200, 200, 200, 404)),
-    ("GET", "/fleetctl/status", None, (401, 401, 200, 200, 200, 200, 200, 403)),
-    ("GET", "/viewer-status", None, (401, 401, 403, 403, 403, 403, 200, 403)),
+    ("GET", "/fleetctl/status", None, (401, 401, 200, 200, 200, 200, 200, 200)),
+    ("GET", "/viewer-status", None, (401, 401, 200, 200, 200, 200, 200, 200)),
     ("GET", "/viewer/agents/api/agents", None, (401, 401, 404, 404, 200, 200, 200, 404)),
     ("POST", "/viewer/agents/api/x", {}, (401, 401, 404, 404, 403, 403, 200, 404)),
     ("GET", "/actions", None, (401, 401, 200, 200, 200, 200, 200, 200)),

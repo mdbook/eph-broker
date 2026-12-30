@@ -298,6 +298,11 @@ def _render_comment(evt):
             "text": hint + f"{_COMMENT_BEGIN}\n{text}\n{_COMMENT_END}"}
 
 
+# What a rerun answers while the subject has work. The first goes on with the subjects it waits for (access_view.reply).
+HELD_BEHIND = "pending (held behind same-repo follow-up "
+NO_DOUBLE_SPAWN = "a worker is live or pending on this subject (no double-spawn)"
+
+
 def normalize(evt):
     """Raw event to a stable subject_key (the THING, not the event)."""
     src = evt.get("source", "unknown")

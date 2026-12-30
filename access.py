@@ -339,7 +339,7 @@ ANY = "any rule"                # everybody with a rule
 UNKNOWN = "unknown"             # there is no such thing: 404
 
 # `on` says where the thing is in the request:
-#   ""         the broker itself, or everything (a list that is not filtered yet)
+#   ""         the broker itself, or a list, which access_view.py filters
 #   run        the rest of the path is a subject key;    session   the same, then /<session>
 #   task       the rest of the path is a ticket id;      body      subject_key or task_id in the JSON body
 #   module     the first part of the rest of the path
@@ -366,15 +366,15 @@ ROUTES = (
     _route("GET", "/auth/callback", "sign_in", NOTHING, today="login", query=True),
     _route("GET", "/auth/logout", "sign_in", NOTHING, today="login", query=True),
     _route("GET", "/dash.html", "page", ANY, today="session"),
-    _route("GET", "/dash", "state", ("agents.see", "work.see"), today="status", query=True),
-    _route("GET", "/state", "state", ("agents.see", "work.see"), today="status", query=True),
+    _route("GET", "/dash", "state", ANY, today="status", query=True),
+    _route("GET", "/state", "state", ANY, today="status", query=True),
     _route("GET", "/runs/{rest}", "run", ("work.see",), "run", "status", query=True),
     _route("GET", "/stream/{rest}", "stream", ("work.read",), "run", "stream", query=True, switch="stream"),
     # It always answers 200 with what /stream/<key> would say to this caller: forbidden, gone or ok.
     _route("GET", "/stream-status/{rest}", "stream_status", ANY, today="session", query=True),
     _route("GET", "/history/{rest}", "history", ("work.read",), "session", "stream", query=True, switch="stream"),
-    _route("GET", "/fleetctl/status", "fleet_status", ("agents.see",), today="status", query=True),
-    _route("GET", "/viewer-status", "viewer_status", ("broker.modules",), today="session", query=True),
+    _route("GET", "/fleetctl/status", "fleet_status", ANY, today="status", query=True),
+    _route("GET", "/viewer-status", "viewer_status", ANY, today="session", query=True),
     _route("GET", "/viewer/{rest}", "viewer", ("agents.read",), "module", "module"),
     _route("POST", "/viewer/{rest}", "viewer", tuple(sorted(AGENT_PERMISSIONS)), "module", "module", switch="actions"),
     _route("GET", "/actions", "actions", ANY, today="session"),

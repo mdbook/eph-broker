@@ -48,7 +48,9 @@ from a uuid the broker recorded for that exact key; the request never names a fi
 """
 import collections, glob, json, logging, os, re, socket, threading, time
 
+import access
 import access_gate
+import places
 import steer
 from identity import authorized  # noqa: F401  what access_gate asks for BROKER_STREAM_GROUP
 
@@ -144,7 +146,7 @@ def active():
 # ---------------------------------------------------------------- previous-session history
 
 _hist_lock = threading.Lock()
-_hist = None                # deque of {"key","sid","ts","title"} (+ finish() fields), lazily loaded from HISTORY_PATH
+_hist = None                # deque of {"key","sid","ts","title"} (+ kind, repo and finish() fields), lazily from HISTORY_PATH
 _hist_appends = 0           # appends since the file was last compacted
 
 
@@ -168,7 +170,7 @@ def _load():
                             continue
                         if _valid_rec(r):
                             _hist.append({"key": r["key"], "sid": r["sid"], "ts": r["ts"], "title": _title(r.get("title")),
-                                          **_end_fields(r)})
+                                          **_place_fields(places.from_record(r)), **_end_fields(r)})
                         elif isinstance(r, dict) and "ts" not in r:   # a finish() line: fold into its start
                             _merge_end(_hist, r)
             except OSError:
@@ -203,11 +205,18 @@ def _merge_end(h, r):
     return False
 
 
-def remember(key, sid, now=None, title=None):
+def _place_fields(place):
+    """The kind and repo of an access.Place for a record, without what is not known."""
+    return {k: v for k, v in (("kind", place.kind), ("repo", place.repo)) if v is not None} if place else {}
+
+
+def remember(key, sid, now=None, title=None, place=None):
     """Record a fresh stream session for `key` (called by the CC adapter right after it pins the uuid).
     `title` (the ticket title, optional) lets the dashboard name an ended run instead of showing a bare id.
+    `place` (access.Place, optional) is what the access rules go by once the run has ended.
     Best-effort: a write failure is logged, never raised into the worker spawn path."""
-    rec = {"key": key, "sid": sid, "ts": round(now if now is not None else time.time(), 1), "title": _title(title)}
+    rec = {"key": key, "sid": sid, "ts": round(now if now is not None else time.time(), 1), "title": _title(title),
+           **_place_fields(place)}
     if not _valid_rec(rec):
         return
     with _hist_lock:
@@ -252,13 +261,23 @@ def _persist(h, rec):
         log.warning("stream history write failed (%s): %s", HISTORY_PATH, e)
 
 
-def history():
-    """Newest-first view for /state: key + 8-char session prefix + start time + title, plus model, harness, tokens
-    and end time once the session has ended. Never the full uuid."""
+def placed_history():
+    """Newest first, (row for /state, access.Place of that run): key + 8-char session prefix + start time + title, plus
+    model, harness, tokens and end time once the session has ended. Never the full uuid."""
     with _hist_lock:
-        recs = list(_load())
-    return [{"key": r["key"], "session": r["sid"][:8], "ts": r["ts"], "title": r.get("title"), **_end_fields(r)}
-            for r in reversed(recs)]
+        recs = [dict(r) for r in _load()]
+    return [({"key": r["key"], "session": r["sid"][:8], "ts": r["ts"], "title": r.get("title"), **_end_fields(r)},
+             places.from_record(r)) for r in reversed(recs)]
+
+
+def history():
+    return [row for row, _ in placed_history()]
+
+
+def past_place(key, sid8):
+    """The access.Place of a recorded session, nothing known when there is none. The same one past_lookup() finds."""
+    return next((place for row, place in placed_history() if row["key"] == key and row["session"] == sid8),
+                access.Place(None, None))
 
 
 def past_lookup(key, sid8):

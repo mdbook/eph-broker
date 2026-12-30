@@ -14,6 +14,7 @@ import collections, logging, math, os, re, threading, time, urllib.parse
 
 import access
 import access_file
+import access_view
 import identity
 import oidc
 import tickets
@@ -86,8 +87,10 @@ def _note_nameless(route, headers):
                 "(BROKER_ACCESS_TOKENS)", path, agent)
 
 
-def place_of(broker, key):
-    """The access.Place of a run, from its row and its live worker. What is not known for sure stays None."""
+def place_of(broker, key, waits=None):
+    """The access.Place of a subject: of the run that is live now, else of its last one (places.py). What is not known for
+    sure stays None. That is so for a run that waits, because its ticket may name another repo than last time. `waits` says
+    whether to ask for that one, None to find out."""
     if not isinstance(key, str):
         return access.Place(None, None)
     row = (getattr(broker, "route_stamps", None) or {}).get(key)
@@ -99,8 +102,15 @@ def place_of(broker, key):
         with lock:
             worker = adapter._workers.get(key)
     repo = getattr(worker, "repo", None)
-    if isinstance(repo, str) and repo.strip("/"):
+    if isinstance(repo, str) and repo.strip("/") and not waits:
         return access.Place(kind, os.path.basename(repo.rstrip("/")))
+    coalescer = getattr(broker, "coalescer", None)
+    if waits is None:
+        waits = key in (getattr(coalescer, "pending", None) or {}) and key not in (getattr(coalescer, "live", None) or {})
+    known = getattr(broker, "places", None)
+    last = known.get(key) if known and not waits else None
+    if last and last.repo is not None and kind in (None, last.kind):    # another row by now: that was another kind of run
+        return last
     if row:
         from routing_overrides import templates
         if getattr(templates().get(row), "capability", None) in WITHOUT_REPO:
@@ -123,6 +133,7 @@ class Request:
         self.rules = access_file.RULES.current()
         self.user = ""                          # the name for logs and modules, set by the check
         self._caller = None
+        self._view = None
         self.host = getattr(broker, "module_host", None)
         on = self.route.on if self.route else ""
         self.module = self.host.modules.get(self.rest.partition("/")[0]) if self.host and on == "module" else None
@@ -140,6 +151,16 @@ class Request:
             ask = identity.who if self.rules is None else identity.caller
             self._caller = ask(self.headers, peer[0] if isinstance(peer, tuple) and peer else None)
         return self._caller
+
+    @property
+    def view(self):
+        """What the caller may find in an answer (access_view.View), None without a rules file: then it is everything."""
+        if self._view is None and self.rules is not None:
+            self._view = access_view.View(self)
+        return self._view
+
+    def place_of(self, key, waits=None):
+        return place_of(self.broker, key, waits)
 
     def _subject(self, on):
         """The subject key that the path names, None when it names none."""
@@ -243,15 +264,20 @@ class Request:
         if route.on == "body":                  # refused_in() asks again once the body says which run
             allowed = all(access.somewhere(self.caller, p, self.rules) for p in route.needs)
         elif route.on:
-            return self.refused_on(self.subject)
+            return self.refused_on(self.subject, place=self._session_place() if route.on == "session" else None)
         else:
             allowed = all(self.can(p) for p in route.needs)
         return None if allowed else self._denied(403, NOT_HERE, "no-permission")
 
-    def refused_on(self, key, extra=()):
-        """The refusal for one run, or None."""
-        place = place_of(self.broker, key)
-        if not self.can("work.see", work=place):
+    def _session_place(self):
+        """The place of the old run that the path names. The subject may be in another repo by now."""
+        import stream
+        return stream.past_place(self.subject, self.rest.rpartition("/")[2])
+
+    def refused_on(self, key, extra=(), place=None):
+        """The refusal for one run, or None. `place`: where it belongs, when that is not the subject's place now."""
+        place = place or self.place_of(key)
+        if not self.view.sees(key, place):
             return self._denied(*self._made_up(key), "hidden", key)
         missing = [p for p in self.route.needs + tuple(extra) if not self.can(p, work=place)]
         return self._denied(403, NOT_HERE, "no-permission", key, missing[0]) if missing else None

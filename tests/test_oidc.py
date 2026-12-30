@@ -542,6 +542,55 @@ def test_session_survives_a_restart_and_ends_in_time():
     ok("session: survives a restart, ends at its maximum age, and a broken file only signs people out")
 
 
+def test_a_sessions_file_that_can_not_be_read_is_kept():
+    with Broker() as b:
+        me, left = Browser(b), Browser(b)
+        me.sign_in()
+        left.sign_in()
+        path, real = oidc.sessions_path(), open
+        fails = lambda name, *a, **kw: (_ for _ in ()).throw(OSError(5, "I/O error")) if name == path else real(name, *a, **kw)
+        b.restart()
+        with patch.object(oidc, "open", fails, create=True), patch.object(oidc.log, "error") as error:
+            assert not me.signed_in() and not left.signed_in()
+            left.open("/auth/logout")
+            new = Browser(b)
+            new.sign_in()
+            assert new.signed_in() and error.call_count == 1, "said once, and signing in works"
+        gone = Browser(b)
+        assert me.signed_in() and new.signed_in() and not gone.signed_in(), "nobody lost a session"
+        b.restart()
+        assert me.signed_in() and new.signed_in(), "both are in the file"
+        assert len(oidc.SESSIONS._all) == 2, "the sign-out from meanwhile counts too"
+        with open(path, "w") as f:
+            f.write("{broken")
+        b.restart()
+        assert not me.signed_in()
+        with open(path + ".unreadable") as f:
+            assert f.read() == "{broken", "kept for an admin"
+    ok("session: a file that can't be read for a moment is not overwritten, a broken one is kept aside")
+
+
+def test_a_silent_provider_is_a_503():
+    with Broker() as b:
+        me = Browser(b)
+        asked = me.start()
+        with patch.object(oidc.urllib.request.OpenerDirector, "open", side_effect=TimeoutError()):
+            r, body = me.callback(asked)
+            assert r.status == 503 and b"does not answer" in body
+            oidc._discovery.clear()
+            assert [me.open("/auth/login")[0].status for _ in range(2)] == [503, 503], "from memory too"
+        oidc._discovery.clear()
+        for status in (502, 503, 504):          # what is in front of the provider answers
+            b.idp.status = status
+            assert me.callback(me.start())[0].status == 503, status
+        b.idp.status = 200
+        oidc._discovery.clear()
+        me.sign_in()
+        page = me.open("/dash.html")[1]
+        assert b'href="/auth/logout"' in page
+    ok("login: 503 while the provider does not answer, and the page has a sign-out link")
+
+
 def test_stream_ends_with_the_session():
     with Broker(BROKER_OIDC_SESSION_MAX_AGE_S="2") as b:
         for how in ("logout", "age"):

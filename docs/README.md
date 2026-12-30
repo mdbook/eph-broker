@@ -72,6 +72,8 @@ how it works first.
 - [trackers.md](trackers.md): the native tracker design and remaining migration. Ticket refs, Vikunja's wrapper,
   GitLab issues and a first GitHub Issues increment are built; PRs and Jira remain planned.
   These are about where tickets come from, not the harness a worker runs on.
+- [access-design.md](access-design.md): roles and permissions, a design that is not built yet. The rules file, the check
+  on every route, what somebody without access can find out, and the upgrade from the group settings.
 
 ## Standards
 

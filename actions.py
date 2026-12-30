@@ -14,6 +14,7 @@ changes, one WEB-ACTION REJECT line):
   3. The SSO identity: the same username / groups headers live streaming trusts (BROKER_STREAM_USER_HEADER,
      BROKER_STREAM_GROUPS_HEADER, BROKER_STREAM_GROUPS_SEP), and BROKER_ACTIONS_GROUP must be an exact member
      of the groups header. Unset group = every action 403s.
+     With BROKER_AUTH_MODE=oidc the broker's own session stands in for 2 and for these headers (identity.py).
   4. A same-origin browser request: `X-Broker-Action: 1` and a JSON Content-Type (a cross-site form or
      no-cors fetch can send neither without a CORS preflight, which the broker never answers), and a
      Sec-Fetch-Site, when the browser sends one, of same-origin.
@@ -39,11 +40,11 @@ Audit: every authorised request logs one `WEB-ACTION user=.. verb=.. target=.. r
 DMs that handle the same line through notify.dm. A verb that throws is audited as error-<exception class>.
 Refusals always log a WEB-ACTION REJECT line; at most one a minute also goes to the event and the handle.
 """
-import hmac, json, logging, os, re, threading, time
+import json, logging, os, re, threading, time
 
 import events
+import identity
 import notify
-import stream
 import routing
 import tickets
 from routing_overrides import OVERRIDES
@@ -52,9 +53,7 @@ log = logging.getLogger("eph-broker.actions")
 
 VERBS = ("cancel", "message", "rerun", "drain", "move-to-front", "reconcile", "settings")
 MESSAGE_MAX = 4000
-SECRET_MIN = 16            # a shorter proxy secret is refused (fail-closed), logged once
 REJECT_SINK_EVERY = 60     # seconds: at most one refusal per window goes to the event/audit sink
-_warned_short = set()
 _last_reject = [float("-inf")]
 _SAFE = re.compile(r"[^A-Za-z0-9._:/@,+-]")
 
@@ -67,36 +66,12 @@ def enabled():
     return (os.getenv("BROKER_ACTIONS_ENABLED") or "").strip().lower() in ("1", "true")
 
 
-def _proxy_ok(headers):
-    name = os.getenv("BROKER_ACTIONS_PROXY_SECRET_ENV") or "BROKER_ACTIONS_PROXY_SECRET"
-    secret = os.getenv(name)
-    if secret and len(secret) < SECRET_MIN:
-        if name not in _warned_short:
-            _warned_short.add(name)
-            log.error("%s is under %d characters -> every action 403s (fail-closed)", name, SECRET_MIN)
-        return False
-    got = headers.get(os.getenv("BROKER_ACTIONS_PROXY_HEADER") or "X-Broker-Proxy-Secret")
-    return bool(secret and got) and hmac.compare_digest(secret.encode(), str(got).encode("utf-8", "replace"))
-
-
-def _duplicated(headers):
-    """A trusted header sent twice. Lookups take the first copy, so a proxy that appends instead of replacing
-    would let a client's own copy win. Refuse instead of guessing."""
-    get_all = getattr(headers, "get_all", None)
-    if get_all is None:
-        return False
-    names = (os.getenv("BROKER_ACTIONS_PROXY_HEADER") or "X-Broker-Proxy-Secret",
-             os.getenv("BROKER_STREAM_USER_HEADER"), os.getenv("BROKER_STREAM_GROUPS_HEADER"))
-    return any(n and len(get_all(n.strip()) or []) > 1 for n in names)
-
-
 def check(headers):
     """(allowed, username, reason). Pure over headers + env, so tests drive it directly."""
-    if _duplicated(headers):
-        return False, "", "duplicate-header"
-    if not _proxy_ok(headers):
-        return False, "", "proxy-secret"
-    ok, user = stream.authorized(headers, group_var="BROKER_ACTIONS_GROUP")
+    why = identity.refusal(headers)
+    if why:
+        return False, "", why
+    ok, user = identity.authorized(headers, group_var="BROKER_ACTIONS_GROUP")
     if not ok:
         return False, user, "identity"
     if headers.get("X-Broker-Action") != "1" or \
@@ -105,6 +80,11 @@ def check(headers):
     if (headers.get("Sec-Fetch-Site") or "same-origin") != "same-origin":
         return False, user, "cross-site"
     return True, user, ""
+
+
+def may_act(headers):
+    """The identity half of check(), for a GET: right source and right group."""
+    return not identity.refusal(headers) and identity.authorized(headers, group_var="BROKER_ACTIONS_GROUP")[0]
 
 
 def audit(user, verb, target, result):
@@ -256,15 +236,14 @@ def whoami(handler):
     (the CSRF half doesn't apply to a GET). Never says WHY a viewer is refused."""
     if not enabled():
         return handler._reply(200, {"enabled": False, "allowed": False})
-    allowed = not _duplicated(handler.headers) and _proxy_ok(handler.headers) and stream.authorized(handler.headers, group_var="BROKER_ACTIONS_GROUP")[0]
-    return handler._reply(200, {"enabled": True, "allowed": bool(allowed)})
+    return handler._reply(200, {"enabled": True, "allowed": may_act(handler.headers)})
 
 
 def _view_refusal(handler):
     """Shared gate for action-only read views; never expose backend names before auth."""
     if not enabled():
         return 404, {"error": "not found"}
-    if _duplicated(handler.headers) or not (_proxy_ok(handler.headers) and stream.authorized(handler.headers, group_var="BROKER_ACTIONS_GROUP")[0]):
+    if not may_act(handler.headers):
         return 403, {"error": "not authorised"}
     return None
 

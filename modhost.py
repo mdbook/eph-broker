@@ -18,6 +18,7 @@ import time
 import urllib.parse
 
 import actions
+import identity
 import stream
 
 CONNECT_S = 2
@@ -306,12 +307,11 @@ class Host:
 
 
 def allowed(headers, module):
-    return (False, "") if actions._duplicated(headers) else stream.authorized(headers, module.config["group_var"])
+    return (False, "") if identity.duplicated(headers) else identity.authorized(headers, module.config["group_var"])
 
 
 def can_act(headers):
-    return bool(actions.enabled() and not actions._duplicated(headers) and actions._proxy_ok(headers)
-                and stream.authorized(headers, "BROKER_ACTIONS_GROUP")[0])
+    return bool(actions.enabled() and actions.may_act(headers))
 
 
 def serve(handler, host):
@@ -333,7 +333,7 @@ def serve(handler, host):
     if not module.slots.acquire(blocking=False):
         return handler._reply(503, {"error": "module request limit"})
     conn, response, timer, sent = None, None, None, False
-    deadline = time.monotonic() + max(0.01, stream.max_s())
+    deadline = time.monotonic() + max(0.01, min(stream.max_s(), identity.time_left(handler.headers)))
     upstream_socket = None
     # Start before reading the body: an idle timeout cannot bound a trickling
     # upload. Retain the upstream socket after HTTPConnection detaches it, too.
@@ -379,7 +379,7 @@ def serve(handler, host):
         handler.end_headers()
         while True:
             chunk = response.read1(65536)
-            if not chunk:
+            if not chunk or not identity.still_valid(handler.headers):      # signed out in the meantime
                 break
             handler.wfile.write(chunk)
             handler.wfile.flush()

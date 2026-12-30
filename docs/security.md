@@ -7,7 +7,8 @@ that split intact, and the last section is about where it leaks.
 ## What comes in
 
 The broker binds to 127.0.0.1 unless you set `BIND_HOST`, so anything from outside goes through your reverse proxy.
-Another address skips that proxy, and the dashboard has no login of its own, so startup logs a warning.
+Another address skips that proxy, and by default the dashboard has no login of its own, so startup logs a warning.
+The table below is for that default. [The broker's own sign-in](#the-brokers-own-sign-in) changes its last three rows.
 
 | Endpoint | Check |
 |---|---|
@@ -56,6 +57,47 @@ a running worker are wrapped and labelled as data. Authors listed in `untrusted_
 Codex's per-exec sandbox cannot access the syslog socket required by the `mcp-rw` intent audit.
 By default, workers with a live-write grant (`worker.write_grant_path` set) are refused on Codex before
 harness dispatch, with a blocked ticket comment that says why.
+
+### The broker's own sign-in
+
+`BROKER_AUTH_MODE` says where a user and their groups come from. `identity.py` is the only code that decides it.
+
+- `headers` (default): the headers your proxy sets, as in the table above.
+- `oidc`: a session the broker started after a sign-in at your OpenID Connect provider
+  ([setup](configuration.md#signing-in-with-openid-connect)). Identity headers and the proxy secret are ignored. Any
+  other value stops the broker at startup.
+
+In `oidc` mode:
+
+- **Every page a person opens needs a session**: the dashboard, `/dash`, `/state`, `/runs/*`, `/stream/*`,
+  `/stream-status/*`, `/history/*`, `/viewer/*`, `/viewer-status`, `/actions*`, `/fleetctl/status`, and any other `GET`
+  path. A browser page goes to the login, everything else gets a 401. `/health` stays open, and `/` only redirects.
+  Endpoints with a check of their own (`/event`, `/webhooks/*`, `/rerun`, `/drain`, `/message`, `/reconcile`, `/canary` and
+  so on) don't change.
+- **Everyone the provider lets in can read the dashboard.** The groups only decide about transcripts, actions and modules.
+  Limit who may use the client at the provider.
+- **Actions keep their browser checks**: `X-Broker-Action: 1`, a JSON body and no cross-site `Sec-Fetch-Site`. The session
+  only replaces the proxy secret.
+- **The login** is the authorization code flow with PKCE, state and nonce. A state works once, for 10 minutes, in the
+  browser that started the login. The return address must be a path on the broker.
+- **The id token's signature is not checked.** The token comes straight from the provider's token endpoint over verified
+  TLS, and OpenID Connect Core 3.1.3.7 allows the TLS check in place of the signature check there. So the issuer and both
+  endpoints must be https. Plain http works only for an issuer on loopback, for tests. Issuer, audience, expiry and nonce
+  are always checked.
+- **The user name** comes from `preferred_username` unless you name another claim. Audit lines and modules use it, so if
+  your provider lets people change that name themselves, pick a claim they can't change.
+- **The session** is a random id in a `Secure`, `HttpOnly`, `SameSite=Lax` cookie, new at each sign-in. Its data is in a
+  file with mode 0600 that holds names, groups and a hash of each id, so reading the file signs nobody in. A process
+  that can write as the broker's user could add a session to it, which counts after the next restart
+  ([same-uid residual](security-residual-same-uid.md)).
+- **Changes at the provider come late.** Groups are those of the sign-in, and a disabled user stays signed in until the
+  session ends. Shorten `BROKER_OIDC_SESSION_MAX_AGE_S` if 12 hours is too long.
+- **Live streams** end within about a second of a logout or the session's end. A module's stream sends nothing more after it.
+- **Read tokens** (`BROKER_READ_TOKENS`, sent as `Authorization: Bearer`) open `/state`, `/dash`, `/runs/*` and
+  `/fleetctl/status` for scripts. One that is unset or under 16 characters opens nothing.
+- **A request from the broker's own machine** gets no extra rights. A proxy there connects from loopback too.
+
+The broker still speaks plain HTTP, so keep a proxy with TLS in front of it. The browser drops the cookie without https.
 
 ### Status requests from another box
 

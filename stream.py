@@ -27,9 +27,11 @@ DEFAULT OFF. Env (names + defaults; values live in eph-broker.env or the site ov
 `GET /stream-status/<url-quoted key>` returns (always HTTP 200) JSON {status, reason, max}: the status
 /stream/<key> would answer, without taking a slot, so the dash can label a closed EventSource precisely.
 
-AUTH: header-trust. The reverse proxy MUST strip client-sent copies of both headers and its forward-auth
-re-set them, so a request reaching here through the proxy carries the real identity. 403 unless the
-username header is non-empty AND BROKER_STREAM_GROUP is an exact member of the groups header.
+AUTH (identity.py): header-trust by default. The reverse proxy MUST strip client-sent copies of both headers and
+its forward-auth re-set them, so a request reaching here through the proxy carries the real identity. 403 unless
+the username header is non-empty AND BROKER_STREAM_GROUP is an exact member of the groups header.
+With BROKER_AUTH_MODE=oidc the broker's own session gives the user and groups instead, the two header settings
+don't matter, and a stream ends when its session does.
 
 PATH SAFETY: the request key is only ever used as an exact dict lookup against the coalescer's live map.
 The filesystem path comes ONLY from the uuid the broker itself recorded (format-validated), globbed under
@@ -46,6 +48,7 @@ from a uuid the broker recorded for that exact key; the request never names a fi
 import collections, glob, json, logging, os, re, socket, threading, time, urllib.parse
 
 import steer
+from identity import authorized, still_valid
 
 log = logging.getLogger("eph-broker.stream")
 
@@ -69,9 +72,6 @@ _CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
 
 _slots_lock = threading.Lock()
 _active = 0
-_warned_no_group = set()
-_warned_unsafe = set()
-_CLIENT_HEADERS = {"host", "cookie", "user-agent", "referer", "origin", "authorization", "forwarded", "x-real-ip"}
 
 
 # ---------------------------------------------------------------- config (read per call: cheap, testable)
@@ -100,40 +100,7 @@ def valid_uuid(s):
     return isinstance(s, str) and bool(_UUID_RE.match(s))
 
 
-# ---------------------------------------------------------------- auth / lookup / slots
-
-def _identity_header(var):
-    """The configured header name, or "" when unset or a client-settable name (fail-closed, logged once)."""
-    name = (os.getenv(var) or "").strip()
-    low = name.lower()
-    if low in _CLIENT_HEADERS or low.startswith("x-forwarded-"):
-        if (var, low) not in _warned_unsafe:
-            _warned_unsafe.add((var, low))
-            log.error("stream: %s=%s is a client-settable header, refusing to trust it -> every /stream 403", var, name)
-        return ""
-    return name
-
-
-def authorized(headers, group_var="BROKER_STREAM_GROUP"):
-    """(allowed, username). Fail-closed on a missing group config, a missing username, or no exact match.
-    `group_var` names the env var holding the allowed group (actions.py passes BROKER_ACTIONS_GROUP; the
-    identity headers are the same proxy's either way)."""
-    user_h = _identity_header("BROKER_STREAM_USER_HEADER")
-    groups_h = _identity_header("BROKER_STREAM_GROUPS_HEADER")
-    user = (headers.get(user_h) or "").strip() if user_h else ""
-    group = (os.getenv(group_var) or "").strip()
-    if not (group and user_h and groups_h):
-        if group_var not in _warned_no_group:
-            _warned_no_group.add(group_var)
-            log.error("%s / BROKER_STREAM_USER_HEADER / BROKER_STREAM_GROUPS_HEADER unset -> every request "
-                      "it guards 403s (fail-closed)", group_var)
-        return False, user
-    if not user:
-        return False, user
-    sep = os.getenv("BROKER_STREAM_GROUPS_SEP") or "|"
-    groups = [g.strip() for g in (headers.get(groups_h) or "").split(sep)]
-    return group in groups, user
-
+# ---------------------------------------------------------------- lookup / slots
 
 def lookup(broker, key):
     """The recorded session uuid for an exact CURRENT live coalescer key, else None. Takes each lock briefly
@@ -421,7 +388,7 @@ def serve(handler, broker, raw_key):
         handler.send_header("Cache-Control", "no-cache")
         handler.send_header("X-Accel-Buffering", "no")
         handler.end_headers()
-        why = pump(handler.wfile, broker, key, sid)
+        why = pump(handler.wfile, broker, key, sid, lambda: still_valid(handler.headers))
     except _CLIENT_GONE:
         why = "client-gone"
     except Exception as e:                       # never let a stream bug take a server thread down noisily
@@ -470,8 +437,8 @@ def serve_past(handler, raw):
         handler.close_connection = True
 
 
-def pump(wfile, broker, key, sid):
-    """Backfill + tail loop. Returns why it stopped: 'max-duration' | 'worker-ended'. Follows a session
+def pump(wfile, broker, key, sid, may_go_on=lambda: True):
+    """Backfill + tail loop. Returns why it stopped: 'max-duration' | 'signed-out' | 'worker-ended'. Follows a session
     rotation (worker got a fresh uuid) by switching files. Client disconnects raise out of wfile.write."""
     start = time.monotonic()
     deadline, last_ping = start + max_s(), start
@@ -480,6 +447,8 @@ def pump(wfile, broker, key, sid):
         now = time.monotonic()
         if now >= deadline:
             return "max-duration"                # plain close -> EventSource reconnects -> forward_auth again
+        if not may_go_on():
+            return "signed-out"
         cur = lookup(broker, key)
         if cur is None:
             wfile.write(b"event: end\ndata: worker-ended\n\n")

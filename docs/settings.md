@@ -19,7 +19,7 @@ Removing an entry restores its startup value. Bootstrap paths, ports and identit
 | Variable | Default | Meaning |
 |---|---|---|
 | `PORT` | `8787` | Port the broker listens on. Compose passes it on too: `PORT=8788 docker compose up -d`. |
-| `BIND_HOST` | `127.0.0.1` | IPv4 address the broker listens on. Any other value logs a warning at startup, because the dashboard has no login: put a firewall or an authenticating proxy in front ([security.md](security.md#what-comes-in)). `0.0.0.0` is every interface; empty means the default. Compose does not pass it on. |
+| `BIND_HOST` | `127.0.0.1` | IPv4 address the broker listens on. Any other value logs a warning at startup, because by default the dashboard has no login: put a firewall or an authenticating proxy in front ([security.md](security.md#what-comes-in)). `0.0.0.0` is every interface; empty means the default. Compose does not pass it on. |
 | `CONCURRENCY` | `5` | Most active turns at once. Positive integer; SIGHUP resizes the existing gate. Growth wakes waiters immediately; shrink never kills holders. |
 | `BROKER_CONFIG_DIR` | unset in source; `/etc/eph-broker` in the RPM service | Bootstrap root for site JSON, broker config and `site.conf`, not prompts or approvals. Set in the process environment, not in the file it selects. Existing sites are never overwritten or filled in by upgrades. |
 | `CONFIG_DIR` | `BROKER_CONFIG_DIR`, else `config/` next to `app.py` | Legacy override for site JSON, broker config and `site.conf`; does not move prompts or approvals. |
@@ -251,6 +251,8 @@ The secrets themselves are in [configuration.md](configuration.md#secrets). Thes
 | `GITLAB_MERGE_TOKEN_ENV` | `GITLAB_MERGE_TOKEN` | Name of the variable holding the merge token (CD and auto-merge). |
 | `GITLAB_PUSH_TOKEN_ENV` | `GITLAB_PUSH_TOKEN` | Name of the variable holding the namespace push token ([repo-push-cred.md](repo-push-cred.md)). |
 | `CATALOG_REFRESH_TOKEN_ENV` | `BROKER_CATALOG_REFRESH_TOKEN` | Name of the variable holding the `/catalog/refresh` token. |
+| `BROKER_OIDC_CLIENT_SECRET_ENV` | `BROKER_OIDC_CLIENT_SECRET` | Name of the variable holding the OpenID Connect client secret. |
+| `BROKER_READ_TOKENS` | unset (none) | Comma list of `name=VARIABLE`: tokens that let scripts read `/state`, `/dash`, `/runs/*` and `/fleetctl/status` in `oidc` mode, sent as `Authorization: Bearer`. The variable holds the token, at least 16 characters; an unset or shorter one opens nothing. A malformed list refuses startup in that mode. |
 | `EVENTS_WEBHOOK_SECRET_ENV` | `EVENTS_WEBHOOK_SECRET` | Name of the variable holding the run event signing secret. |
 | `NOTIFY_WEBHOOK_SECRET_ENV` | `NOTIFY_WEBHOOK_SECRET` | Name of the variable holding the notification webhook secret. |
 | `NOTIFY_SMTP_PASSWORD_ENV` | `NOTIFY_SMTP_PASSWORD` | Name of the variable holding the SMTP password. |
@@ -535,6 +537,22 @@ only if every path changed since that repo's last successful hand-off matches. S
 the full SHA, without DMs or ticket comments, and do not advance the baseline. Unknown baseline (also
 after restart), invalid config or an inconclusive compare keeps deploying as before. Hot-reloaded on
 SIGHUP; see [CD deploy paths](cd-deploy-paths.md#configdeploy-pathsjson) for comparison safety checks.
+
+## Sign-in
+
+[configuration.md](configuration.md#signing-in-with-openid-connect) has an example. All of these need a restart.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `BROKER_AUTH_MODE` | `headers` | Who says which user is asking: `headers` (your proxy, with the headers below) or `oidc` (the broker signs people in itself and ignores those headers). Any other value refuses startup. The other rows count only with `oidc`. |
+| `BROKER_OIDC_ISSUER` | unset | The provider's issuer URL, exactly as its discovery document has it. Required. https, except on loopback. |
+| `BROKER_OIDC_CLIENT_ID` | unset | The client id. Required. |
+| `BROKER_OIDC_PUBLIC_URL` | unset | The broker's address in the browser, `https://host` or `https://host:port` without a path. Required. The redirect URL is this plus `/auth/callback`. |
+| `BROKER_OIDC_SCOPES` | `openid profile` | Scopes to ask for, separated by spaces. Must contain `openid`. |
+| `BROKER_OIDC_USER_CLAIM` | `preferred_username` | The id token claim with the user name. A sign-in without it is refused. |
+| `BROKER_OIDC_GROUPS_CLAIM` | `groups` | The id token claim with the groups, a list or one string. Without it the user has no groups. |
+| `BROKER_OIDC_SESSION_MAX_AGE_S` | `43200` | Seconds from sign-in until a session ends. |
+| `BROKER_OIDC_SESSIONS_PATH` | `oidc-sessions.json` next to the journal | Where the sessions are kept (mode 0600). Without a journal the default is `eph-broker/` under `XDG_STATE_HOME`. |
 
 ## Live transcripts and the dashboard
 
@@ -848,6 +866,7 @@ variable when it needs it; it says nothing about whether a file reload applies.
 | Row `*_REPO`, `*_REPO_PATH`, `*_WORKTREE_BASE`, `*_MCP_CONFIG`, `INBOX_MCP_CONFIG_DIR`, `CODE_BROWSER_MCP_CONFIG`, `WIKI_CONTENT_SUBDIR`, `*_PUBLISH_REF`, `*_MR_TARGET_REF`, `*_BRANCH_PREFIX`, `CODE_REPO_RUNNER_SEEDS`, `TFA_CWD_BASE` | Bootstrap repo wiring | **Needs restart**: repository/publish authority and filesystem roots |
 | Row `*_AGENT`, `*_ASSIGNEE`, `*_ROW_LABEL`, `*_ROW_SOURCE`, `*_ZBUS_ENV`, `INFRA_GENERAL_LABEL`, `GITHUB_ISSUE_SOURCE`, `GITLAB_ISSUE_SOURCE`, `GITHUB_BOT_LOGIN`, `<ROW>_GIT_NAME`, `<ROW>_GIT_EMAIL`, `<ROW>_GIT_IDENTITY_ENABLED`, `DEV_VIKUNJA_UID`, `MENTION_HANDOFF_USER`, `MENTION_HANDOFF_UID`, `RERUN_CALLER`, `PARKED_LABEL_ID` | Bootstrap identities | **Needs restart**: routing, provenance and audit identity must stay consistent |
 | `OPS_HANDLE`, `OPERATOR_DM_HANDLE`, `CD_ANSIBLE_HANDLE`, `INFRA_MR_NOTIFY_HANDLE`, `CD_MR_AUTHOR`, `NOTIFY_SMTP_USER`, `NOTIFY_EMAIL_FROM`, `NOTIFY_SMTP_HOST`, `NOTIFY_SMTP_PORT`, `NOTIFY_WEBHOOK_URL`, `EVENTS_WEBHOOK_URL`, `GITLAB_API`, `GITLAB_WEB_URL`, `REPO_CATALOG_NS`, `REPO_INFER_4B_URL`, `BROKER_STREAM_GROUP`, `BROKER_STREAM_USER_HEADER`, `BROKER_STREAM_GROUPS_HEADER`, `BROKER_STREAM_GROUPS_SEP`, `BROKER_ACTIONS_GROUP`, `BROKER_ACTIONS_PROXY_HEADER`, `BROKER_ACTIONS_AUDIT_HANDLE` | Bootstrap endpoints/identities | **Needs restart**: external endpoint and trusted-proxy identity wiring |
+| `BROKER_AUTH_MODE`, `BROKER_OIDC_ISSUER`, `BROKER_OIDC_CLIENT_ID`, `BROKER_OIDC_PUBLIC_URL`, `BROKER_OIDC_SCOPES`, `BROKER_OIDC_USER_CLAIM`, `BROKER_OIDC_GROUPS_CLAIM`, `BROKER_OIDC_SESSION_MAX_AGE_S`, `BROKER_OIDC_SESSIONS_PATH` | Bootstrap sign-in | **Needs restart**: checked once at startup |
 | `REPO_CATALOG_CACHE`, `REPO_CLONE_ROOT`, `REPO_ALIASES_FILE`, `REPO_CRED_FILE`, `REPO_LOCAL_ROOTS`, `REPO_LOCAL_DIRS`, `REPO_LOCAL_MAP`, `REPO_COMPANIONS_FILE`, `REPO_INFER_SHADOW_LOG`, `LAYA_PICK_SOCK`, `EPH_WRITE_GRANT_DIR`, `EPH_WIKI_SKILLS_DIR`, `BROKER_STREAM_HISTORY`, `BROKER_STEER_ROOT`, `FLEET_STATUS_PATH`, `FLEET_MD_PATH`, `SUPERVISOR_STATUS_PATH`, `FLEET_STATUS_GEN` | Bootstrap paths | **Needs restart**: cache, journal, IPC and checkout locations; file contents may have their own reload contract |
 | `WORKER_READ_WRAPPER`, `LAUNCHER_BACKEND`, `LAUNCHER_FLEET_HOST`, `LAUNCHER_FLEET_HARNESS`, `LAUNCHER_PROMPT_FILE`, `LAUNCHER_LEASE_PATTERN`, `MODEL_LABEL_ALIASES`, `MODEL_BARE_LABELS`, `EPH_WRITE_DOCKER_SYNC_WRAPPER` | Startup; worker grants and label names are built once | **Needs restart** |
 | `EPH_WRITE_BUNDLES`, `EPH_WRITE_WRAPPERS`, `EPH_WRITE_AUDIT_TAGS` | Infrastructure live-write policy | **Needs restart**: comma lists of grant bundles (default none), bare wrapper names (default `mcp-rw.sh`) and journal tags (default `mcp-rw`); [defaults and examples](configuration.md#infrastructure-live-write-grants) |
@@ -856,7 +875,7 @@ variable when it needs it; it says nothing about whether a file reload applies.
 | `EXTRA_SECRET_FILE_GLOBS`, `WORKER_COMMANDS_UNBLOCKED` | Startup; deny lists are built once | **Needs restart**: an invalid value refuses startup |
 | `WORKER_KEEP_REPO_INSTRUCTIONS`, `MR_REVIEW_FULL_PATHS_REPLACE` | Startup | **Needs restart**: a value that is not a boolean is logged as an error and keeps the default |
 | `WORKER_SANDBOX_EXTRA_RO`, `WORKER_SANDBOX_HIDE`, `WORKER_SANDBOX_SECRET_ROOTS`, `WORKER_MCP_SSH_CONFIG`, `WORKER_MCP_SSH_CONTROL_BASE`, `WORKER_MCP_SSH_FILES`, `WORKER_MCP_RESOLVER_FILES`, `WORKER_MCP_SERVER_PATHS`, `EPH_WRITE_RELAY_HIDE`, `EPH_WRITE_RELAY_SECRET_ROOTS`, `EPH_WRITE_RELAY_SSH_CONFIG`, `EPH_WRITE_RELAY_SSH_FILES`, `EPH_WRITE_RELAY_VISIBLE`, `CODE_PORTCULLIS_HOOK`, `CODE_PORTCULLIS_GATE_DIR`, `CODE_PORTCULLIS_ADDRESS`, `CODE_PORTCULLIS_BIN`, `CODE_FLOOR_JUDGED`, `CODE_FLOOR_RUN_ONLY`, `GIT_CONFIG_GLOBAL` | Bootstrap paths | **Needs restart**: filesystem/exec roots remain fixed |
-| `HMAC_SECRET_ENV`, `RERUN_TOKEN_ENV`, `CATALOG_REFRESH_TOKEN_ENV`, `GITLAB_MR_TOKEN_ENV`, `GITLAB_WEBHOOK_TOKEN_ENV`, `GITLAB_ISSUE_TOKEN_ENV`, `GITLAB_MERGE_TOKEN_ENV`, `GITLAB_PUSH_TOKEN_ENV`, `GITHUB_TOKEN_ENV`, `GITHUB_WEBHOOK_SECRET_ENV`, `EVENTS_WEBHOOK_SECRET_ENV`, `NOTIFY_WEBHOOK_SECRET_ENV`, `NOTIFY_SMTP_PASSWORD_ENV`, `BROKER_ACTIONS_PROXY_SECRET_ENV` | Bootstrap credential variable names | **Needs restart**: names only, not secret bytes |
+| `HMAC_SECRET_ENV`, `RERUN_TOKEN_ENV`, `CATALOG_REFRESH_TOKEN_ENV`, `GITLAB_MR_TOKEN_ENV`, `GITLAB_WEBHOOK_TOKEN_ENV`, `GITLAB_ISSUE_TOKEN_ENV`, `GITLAB_MERGE_TOKEN_ENV`, `GITLAB_PUSH_TOKEN_ENV`, `GITHUB_TOKEN_ENV`, `GITHUB_WEBHOOK_SECRET_ENV`, `EVENTS_WEBHOOK_SECRET_ENV`, `NOTIFY_WEBHOOK_SECRET_ENV`, `NOTIFY_SMTP_PASSWORD_ENV`, `BROKER_ACTIONS_PROXY_SECRET_ENV`, `BROKER_OIDC_CLIENT_SECRET_ENV`, `BROKER_READ_TOKENS` | Bootstrap credential variable names | **Needs restart**: names only, not secret bytes |
 | The variables named by those credential selectors, `VIKUNJA_TOKEN`, backend auth variables | Secret values, already read at use/launch | **Secret**: environment/credential provisioning only, never broker config |
 
 `routes`, `capabilities`, `provenance` and `inbox-accounts` sections are bootstrap definitions, not live policy.

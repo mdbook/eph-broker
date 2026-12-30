@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The broker can sign people in itself with any OpenID Connect provider: `BROKER_AUTH_MODE=oidc`. The dashboard, transcripts,
+  modules and actions then need a session, and identity headers are ignored. Scripts can read `/state` with a token each.
+  Off by default: a proxy that sets the user and group headers keeps working as it did. See
+  [docs/configuration.md](docs/configuration.md#signing-in-with-openid-connect).
 - When an agent's reporter does not answer, the Agents page says so after five seconds, in the Details panel and in place of
   the transcript. It used to say "Loading…" for up to 13 seconds, and "Nothing said yet." in the transcript.
 - A picked tab, agent or run is filled instead of having a bar on one side, and the box of a failed command has a red border all around.

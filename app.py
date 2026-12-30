@@ -54,6 +54,8 @@ import stream
 import repo_catalog
 import mention_handoff   # a human @dev mention assigns dev (MENTION_HANDOFF_ENABLED)
 import actions          # dashboard write path, POST /actions/<verb> (BROKER_ACTIONS_ENABLED)
+import identity         # who is asking: trusted proxy headers, or the broker's own OIDC session
+import oidc             # that sign-in (BROKER_AUTH_MODE=oidc)
 import modhost          # optional UI subprocesses, isolated from worker dispatch
 import fleet_launcher    # interactive agents on another box (LAUNCHER_BACKEND=fleet)
 import zulip_wake        # Zulip DM wake and retired-agent auto-reply (ZULIP_WAKE_ENABLED / ZULIP_AUTOREPLY_ENABLED)
@@ -2521,8 +2523,27 @@ class Handler(BaseHTTPRequestHandler):
             log.exception("durable admission failed")
             return self._reply(503, {"ok": False, "error": "durable admission unavailable; not acknowledged"})
 
+    def _signed_in(self, path):
+        """OIDC mode: whether a GET may go on. Everything needs a session except /health, the bare "/" (which only
+        redirects) and, with a read token, the read-only status pages."""
+        kind = identity.who(self.headers, self.client_address[0]).kind
+        if path in ("", "/", "/health") or kind == "person":
+            return True
+        status = path in ("/dash", "/state", "/fleetctl/status") or path.startswith("/runs/")
+        return status and kind == "token"
+
+    def _ask_sign_in(self, path):
+        """A page goes to the login and comes back afterwards; a script or fetch() gets a plain 401."""
+        if path == "/dash.html" or "text/html" in (self.headers.get("Accept") or ""):
+            return oidc.redirect(self, oidc.login_url(self.path))
+        return self._reply(401, {"ok": False, "error": "not signed in"})
+
     def _post(self):
         path = self.path.rstrip("/")
+        if identity.mode() == "oidc" and path.startswith(("/viewer/", "/actions/")) \
+                and not identity.signed_in(self.headers):
+            actions.reject("", path.split("/")[2], "no-session")
+            return self._reply(401, {"ok": False, "error": "not signed in"})
         if path.startswith("/viewer/") and getattr(BROKER, "module_host", None):
             return modhost.serve(self, BROKER.module_host)
         if path == "/webhooks/gitlab":
@@ -2800,6 +2821,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._canary(read=True)
             except StateError:
                 return self._reply(503, {"ok": False, "error": "durable state unavailable"})
+        if identity.mode() == "oidc":
+            page = path.split("?", 1)[0]
+            if page in oidc.ROUTES:
+                return oidc.serve(self, page)
+            if not self._signed_in(page):
+                return self._ask_sign_in(page)
         host = getattr(BROKER, "module_host", None)
         if host and path.split("?", 1)[0] == "/viewer-status":
             return self._reply(200, host.status(self.headers))
@@ -2951,6 +2978,7 @@ def _reload_on_hup():
 def main():
     global BROKER
     sandbox.check()                         # fail closed before any broker threads or HTTP listener start
+    identity.check_config()                 # same: an unknown BROKER_AUTH_MODE or unusable OIDC settings refuse startup
     write_grant.log_startup()
     PromptLoader(PROMPTS_DIR, APPROVED_PROMPTS).warn_override_drift(
         os.path.join(config_paths.HERE, "approved-prompts.json"))
@@ -2982,7 +3010,10 @@ def main():
     if site_env.bad_push_hosts():   # e.g. "https://h" or "h/path" never matches a push URL, so it allows nothing
         log.warning("BROKER_PUSH_HOSTS entries %s are not host or host:port and will never match a push URL",
                     site_env.bad_push_hosts())
-    if BIND_HOST != LOOPBACK:
+    if BIND_HOST != LOOPBACK and identity.mode() == "oidc":
+        log.warning("BIND_HOST=%s: the broker is not limited to %s and speaks plain HTTP, so put a proxy with TLS in "
+                    "front of it (docs/security.md)", BIND_HOST, LOOPBACK)
+    elif BIND_HOST != LOOPBACK:
         log.warning("BIND_HOST=%s: the broker is not limited to %s. The dashboard has no login, so anyone who can "
                     "reach this address can read it; put a firewall or an authenticating proxy in front "
                     "(docs/security.md)", BIND_HOST, LOOPBACK)
@@ -2997,6 +3028,7 @@ def main():
         log.warning("safety default loosened: %s", line)
     log.info("eph-broker up on %s:%d  concurrency=%d hmac_env=%s", BIND_HOST, PORT, CONCURRENCY, HMAC_SECRET_ENV)
     log_hmac_startup()
+    log.info("sign-in: BROKER_AUTH_MODE=%s", identity.mode())
     if not host.modules:
         ThreadingHTTPServer((BIND_HOST, PORT), Handler).serve_forever()
         return

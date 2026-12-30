@@ -2669,7 +2669,7 @@ document.addEventListener('keydown', e => {
 async function tick(){
   try{
     const r = await fetch('/state' + (histLimit > HIST_PAGE ? '?hist=' + histLimit : ''), {cache:'no-store'});
-    if(!r.ok) throw new Error('HTTP ' + r.status);
+    if(!r.ok) throw new Error(r.status === 401 ? 'you are signed out, reload the page to sign in' : 'HTTP ' + r.status);
     paint(await r.json());
     if(!booted){ booted = true; route(); }   // a deep link waits for the first state
     $('err').style.display = 'none';

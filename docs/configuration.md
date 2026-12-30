@@ -686,6 +686,8 @@ You can rename any of them with the `*_ENV` variable in parentheses.
 | `GITLAB_MR_TOKEN` (`GITLAB_MR_TOKEN_ENV`) | Opening MRs and posting notes. Scope `api`, and at least the Developer role on each project. With repo inference it also lists the catalog groups. |
 | `GITLAB_ISSUE_TOKEN` (`GITLAB_ISSUE_TOKEN_ENV`) | Optional. Comments on GitLab issues; falls back to `GITLAB_MR_TOKEN` when unset. Scope `api`, and at least the Reporter role on the issue's project. |
 | `GITLAB_MERGE_TOKEN` (`GITLAB_MERGE_TOKEN_ENV`) | Only with the CD module or `AUTO_MERGE_REPOS`; falls back to `GITLAB_MR_TOKEN` when unset. Scope `api`, and a role that may merge into the target branch (Maintainer, or whatever the protected-branch rule requires). |
+| `BROKER_OIDC_CLIENT_SECRET` (`BROKER_OIDC_CLIENT_SECRET_ENV`) | Only with the broker's [own sign-in](#signing-in-with-openid-connect): the client secret from your provider |
+| The variables named in `BROKER_READ_TOKENS` | Optional, same mode only: each lets a script read `/state` without signing in |
 | `GITLAB_PUSH_TOKEN` | Only with `REPO_PUSH_BROAD_CRED_ENABLED`, see [repo-push-cred.md](repo-push-cred.md) |
 
 Push credentials aren't environment variables: they live in the broker user's `~/.git-credentials`, see
@@ -989,6 +991,60 @@ ticket authors are agents rather than people, so the broker doesn't treat its ow
 needs all five keys (empty lists are fine): `agent_basenames`, `handoff_doers`, `agent_pattern`,
 `untrusted_authors`, `handoff_parked_labels`. An unknown key or a malformed file stops the broker.
 
+## Signing in with OpenID Connect
+
+By default the broker has no login. A proxy in front signs people in and sets the user and group headers named under
+[Live transcripts](#live-transcripts). With `BROKER_AUTH_MODE=oidc` the broker does it itself, with any OpenID Connect
+provider. Your proxy then only has to do TLS, and identity headers count for nothing, whoever sends them.
+
+1. At your provider, add a confidential client (one with a secret) for the authorization code flow. Its redirect URL is
+   the broker's public address plus `/auth/callback`, here `https://broker.example.com/auth/callback`. The provider
+   decides who may sign in to this client, and everyone it lets in can read the dashboard. So limit the client to the
+   right people there.
+2. Make sure the **id token** has the user's name and groups. The broker doesn't ask the userinfo endpoint. Some
+   providers need an extra scope or a claim mapping for the groups.
+3. Put the settings in `config/site.conf`:
+
+   ```sh
+   BROKER_AUTH_MODE=oidc
+   BROKER_OIDC_ISSUER=https://idp.example.com/realms/main
+   BROKER_OIDC_CLIENT_ID=eph-broker
+   BROKER_OIDC_PUBLIC_URL=https://broker.example.com
+   BROKER_STREAM_GROUP=broker-viewers
+   BROKER_ACTIONS_GROUP=broker-admins
+   ```
+
+   and the client secret in the broker's environment file as `BROKER_OIDC_CLIENT_SECRET`.
+4. Restart the broker and open the dashboard. A wrong or missing setting stops the broker at startup and says which one.
+
+`BROKER_OIDC_ISSUER` has to match the `issuer` in the provider's `/.well-known/openid-configuration` exactly, also the
+slash at the end. When a sign-in fails, the page only says so. The reason is in the log, on a line that starts with
+`oidc:`. A provider certificate from your own CA has to be in the system's trust store, or in the file `SSL_CERT_FILE`
+names.
+
+The groups work as before: `BROKER_STREAM_GROUP`, `BROKER_ACTIONS_GROUP` and `BROKER_MODULE_<NAME>_GROUP` each name one
+group. The header settings and the proxy secret are not used in this mode.
+
+A session lasts 12 hours (`BROKER_OIDC_SESSION_MAX_AGE_S`) and survives a restart. Open `/auth/logout` to end it. That
+signs you out of the broker, not of the provider. To sign everybody out, stop the broker, delete its sessions file
+(`BROKER_OIDC_SESSIONS_PATH`) and start it again.
+
+Scripts that read the broker's status can't sign in, so give each one a token. List them in `config/site.conf` as
+`name=VARIABLE`, and put the tokens themselves (at least 16 characters) in the environment file under those variables:
+
+```sh
+BROKER_READ_TOKENS=n8n=N8N_READ_TOKEN,backup=BACKUP_READ_TOKEN
+```
+
+```sh
+curl -H "Authorization: Bearer $N8N_READ_TOKEN" https://broker.example.com/state
+```
+
+A token opens `/state`, `/dash`, `/runs/<key>` and `/fleetctl/status`, nothing else.
+
+**To turn it off again**, remove `BROKER_AUTH_MODE` (or set it to `headers`) and restart. First put the sign-in back in
+your proxy: in header mode the dashboard is open to everyone who can reach it.
+
 ## Live transcripts
 
 Streaming a running worker's transcript to the dashboard is off by default. For Claude Code the stream reads
@@ -1069,6 +1125,10 @@ Off by default, and the dashboard stays read-only until you turn them on. With t
 (on its usual model or one you pick), pause and resume new runs, retry or abandon a launch a restart left
 unsettled, and change each row's backend, model and concurrency cap. Each one goes through
 `POST /actions/<verb>`.
+
+With the broker's [own sign-in](#signing-in-with-openid-connect) you need only `BROKER_ACTIONS_ENABLED` and
+`BROKER_ACTIONS_GROUP`, because the session takes the place of the headers and the secret. The proxy setup from here on
+is for the default header mode.
 
 The broker listens on 127.0.0.1 by default, but anything else on that host can still reach it and set any header it
 wants, so trusting a username header alone isn't enough. Your proxy also sends a secret the broker checks, which
@@ -1309,7 +1369,7 @@ existed, so bring your own timer/cron, or have an external job write the file di
 
 Each agent is expected to keep a `STATE.md` (and optionally a `TASKS.md`) in its working directory. An agent
 that stays busy for 3 hours without touching either file is flagged as silent. The dashboard has no login of its
-own, so put an authenticating proxy in front of it.
+own by default, so put an authenticating proxy in front of it or turn on [the broker's sign-in](#signing-in-with-openid-connect).
 
 ## Other examples in `config/`
 

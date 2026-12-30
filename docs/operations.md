@@ -84,6 +84,7 @@ comment is made.
 |---|---|
 | `EVENTS_LOG` | Every event that passed the echo guard and the routing check, one JSON object per line with `ts` and `subject_key`. Useful for seeing exactly what your tap sent. Mode 0600; at `EVENTS_LOG_MAX_BYTES` it becomes `events.jsonl.1`, replacing the previous one. |
 | `broker-state.sqlite3` (`BROKER_STATE_PATH`) | The journal: queued events, workers armed or running, tickets that already finished a run (what stops agents from re-firing them), the drain switch and results still to be posted. Mode 0600, one broker per file. See [drain.md](drain.md). |
+| `oidc-sessions.json` (`BROKER_OIDC_SESSIONS_PATH`) | Who is signed in, only with `BROKER_AUTH_MODE=oidc`. Mode 0600. Without it everybody has to sign in again. |
 | `completed.json`, `pending.json` | What older versions kept instead. The first start with a journal imports them, and after that they are neither read nor written. |
 
 The journal lives next to `EVENTS_LOG` when you set `EVENTS_LOG` explicitly, which you should (the shipped
@@ -145,7 +146,8 @@ control plane runs; `GET /fleetctl/status` has the state of each agent ([fleetct
 `worker_sandbox` is the mode new worker launches use right now: `bwrap`, `off`, or `invalid` when the sandbox check fails.
 
 The dashboard is at `/dash.html` (a bare `/` redirects there). `/dash` and `/state` return the same data as
-JSON. It's read-only and has no login, so put it behind your proxy's auth.
+JSON. It's read-only and by default has no login, so put it behind your proxy's auth or turn on
+[the broker's own sign-in](configuration.md#signing-in-with-openid-connect).
 
 `GET /runs/<subject_key>` answers for one ticket or chat, for scripts and n8n that want to check on a run. URL-encode
 the key (`github:owner/repo#45` is `/runs/github:owner%2Frepo%2345`, since a bare `#` never reaches the server).

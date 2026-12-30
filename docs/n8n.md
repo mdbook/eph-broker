@@ -89,7 +89,8 @@ and a `subject_key`, like `vikunja:task:42`. It calls `GET /runs/<subject_key>` 
 `status` instead.
 
 `/runs` has no login of its own, same as the dashboard, so only expose it through the same authenticating proxy.
-Add that proxy's credentials to the HTTP node.
+Add that proxy's credentials to the HTTP node. If the broker signs people in itself (`BROKER_AUTH_MODE=oidc`), send a
+read token as `Authorization: Bearer` instead ([configuration.md](configuration.md#signing-in-with-openid-connect)).
 
 ## Nodes for self-hosted n8n
 

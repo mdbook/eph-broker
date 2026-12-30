@@ -115,7 +115,8 @@ Identity headers set by the broker, never taken from client copies:
 
 - `X-Viewer-User`: authenticated username.
 - `X-Viewer-Can-Act`: `"1"` or `"0"`. This uses the actions enabled flag, proxy
-  secret and actions group. Every POST additionally passes all actions header
+  secret and actions group. With `BROKER_AUTH_MODE=oidc` the broker's own session
+  takes the place of the proxy secret, here and for a POST. Every POST additionally passes all actions header
   gates: proxy secret, actions group, `X-Broker-Action: 1`, JSON content type and
   same-origin `Sec-Fetch-Site` when present. The module still owns its own
   resource authorization and input validation.

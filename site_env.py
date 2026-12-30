@@ -2,14 +2,21 @@
 see read_config) and/or the older KEY=VALUE file $BROKER_SITE_ENV or site.conf in config_paths.config_dir() (site.env,
 its old name, is read when site.conf is absent; private: the OSS export leaves these out and ships the .example files;
 NOT export-ignore, CI builds the RPM from `git archive`).
-Loaded on first import with setdefault: the real environment (systemd drop-ins, tests) always wins, then broker config
-settings, then site.conf. Import this before any module that reads env at import time."""
+Loaded on first import with setdefault: the real environment (systemd drop-ins, tests) always wins, then settings.json
+when there is one (settings_file.py), then broker config settings, then site.conf. Import this before any module that
+reads env at import time."""
 import json
 import logging
 import os
 import re
 import config_paths
+import settings_file
+import settings_table
 
+# What the service itself was started with, before any file is read: nothing in a file changes these.
+SERVICE_ENV = dict(os.environ)
+SERVICE = frozenset(SERVICE_ENV)
+SAVED = settings_file.FILE              # settings.json, what the Settings page saves
 _HERE = os.path.dirname(os.path.abspath(__file__))
 SITE_FILE_NAME = "site.conf"
 # Older installs named the file site.env. It is still read, but only when site.conf is absent, so a live install keeps
@@ -167,7 +174,28 @@ def load_settings(doc, environ=None):
     return out
 
 
-CONFIG = read_config()
+def with_saved(doc, saved):
+    """The broker config `doc` with the settings of settings.json in it, the document itself when there is no such file.
+    A setting that the service sets is left out. What is not in here (constraints, windows, routing overrides, repo
+    aliases) is put in where it is read."""
+    if saved is None:
+        return doc
+    settings = doc.get("settings") or {}
+    if not isinstance(settings, dict):
+        raise BrokerConfigError(f"{BROKER_CONFIG}: settings must be a mapping of NAME: value")
+    names = [n for n in saved if settings_table.in_environment(n) and n not in SERVICE]
+    return {**doc, **{k: saved[k] for k in ("model_denylist", "hold_labels", "routes") if k in saved},
+            "settings": {**settings, **{n: settings_table.as_text(saved[n]) for n in names}}}
+
+
+BROKER_DOC = read_config()              # the broker config alone, as it was at the start
+if not SAVED.loaded:
+    try:
+        SAVED.load(start=True)
+    except settings_file.Broken as e:
+        raise BrokerConfigError(str(e)) from None
+CONFIG = with_saved(BROKER_DOC, SAVED.values)
+SAVED_AT_START = frozenset(SAVED.values or ())
 
 
 def section(name, config=None):
@@ -247,7 +275,7 @@ def load(path=SITE_ENV, environ=None):
 if not os.path.exists(SITE_ENV):
     if os.getenv("BROKER_SITE_ENV"):
         raise FileNotFoundError(f"BROKER_SITE_ENV={SITE_ENV} does not exist")
-    if not CONFIG:
+    if not CONFIG and SAVED.values is None:
         logging.getLogger("eph-broker.site_env").warning(
             "no %s or %s: neutral defaults (see config/broker.example.yaml)", BROKER_CONFIG, SITE_ENV)
 if _IGNORED_LEGACY:   # both present: an edit to the old file would silently stop applying

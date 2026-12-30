@@ -326,18 +326,27 @@ class Page(BrowserTest):
         self.sent(page)
         assert self.posts == [('steer', {'text': '@nothing'})] and self.asked == 2
 
+    def wait_in_line(self, page):
+        """Send one message to the busy agent and see Interrupt on it."""
+        page.fill('.ov-msg', 'read this')
+        page.press('.ov-msg', 'Enter')
+        page.locator('.ov-now').wait_for()
+        self.agent = dict(self.agent, steer_messages=[{'id': 'steer%d' % len(self.posts), 'state': 'queued'}])
+
     def test_buttons_follow_what_the_broker_says_this_reader_may_do(self):
         every = ['agents.' + what for what in ('see', 'read', 'message', 'stop', 'compact')]
         extra = dict(can_stop=True, can_detail=True, can_command=['compact'], status='busy')
         page = self.open(may=every, **extra)
-        box, stop, force = page.locator('.ov-msg'), page.get_by_role('button', name='Stop', exact=True), page.locator('.ov-force')
+        box, stop = page.locator('.ov-msg'), page.get_by_role('button', name='Stop', exact=True)
         stop.first.wait_for()
-        force.first.wait_for()
-        assert box.is_enabled()
+        self.wait_in_line(page)
         box.fill('half a thought')
+        # No agents.stop: the message still waits, but nothing here ends the turn for it.
         self.agent = dict(self.agent, may=['agents.see', 'agents.read', 'agents.message'], can_stop=False, can_command=[])
-        force.first.wait_for(state='hidden')
+        page.locator('.ov-now').wait_for(state='detached')
+        page.get_by_text('Waiting for the next tool call').wait_for()
         assert box.is_enabled() and box.input_value() == 'half a thought' and not stop.count()
+        assert not page.get_by_role('button', name='Interrupt').count()
         self.agent = dict(self.agent, may=['agents.see', 'agents.read'], can_list=False, can_attach=False)
         page.wait_for_function("document.querySelector('.ov-msg').disabled")
         page.get_by_text('Read-only: you may not send messages to kestrel.').first.wait_for()
@@ -354,20 +363,38 @@ class Page(BrowserTest):
         views = (dict(can_stop=True), dict(kind='hermes', can_tail=False, can_steer_pull=False, can_interrupt=False, can_view=True, can_steer=True))
         for kind in views:
             page = self.open(may=every, **kind)
+            page.route('**/cfg', lambda route: route.fulfill(body='{"session": "main", "main": "main"}', content_type='application/json'))
             page.evaluate("""async () => { sessionStorage.clear();
+              window.EventSource = class { constructor() { window.stream = this; } addEventListener() {} close() {} };
+              window.work = () => stream.onmessage({data: '{"live": {"run_id": "r1", "status": "running", "tool": "terminal"}, "rows": []}'});
               (await import('/ui.js')).quickView(document.querySelector('main'), 'kestrel', {canAct: true}); }""")
             page.wait_for_selector('.aqv .ov-msg:enabled')
-            box = page.locator('.ov-msg')
+            box, hermes = page.locator('.ov-msg'), kind.get('kind') == 'hermes'
+            interrupt = page.get_by_role('button', name='Interrupt')
+            if hermes:      # its messages queue in the page
+                page.wait_for_function('!!(window.stream && stream.onmessage)')
+                page.evaluate('work()')
+                box.fill('read this')
+                box.press('Enter')
+                page.locator('.ov-queue').get_by_role('button', name='Interrupt').wait_for()
+            else:
+                self.wait_in_line(page)
             box.fill('half a thought')
-            if kind.get('can_stop'):
-                page.locator('.ov-force').first.wait_for()
             page.evaluate("document.querySelector('.aqv .ov').dataset.first = '1'")
             page.wait_for_timeout(5500)     # a poll with the same rights draws nothing anew
             assert page.locator('.aqv .ov[data-first]').count() == 1
+            page.evaluate('window.stream = null')
             self.agent = dict(self.agent, may=every[:3], can_stop=False)
             page.wait_for_selector('.aqv .ov:not([data-first]) .ov-msg:enabled')
             assert page.locator('.aqv .ov').count() == 1 and box.input_value() == 'half a thought'
-            assert not page.locator('.ov-force:visible').count() and not page.locator('.ov-lstop:visible').count()
+            if hermes:      # the queued row is back from the store, and the agent still works
+                page.wait_for_function('!!(window.stream && stream.onmessage)')
+                page.evaluate('work()')
+                page.locator('.ov-queue').get_by_text('read this').wait_for()
+                assert page.locator('.ov-send').inner_text() == 'Send'      # nothing new queues for an Interrupt either
+            else:
+                page.get_by_text('Waiting for the next tool call').wait_for()
+            assert not interrupt.count() and not page.locator('.ov-lstop:visible').count()
             self.agent = dict(self.agent, may=every[:2])
             page.get_by_text('Read-only: you may not send messages to kestrel.').first.wait_for()
             assert box.is_disabled()

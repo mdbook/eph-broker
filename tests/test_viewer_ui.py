@@ -370,14 +370,14 @@ class UI(ViewerTest):
         assert '.adir,.aqv{--ctl:36px;' in script and '.adir,.aqv{--ctl:44px}' in script
         assert 'height:var(--ctl);min-height:var(--ctl)' in script and 'width:var(--ctl);height:var(--ctl)' in script
         assert '--ctl:36px;' in dash.PAGE and 'height:var(--ctl);padding:0 16px' in dash.PAGE
-        # Steps start folded; while the agent works Stop is on the live line, Interrupt and Queue in the composer.
+        # Steps start folded; while the agent works Stop is on the live line, and Interrupt only on a message that waits.
         assert "let open = allOpen || openKeys.has(g.key)" in script and ".ov-row.ov-f{display:none}" in script
-        assert "el('button', 'ov-hb ov-lstop', 'Stop')" in script and "el('button', 'ov-cb ov-force', 'Interrupt')" in script
+        assert "el('button', 'ov-hb ov-lstop', 'Stop')" in script and "el('button', 'ov-do ov-now', 'Interrupt')" in script and 'ov-force' not in script
         # The mockup's demo strip does not ship.
         assert 'Mockup' not in script and 'Agent state' not in script
         assert (root / 'docs' / 'mockups' / 'agent-view.html').is_file()
 
-    def test_send_split_offers_interrupt_only_while_working(self):
+    def test_send_becomes_queue_only_while_working(self):
         node = shutil.which('node')
         if not node:
             self.skipTest('node unavailable')
@@ -388,10 +388,10 @@ let mode = sendMode(false, true, 'atlas');
 assert(!mode.split && mode.hint === '' && mode.label === 'Send', 'idle: one plain Send');
 mode = sendMode(true, true, 'atlas');
 assert(mode.split && mode.label === 'Queue' &&
-  mode.hint === 'atlas is busy. Queue waits for this turn to end; Stop or Interrupt ends it now.', 'working: Stop, Interrupt, Queue');
+  mode.hint === 'atlas is busy. Queue waits for this turn to end.', 'working: Queue');
 assert(!sendMode(true, false, 'atlas').split, 'no interrupt route: no split');
 mode = sendMode(true, true, 'atlas', true);
-assert(!mode.split && mode.force && mode.label === 'Send' && mode.hint.includes('next tool call'), 'read mid-turn: Send and Interrupt');
+assert(!mode.split && mode.label === 'Send', 'read mid-turn: Send');
 assert(!sendMode(false, true, 'atlas', true).force, 'idle: nothing to interrupt');
 const calls = [];
 globalThis.fetch = async (url, init) => {
@@ -850,8 +850,8 @@ class Pages(BrowserTest):
                 m = page.evaluate("""() => {
                   const shown = (s) => [...document.querySelectorAll(s)].filter((e) => e.getClientRects().length);
                   const h = (s) => { const e = shown(s)[0]; return e ? e.getBoundingClientRect().height : null; };
-                  // Working: Queue, plus Interrupt as a button (desktop) or behind ··· (phone). Stop is on the live line.
-                  const row = ['.ov-msg', '.ov-send', '.ov-force', '.ov-cmore'].filter((s) => shown(s).length);
+                  // Working: Queue alone. Stop is on the live line, Interrupt on a message that waits.
+                  const row = ['.ov-msg', '.ov-send', '.ov-cmore'].filter((s) => shown(s).length);
                   return {box: h('.ov-msg'), send: h('.ov-send'), row: row.join(),
                     heights: new Set(row.map((s) => h(s))).size,
                     // One row: the text box and every button share their top edge, not just a height.
@@ -862,21 +862,15 @@ class Pages(BrowserTest):
                     hint: document.querySelector('.ov-cnotes').textContent,
                     live: document.querySelector('.ov-what').textContent, stop: h('.ov-lstop'),
                     // Stop ends where the row under it ends.
-                    right: shown('.ov-lstop')[0].getBoundingClientRect().right - shown(innerWidth > 720 ? '.ov-send' : '.ov-cmore')[0].getBoundingClientRect().right,
+                    right: shown('.ov-lstop')[0].getBoundingClientRect().right - shown('.ov-send')[0].getBoundingClientRect().right,
                     send_contrast: window.buttonContrast(document.querySelector('.ov-send'))};
                 }""")
                 print('view %s %s: %s' % (theme, width, m))
-                row = '.ov-msg,.ov-send,.ov-force' if width > 720 else '.ov-msg,.ov-send,.ov-cmore'
-                assert m['box'] == m['send'] == ctl and m['heights'] == 1 and m['edges'] == 1 and m['row'] == row, m
+                assert m['box'] == m['send'] == ctl and m['heights'] == 1 and m['edges'] == 1 and m['row'] == '.ov-msg,.ov-send', m
                 assert m['bar'] >= ctl and m['open'] == 0 and m['fits'] and m['label'] == 'Queue', m
-                assert m['hint'] == 'atlas is busy. Queue waits for this turn to end; Stop or Interrupt ends it now.', m
+                assert m['hint'] == 'atlas is busy. Queue waits for this turn to end.', m
                 assert m['send_contrast'] >= 4.5, m
                 assert m['live'] == 'Running terminal' and m['stop'] == ctl and abs(m['right']) < 1, m
-        # Phone: Interrupt sits behind the composer's secondary control.
-        page.set_viewport_size({'width': 390, 'height': 900})
-        page.click('.ov-cmore')
-        assert page.inner_text('.ov-acts .ad-menu').startswith('Interrupt')
-        page.keyboard.press('Escape')
         # A turn's steps open in place from the tally and show the tool wells.
         page.set_viewport_size({'width': 1440, 'height': 900})
         page.click('.ov-tally .ov-tgl')
@@ -1381,7 +1375,7 @@ class Pages(BrowserTest):
             words, stop = page.locator('.ov-ltx'), page.locator('.ov-lstop')
             assert re.sub(r'\s+', ' ', words.inner_text()) in ('Working… Running pytest -q 0:12', 'Working… 0:12 Running pytest -q'), words.inner_text()
             assert page.locator('.ov-live [role=status]').inner_text() == 'Working'
-            right = page.locator('.ov-send' if width > 720 else '.ov-cmore').bounding_box()
+            right = page.locator('.ov-send').bounding_box()
             box = stop.bounding_box()
             assert abs(box['x'] + box['width'] - right['x'] - right['width']) < 1, (box, right)
             assert box['height'] == (36 if width > 720 else 44)
@@ -1677,8 +1671,8 @@ class Pages(BrowserTest):
             page.close()
 
     def test_interrupt_now_on_a_waiting_message(self):
-        # Sent to a busy Claude Code agent: the row offers Interrupt now until the message is read, and says what came
-        # of it. The composer has Interrupt beside Send, on a phone in its menu.
+        # Sent to a busy Claude Code agent: the row offers Interrupt until the message is read, and says what came
+        # of it. The message box only has Send.
         import re
         import dash
         css = re.search(r'<style>(.*?)</style>', dash.PAGE, re.S).group(1)
@@ -1753,22 +1747,18 @@ class Pages(BrowserTest):
             assert chip.inner_text() == 'Stopped. kestrel is reading this now…' and now.count() == 0
             poll({'id': 'm1', 'state': 'delivered', 'interrupt': 'done'})
             assert chip.inner_text() == 'Read' and now.count() == 0 and strip.count() == 0
-            # From the composer: one request sends and interrupts. No Queue, and no Stop from a client that has none.
-            assert page.inner_text('.ov-send') == 'Send' and page.locator('.ov-lstop').is_hidden()
+            # The box: Send alone. No Queue, and no Stop from a client that has none.
+            assert page.locator('.ov-acts button:visible').all_inner_texts() == ['Send'] and page.locator('.ov-lstop').is_hidden()
+            assert page.locator('.ov-cnotes').text_content() == 'Arrives at the next tool call.'
             page.fill('.ov-msg', 'Right now')
-            if width > 720:
-                page.click('.ov-force')
-            else:
-                assert page.locator('.ov-force').is_hidden()
-                page.click('.ov-cmore')
-                page.locator('.ov-acts [role=menuitem]').filter(has_text='Interrupt').click()
+            page.click('.ov-send')
             page.wait_for_function("document.querySelectorAll('.ov-in').length === 2 || (window.stream, false)", polling=50)
-            assert posts[-1] == ('steer', {'text': 'Right now', 'interrupt': True}), posts
-            assert chip.last.inner_text() == 'Stopping what kestrel is doing…' and page.input_value('.ov-msg') == ''
+            assert posts[-1] == ('steer', {'text': 'Right now'}), posts
+            assert chip.last.inner_text() == 'Waiting for the next tool call' and now.inner_text() == 'Interrupt' and page.input_value('.ov-msg') == ''
             # Idle: nothing to end, so nothing offers it.
             poll({'id': 'm1', 'state': 'delivered'}, {'id': 'm%d' % len(posts), 'state': 'queued', 'interrupt': 'failed', 'note': 'x'},
                  status='idle')
-            assert now.count() == 0 and page.locator('.ov-force').is_hidden()
+            assert now.count() == 0
             # A reload keeps the page's own messages, under what the transcript has from before, and the button.
             agent.update(status='busy', steer_messages=[{'id': 'm1', 'state': 'delivered', 'interrupt': 'done'},
                                                         {'id': 'm%d' % len(posts), 'state': 'queued'}])
@@ -1891,7 +1881,12 @@ class Pages(BrowserTest):
         # Leaving in the middle of an interrupt still sends the message, to the session it was written in.
         page.evaluate('() => { window.sent = []; window.frame(true); window.hold = new Promise((r) => { window.release = r; }); }')
         page.fill('.ov-msg', 'stop that')
-        page.click('.ov-force')
+        page.press('.ov-msg', 'Enter')
+        page.fill('.ov-msg', 'and then this')
+        page.press('.ov-msg', 'Enter')
+        now = page.locator('.ov-queue').get_by_role('button', name='Interrupt')
+        assert now.count() == 2 and sent() == []
+        now.first.click()
         page.wait_for_function('() => window.sent.length === 1')
         page.evaluate("() => { location.hash = '#birch%2Ffix-composer'; }")
         page.wait_for_function('() => window.streams.length === 2')
@@ -1905,7 +1900,11 @@ class Pages(BrowserTest):
             page.wait_for_function('(n) => window.streams.length === n', arg=streams)
         assert page.input_value('.ov-msg') == ''
         go('atlas', 3)
-        assert page.input_value('.ov-msg') == '', 'the interrupt went out: not offered again'
+        queued = page.locator('.ov-queue li')
+        assert page.input_value('.ov-msg') == '' and queued.locator('.ov-qt').all_inner_texts() == ['and then this'], 'what went out is not offered again'
+        page.evaluate('() => window.frame(true)')
+        assert queued.locator('button:visible').all_inner_texts() == ['Send again', 'Remove']
+        queued.get_by_text('Remove').click()
         page.evaluate('() => { window.sent = []; window.frame(true); }')
         for text in ('three', 'four'):
             page.fill('.ov-msg', text)

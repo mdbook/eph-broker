@@ -22,6 +22,7 @@ import site_env         # load config/site.conf BEFORE any module reads env at i
 import config_paths
 import inbox_accounts
 import sandbox
+import settings_edit    # GET and POST /actions/setup*, the Settings page
 import test_environment
 import write_grant
 import coalescer as C
@@ -365,6 +366,8 @@ class Config:
     def __init__(self, config_dir):
         self.config_dir = config_dir
         self.data = {}
+        self.lock = threading.RLock()           # SIGHUP and a save on the Settings page both reload
+        self.plain = site_env.BROKER_DOC        # broker.yaml alone; self.yaml has the settings of settings.json in it
         self.yaml = site_env.CONFIG
         self.reload()
 
@@ -389,9 +392,15 @@ class Config:
     def reload(self):
         """Never raises. A file that can't be read or parsed, or a windows value of the wrong shape, keeps the
         last good contents of that file (logged), so a bad hand-edit plus SIGHUP can't take the broker down."""
+        with self.lock:
+            return self._reload()
+
+    def _reload(self):
         prev, loaded = self.data, {}
         try:
             for fn in sorted(os.listdir(self.config_dir)):
+                if fn == os.path.basename(site_env.SAVED.path):
+                    continue                    # settings_file.py reads it
                 if fn.endswith(".json") and not fn.endswith(".example.json"):   # examples are templates
                     try:
                         with open(os.path.join(self.config_dir, fn)) as f:
@@ -408,11 +417,17 @@ class Config:
             doc = site_env.read_config()
         except site_env.BrokerConfigError as e:
             log.error("config reload: %s, keeping the previous broker.yaml", e)
+            doc = self.plain
+        saved = site_env.SAVED.load()
+        try:
+            self.plain, doc = doc, site_env.with_saved(doc, saved)
+        except site_env.BrokerConfigError as e:
+            log.error("config reload: %s, keeping the previous broker.yaml", e)
         else:
             stale = sorted(k for k in set(doc) | set(site_env.CONFIG)
                            if k not in self.LIVE and doc.get(k) != site_env.CONFIG.get(k))
             if stale:
-                log.warning("config reload: broker.yaml %s changed; those apply at the next restart", stale)
+                log.warning("config reload: broker.yaml or settings.json %s changed; those apply at the next restart", stale)
             self.yaml = doc
         for name in self.SECTIONS:
             sec = site_env.section(name, self.yaml)
@@ -420,6 +435,12 @@ class Config:
                 if name in loaded:
                     log.warning("config reload: broker.yaml sets %s, %s.json is ignored", name, name)
                 loaded[name] = sec
+        for name, value in (saved or {}).items():
+            part, dot, key = name.partition(".")
+            if dot:
+                loaded[part] = {**(loaded[part] if isinstance(loaded.get(part), dict) else {}), key: value}
+            elif name in self.SECTIONS:
+                loaded[name] = value
         win = loaded.get("windows", {})
         why = self.windows_problem(win)
         if why:
@@ -693,8 +714,9 @@ class Broker:
         self.config.on_reload = self._apply_runtime_config
 
     def _apply_runtime_config(self):
-        self.runtime_settings.apply(self.config.yaml)
-        self.runtime_settings.apply_constraints(self.config.data.get("constraints", {}))
+        used = self.runtime_settings.apply(self.config.yaml)
+        if self.runtime_settings.apply_constraints(self.config.data.get("constraints", {})) and used:
+            site_env.SAVED.keep_copy()
         self.liveness.period = C.TICK
         self.zulip_wake.start()  # enabling either flag after startup must also start reconciliation
 
@@ -2876,6 +2898,14 @@ class Handler(BaseHTTPRequestHandler):
     def _route_settings(self, asked):
         return actions.settings_view(self)
 
+    def _route_setup(self, asked):
+        return settings_edit.show(self, BROKER, asked)
+
+    _route_setup_import = _route_setup
+
+    def _route_setup_change(self, asked):
+        return settings_edit.change(self, BROKER, asked)
+
     def _route_rerun_options(self, asked):
         return actions.rerun_view(self, BROKER, asked.rest)
 
@@ -2991,6 +3021,16 @@ def _reload_on_hup():
         log.exception("repo catalog invalidate-on-SIGHUP failed, keeping the previous catalog memo")
 
 
+def check_start():
+    """What can stop a broker at its start, once all modules are imported, without starting one. settings_edit.py runs it
+    in a child process before it saves anything."""
+    C.reviews_first()
+    fleet_launcher.settings()
+    identity.check_config()
+    access_gate.access.emergency_admins(os.getenv("BROKER_ACCESS_ADMIN") or "")
+    modhost.configuration()
+
+
 def main():
     global BROKER
     sandbox.check()                         # fail closed before any broker threads or HTTP listener start
@@ -3014,6 +3054,7 @@ def main():
     _sweep_stale_thread_dirs()
     test_environment.sweep_tmpdirs()        # the runs' temp folders, same posture
     launch_check.log_startup(BROKER.router.rows, BROKER.adapter.harness_binary)
+    site_env.SAVED.keep_copy()
     signal.signal(signal.SIGHUP, lambda *a: _reload_on_hup())   # hot-reload
     threading.Thread(target=_tick_loop, daemon=True).start()
     BROKER.liveness.start()                                           # broker-owned liveness sweep

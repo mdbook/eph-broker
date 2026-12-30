@@ -204,8 +204,8 @@ def test_hold_labels_config():
 
 def test_default_config_selection_without_pyyaml():
     with tempfile.TemporaryDirectory() as d:
-        shutil.copyfile(os.path.join(ROOT, "site_env.py"), os.path.join(d, "site_env.py"))
-        shutil.copyfile(os.path.join(ROOT, "config_paths.py"), os.path.join(d, "config_paths.py"))
+        for name in ("site_env.py", "config_paths.py", "settings_file.py", "settings_table.py"):
+            shutil.copyfile(os.path.join(ROOT, name), os.path.join(d, name))
         # Shadow even an installed PyYAML: default JSON must work in a stdlib-only installation.
         _write(d, "yaml.py", 'raise ImportError("no PyYAML in this test")\n')
         cdir = os.path.join(d, "config"); os.makedirs(cdir)
@@ -913,6 +913,27 @@ def test_live_settings_sighup_changes_existing_broker_and_keeps_bootstrap():
         _reload(b, path)  # removal returns to startup defaults
         assert app.PORT == port and b.semaphore.limit == b.runtime_settings.defaults["CONCURRENCY"]
     ok("SIGHUP updates the existing broker's scheduler, CD, harness, stream and retry policy; bootstrap stays fixed")
+
+
+def test_live_recovery_settings_reload_and_go_back():
+    import coalescer
+    from adapters import cc
+    flags = {"WORKER_SAVE_COMMITS_ON_FAILURE": "1", "WORKER_AUTO_CONTINUE_ON_WALL_CLOCK": "0",
+             "WORKER_AUTO_SALVAGE_ON_WALL_CLOCK": "0"}
+    with _live_broker() as (b, path):
+        before = coalescer.worker_try_limit(), {n: cc._env_flag(n, d) for n, d in flags.items()}
+        _reload(b, path, {"WORKER_TRY_LIMIT": 7, **{n: d == "0" for n, d in flags.items()}})
+        assert coalescer.worker_try_limit() == 7
+        assert {n: cc._env_flag(n, d) for n, d in flags.items()} == {n: d == "0" for n, d in flags.items()}
+        _reload(b, path, {"WORKER_TRY_LIMIT": 0})
+        assert coalescer.worker_try_limit() == 0, "0 is no limit"
+        for bad in ({"WORKER_TRY_LIMIT": 1.5}, {"WORKER_TRY_LIMIT": -1}, {"WORKER_AUTO_SALVAGE_ON_WALL_CLOCK": "maybe"}):
+            with patch.object(logging.getLogger("eph-broker.settings"), "error") as error:
+                _reload(b, path, bad)
+                assert error.called and coalescer.worker_try_limit() == 0, bad
+        _reload(b, path)
+        assert before == (coalescer.worker_try_limit(), {n: cc._env_flag(n, d) for n, d in flags.items()})
+    ok("the try limit and the three recovery switches reload live, and removing them brings the startup values back")
 
 
 def test_live_settings_bad_file_and_bad_values_keep_last_good():

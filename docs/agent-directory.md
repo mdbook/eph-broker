@@ -138,9 +138,8 @@ session, and `⋯`), what it is doing and waiting on, its newest turns in the sa
 transcript rows as the Agents tab, and the same live line and message box with one-tap quick replies
 (`AGENTDIR_QUICK_REPLIES` in [settings](settings.md); behind the `···` control on a phone). For a
 `hermes` agent with a view the box sends messages: **Send** starts a turn. While the agent works the
-live line has **Stop** (ends the turn), and the box offers **Interrupt** (ends the turn and sends the message now) and
-**Queue**: a queued message waits in a list above the box, with **Remove**, and is sent when the
-turn ends. What you typed and queued is kept per agent in the browser tab's session storage: after a
+live line has **Stop** (ends the turn), and the box offers **Queue**: a queued message waits in a list above the box,
+with **Interrupt** (ends the turn and sends it now) and **Remove**, and is sent when the turn ends. What you typed and queued is kept per agent in the browser tab's session storage: after a
 reload or a look at another agent the text is back in the box and the queue is back as **Not sent**,
 and nothing goes out until you press **Send again**. Closing the tab drops it. A queued message that fails stays
 in the list as **Not sent** and holds the ones after it until you press **Send again** or
@@ -200,7 +199,7 @@ The composer accepts up to 4000 characters. Busy agents show **Waiting for the n
 after the hook's log record reaches the directory on a beat. Idle agents use their configured
 wake channel instead, as described below; without one (and without a [DM fallback](#dm-fallback) or an interrupt command)
 the UI says **Not delivered. NAME can't be reached right now.** and offers **Retry**. There is no Stop-hook injection. To deliver sooner, see
-[Interrupt now](#interrupt-now).
+[Interrupt](#interrupt).
 The hook labels each message as operator feedback sent via the Agents tab, with the sender
 and UTC queue time, separately from the tool's output. Existing permissions and constraints
 still apply. Message delimiters are neutralised in the body, and sender metadata is kept
@@ -264,7 +263,7 @@ Protocol and recovery:
   in the inbox. The client takes those files out, unless the hook claimed them first, and names them once in
   `steer_withdrawn: [id]` on its next beat. The directory then sends them as a wake, or offers them to the hook again if
   the agent is busy by then. Older clients ignore the field and keep the messages for the hook.
-* While the agent is idle without either channel but with an [interrupt command](#interrupt-now), beat responses include
+* While the agent is idle without either channel but with an [interrupt command](#interrupt), beat responses include
   `steer_resume: true` as long as messages wait. The client runs that command with `resume`, once per message; when the
   command refuses, it tries again after 15 seconds.
 * `POST /api/agents/NAME/steer` with `or_pane: true` answers `{ok: true, state: "idle"}`, without keeping the message, when
@@ -287,7 +286,7 @@ ignore, or a short walk of a folder without git.
 Pictures (PNG, JPEG, GIF, WebP) go with a message through the clip button or by pasting, up to four at a time. The page
 draws a picture over 700 KB smaller before it sends it. The agent's client saves each one under `pictures/` in the steer
 directory and puts its path at the start of the message, so the agent has to be able to read that folder. This needs an
-[interrupt command](#interrupt-now), because an idle agent gets a message with pictures by starting a turn: a wake, a DM and
+[interrupt command](#interrupt), because an idle agent gets a message with pictures by starting a turn: a wake, a DM and
 the pane server carry text only. Leaving the agent's page drops pictures that were not sent yet.
 
 * Clients say what they can do in `steer_box: ["lists", "details", "pictures"]` on a beat; the agent list shows it as `can_list`,
@@ -348,12 +347,11 @@ directory show, never the text.
 `want_details: true`, and the client answers with a signed `POST /v1/details`. So nothing is collected or sent unless a panel
 is open. The report stays in memory only.
 
-### Interrupt now
+### Interrupt
 
 A message to a busy agent waits for its next tool call. During a long command that can take minutes. With an interrupt
-command on the agent's side, the page offers **Interrupt now** on the waiting message, and **Interrupt** next to Send
-while the agent works. Either one ends the turn the agent is in and starts a new one that reads every waiting message,
-oldest first. It is off by default: no command, no button.
+command on the agent's side, the page offers **Interrupt** on the waiting message while the agent works. It ends the turn
+the agent is in and starts a new one that reads every waiting message, oldest first. It is off by default: no command, no button.
 
 For a Claude Code agent in tmux, add the shipped command to its registration:
 
@@ -399,7 +397,7 @@ refuses to register an agent with the `interrupt` cap.
 
 ### Stop
 
-An agent with an [interrupt command](#interrupt-now) can also be stopped without a message: **Stop** on the live line ends
+An agent with an [interrupt command](#interrupt) can also be stopped without a message: **Stop** on the live line ends
 the turn and leaves the agent idle. It runs the same command with `stop`, under the same rules, so it refuses on an open
 question too. The reason then shows under the message box. A message that still waits is not lost: it starts the next turn.
 
@@ -412,7 +410,7 @@ directory and the clients can be upgraded in any order. A stop is not kept over 
 
 The [Details](#details) panel can have two buttons under the context meter: **Compact** types `/compact` into the agent's
 pane, **Clear** asks first and then types `/clear`. Both are off by default. Name the ones you want when the agent registers,
-next to its [interrupt command](#interrupt-now): `--page-commands compact,clear`. Whoever may send messages may press them, and
+next to its [interrupt command](#interrupt): `--page-commands compact,clear`. Whoever may send messages may press them, and
 Clear drops the whole conversation, so leave it out for an agent that has to save its notes first.
 
 They work only for an idle agent with an empty prompt, no open question and no message waiting. Nothing else can be typed this
@@ -522,7 +520,7 @@ selects wake delivery. Busy or unknown (`live`) status keeps the existing PostTo
 When the agent goes idle with messages its hook has not taken, the directory withdraws them from the
 inbox first and then wakes the agent once with all of them (more than one DM only when they do not
 fit in one). A message the hook already claimed is not sent again. Without a wake or DM channel, an agent with an
-[interrupt command](#interrupt-now) gets a new turn that reads them. Any other agent keeps them in the inbox for its next
+[interrupt command](#interrupt) gets a new turn that reads them. Any other agent keeps them in the inbox for its next
 tool call, until they expire.
 
 An idle send goes directly to the channel, without waiting for a heartbeat. The DM uses the
@@ -995,8 +993,8 @@ to the steps: thinking, and each tool call as a terminal well with its command, 
 and run time (joined from the tool result rows). **Show steps** in the header opens or closes them
 all. The session list from `cfg`
 is the header's session picker, and the address bar follows the session and a linked message.
-The composer sends with `say`; while the agent works there are **Stop** (`stop`) on the live line, **Interrupt**
-(`stop`, then `say`) and **Queue** (held in the page, sent when the turn ends). The attach button
+The composer sends with `say`; while the agent works there are **Stop** (`stop`) on the live line, **Queue**
+(held in the page, sent when the turn ends) and, on a queued message, **Interrupt** (`stop`, then `say`). The attach button
 is drawn but disabled: image sends are not wired through the view yet.
 Viewers without the broker actions permission, or agents without the `steer` cap, get the same
 view with the composer disabled and a hint. The browser never loads script or styles from an

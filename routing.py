@@ -2567,9 +2567,9 @@ def load_config_routes(path=None, prompts_dir=None, approved_path=None, site_cap
     site_caps = SITE_CAPABILITIES if site_caps is None else site_caps
     rows = None if path or os.getenv("ROUTES_PATH") else site_env.section("routes")   # an explicit path wins
     if rows is not None:
+        path = site_env.SAVED.path if "routes" in site_env.SAVED_AT_START else site_env.BROKER_CONFIG
         if os.path.exists(ROUTES_PATH):
-            log.warning("routes: broker.yaml sets the routes, %s is ignored", ROUTES_PATH)
-        path = site_env.BROKER_CONFIG
+            log.warning("routes: %s sets the routes, %s is ignored", os.path.basename(path), ROUTES_PATH)
         if not isinstance(rows, list):
             raise RoutesConfigError(f"{path}: routes must be a list of rows")
         doc = {"routes": rows}

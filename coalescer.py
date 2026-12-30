@@ -47,6 +47,7 @@ INITIAL_WINDOWS = {"vikunja:task": 3,  "alert": 2,  "bus:dm": 0, "mention": 0, "
                    "zulip": 2}
 RECEIVE_WINDOWS = {"vikunja:task": 45, "alert": 60, "bus:dm": 0, "mention": 0, "imessage": 0, "discord": 0,
                    "zulip": 180}
+BUILT_IN_WINDOWS = {"INITIAL_WINDOWS": dict(INITIAL_WINDOWS), "RECEIVE_WINDOWS": dict(RECEIVE_WINDOWS)}
 INITIAL_DEFAULT = float(os.getenv("INITIAL_DEFAULT", "3"))
 RECEIVE_DEFAULT = float(os.getenv("RECEIVE_DEFAULT", "45"))
 INITIAL_WINDOWS.update({k: float(v) for k, v in json.loads(os.getenv("INITIAL_WINDOWS", "{}")).items()})

@@ -342,6 +342,9 @@ def _scan_local():
 
 
 def _load_aliases(path=None):
+    saved = None if path else (site_env.SAVED.values or {}).get("repo-aliases")
+    if saved is not None:
+        return {k: v for k, v in saved.items() if not k.startswith("_") and isinstance(v, dict)}
     try:
         with open(path or ALIASES_FILE) as f:
             raw = json.load(f)

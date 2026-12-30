@@ -20,7 +20,7 @@ PERMISSIONS = {
     "work.see": None, "work.read": "work.see", "work.message": "work.see", "work.cancel": "work.see",
     "work.rerun": "work.see", "work.front": "work.see", "work.model": "work.rerun",
     "broker.usage": None, "broker.pause": None, "broker.settings": None, "broker.modules": None, "broker.log": None,
-    "broker.roles": None,
+    "broker.setup": None, "broker.roles": None,
 }
 AGENT_PERMISSIONS = frozenset(p for p in PERMISSIONS if p.startswith("agents."))
 WORK_PERMISSIONS = frozenset(p for p in PERMISSIONS if p.startswith("work."))
@@ -376,6 +376,7 @@ UNKNOWN = "unknown"             # there is no such thing: 404
 #   session    everybody; with the broker's own login, somebody signed in
 #   login      these exist only with the broker's own login
 #   stream, module, view, action   their group settings (access_gate.py)
+#   setup      only the people in BROKER_ACCESS_ADMIN
 # `query`: a query string is allowed. `switch`: the feature that has to be on.
 Route = collections.namedtuple("Route", "method path name needs on today query switch")
 
@@ -415,6 +416,11 @@ ROUTES = (
     _route("POST", "/actions/drain", "action", ("broker.pause",), today="action", switch="actions"),
     _route("POST", "/actions/settings", "action", ("broker.settings",), today="action", switch="actions"),
     _route("POST", "/actions/module_reload", "action", ("broker.modules",), today="action", switch="actions"),
+    _route("GET", "/actions/setup", "setup", ("broker.setup",), today="setup", switch="actions"),
+    _route("GET", "/actions/setup-import", "setup_import", ("broker.setup",), today="setup", switch="actions"),
+    _route("POST", "/actions/setup", "setup_change", ("broker.setup",), today="setup", switch="actions"),
+    _route("POST", "/actions/setup-undo", "setup_change", ("broker.setup",), today="setup", switch="actions"),
+    _route("POST", "/actions/setup-import", "setup_change", ("broker.setup",), today="setup", switch="actions"),
     _route("POST", "/actions/{rest}", "unknown_action", UNKNOWN, today="action", switch="actions"),
     _route("POST", "/event", "event", OWN),
     _route("POST", "/webhooks/gitlab", "webhook_gitlab", OWN),

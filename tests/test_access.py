@@ -513,6 +513,12 @@ CASES = (
     ("POST", "/actions/drain", {"enabled": True}, (401, 401, 403, 403, 403, 403, 200, 403)),
     ("POST", "/actions/settings", {"rows": {}}, (401, 401, 403, 403, 403, 403, 200, 403)),
     ("POST", "/actions/module_reload", {"name": "agents"}, (401, 401, 403, 403, 403, 403, 200, 403)),
+    ("GET", "/actions/setup", None, (401, 401, 403, 403, 403, 403, 200, 403)),
+    ("GET", "/actions/setup-import", None, (401, 401, 403, 403, 403, 403, 200, 403)),
+    # 409: the body names no revision, so the admin got as far as the file
+    ("POST", "/actions/setup", {}, (401, 401, 403, 403, 403, 403, 409, 403)),
+    ("POST", "/actions/setup-undo", {}, (401, 401, 403, 403, 403, 403, 409, 403)),
+    ("POST", "/actions/setup-import", {}, (401, 401, 403, 403, 403, 403, 409, 403)),
     ("POST", "/actions/made-up", {}, (404,) * 8),
     ("POST", "/event", {"source": "x"}, OWN),
     ("POST", "/webhooks/gitlab", {}, OWN),

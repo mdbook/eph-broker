@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Agents page: the message box has one button, Send or Queue. **Interrupt** is on the message that waits, also on one that
+  is queued in the page.
+- One file for settings, `settings.json` in the config folder, and an API that reads and saves it: `/actions/setup`. It checks
+  all values first, tries a start with them, and then saves everything or nothing. The last 20 saves can be undone, two people
+  can't overwrite each other, and the access log has who changed what. The settings of `site.conf`, the broker config,
+  `routes.json` and `routing-overrides.json` can be imported after a preview. Secrets, paths, commands and everything that
+  protects the host stay out of it. Without the file nothing changes. It needs the new permission `broker.setup`, which only
+  `admin` has. See [docs/configuration.md](docs/configuration.md#the-settings-page-and-its-file).
+- `WORKER_TRY_LIMIT`, `WORKER_SAVE_COMMITS_ON_FAILURE`, `WORKER_AUTO_CONTINUE_ON_WALL_CLOCK` and
+  `WORKER_AUTO_SALVAGE_ON_WALL_CLOCK` apply on a reload, without a restart.
 - After a clear by fleetctl, a Hermes agent's start-up reply is no longer posted to the operator's chat: the boot nudge is
   sent with `silent`, like `/new`. A nudge that the gateway refuses as busy is sent again once the agent is idle. See
   [docs/fleetctl.md](docs/fleetctl.md#hermes).
@@ -64,9 +74,9 @@
   about a second instead of five. The live state in the header moved there. See
   [docs/agent-directory.md](docs/agent-directory.md#stop).
 - The dashboard header and the browser tab show the ticket icon from `assets/icon/` instead of the old two-bar square. The icon is a tilted blue ticket on a dark tile.
-- The Agents page can interrupt a busy Claude Code agent: **Interrupt now** on a waiting message, or **Interrupt** next to
-  Send, ends its turn and delivers the message right away. Off until the agent registers with `--interrupt-command`.
-  Upgrade the directory before the clients. See [docs/agent-directory.md](docs/agent-directory.md#interrupt-now).
+- The Agents page can interrupt a busy Claude Code agent: **Interrupt** on a waiting message
+  ends its turn and delivers the message right away. Off until the agent registers with `--interrupt-command`.
+  Upgrade the directory before the clients. See [docs/agent-directory.md](docs/agent-directory.md#interrupt).
 - A message sent from the Agents page just as the agent's turn ends is no longer dropped with "agent idle, no wake channel".
   It goes out through the pane server, or starts a new turn when the agent has an interrupt command. The same new turn picks
   up messages whose turn ended before another tool call. A message that really was not delivered has a **Retry** button.
@@ -75,7 +85,7 @@
   "Interrupted, 1:34 PM", and the call it stopped counts as interrupted, not failed.
 - Chat messages held for an agent show on the Agents page as one message each again, with their own sender, time and channel.
   Since the channel server began to write them as JSON lines, all of them showed as one raw block under the newest sender.
-- Messages sent from the Agents page, and their **Interrupt now** button, are still there after a page reload in the same
+- Messages sent from the Agents page, and their **Interrupt** button, are still there after a page reload in the same
   browser tab.
 - On the Agents page a message that still waits stands on a light strip, with one line saying what it waits for and a real
   button at the end (below the text on a phone). Once it is read, the strip goes and a small "Read" stays.

@@ -174,11 +174,11 @@ status color for chips and pills, 8% `--block` for the error banner, 16% for sta
   open, tool calls are dark terminal wells (`--well`, dark in both themes) with the command, output, exit
   code and run time. One header row: name, status chip, harness and host, session picker, live state
   ("thinking for 0:31", amber while working), model and tokens, files and search icons, Show steps, `⋯`. The
-  composer: attach, "Message NAME, or / for commands", Send when idle, Stop / Interrupt / Queue while the
-  agent works, and the queued messages with Remove. The view is a size container: under 720px of view width
+  composer: attach, "Message NAME, or / for commands", Send when idle, Queue while the
+  agent works, and the queued messages with Interrupt and Remove. The view is a size container: under 720px of view width
   (a phone, the quick view) the gutter folds into one line above the turn, the header is one row (back,
   name, status dot, `⋯`) over one truncated line, and the header tools move into `⋯`. On a phone the card
-  goes edge to edge and the composer is one row with Stop and Interrupt behind a `···` control. Menus are
+  goes edge to edge and the composer is one row with the quick replies behind a `···` control. Menus are
   a 10px-radius `--s1` popover. No gradients or per-view theme switch.
 - **No bar on one side of something rounded**: an element with a border radius has the same border on all four sides, or
   none. A picked item is filled instead. `ONE_SIDED` in `tests/viewer_support.py` finds offenders.

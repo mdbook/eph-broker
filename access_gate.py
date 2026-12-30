@@ -194,7 +194,7 @@ class Request:
         if self.route is None or label == "login" and identity.mode() != "oidc":
             return self._not_found()
         ask = {"stream": self._today_stream, "module": self._today_module, "view": self._today_view,
-               "action": self._today_action}.get(label)
+               "action": self._today_action, "setup": self._today_setup}.get(label)
         return ask() if ask else None
 
     def _today_stream(self):
@@ -219,6 +219,22 @@ class Request:
         allowed, self.user, why = actions.check(self.headers)
         return None if allowed else _refusal(403, NO_ACTION, lambda: self._reject(self.user, self.rest_of_action(), why),
                                              read_body=True)
+
+    def _today_setup(self):
+        """Without rules nobody has broker.setup but the emergency admins: the actions group never could do that much. The
+        caller is asked for as strictly as with rules, so the proxy secret or a session is needed for reading too."""
+        import actions
+        if not actions.enabled():
+            return _refusal(404, {"error": "not found"})
+        peer = getattr(self.handler, "client_address", None)
+        self._caller = identity.caller(self.headers, peer[0] if isinstance(peer, tuple) and peer else None)
+        self.user = self._caller.name
+        admins = access.NO_RULES._replace(rules=access.emergency_admins(os.getenv("BROKER_ACCESS_ADMIN") or ""))
+        why = "" if access.can(self._caller, "broker.setup", admins) else "identity"
+        why = why or self.method == "POST" and actions.not_from_the_page(self.headers)
+        if not why:
+            return None
+        return _refusal(403, NO_ACTION, lambda: self._reject(self.user, self.rest_of_action(), why))
 
     def _today_module(self):
         import actions
@@ -327,7 +343,7 @@ class Request:
             access_file.LOG.refused(who, permission, self.method + " " + self.route.path, thing or self.subject or self.rest)
             if self.method == "POST":
                 self._reject(self.user, "module_post" if self.route.on == "module" else self.rest_of_action(), why)
-        return _refusal(code, body, note, read_body=self.route.name == "action")
+        return _refusal(code, body, note, read_body=self.route.name in ("action", "setup_change"))
 
     # ------------------------------------------------------------ for the handlers
 

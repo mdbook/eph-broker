@@ -264,7 +264,7 @@ class Service:
             if missing:                 # it would read as "no settings" and turn everything off
                 raise ValueError("%s is gone" % ", ".join(missing))
             wanted = dict(self.environ)
-            site_env.load_settings(site_env.read_config(), wanted)
+            site_env.load_settings(site_env.with_saved(site_env.read_config(), site_env.SAVED.load()), wanted)
             site_env.load(site_env.SITE_ENV, wanted)
             self._drop_key(wanted)
             _set_environ(wanted)

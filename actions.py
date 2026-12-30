@@ -187,7 +187,7 @@ def run(broker, verb, body, user):
         if (rows is None and caps is None) or any(x is not None and not isinstance(x, dict) for x in (rows, caps)):
             return 400, {"ok": False, "error": "send rows and/or row_concurrency objects"}
         try:
-            changes = OVERRIDES.edit(rows, caps)
+            changes = OVERRIDES.edit(rows, caps, str(user)[:64])
         except ValueError as e:         # our own messages: they name the field, never echo file contents
             return 400, {"ok": False, "error": str(e)}
         except OSError as e:

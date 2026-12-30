@@ -7,6 +7,7 @@ import re
 import tempfile
 import threading
 import config_paths
+import settings_file
 from dataclasses import replace
 
 log = logging.getLogger("eph-broker.routing-overrides")
@@ -78,6 +79,7 @@ def write_grant_codex_fallback(route):
 
 # The dashboard may change these and nothing else. adapter and repo_lock_scope change what a row's worker can
 # do or how it locks; trusted_creators widens who may pick a non-Anthropic backend. Those stay file-only.
+SAVED_KEYS = ("rows", "trusted_creators", "row_concurrency", "repo_model_pins")      # settings.json may have them too
 EDITABLE_ROW_FIELDS = ("backend", "model_pin", "pin")
 CHANGE_AUDIT_MAX = 240                 # actions.audit's target width; a bigger change list is refused, not truncated
 _CLAUDE_ID = re.compile(r"claude-[a-z0-9][a-z0-9.\-\[\]]*")
@@ -96,6 +98,12 @@ class RoutingOverrides:
         self._data = {}
         self.commit_canary_check = None
         self._pending_canary_warnings = {}
+
+    @staticmethod
+    def _with_saved(data):
+        """The overrides of the file with those that settings.json has in their place."""
+        saved = settings_file.FILE.values
+        return {**data, **{k: saved[k] for k in SAVED_KEYS if k in saved}} if saved else data
 
     def set_commit_canary_check(self, check):
         # Initial routing can load before the broker has opened its journal. Defer
@@ -177,16 +185,19 @@ class RoutingOverrides:
                 stamp = ("missing",)
             except OSError as exc:
                 stamp = ("stat-error", exc.errno)
-            if stamp == self._stamp and not (force or self._force):
+            seen = (stamp, settings_file.FILE.values)
+            if seen == self._stamp and not (force or self._force):
                 return self._data
             self._force = False
-            self._stamp = stamp
+            self._stamp = seen
             try:
                 if stamp == ("missing",):
-                    candidate = {}
+                    candidate = self._with_saved({})
+                    if candidate:
+                        self._validate(candidate)
                 else:
                     with open(self.path) as f:
-                        candidate = self._validate(json.load(f))
+                        candidate = self._validate(self._with_saved(self._validate(json.load(f))))
             except (OSError, ValueError, TypeError):
                 # Do not echo file contents or parser errors into logs/alerts.
                 log.error("routing overrides rejected; keeping last good config")
@@ -260,16 +271,24 @@ class RoutingOverrides:
                 parts.append(f"cap.{group}:{'default' if a_caps.get(group) is None else a_caps[group]}")
         return parts
 
-    def edit(self, rows=None, row_concurrency=None):
+    def edit(self, rows=None, row_concurrency=None, who=""):
         """Merge a dashboard edit into the file and publish it. `rows` = {row_key: {field: str/bool or None}} for
         EDITABLE_ROW_FIELDS; `row_concurrency` = {group: int or None}. None removes the entry (back to the
-        environment default). The whole result goes through _validate, is written to a temp file next to the
+        environment default). With a settings.json the edit is saved in there instead, for `who`, and the overrides file
+        stays as it is. The whole result goes through _validate, is written to a temp file next to the
         real target (a symlink is followed, never replaced) and renamed over it, then reloaded. Returns the
         effective change list (see _changes; [] = nothing changed, nothing written). ValueError = bad input
         (nothing written); OSError = could not write, or the file changed by hand during the edit."""
         with self._edit_lock:
             target = os.path.realpath(self.path)
             data, st = self._read_file(target)
+            saved = settings_file.FILE
+            if saved.values is not None:
+                saved.load()
+                if saved.problem:
+                    raise ValueError("settings.json is broken; repair it or undo it on the Settings page first")
+                data = self._with_saved(data)
+            revision = saved.revision
             known = templates()
             new_rows = {k: dict(v) for k, v in data.get("rows", {}).items()}
             for name, fields in (rows or {}).items():
@@ -313,6 +332,14 @@ class RoutingOverrides:
                 return changes
             if len(",".join(changes)) > CHANGE_AUDIT_MAX:     # the audit line must name every change, never a cut one
                 raise ValueError("too many changes in one save; save fewer at a time")
+            if saved.values is not None:
+                own = {k: out.get(k, {}) for k in ("rows", "row_concurrency") if k in out or k in data}
+                try:
+                    saved.replace(settings_file.text_of({**saved.values, **own}, saved.doc), revision, who, own)
+                except settings_file.Changed as e:
+                    raise OSError(str(e)) from None
+                self.reload(force=True)
+                return changes
             if st is not None and not os.access(target, os.W_OK):
                 raise OSError("the overrides file is read-only")
             fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".routing-overrides.", suffix=".tmp")
@@ -365,11 +392,14 @@ class RoutingOverrides:
         groups = sorted({r["row"].split("/")[0].lower() for r in rows})
         caps, own = coalescer.row_concurrency(), data.get("row_concurrency", {})
         directory = os.path.dirname(os.path.abspath(self.path))
+        if settings_file.FILE.values is not None:
+            writable = settings_file.FILE.writable()
+        else:
+            writable = os.access(directory, os.W_OK) and (not os.path.exists(self.path) or os.access(self.path, os.W_OK))
         return {"rows": rows,
                 "groups": [{"group": g, "cap": caps.get(g), "overridden": g in own} for g in groups],
                 "models": model_choices(),
-                "writable": os.access(directory, os.W_OK) and (
-                    not os.path.exists(self.path) or os.access(self.path, os.W_OK)),
+                "writable": writable,
                 "rejected": self._bad_stamp is not None}
 
     def apply(self, route):

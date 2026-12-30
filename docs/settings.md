@@ -1,7 +1,8 @@
 # All settings
 
 Every environment variable the broker's code reads, with its default and what it does. Set them in
-`config/site.conf`, the `settings` section of `broker.yaml`, or the real environment
+`config/settings.json` ([the file of the Settings page](configuration.md#the-settings-page-and-its-file)), `config/site.conf`,
+the `settings` section of `broker.yaml`, or the real environment
 ([configuration.md](configuration.md) explains which wins). Secrets only ever go in the environment.
 
 Most people need the first few sections. Everything from [Other built-in rows](#other-built-in-rows) down
@@ -561,7 +562,7 @@ Who may see and do what ([configuration.md](configuration.md#access-rules)). Wit
 | Variable | Default | Meaning |
 |---|---|---|
 | `BROKER_ACCESS_FILE` | `CONFIG_DIR/access.json` | The rules file, read again when it changes. `off`: never look for one, the group settings decide. Elsewhere, give it a folder of its own: [running workers can read it](security.md#access-rules) after an edit when other files lie next to it. |
-| `BROKER_ACCESS_ADMIN` | unset | Emergency admin while there are rules: a comma list of `person:NAME` and `group:NAME`. A malformed list refuses startup. |
+| `BROKER_ACCESS_ADMIN` | unset | Emergency admin while there are rules: a comma list of `person:NAME` and `group:NAME`. Without rules the same people may use the [settings API](configuration.md#the-settings-api), and nobody else may. A malformed list refuses startup. |
 | `BROKER_ACCESS_TOKENS` | unset (none) | Comma list of `name=VARIABLE`: named tokens for scripts, sent as `Authorization: Bearer`. The variable holds the token, at least 16 characters; an unset or shorter one opens nothing. With rules a token can do what the rules for its name say, in both sign-in modes. Without rules it opens the same as `BROKER_READ_TOKENS`, only in `oidc` mode. A malformed list refuses startup, and so does a name that `BROKER_READ_TOKENS` has with another variable, in both modes. |
 
 ## Live transcripts and the dashboard
@@ -830,8 +831,9 @@ reads the registry until both `BROKER_HOST` and `FLEETCTL_REGISTRY_PATH` are set
 
 Edit `settings:` in `config/broker.yaml` (or `broker.json`, selected by `BROKER_CONFIG`), then send
 the broker **SIGHUP**. No restart or deployment tooling is needed. The existing example is
-[`config/broker.example.yaml`](../config/broker.example.yaml). Startup precedence remains real environment,
-then broker config, then `site.conf`. After startup, the file's runtime settings win, including over
+[`config/broker.example.yaml`](../config/broker.example.yaml). `config/settings.json` works the same way and is read on
+SIGHUP too; a save through its API reloads by itself. Startup precedence is the real environment, then `settings.json` when
+there is one, then broker config, then `site.conf`. What the real environment sets, `settings.json` never changes. After startup, the file's runtime settings win, including over
 environment defaults. Removing a runtime entry restores its startup value. `site.conf` itself is not re-read.
 An invalid settings block is rejected as a whole, logged by setting name without values, and the last
 good settings stay active. Malformed config files also keep the last good copy. Constraints are validated
@@ -864,6 +866,7 @@ variable when it needs it; it says nothing about whether a file reload applies.
 | `TURN_CAPTURE_MAX_CHARS`, `TURN_CAPTURE_KEEP`, `TURN_CAPTURE_MAX_AGE_S`, `LOCAL_WALL_CLOCK_MULT`, `HARDKILL_REPROMPT_CAP_S`, `WORKER_SILENT_START_S`, `API_OVERLOAD_RETRY_DELAYS_S`, `TURN_CAP_PUBLISH_CLEAN_COMMIT`, `USAGE_CAP_FALLBACK_ENABLED`, `USAGE_CAP_FALLBACK_CHAIN`, `USAGE_CAP_SEVEN_DAY_THRESHOLD`, `USAGE_CAP_FIVE_HOUR_THRESHOLD`, `WORKER_ENV_PASSTHROUGH`, `MR_REVIEWER_OF_RECORD` (`cc`) | Startup snapshots | **Hot**; shared Hermes time multiplier updated too |
 | `CODEX_REASONING_SUMMARY`, `CODEX_BACKEND`, `CODEX_ALLOW_PRERELEASE`, `CODEX_SANDBOX_NETWORK`, `CC_SHOW_THINKING_SUMMARIES`, `CODE_NONCLAUDE_OK`, `EPH_WIKI_SKILLS_ENABLED`, `CODE_JUDGED_BASH_ENABLED` | Mixed startup/on-demand | **Hot** for future launches |
 | `CD_ENABLED`, `CD_ACCEPT_HERMES`, `CD_REPO_ALLOWLIST`, `CD_WORKER_BRANCH_PREFIX`, `CD_RETRY_MAX`, `AUTO_MERGE_REPOS`, `AUTO_MERGE_POLLS`, `AUTO_MERGE_POLL_S` | Mixed startup/on-demand; live cd-tier already wired to review depth | **Hot**; no change to merge authorization checks |
+| `WORKER_TRY_LIMIT`, `WORKER_SAVE_COMMITS_ON_FAILURE`, `WORKER_AUTO_CONTINUE_ON_WALL_CLOCK`, `WORKER_AUTO_SALVAGE_ON_WALL_CLOCK` | On demand | **Hot**: the next failed try, kill or cleanup |
 | `MR_ROUTINE_OPS_DM`, `COMMENT_RESPAWN_ENABLED`, `CONTINUE_MR_PREFIXES`, `MR_ITERATION_MAX`, `MR_NOTE_AUTHOR_ALLOWLIST`, `MODEL_LABEL_TRUSTED_CREATORS`, `REPO_INFER_RERUN_USERS` | On demand | **Hot** through settings |
 | `NOTIFY_BACKEND`, `NOTIFY_SMTP_STARTTLS`, `EVENTS_WEBHOOK_KINDS`, `GITLAB_MR_TIMEOUT` | Startup snapshots | **Hot** |
 | `REPO_CATALOG_TTL_S`, `REPO_CATALOG_HTTP_TIMEOUT`, `REPO_SUBPROJECT_REPOS`, `REPO_SUBPROJECT_STOPWORDS`, `REPO_WEAK_NAMES`, `REPO_INFER_SHORTLIST_K`, `REPO_INFER_LAYA_TIMEOUT`, `REPO_INFER_LAYA_TOP`, `REPO_INFER_LAYA_MARGIN`, `REPO_INFER_LAYA_TEXT_CHARS`, `REPO_INFER_4B_MODEL`, `REPO_INFER_4B_TIMEOUT`, `REPO_INFER_4B_MAX_TOKENS`, `REPO_INFER_4B_TEXT_CHARS` | Startup snapshots | **Hot**; existing SIGHUP catalog invalidation retained |

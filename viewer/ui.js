@@ -222,9 +222,7 @@ const BASE_CSS = `
 .ov-cb:disabled{opacity:.5;cursor:default}
 :is(.ov-send,.ov-pri){background:var(--iris);color:var(--onbrand)}
 :is(.ov-send,.ov-pri):hover:not(:disabled){background:color-mix(in srgb,var(--iris) 85%,var(--ink))}
-.ov-force{background:color-mix(in srgb,var(--bad) 14%,transparent);color:var(--bad);border-color:color-mix(in srgb,var(--bad) 60%,transparent)}
-.ov-force:hover:not(:disabled){background:color-mix(in srgb,var(--bad) 22%,transparent)}
-/* the phone's secondary send control (Interrupt, quick replies); desktop shows those as buttons and chips */
+/* the phone's quick replies; desktop shows them as chips */
 .ov-acts > .ad-menu-w{display:none}
 .ov-cmore{width:var(--ctl);padding:0;background:transparent;color:var(--dim);border-color:var(--rule2);letter-spacing:.08em}
 .ov-acts .ad-menu{top:auto;bottom:calc(100% + 8px)}
@@ -283,9 +281,8 @@ const BASE_CSS = `
 /* the action: the shape of the buttons beside Send, solid ground so that it stands out from the strip */
 .ov-do{flex:none;height:var(--ctl);padding:0 .9rem;border-radius:7px;cursor:pointer;white-space:nowrap;font:600 .84rem/1 var(--sans);
   background:var(--ground);color:var(--ink);border:1px solid var(--rule2);box-shadow:var(--shadow,none);transition:border-color var(--q) var(--ease),color var(--q) var(--ease),transform var(--q) var(--ease)}
-.ov-do.ov-now{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 45%,var(--rule2))}
 .ov-do:hover{border-color:currentColor}
-.ov-do.ov-now:hover{background:color-mix(in srgb,var(--bad) 22%,transparent)}
+.ov-do.ov-now:is(:hover,:focus-visible){color:var(--bad);border-color:color-mix(in srgb,var(--bad) 45%,var(--rule2));background:color-mix(in srgb,var(--bad) 8%,var(--ground))}
 .ov-do:active{transform:scale(.97)}
 /* narrow: the name stands above the text, so the strip covers the whole row and the button goes under the words */
 @container ov (max-width:720px){
@@ -370,7 +367,7 @@ const BASE_CSS = `
 /* Touch screens of any size get the 44px tap target too. */
 @media (pointer:coarse){.adir,.aqv{--ctl:44px}.ov-seg{padding-top:0;padding-bottom:0}.ov-seg button{border:3px solid transparent;border-radius:12px;background-clip:padding-box}}
 /* Phones: 44px tap targets; iOS does not zoom a 16px field. The composer is ONE row: attach, text, one primary button
-   (Send, or Queue while the agent works) and Interrupt behind a small secondary control. No hint line. */
+   (Send, or Queue while the agent works) and any quick replies behind a small secondary control. No hint line. */
 @media (max-width:720px){
   .adir,.aqv{--ctl:44px}
   .ov-msg{font-size:16px}
@@ -378,7 +375,7 @@ const BASE_CSS = `
   .ov-tgl{min-height:var(--ctl)}
   .ov-latest,.ov-qmo{height:var(--ctl)}.ov-latest{margin-top:calc(-1 * var(--ctl))}
   .ov-cnotes:not(.ov-err){display:none}
-  .ov-qr,.ov-force{display:none}
+  .ov-qr{display:none}
   .ov-attach{margin-left:-4px}
   .ov-acts > .ad-menu-w{display:flex}
   .ov-queue li{padding:0 4px 0 10px;font-size:.8rem}
@@ -763,14 +760,13 @@ export function steerHint(agent) {
       : 'Not delivered: agent idle, no wake channel' : 'Arrives at the next tool call.';
 }
 
-// The composer's buttons. Idle, or with no way to interrupt: one Send. Working with an interrupt route: Stop,
-// Interrupt and Queue (Send becomes Queue: the message waits here for the turn to end). An agent that reads messages
-// at its next tool call (midTurn) keeps Send and only gets Interrupt beside it.
+// The composer's one button: Send, or Queue while an agent with an interrupt route works (the message waits here for the
+// turn to end). An agent that reads messages at its next tool call (midTurn) keeps Send. Interrupt is on the message
+// that waits, never in the box: there it was unclear what it would interrupt or send.
 export function sendMode(working, canInterrupt, name, midTurn) {
   const force = !!(working && canInterrupt), split = force && !midTurn;
   return {split, force, label: split ? 'Queue' : 'Send',
-    hint: split ? (name || 'The agent') + ' is busy. Queue waits for this turn to end; Stop or Interrupt ends it now.'
-      : force ? 'Send arrives at the next tool call. Interrupt ends this turn and delivers it now.' : ''};
+    hint: split ? (name || 'The agent') + ' is busy. Queue waits for this turn to end.' : ''};
 }
 
 // A one-line "what it is doing" note split into the work and who it waits on, so the wait can stand out.
@@ -907,14 +903,13 @@ function track(key, going) {
 }
 
 // One composer for the detail page and the quick view, laid out as the mockup's: attach, the text box, then Send
-// (idle) or Stop, Interrupt and Queue (while the agent works), and the queued messages above. send(text) resolves to a
-// receipt (tracked until delivered), true (sent, nothing to track) or throws. interrupt(text) stops the current turn
-// and sends; stop() only stops. Queue holds the message here, with Remove, and sends it when the turn ends.
+// or Queue, and the queued messages above. send(text) resolves to a receipt (tracked until delivered), true (sent,
+// nothing to track) or throws. interrupt(text) stops the current turn and sends; stop() only stops. Queue holds the
+// message here, with Interrupt and Remove, and sends it when the turn ends.
 function composer(opts) {
   const form = el('form', 'ov-compose'), cin = el('div', 'ov-cin'), queue = el('ul', 'ov-queue'), qr = el('div', 'ov-qr');
   const box = el('div', 'ov-box'), input = el('textarea', 'ov-msg'), acts = el('div', 'ov-acts');
   const attach = iconButton('ov-attach', 'attach', 'Attach images');
-  const force = el('button', 'ov-cb ov-force', 'Interrupt');
   const send = el('button', 'ov-cb ov-send', 'Send'), hint = el('p', 'ov-cnotes');
   const moreBtn = el('button', 'ov-cb ov-cmore', '···');
   moreBtn.setAttribute('aria-label', 'More send options'); moreBtn.title = 'More send options';
@@ -993,10 +988,8 @@ function composer(opts) {
   if (phone && phone.addEventListener) phone.addEventListener('change', placeholder, opts.signal ? {signal: opts.signal} : undefined);
   input.setAttribute('aria-label', 'Message ' + opts.name);
   input.setAttribute('enterkeyhint', 'send');
-  force.type = 'button'; send.type = 'submit';
-  force.title = 'Interrupt ' + opts.name + "'s current turn now and send this message";
-  force.setAttribute('aria-label', 'Interrupt and send now');
-  acts.append(force, send, more.wrap);
+  send.type = 'submit';
+  acts.append(send, more.wrap);
   box.append(attach, input, acts);
   qr.setAttribute('role', 'group'); qr.setAttribute('aria-label', 'Quick replies');
   queue.setAttribute('aria-label', 'Queued messages'); queue.setAttribute('aria-live', 'polite');
@@ -1010,21 +1003,16 @@ function composer(opts) {
   const held = [];          // {id, text, li, ...}: queued here until the turn ends
   const store = composeStore(opts.name);
   function paint() {
-    for (const b of [input, send, force, ...qr.children]) b.disabled = !canSend || busy;
+    for (const b of [input, send, ...qr.children]) b.disabled = !canSend || busy;
     attach.disabled = !opts.attach || !canSend || busy;
     for (const b of ups.querySelectorAll('button')) b.disabled = busy;
     const mode = sendMode(working && canSend, !!opts.interrupt, opts.name, opts.midTurn);
-    force.hidden = !mode.force;
+    for (const item of held) { item.now.hidden = !mode.force || item.failed || item.remove.disabled; item.now.disabled = busy; }
     send.textContent = mode.label;
     send.title = mode.split ? opts.name + ' is busy: this waits in the queue and goes when the turn ends (Enter)'
       : 'Send (Enter). Shift+Enter for a new line';
-    const items = [];
-    if (mode.force) items.push({label: 'Interrupt', note: 'ends the turn, sends now', bad: true, disabled: busy, run: doForce});
-    if (list.length) {
-      if (items.length) items.push('hr');
-      items.push({heading: 'Quick replies'}, ...list.map((r) => ({label: r.label, disabled: !canSend || busy, run: () => submit(r.text)})));
-    }
-    more.set(items);
+    more.set(!list.length ? [] : [{heading: 'Quick replies'},
+      ...list.map((r) => ({label: r.label, disabled: !canSend || busy, run: () => submit(r.text)}))]);
     hint.textContent = why || mode.hint || opts.hint || 'Enter sends. Shift+Enter for a new line.';
     hint.classList.toggle('ov-err', !!why);
   }
@@ -1109,13 +1097,15 @@ function composer(opts) {
   }
   function hold(text, id) {
     const li = el('li'), state = el('span', 'ov-qs', 'Queued'), remove = el('button', 'ov-hb', 'Remove');
-    const again = el('button', 'ov-hb', 'Send again');
-    again.type = remove.type = 'button'; again.hidden = true; remove.setAttribute('aria-label', 'Remove from the queue');
-    li.append(el('span', 'ov-qt', text), state, again, remove);
-    const item = {id: id || Date.now().toString(36) + Math.random().toString(36).slice(2), text, li, state, again, remove, failed: false};
+    const again = el('button', 'ov-hb', 'Send again'), now = el('button', 'ov-hb', 'Interrupt');
+    now.type = again.type = remove.type = 'button'; again.hidden = true; remove.setAttribute('aria-label', 'Remove from the queue');
+    now.title = 'End the current turn and send this message now';
+    li.append(el('span', 'ov-qt', text), state, now, again, remove);
+    const item = {id: id || Date.now().toString(36) + Math.random().toString(36).slice(2), text, li, state, now, again, remove, failed: false};
     remove.onclick = () => { unhold(item); input.focus(); flush(); };
-    again.onclick = () => { item.failed = false; again.hidden = true; state.textContent = 'Queued'; input.focus(); flush(); };
-    held.push(item); queue.append(li);
+    again.onclick = () => { item.failed = false; again.hidden = true; state.textContent = 'Queued'; input.focus(); paint(); flush(); };
+    now.onclick = async () => { if (await deliver(item, opts.interrupt)) input.focus(); };
+    held.push(item); queue.append(li); paint();
     if (!id) store.add(item.id, text);
     return item;
   }
@@ -1127,7 +1117,14 @@ function composer(opts) {
   function sending(item) { item.state.textContent = 'Sending'; item.remove.disabled = true; }
   function unsent(item) {
     item.state.textContent = 'Not sent'; item.failed = true;
-    item.again.hidden = item.remove.disabled = false;
+    item.again.hidden = item.remove.disabled = false; paint();
+  }
+  async function deliver(item, via) {
+    if (busy) return false;
+    sending(item);
+    if (!(await track(item.id, submit(item.text, via)))) { unsent(item); return false; }
+    unhold(item);
+    return true;
   }
   // The turn ended: send what was queued, oldest first. A failure stays in the list and holds the rest until somebody
   // decides: a message whose answer got lost may have arrived, so it is never sent again by itself. A composer that
@@ -1135,10 +1132,7 @@ function composer(opts) {
   async function flush() {
     while (held.length && !working && canSend && !held[0].failed && form.isConnected) {
       if (busy) { setTimeout(flush, 500); return; }
-      const item = held[0];
-      sending(item);
-      if (!(await track(item.id, submit(item.text)))) { unsent(item); return; }
-      unhold(item);
+      if (!(await deliver(held[0]))) return;
     }
   }
   // Sent: empty the box and the store, unless they hold another text by now.
@@ -1146,9 +1140,9 @@ function composer(opts) {
     if (input.value === text) { input.value = ''; grow(); }
     if (store.read().draft === text) store.draft('');
   }
-  async function submitDraft(via) {
+  async function submitDraft() {
     const text = input.value, pictures = files;
-    if (await track(store.key, submit(text, via, null, pictures))) {
+    if (await track(store.key, submit(text, null, null, pictures))) {
       files = files.filter((f) => !pictures.includes(f)); paintFiles();
       sentDraft(text); input.focus();
     }
@@ -1174,16 +1168,11 @@ function composer(opts) {
     try { await opts.stop(); return true; } catch (err) { notStopped(err.message); return false; }
     finally { busy = false; paint(); }
   }
-  async function doForce() {
-    if (!input.value.trim() && !files.length) { if (opts.stop) return doStop(); input.focus(); return; }
-    await submitDraft(opts.interrupt);
-  }
   async function sendNow() {
     if (!canSend || busy || !(input.value.trim() || files.length)) return;
     if (sendMode(working && canSend, !!opts.interrupt, opts.name, opts.midTurn).split) { hold(input.value); sentDraft(input.value); input.focus(); return; }
     await submitDraft();
   }
-  force.onclick = doForce;
   form.onsubmit = (e) => { e.preventDefault(); sendNow(); };
   input.addEventListener('focus', () => look());
   input.addEventListener('blur', closeSuggest);
@@ -1239,7 +1228,7 @@ function composer(opts) {
       paint();
       if (!working) flush();
     },
-    // The agent is mid-turn: offer Interrupt and Queue. When the turn ends the queue goes out.
+    // The agent is mid-turn: Send may become Queue, and what waits offers Interrupt. When the turn ends the queue goes out.
     working(flag) {
       if (working === !!flag) return;
       working = !!flag; paint(); offers();
@@ -1264,21 +1253,21 @@ async function paneMessage(agent, text) {
 // current() is the agent as last polled: whether it is idle decides the way the message goes. That can be seconds old, so
 // the directory answers "idle" when the turn has ended since, and the message goes the other way. No send or stop is tied to
 // the page: leaving halfway through an interrupt would stop the turn and lose the message.
-function steerSend(base, name, current, interrupt = false) {
+function steerSend(base, name, current) {
   return async (text, pictures = []) => {
     // The pane server sends text only: pictures always go through the directory, which starts a turn for them.
     const agent = current(), or_pane = takesPane(agent) && !pictures.length;
     if (or_pane && viaPane(agent)) return paneMessage(agent, text);
     const ids = [];
     for (const f of pictures) ids.push((await agentPost(base, name, 'picture', {data: await pictureData(f.file)})).id);
-    const data = await agentPost(base, name, 'steer', {text, ...(interrupt && {interrupt}), ...(or_pane && {or_pane}), ...(ids.length && {pictures: ids})});
+    const data = await agentPost(base, name, 'steer', {text, ...(or_pane && {or_pane}), ...(ids.length && {pictures: ids})});
     if (data.state === 'idle') return paneMessage(agent, text);
     return {...data, state: data.state === 'pending' ? 'queued' : data.state};
   };
 }
 
 // The composer's options for an agent that reads messages at its next tool call. Its client may also know how to end
-// the turn it is in (can_interrupt): then a message can go right away, from the composer or once it waits.
+// the turn it is in (can_interrupt): then a message that waits can go right away.
 function steerOpts(base, name, current) {
   const agent = current(), opts = {send: steerSend(base, name, current), hint: steerHint(agent), midTurn: true, attach: !!agent.can_attach};
   if (agent.can_list) opts.lists = async () => {
@@ -1288,7 +1277,7 @@ function steerOpts(base, name, current) {
   };
   if (agent.can_stop) opts.stop = () => agentPost(base, name, 'stop', {});
   if (!mayCut(agent)) return opts;
-  return {...opts, interrupt: steerSend(base, name, current, true), now: (id) => agentPost(base, name, 'interrupt', {id})};
+  return {...opts, now: (id) => agentPost(base, name, 'interrupt', {id})};
 }
 // What this page asks of an agent besides taking a message.
 async function agentPost(base, name, what, body) {
@@ -1334,7 +1323,7 @@ const pictureFrom = (base, name, current) => (ref) => (current() || {}).can_show
 const interruptible = (agent) => mayCut(agent) && agent.status === 'busy';
 
 function nowButton(run) {
-  const b = el('button', 'ov-do ov-now', 'Interrupt now');
+  const b = el('button', 'ov-do ov-now', 'Interrupt');
   b.type = 'button'; b.title = 'End the current turn and deliver this message now';
   b.onclick = run;
   return b;

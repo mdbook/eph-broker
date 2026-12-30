@@ -80,6 +80,7 @@ somebody, leave it out of every rule that reaches them. The page shows which rul
 | `broker.usage` | Usage and cost of the whole broker | |
 | `broker.pause` | Pause new work | |
 | `broker.settings` | Worker settings: models and limits | |
+| `broker.setup` | Change repos, kinds of work, models and connections. Only in `admin` | |
 | `broker.modules` | Reload modules | |
 | `broker.log` | Read the log. It names hidden agents and people | |
 | `broker.roles` | Manage access. As good as `admin` | |
@@ -240,6 +241,7 @@ a new route that somebody forgot can't leak. Tests walk the same table.
 | `POST /viewer/<module>/...` | see [Modules](#modules) | Browser protections as today |
 | `GET /actions` | any rule | Keeps `enabled` and `allowed`, adds `may` for the broker-wide permissions |
 | `GET /actions/settings` | `broker.settings` | |
+| `GET /actions/setup`, `/actions/setup-import` | `broker.setup` | The Settings page. Names of secrets, never a value |
 | `GET /actions/rerun/<id>` | `work.rerun` on it | The model is left out without `work.model` |
 | `POST /actions/cancel` | `work.cancel` on it | |
 | `POST /actions/message` | `work.message` on it | |
@@ -248,6 +250,7 @@ a new route that somebody forgot can't leak. Tests walk the same table.
 | `POST /actions/move-to-front` | `work.front` on it | |
 | `POST /actions/drain` | `broker.pause` | |
 | `POST /actions/settings` | `broker.settings` | |
+| `POST /actions/setup`, `/actions/setup-undo`, `/actions/setup-import` | `broker.setup` | A setting that says who gets in also needs `broker.roles` |
 | `POST /actions/module_reload` | `broker.modules` | |
 | `GET /access`, `/access/file` | `broker.roles` | New: the data of the page, and the file as it is |
 | `GET /access/log` | `broker.log` | New |
@@ -413,6 +416,7 @@ cut at 5 MB and one older file is kept. No message text and no tokens.
 | `/actions/*` | proxy secret and `BROKER_ACTIONS_GROUP` |
 | Terminal | the pane server's own group |
 | `broker.roles` | whoever passes the actions check, only to press Start |
+| `broker.setup` | `BROKER_ACCESS_ADMIN`, with the proxy secret or a session. The actions group is not enough |
 
 In login mode without a file, the sign-in work decides who gets in, and the same settings decide the rest.
 

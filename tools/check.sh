@@ -87,6 +87,7 @@ run 2 python3 tests/test_oidc.py
 run 2 python3 tests/test_access.py
 run 2 python3 tests/test_access_lists.py
 run 2 python3 tests/test_config.py
+run 2 python3 tests/test_settings.py
 run 2 python3 tests/test_quickstart.py
 run 2 python3 -m unittest discover -v -s tests -p 'test_viewer_*.py'
 # the one pytest suite; pytest is not a dependency, so a host without it skips the suite

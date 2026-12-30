@@ -15,6 +15,7 @@ import shutil
 import sys
 from dataclasses import replace
 
+import settings_table
 import site_env
 
 log = logging.getLogger("eph-broker.settings")
@@ -207,6 +208,7 @@ ENVIRONMENT = {name: flag for name in (
     "EPH_WRITE_GRANTS_ENABLED", "EPH_WRITE_GRANT_CODEX_ENABLED", "CC_SHOW_THINKING_SUMMARIES", "CODEX_ALLOW_PRERELEASE", "CODEX_SANDBOX_NETWORK",
     "BROKER_STREAM_ENABLED", "BROKER_ACTIONS_ENABLED", "BROKER_STEER_MID_TURN", "ZULIP_WAKE_ENABLED",
     "ZULIP_AUTOREPLY_ENABLED",
+    "WORKER_SAVE_COMMITS_ON_FAILURE", "WORKER_AUTO_CONTINUE_ON_WALL_CLOCK", "WORKER_AUTO_SALVAGE_ON_WALL_CLOCK",
 )}
 ENVIRONMENT.update({name: text for name in (
     "CD_REPO_ALLOWLIST", "AUTO_MERGE_REPOS", "CONTINUE_MR_PREFIXES", "MR_NOTE_AUTHOR_ALLOWLIST",
@@ -220,6 +222,7 @@ ENVIRONMENT.update({name: positive for name in (
     "AUTO_MERGE_POLL_S", "ZULIP_WAKE_POLL", "ZULIP_AUTOREPLY_POLL", "BROKER_STREAM_MAX_S")})
 ENVIRONMENT.update({name: integer for name in ("AUTO_MERGE_POLLS", "EPH_WRITE_GRANT_TTL_S", "BROKER_STREAM_MAX")})
 ENVIRONMENT.update({"MR_ITERATION_MAX": lambda v: number(v, integral=True), "ROW_CONCURRENCY": row_caps,
+    "WORKER_TRY_LIMIT": lambda v: number(v, integral=True),
     "DISPATCH_PRIORITY": choice("reviews-first", "fifo"), "BROKER_HMAC_MODE": choice("off", "log", "enforce")})
 ENVIRONMENT.update({"AGENT_DM_RECIPIENTS": lambda v: _recipients(v), "AGENT_DM_DENY": lambda v: _recipients(v)})
 ENVIRONMENT["BROKER_PUSH_HOSTS"] = lambda v: _push_hosts(v)
@@ -404,36 +407,86 @@ class RuntimeSettings:
                                 for name in ("INITIAL_WINDOWS", "RECEIVE_WINDOWS")}
         self.parsers.update({name: window_map for name in self.window_defaults})
         self.environment.update({name: os.environ.get(name) for name in self.window_defaults})
+        self.below = {}                       # row field -> what counts once it is not in settings.json any more
+        self._look_below_saved()
+
+    def _look_below_saved(self):
+        """With a settings.json at the start, the values taken above are the saved ones. Put what lies below them in their
+        place, so that a setting that is taken out of the file goes back at once, as after a restart."""
+        names = (site_env.SAVED_AT_START & set(self.parsers)) - site_env.SERVICE
+        if "model_denylist" in site_env.SAVED_AT_START:
+            self.model_denylist_default = copy.deepcopy(site_env.BROKER_DOC.get("model_denylist", []))
+        if not names:
+            return
+        import routing
+        below = dict(site_env.SERVICE_ENV)
+        site_env.load_settings(site_env.BROKER_DOC, below)
+        site_env.load(site_env.SITE_ENV, below)
+        for name in names:
+            self.environment[name] = value = below.get(name)
+            if value is None:
+                default = settings_table.find(name).default
+                value = routing._MR_REVIEW_QUICK_PATHS_BUILTIN if name == "MR_REVIEW_QUICK_PATHS" else \
+                    "" if default is None else settings_table.as_text(default)
+            if name in self.targets or any(name in fields for _, fields in self.rows.values()):
+                try:
+                    value = self.parsers[name](value)
+                except (ValueError, TypeError, OverflowError):
+                    log.error("settings: the older value of %s is invalid; the saved one stays until a restart", name)
+                    continue
+                (self.defaults if name in self.targets else self.below)[name] = value
+        self.current = dict.fromkeys(names)
+
+    def problems(self, doc):
+        """{setting: why} for what apply() would refuse in this document. Changes nothing."""
+        out = {}
+        for name, value in (doc.get("settings") or {}).items():
+            if name in self.parsers:
+                try:
+                    self._candidate({"settings": {name: value}}, quiet=True)
+                except (ValueError, TypeError, OverflowError) as e:
+                    out[name] = "the broker can't use this value" + ("" if str(e) == "invalid " + name else ": %s" % e)
+        if not out:
+            try:
+                self._candidate(doc, quiet=True)
+            except (ValueError, TypeError, OverflowError) as e:
+                out["settings"] = str(e)
+        return out
+
+    def _candidate(self, doc, quiet=False):
+        """(settings, denylist, parsed values, row fields) of a document. ValueError when any of it can't be used."""
+        settings = doc.get("settings", {})
+        if not isinstance(settings, dict):
+            raise ValueError("settings must be a mapping")
+        denylist = doc.get("model_denylist", self.model_denylist_default)
+        if not isinstance(denylist, list) or any(not isinstance(s, str) or not s.strip() for s in denylist):
+            raise ValueError("invalid model_denylist")
+        parsed = {}
+        for name, value in settings.items():
+            if name not in self.parsers:
+                # Bootstrap settings may coexist with runtime policy; never apply them live.
+                if not quiet and self.environment.get(name, os.environ.get(name)) != text(value):
+                    log.warning("settings reload: %s is bootstrap/unknown; restart required", name)
+                continue
+            try:
+                parsed[name] = self.parsers[name](value)
+            except (ValueError, TypeError, OverflowError):
+                raise ValueError("invalid " + name) from None
+        from routing_overrides import backend_ok, RoutingOverrides
+        row_values, known = {}, {**self.below, **parsed}
+        for ident, (route, fields) in self.rows.items():
+            changes = {field: known[name] for name, (field, _) in fields.items() if name in known}
+            if changes.get("backend") and changes["backend"] != "claude" and not backend_ok(changes["backend"]):
+                raise ValueError("unresolvable row backend")
+            if changes.get("model_pin"):
+                RoutingOverrides._pin_name(changes["model_pin"])
+            replace(route, **changes)  # validate cross-field harness constraints before publishing
+            row_values[ident] = changes
+        return settings, denylist, parsed, row_values
 
     def apply(self, doc):
-        settings = doc.get("settings", {})
         try:
-            if not isinstance(settings, dict):
-                raise ValueError("settings must be a mapping")
-            denylist = doc.get("model_denylist", self.model_denylist_default)
-            if not isinstance(denylist, list) or any(not isinstance(s, str) or not s.strip() for s in denylist):
-                raise ValueError("invalid model_denylist")
-            parsed = {}
-            for name, value in settings.items():
-                if name not in self.parsers:
-                    # Bootstrap settings may coexist with runtime policy; never apply them live.
-                    if self.environment.get(name, os.environ.get(name)) != text(value):
-                        log.warning("settings reload: %s is bootstrap/unknown; restart required", name)
-                    continue
-                try:
-                    parsed[name] = self.parsers[name](value)
-                except (ValueError, TypeError, OverflowError):
-                    raise ValueError("invalid " + name) from None
-            from routing_overrides import backend_ok, RoutingOverrides
-            row_values = {}
-            for ident, (route, fields) in self.rows.items():
-                changes = {field: parsed[name] for name, (field, _) in fields.items() if name in parsed}
-                if changes.get("backend") and changes["backend"] != "claude" and not backend_ok(changes["backend"]):
-                    raise ValueError("unresolvable row backend")
-                if changes.get("model_pin"):
-                    RoutingOverrides._pin_name(changes["model_pin"])
-                replace(route, **changes)  # validate cross-field harness constraints before publishing
-                row_values[ident] = changes
+            settings, denylist, parsed, row_values = self._candidate(doc)
         except (ValueError, TypeError, OverflowError) as exc:
             log.error("settings reload: %s; keeping previous settings", exc)
             return False
@@ -458,6 +511,8 @@ class RuntimeSettings:
         site_env.CONFIG = {**site_env.CONFIG, "model_denylist": copy.deepcopy(denylist)}
         import coalescer
         for name, default in self.window_defaults.items():
+            if {name, "windows"} & self._saved():
+                default = {**coalescer.BUILT_IN_WINDOWS[name], **window_map(self.environment[name] or "{}")}
             value = {**default, **parsed.get(name, {})}
             section = "initial" if name == "INITIAL_WINDOWS" else "receive"
             value.update(self.broker.config.data.get("windows", {}).get(section, {}))
@@ -473,14 +528,21 @@ class RuntimeSettings:
     def broker_concurrency(self):
         return self.targets["CONCURRENCY"][0].CONCURRENCY
 
+    @staticmethod
+    def _saved():
+        """The names in settings.json, now or at the start. Under them lie the built-in values, not those of the start."""
+        return site_env.SAVED_AT_START | set(site_env.SAVED.values or ())
+
     def apply_constraints(self, cfg):
+        saved = {name.partition(".")[2] for name in self._saved() if name.startswith("constraints.")}
+        built_in = {name: copy.deepcopy(settings_table.find("constraints." + name).default) for name in saved}
         try:
-            values = constraints(cfg, self.constraint_defaults)
+            values = constraints(cfg, {name: built_in.get(name, value) for name, value in self.constraint_defaults.items()})
         except (TypeError, ValueError, OverflowError):
             log.error("settings reload: invalid constraints; keeping previous constraints")
             return False
         from liveness import resolve_progress_timeout
-        progress = resolve_progress_timeout(cfg.get("progress_timeout_s", self.progress_default),
+        progress = resolve_progress_timeout(cfg.get("progress_timeout_s", 900 if saved else self.progress_default),
                                             values["wall_clock_s"], values["wall_clock_by_capability"])
         # Raise the backstop first so it cannot kill a newly widened turn budget.
         self.broker.liveness.progress_timeout = progress

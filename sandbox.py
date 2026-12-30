@@ -121,7 +121,7 @@ def _mcp_files(config, masks=(), relay=False):
     """(source, target) binds. `masks`: secret directories hidden before these binds, such as ~/.ssh."""
     import site_env
 
-    secrets = {_path(site_env.SITE_ENV), _path(site_env.BROKER_CONFIG)}
+    secrets = {_path(site_env.SITE_ENV), _path(site_env.BROKER_CONFIG), _path(site_env.SAVED.path)}
     directory = os.path.dirname(config)
     files = {config: _setting("WORKER_MCP_SSH_CONFIG", relay)[0]}
     defaults = os.pathsep.join(os.path.join(directory, name) for name in
@@ -499,6 +499,7 @@ def hidden_paths(relay=False):
               "/etc/eph-broker", *access_file.private_paths(),
               os.path.dirname(site_env.SITE_ENV), os.path.dirname(site_env.BROKER_CONFIG),
               site_env.SITE_ENV, site_env.BROKER_CONFIG,
+              *([os.path.dirname(site_env.SAVED.path)] if site_env.SAVED.values is not None else ()),
               *_paths("WORKER_SANDBOX_HIDE", relay)]
     return sorted(set(_path(p) for p in hidden), key=lambda p: (p.count("/"), p))
 

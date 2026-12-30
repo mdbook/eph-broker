@@ -20,6 +20,7 @@ reads.
 | `BROKER_MCP_SH`, a script you write | Reading and commenting on tracker tickets ([tracker-script.md](tracker-script.md)). | For tracker tickets |
 | `FLEET_MODEL_SH`, `SPAWN_MODELS_JSON` | Which model and backend a worker runs on ([below](#models-and-backends)). | No |
 | `config/broker.yaml` or `config/broker.json` | All the config above in one file, as an alternative ([below](#the-config-file)). | No |
+| `config/settings.json` | What the Settings page saves. It wins over the files above ([below](#the-settings-page-and-its-file)). | No |
 
 ## Companion source repositories
 
@@ -192,6 +193,59 @@ from refusing to touch a file that holds none.
 - One layer of matching quotes is stripped.
 - The real environment (systemd drop-ins, tests) always wins over the file.
 - Never put secrets in it, see [Secrets](#secrets).
+
+## The Settings page and its file
+
+`settings.json` in `CONFIG_DIR` holds everything that can be changed through the settings API. Without the file nothing
+changes: the files above count as they always did. The broker makes it at the first save, or you write it by hand and send
+SIGHUP:
+
+```json
+{"version": 1, "settings": {"CONCURRENCY": 5, "constraints.max_turns": 50, "windows": {"initial": {"alert": 2}}}}
+```
+
+- The names are those of [settings.md](settings.md), and for the other files: `constraints.<key>`, `windows`, `model_denylist`,
+  `hold_labels`, `routes`, `rows`, `row_concurrency`, `repo_model_pins`, `trusted_creators`, `repo-aliases`, `cd-tier` and
+  `deploy-paths`. `settings_table.py` lists them all with type, range, default, and whether a restart is needed.
+- What the service's own environment sets wins over the file. With `ROUTES_PATH` set, the routes come from there.
+- A setting in the file replaces the one of the older file as a whole, so `rows` there means that the `rows` of
+  `routing-overrides.json` don't count. The Settings card then saves in `settings.json` too.
+- Secrets, paths on the host, commands, ports, the sandbox, the command gate, signatures, sign-in and proxy trust
+  can't be in it. They stay in the older files or the service.
+- A key that starts with `_` is a comment. A save keeps it.
+- To go back to the older files, remove `settings.json` and send SIGHUP.
+
+**A broken file is not used at all.** One unknown name, one value of the wrong type or one setting that is only for the host
+is enough. The settings in force stay, the log says why, and the API shows it. After a restart the last good copy counts
+(`settings.json.last-good`). Without a copy the broker refuses to start.
+
+The broker needs to write in `CONFIG_DIR` to save. It puts `settings.json.last-good` and `settings.json.history` (the last 20
+saves, for undo) beside the file. Keep that folder away from workers; the sandbox hides it.
+
+### The settings API
+
+It needs `BROKER_ACTIONS_ENABLED`, and the permission `broker.setup`, which only the role `admin` has
+([access rules](#access-rules)). Without access rules only the people and groups in `BROKER_ACCESS_ADMIN` get in, with the
+proxy secret or a session; `BROKER_ACTIONS_GROUP` is not enough. Give it only to people you trust with the whole broker:
+who can change the address of GitLab or the mail server decides where the broker sends its tokens. The settings that say who
+gets in, such as `BROKER_ACTIONS_GROUP`, need `broker.roles` too.
+
+| Call | What it does |
+|---|---|
+| `GET /actions/setup` | Every setting: `value`, `source`, `default`, `live`, `restart` (saved, but it waits for one), `host` (why it is changed only there), `service` (it is set there). Also `revision`, the state of the file and the saves that can be undone. Of a secret it has the name of the variable and whether it is set |
+| `POST /actions/setup` | `{"revision": "...", "set": {"CONCURRENCY": 4}, "reset": ["TICK"]}`. A reset takes the setting out of the file |
+| `POST /actions/setup-undo` | `{"revision": "..."}`. Back to what was there before the last save, up to 20 times. With a broken file, back to the last good one |
+| `GET /actions/setup-import` | What the older files have, where they differ (`conflict`), and what can't be taken over and why |
+| `POST /actions/setup-import` | `{"revision": "...", "hash": "...", "choices": {"CONCURRENCY": "site.conf", "TICK": null}}`. Without a choice the value that counts today is taken, `null` leaves it out |
+
+A `POST` checks everything first and then saves all of it or nothing. A 400 has `errors` with a reason for each setting. The
+last check starts a broker with the new settings in a separate process, up to where it would take work, so a save takes some
+seconds and can't leave a broker that no longer starts. `revision` is the one from the `GET`: when somebody else saved since,
+the answer is a 409 that says who, and nothing is lost.
+
+The import reads `site.conf`, the broker config, `routes.json` and `routing-overrides.json`, and changes none of them.
+Each save, undo and import is one line in the access log, `access/access-log.jsonl` beside the journal: who, and each setting
+before and after. That line is written without access rules too.
 
 ## Settings
 

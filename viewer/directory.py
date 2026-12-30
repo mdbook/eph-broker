@@ -27,7 +27,7 @@ DOUBTFUL = ('wake channel failed', EXPIRED)
 TERMINAL = ('delivered', 'not_delivered', 'dm_sent')
 INTERRUPT_S = 60     # an interrupt or a stop the agent's client has not answered by then has failed
 LISTS_S = 30         # older than this, the lists of a message box are asked for again
-LISTS_BYTES = 262144  # one request, for lists and for a part of a picture
+LISTS_BYTES = 262144  # one request: lists, a part of a picture, or a beat with a long question
 SHOWN_BYTES = 64 << 20   # pictures of transcripts kept in memory, all agents together
 SHOWN_S = 600
 SHOW_AGAIN_S = 30    # after the agent's client said why it cannot bring one
@@ -38,6 +38,8 @@ WAKE_HOLD_S = 3600   # a wake without a receipt holds its place in the queue thi
 # The supervisor status file (SUPERVISOR_STATUS_PATH) is rewritten every sweep; older than this, its pane readings
 # are history and the agent shows its own busy/idle again (same bound as the dash's Fleet flags).
 PANE_STALE_S = 180
+ASK_CHARS = 60000   # one question of an agent, as its client sends it
+ANSWER_S = 20       # for the agent to take an answer; then the page may try again
 PANE_NEEDS = ('dialog', 'unsent')   # fleetctl/panes.py DIALOG and UNSENT: a person has to act in the pane
 
 
@@ -110,6 +112,14 @@ def message_max_age():
     if not 0 <= value < float('inf'):
         raise ValueError('AGENTDIR_MESSAGE_MAX_AGE_S must be 0 (never) or a number of seconds')
     return value
+
+
+def same_json(a, b):
+    """Whether two texts are JSON with the same content in the same order, a key that is there twice included."""
+    try:
+        return json.loads(a, object_pairs_hook=tuple) == json.loads(b, object_pairs_hook=tuple)
+    except (ValueError, RecursionError):
+        return False
 
 
 def one_line(note):
@@ -528,6 +538,76 @@ class Directory:
             return dict(ok=True, state='asked')
 
     @staticmethod
+    def _asked(ask):
+        """What an agent asks, checked and with secrets masked like in its transcript. `masked` says that some were."""
+        if ask is None:
+            return None
+        if not isinstance(ask, dict) or len(json.dumps(ask, ensure_ascii=False)) > ASK_CHARS:
+            raise Refused('invalid question')
+        options = ask.get('options')
+        if (not isinstance(ask.get('id'), str) or not re.fullmatch('[a-f0-9]{16}', ask['id']) or
+                not isinstance(options, list) or len(options) > 9 or not all(isinstance(o, dict) for o in options) or
+                type(ask.get('age')) not in (int, float) or not 0 <= ask['age'] < 10 ** 9):
+            raise Refused('invalid question')
+        masked = []
+
+        def text(source, key):
+            value = source.get(key)
+            if not isinstance(value, str) or not value:
+                return {}
+            clean = transcripts._redact_secretish(value)
+            if clean == value or same_json(clean, value):
+                return {key: value}
+            masked.append(key)
+            return {key: clean}
+        result = {'id': ask['id'], 'free': ask.get('free') is True, 'diff': ask.get('diff') is True,
+                  'options': [dict(text(o, 'label'), **text(o, 'note'), **({'no': True} if o.get('no') is True else {}))
+                              for o in options]}
+        for key in ('kind', 'title', 'why', 'cmd', 'detail', 'plan', 'pane'):
+            result.update(text(ask, key))
+        if masked:   # the mask can swallow what a command runs, so nobody could know what a yes allows
+            result.update(options=[], pane=('Part of this is hidden because it looks like a secret. ' + result.get('pane', '')).strip())
+        return dict(result, masked=bool(masked))
+
+    def answer(self, name, data):
+        """An answer to what the agent asks now, for its client to hand over. The caller has checked who may do this.
+
+        Kept in memory only, for ANSWER_S: an old yes must never reach a later question."""
+        with self.lock:
+            self.reap()
+            entry = self.entries.get(name)
+            if entry is None:
+                raise Refused('agent not found', 404)
+            ask = self._ask(entry)
+            if ask is None or ask['id'] != data.get('id'):
+                raise Refused('this question is no longer open', 409)
+            if ask.get('answered') == 'sent':
+                raise Refused('it already has an answer', 409)
+            pick, text = data.get('pick'), data.get('text')
+            if isinstance(text, str) and text.strip():
+                if len(text) > 4000 or not ask['options']:
+                    raise Refused('this cannot be answered from here')
+                given = {'text': text.strip()}
+            elif type(pick) is int and 0 <= pick < len(ask['options']):
+                given = {'pick': pick}
+            else:
+                raise Refused('choose an answer')
+            entry['answer'] = dict(given, id=ask['id'], at=self.clock())
+            return {'ok': True}
+
+    def _ask(self, entry):
+        """What the agent asks now, for the page, or None. `answered` is "sent" while an answer is on its way, and
+        "failed" when the agent did not take it in time."""
+        ask, given = entry.get('ask'), entry.get('answer')
+        if ask is None:
+            return None
+        ask = dict(ask, age=max(0, self.clock() - ask['at']))
+        del ask['at']
+        if given and given['id'] == ask['id']:
+            ask['answered'] = 'sent' if self.clock() - given['at'] < ANSWER_S else 'failed'
+        return ask
+
+    @staticmethod
     def _can_stop(entry):
         return 'steer-pull' in entry['caps'] and 'interrupt' in entry['caps'] and bool(entry.get('stops'))
 
@@ -633,6 +713,12 @@ class Directory:
                     not all(isinstance(mid, str) and len(mid) <= 64 for mid in ids)):
                 raise Refused('invalid steering acknowledgement')
             reports[field] = set(ids)
+        ask = self._asked(data.get('steer_ask'))
+        if ask:
+            entry['ask'] = dict(ask, at=self.clock() - data['steer_ask']['age'])
+        else:
+            entry.pop('ask', None)
+            entry.pop('answer', None)
         interrupted = data.get('steer_interrupted', {})
         if (not isinstance(interrupted, dict) or len(interrupted) > ACK_LIMIT or
                 not all(isinstance(r, dict) and type(r.get('ok')) is bool and isinstance(r.get('note', ''), str)
@@ -698,6 +784,8 @@ class Directory:
         if (entry['status'] == 'idle' and 'interrupt' in entry['caps'] and
                 any(m['state'] in ('pending', 'queued') and (m.get('pictures') or not (channel or fallback)) for m in messages)):
             reply['steer_resume'] = True
+        if ask and (self._ask(entry) or {}).get('answered') == 'sent':
+            reply['steer_answer'] = {k: v for k, v in entry['answer'].items() if k != 'at'}
         if entry.get('want_lists') and self._offers(entry, 'lists'):
             reply['want_lists'] = True
         wanted = [ref for ref, p in entry.get('shown', {}).items() if p['state'] == 'asked' and self.clock() - p['at'] < SHOWN_S]
@@ -748,7 +836,7 @@ class Directory:
             result = []
             for entry in sorted(self.entries.values(), key=lambda e: e['name']):
                 public = {k: v for k, v in entry.items() if k not in (
-                    'kid', 'view_url', 'messages', 'stops', 'stop', 'box', 'lists', 'want_lists', 'shown')}
+                    'kid', 'view_url', 'messages', 'stops', 'stop', 'box', 'lists', 'want_lists', 'shown', 'ask', 'answer')}
                 public['steer_messages'] = [{k: m[k] for k in ('id', 'state', 'via', 'reason', 'interrupt', 'note')
                                              if k in m}
                                             for m in self._aged(entry['messages'])]
@@ -757,6 +845,8 @@ class Directory:
                     public['status'] = 'grey'
                 elif entry['name'] in panes:
                     public['pane'] = panes[entry['name']]
+                if public['status'] != 'grey' and self._ask(entry):
+                    public['ask'] = self._ask(entry)
                 adapter = adapters.get(entry['kind'])
                 public['can_view'] = bool(entry['view_url'] and 'view' in entry['caps'] and
                                           callable(getattr(adapter, 'view', None)))

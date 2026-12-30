@@ -13,7 +13,7 @@ import time
 import urllib.error
 import urllib.request
 
-from .. import adapters, auth
+from .. import adapters, ask, auth
 from . import inbox
 from .errors import APIError
 
@@ -240,6 +240,10 @@ class Client:
             # What its message box can offer. Pictures need a way to start a turn: no wake carries them.
             data['steer_box'] = (['lists', 'show'] if 'tail' in self.state.get('registration', {}).get('caps', []) else []) + (
                 ['pictures'] if self.state.get('interrupt_command') else [])
+            asked = ask.current(self.state['steer_dir'])
+            if asked:
+                at = asked.pop('at')   # relative on the wire, so the two hosts' clocks need not agree
+                data['steer_ask'] = dict(asked, age=max(0, time.time() - at))
             data['steer_queued'] = [mid for mid, m in messages.items() if m['state'] == 'queued']
             delivered = [mid for mid, m in messages.items() if m['state'] == 'delivered']
             data['steer_delivered'] = list(dict.fromkeys(data.get('steer_delivered', []) + delivered))
@@ -276,6 +280,8 @@ class Client:
             self.state['registration'] = data
             self.save()
         elif action == 'beat' and self.state.get('steer_dir'):
+            if isinstance(result.get('steer_answer'), dict):
+                ask.give(self.state['steer_dir'], result['steer_answer'])
             messages = self.state.setdefault('steer_pending', {})
             for mid in delivered + withdrawn:
                 messages.pop(mid, None)

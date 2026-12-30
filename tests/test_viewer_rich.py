@@ -249,6 +249,12 @@ class Messages(BrowserTest):
         # Seconds on a busy box. What this is after takes minutes: a pattern that tries every split of a line.
         assert took < 20000 and page.locator('.ov-reply').count() == 16
 
+    def test_no_words_are_dropped(self):
+        page = self.open([self.said('```hello big world\nbaz\n```\n\n|a|b|\n|-|-|\n|1|2|three|')])
+        # Beside the code, not in it: Copy takes the code alone.
+        assert page.locator('.ov-code > code').inner_text() == 'baz' and page.locator('.ov-codeh > span').inner_text() == 'hello big world'
+        assert page.locator('td').all_inner_texts() == ['1', '2', 'three']
+
     def test_pictures_load_when_seen_open_large_and_say_why_not(self):
         for width, height in ((1440, 900), (390, 844)):
             with self.subTest(width):
@@ -268,7 +274,7 @@ class Messages(BrowserTest):
                 assert page.evaluate("(() => { const l = document.querySelector('.log'); return l.scrollHeight - l.scrollTop - l.clientHeight; })()") < 2
                 asked = len(self.asked)
                 page.evaluate('(all) => window.say(all)', [self.said('more')])   # painted again, not fetched again
-                page.get_by_text('more').wait_for()
+                page.get_by_text('more', exact=True).wait_for()
                 assert picture.count() == 1 and len(self.asked) == asked == 3
                 picture.click()
                 assert page.locator('dialog[open] img').evaluate('(i) => i.decode().then(() => i.naturalWidth)') == 600

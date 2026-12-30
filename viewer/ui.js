@@ -15,8 +15,10 @@ const DIR_STATE = {busy: ['run', 'Working'], idle: ['idle', 'Idle'], live: ['run
 // the pane, so it wins over a busy beat, a live view's run state and a host summary that only says working/idle.
 const PANE_NEEDS = ['wait', 'Needs you at the pane'];
 export function paneNeeds(agent) {
-  return !!agent && agent.status !== 'grey' && (agent.pane === 'dialog' || agent.pane === 'unsent');
+  return !!agent && !agent.ask && agent.status !== 'grey' && (agent.pane === 'dialog' || agent.pane === 'unsent');
 }
+// What it asks can be shown right here (viewer/ask.py), which says more than "go to the pane".
+const needsYou = (agent) => paneNeeds(agent) || !!(agent && agent.ask);
 const STATES = new Set(['run', 'wait', 'idle', 'block', 'off']);
 const KIND = {'claude-code': 'Claude Code', codex: 'Codex', hermes: 'Hermes', generic: 'Agent'};
 
@@ -303,7 +305,7 @@ const BASE_CSS = `
 .ov-hn{display:inline-grid;place-items:center;min-width:18px;height:18px;padding:0 5px;border-radius:99px;background:var(--panel);
   border:1px solid var(--rule);font-size:.7rem;color:var(--faint);font-variant-numeric:tabular-nums}
 /* the Latest button rides the bottom of the transcript while you read older turns */
-.ov-latest{position:sticky;bottom:10px;display:flex;margin:8px 5px 0 auto;align-items:center;gap:6px;height:32px;padding:0 12px;border-radius:99px;
+.ov-latest,.ov-qmo{position:sticky;bottom:10px;display:flex;margin:8px 5px 0 auto;align-items:center;gap:6px;height:32px;padding:0 12px;border-radius:99px;
   border:1px solid var(--rule2);background:var(--ground);color:var(--ink);font:600 .8rem var(--sans);box-shadow:var(--pop);cursor:pointer}
 
 /* Transcript | Pane, for agents whose terminal can be opened here (the pane itself is pane.js) */
@@ -361,7 +363,8 @@ const BASE_CSS = `
 }
 @container ov (min-width:350px) and (max-width:720px){
   .ov.asks .ov-idn .ad-st{gap:4px;padding:0 10px;background:color-mix(in srgb,currentColor 13%,var(--s1))}
-  .ov.asks .ov-idn .ad-st::after{content:'Needs you';font-size:13px}
+  .ov.asks .ov-idn .ad-st::after{content:'Needs an answer';font-size:13px}
+  .ov.asks.has-pane .ov-idn .ad-st::after{content:'Needs you'}   /* the pane's switch takes the room */
 }
 /* Touch screens of any size get the 44px tap target too. */
 @media (pointer:coarse){.adir,.aqv{--ctl:44px}.ov-seg{padding-top:0;padding-bottom:0}.ov-seg button{border:3px solid transparent;border-radius:12px;background-clip:padding-box}}
@@ -372,13 +375,47 @@ const BASE_CSS = `
   .ov-msg{font-size:16px}
   .ov-reply{font-size:16px}
   .ov-tgl{min-height:var(--ctl)}
-  .ov-latest{height:var(--ctl)}
+  .ov-latest,.ov-qmo{height:var(--ctl)}
   .ov-cnotes:not(.ov-err){display:none}
   .ov-qr,.ov-force{display:none}
   .ov-attach{margin-left:-4px}
   .ov-acts > .ad-menu-w{display:flex}
   .ov-queue li{padding:0 4px 0 10px;font-size:.8rem}
 }
+/* ---- the question: takes the message box's place, in the same column */
+.ov-qa{flex:none;max-height:min(68%,34rem);overflow:auto;background:var(--ground);border-top:0}
+.ov-qin{box-sizing:border-box;max-width:var(--w);margin:0 auto;padding:4px var(--edge) calc(16px + env(safe-area-inset-bottom)) calc(var(--edge) + var(--gut) + .75rem);display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
+.ov-qin > *{max-width:52rem}
+.ov-qin h3{margin:0;font:600 1.2rem/1.35 var(--serif)}
+.ov-qin p{margin:4px 0 0;color:var(--dim);font-size:.9rem}
+.ov-qin .ov-term{margin:0}   /* whole, in the card's own scroll: a box of its own could hide the rest of a command */
+.ov-qin h3,.ov-qin h3 + p,.ov-qo span{white-space:pre-wrap;overflow-wrap:anywhere}
+.ov-qmo{margin:0 auto}.ov-qmo[hidden]{display:none}
+.ov-qos{display:grid;gap:6px}
+.ov-qo{display:flex;align-items:center;gap:12px;min-height:44px;padding:8px 12px 8px 10px;text-align:left;border:1px solid var(--rule2);border-radius:8px;background:var(--ground);color:var(--ink);
+  font:14px/1.4 var(--sans);cursor:pointer;transition:background-color var(--q) var(--ease),border-color var(--q) var(--ease)}
+.ov-qo:hover:not(:disabled){background:var(--panel)}
+.ov-qo b{font-weight:600}.ov-qo .own{display:block}.ov-qo span span{color:var(--dim)}
+.ov-qo:first-child{border-color:var(--iris);background:color-mix(in srgb,var(--iris) 7%,var(--ground))}
+.ov-qo:first-child:hover:not(:disabled){background:color-mix(in srgb,var(--iris) 12%,var(--ground))}
+.ov-qo:disabled{cursor:default;opacity:.55}.ov-qo.on{opacity:1;border-color:var(--agent);background:color-mix(in srgb,var(--agent) 9%,var(--ground))}
+.ov kbd{display:inline-grid;place-items:center;flex:none;box-sizing:border-box;min-width:22px;height:22px;padding:0 6px;border:1px solid var(--rule);border-radius:5px;background:var(--panel);color:var(--dim);font:600 12px/1 var(--mono)}
+.ov-qf{display:flex;gap:8px}
+.ov-qi{flex:1;min-width:0;box-sizing:border-box;height:var(--ctl);border:1px solid var(--rule2);border-radius:8px;background:var(--ground);color:var(--ink);padding:0 12px;font:15px var(--sans);outline:0;appearance:none}
+.ov-qi::placeholder{color:var(--faint);opacity:1}.ov-qi:focus{border-color:var(--iris);box-shadow:0 0 0 1px var(--iris)}
+.ov-qp{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px}.ov-qin .ov-qp p,.ov-qin .ov-qe{margin:0}.ov-qe:empty{display:none}
+.ov-qin .ov-reply{margin:0;font:1.02rem/1.55 var(--serif)}
+/* a plan too: no part of it is cut, scrolls sideways or hides behind a link's words */
+.ov-qin pre{white-space:pre-wrap;overflow-wrap:anywhere}
+.ov-qin .ov-tblw{overflow:visible;width:auto}.ov-qin :is(table,thead,tbody){display:block}.ov-qin tr{display:flex;flex-wrap:wrap}.ov-qin :is(th,td){box-sizing:border-box;flex:1 1 5rem;min-width:0;white-space:normal;overflow-wrap:anywhere}
+.ov-qin li li li :is(ul,ol){padding-left:0;list-style-position:inside}
+.ov-qin .ov-file{display:inline-block;padding:4px 10px;white-space:normal;overflow:visible;overflow-wrap:anywhere}.ov-qin .ov-file .ov-i{margin-right:6px;vertical-align:-.15em}
+.ov-qin [data-to]::after{content:' (' attr(data-to) ')'}
+.ov-qin .ov-reply > ol{margin:0;padding-left:29px}.ov-qin .ov-reply li{margin:4px 0}.ov-qin .ov-reply li::marker{font-family:var(--sans);font-size:14px;color:var(--faint)}
+@container ov (max-width:720px){.ov-qin{padding:4px 16px calc(14px + env(safe-area-inset-bottom))}.ov-qin .ov-reply > ol{padding-left:27px}}
+@media (pointer:coarse){.ov-qo kbd{display:none}.ov-qo{padding-left:14px}}
+@media (pointer:coarse),(max-width:720px){.ov-qi{font-size:16px}}
+
 /* ---- the live line: what the agent is doing, right above the message box, and the button that ends it. One control
    tall in every state, so nothing under it ever moves. */
 .ov-col{container:ovcol/inline-size;flex:1;min-width:0;min-height:0;display:flex;flex-direction:column}
@@ -447,7 +484,8 @@ const BASE_CSS = `
 .ov-tix{font-variant-numeric:tabular-nums;white-space:nowrap}
 .ov-code{position:relative}
 .ov-codeh{display:flex;align-items:center;justify-content:space-between;margin:-.35rem -.45rem .35rem 0;color:var(--w-dim);font:12px var(--sans);user-select:none}
-.ov-cp{height:26px;padding:0 8px;border:0;border-radius:5px;background:none;color:var(--w-dim);font:12px var(--sans);cursor:pointer}
+.ov-codeh span{min-width:0;white-space:pre-wrap;overflow-wrap:anywhere}
+.ov-cp{flex:none;height:26px;padding:0 8px;border:0;border-radius:5px;background:none;color:var(--w-dim);font:12px var(--sans);cursor:pointer}
 .ov-cp:hover{color:var(--w-ink);background:color-mix(in srgb,var(--w-dim) 16%,transparent)}
 .ov-pics{display:flex;flex-wrap:wrap;align-items:flex-start;gap:8px;margin:.55rem 0 .2rem}
 .ov-pic{display:block;padding:0;border:1px solid var(--rule);border-radius:8px;overflow:hidden;background:var(--panel);cursor:zoom-in;max-width:min(100%,22rem);transition:border-color var(--q) var(--ease)}
@@ -698,8 +736,8 @@ export function shortModel(id) {
 // agent's own transcript when it has them, also when that says "not known right now" (after a clear or a compaction).
 export function describe(agent, summary) {
   let s = summary && typeof summary === 'object' ? summary : {};
-  const [state, label] = paneNeeds(agent) ? PANE_NEEDS : DIR_STATE[agent && agent.status] || ['off', 'Unknown'];
-  if (paneNeeds(agent) && (s.state === 'run' || s.state === 'idle')) s = {...s, state: '', label: ''};
+  const [state, label] = agent && agent.ask ? ['wait', 'Needs an answer'] : paneNeeds(agent) ? PANE_NEEDS : DIR_STATE[agent && agent.status] || ['off', 'Unknown'];
+  if (needsYou(agent) && (s.state === 'run' || s.state === 'idle')) s = {...s, state: '', label: ''};
   const c = agent && agent.context && typeof agent.context === 'object' ? agent.context : null;
   return {state: STATES.has(s.state) ? s.state : state, label: typeof s.label === 'string' && s.label ? s.label : label,
     ...splitNow(typeof s.doing === 'string' ? s.doing : ''), model: shortModel(c && c.model) || (typeof s.model === 'string' ? s.model : ''),
@@ -1553,7 +1591,7 @@ const STOPPING_MS = 10000;   // a hermes agent that still works this long after 
 // The live line of one open agent. It uses the busy signal of the buttons under it, so the two never disagree.
 // o: {name, canAct, comp(): the composer or null, hermes(): whether its sidecar says what runs, working()}.
 function liveLine(o) {
-  let agent = null, doing = {}, asked = 0, posting = false, failed = null;
+  let agent = null, doing = {}, asked = 0, posting = false, failed = null, open = {};
   const line = liveRow(stop);
   async function stop() {
     const comp = o.comp();
@@ -1571,8 +1609,11 @@ function liveLine(o) {
     if (now.state === 'failed' && failed === false && o.comp()) o.comp().notStopped(now.note || 'the agent did not say why');
     failed = now.state === 'failed';
     const stopping = posting || now.state === 'asked' || hermes && Date.now() - asked < STOPPING_MS;
+    const ask = agent.ask;
+    if (ask && ask.id !== open.id) open = {id: ask.id, since: Date.now() - ask.age * 1000};
     const can = o.canAct && !!o.comp() && (hermes ? agent.can_steer : agent.can_stop);
     const state = agent.status === 'grey' ? {state: 'off', label: 'Offline', what: agent.age != null ? 'Last seen ' + ago(agent.age) : ''}
+      : ask ? {state: 'wait', label: ask.can && ask.options.length ? 'Waiting for your answer' : 'Waiting for an answer', since: open.since}
       : paneNeeds(agent) ? {state: 'wait', label: 'Waiting for you at the pane'}
       : busy && stopping ? {state: 'run', label: 'Stopping…', stop: can, stopping}
       : busy ? {state: 'run', what: doing.what, since: doing.since || doing.turn, turn: doing.turn, stop: can}
@@ -1582,11 +1623,117 @@ function liveLine(o) {
   return {row: line.row, set(next) { agent = next; paint(); }, doing(d) { doing = d; paint(); }};
 }
 
+// ---- what the agent asks, in place of the message box while it waits. viewer/ask.py says what is in it.
+// o: {answer({id, pick | text}), onPane()}.
+const ARM_MS = 1000;   // a card that has just come up takes no key or click meant for what was there before
+function askCard(o) {
+  const root = el('div', 'ov-qa'), inner = el('div', 'ov-qin'), note = el('p', 'ov-qe'), more = el('button', 'ov-qmo', 'More below ↓');
+  root.setAttribute('role', 'group'); root.setAttribute('aria-label', 'What it asks'); root.hidden = true; root.append(inner, more);
+  root.tabIndex = 0; more.type = 'button';
+  // It goes away when the answers come up, so the next of a few quick clicks must not land on one of them.
+  more.onclick = () => { calm = Date.now() + ARM_MS; root.scrollBy(0, root.clientHeight * .7); };
+  // The wait starts again with every click in it, so clicking on and on at one spot never answers.
+  root.addEventListener('click', () => { if (Date.now() < calm) calm = Date.now() + ARM_MS; }, true);
+  // What can be pressed comes after everything it is about, so somebody who sees it had the whole text on the screen.
+  const inView = (n) => { const a = n.getBoundingClientRect(), b = root.getBoundingClientRect(); return a.top >= b.top - 1 && a.bottom <= b.bottom + 1; };
+  const cue = () => { const last = [...inner.querySelectorAll('.ov-qo,.ov-qp')].pop(); more.hidden = !last || last.getBoundingClientRect().bottom <= root.getBoundingClientRect().bottom + 1; };
+  root.addEventListener('scroll', cue, {passive: true});
+  if (globalThis.ResizeObserver) new ResizeObserver(cue).observe(root);
+  note.setAttribute('role', 'status');
+  let ask = null, key = '', busy = false, picks = [], calm = 0;
+  function lock(on) {
+    busy = on;
+    for (const c of inner.querySelectorAll('.ov-qo,.ov-qf input,.ov-qf button')) c.disabled = on;
+    if (!on) for (const c of picks) c.classList.remove('on');
+  }
+  async function give(body, button) {
+    if (busy || Date.now() < calm) return;
+    const id = ask.id;
+    note.textContent = ''; lock(true);
+    if (button) button.classList.add('on');
+    try { await o.answer({id, ...body}); }
+    catch (err) { if (ask && ask.id === id) { lock(false); note.textContent = 'Could not answer: ' + err.message; } }
+  }
+  function build(hasPane) {
+    const can = ask.can && ask.options.length > 0, head = el('div');
+    picks = []; note.textContent = '';
+    head.append(el('h3', null, ask.title || 'It has a question'));
+    if (ask.why) head.append(el('p', null, ask.why));
+    inner.replaceChildren(head);
+    for (const [text, prompt] of [[ask.cmd, '$ '], [ask.detail, '']]) {
+      if (!text) continue;
+      const box = el('div', 'ov-term'), pre = el('pre', prompt ? 'ov-cmd' : null);
+      if (prompt) pre.append(el('span', 'ov-ps', prompt));
+      if (prompt || !ask.diff) pre.append(text);
+      else text.split('\n').forEach((l, i) => pre.append(i ? '\n' : '', el('span', l[0] === '+' ? 'ov-add' : l[0] === '-' ? 'ov-del' : null, l)));
+      box.append(pre); inner.append(box);
+    }
+    if (ask.plan) inner.append(replyNode(ask.plan));
+    if (!can) {
+      const row = el('div', 'ov-qp'), go = el('button', 'ov-cb ov-pri', 'Open the pane');
+      row.append(el('p', null, (ask.pane ? ask.pane + ' ' : '') + (ask.options.length ? 'You can read this, but not answer it here.' : 'It has to be answered in the pane.')));
+      go.type = 'button'; go.onclick = o.onPane;
+      if (hasPane) row.append(go);
+      inner.append(row);
+      return;
+    }
+    const list = el('div', 'ov-qos'), form = el('form', 'ov-qf'), box = el('input', 'ov-qi'), send = el('button', 'ov-cb ov-sec', 'Send');
+    let no = -1;
+    ask.options.forEach((p, i) => {
+      const b = el('button', 'ov-qo'), words = el('span');
+      b.type = 'button'; words.append(el('b', null, p.label), p.note ? ' ' : '', p.note ? el('span', /^[A-Z]/.test(p.note) ? 'own' : null, p.note) : '');
+      b.append(el('kbd', null, String(i + 1)), words);
+      b.onclick = () => {
+        // What a yes allows can stand in its note: with the end of that cut off, the click only brings it into view, clear of More below.
+        const cut = b.getBoundingClientRect().bottom - root.getBoundingClientRect().bottom;
+        if (!p.no && cut > 1) { calm = Date.now() + ARM_MS; root.scrollBy(0, cut + 60); return; }
+        if (!p.no) { give({pick: i}, b); return; }
+        no = i; box.placeholder = 'Say what to do instead, or just send'; box.focus();
+      };
+      picks.push(b); list.append(b);
+    });
+    box.type = 'text'; box.autocomplete = 'off'; box.maxLength = 4000; send.type = 'submit';
+    box.placeholder = ask.free ? 'Or answer in your own words' : 'Say what to do instead';
+    box.setAttribute('aria-label', box.placeholder);
+    form.append(box, send);
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      const text = box.value.trim();
+      if (text) give({text}); else if (no >= 0) give({pick: no}, picks[no]);
+    };
+    inner.append(list, form, note);
+  }
+  return {root,
+    // A digit picks an option, but only once the keyboard has been quiet for a moment: somebody who was typing when the
+    // card came up must not answer it. An option out of view is not picked either. True when the key was for the card.
+    key(k) {
+      const digit = /^[1-9]$/.test(k) && picks.length > 0;
+      if (ask && Date.now() < calm) calm = Date.now() + ARM_MS;
+      else if (digit && picks[k - 1] && !busy && inView(picks[k - 1])) picks[k - 1].click();
+      return digit;
+    },
+    set(next, hasPane) {
+      const was = ask, now = next ? [next.id, !!next.can, !!hasPane].join() : '';
+      ask = next || null;
+      if (now !== key) {
+        if (ask && (!was || was.id !== ask.id)) calm = Date.now() + ARM_MS;
+        key = now; busy = false; root.hidden = !ask; picks = [];
+        if (ask) build(hasPane); else inner.replaceChildren();
+        root.scrollTop = 0; cue();
+      }
+      if (!ask || !picks.length) return;
+      const before = was && was.id === ask.id ? was.answered : undefined;
+      if (ask.answered === 'sent' && !busy) lock(true);
+      if (ask.answered === 'failed' && before !== 'failed') { lock(false); note.textContent = 'The agent did not take the answer. Try again, or answer in its pane.'; }
+    }};
+}
+
 // ---- rich text. Everything becomes DOM nodes with text in them: nothing from a message is ever parsed as HTML, and
 // links go to http(s) only. The counts in the patterns keep a hostile line from costing seconds.
 const site = {ticket: null};   // from the host page: ticket number -> its address, or '' when there is none
 function link(text, href) {
   const a = el('a', null, text);
+  if (text !== href) a.dataset.to = href;
   a.href = href; a.target = '_blank'; a.rel = 'noopener noreferrer';
   return a;
 }
@@ -1615,12 +1762,12 @@ function inlineNodes(text) {
     else if (g.bold != null) node = wrap('strong', g.bold);
     else if (g.struck != null) node = wrap('del', g.struck);
     else if (g.star != null || g.under != null) node = wrap('em', g.star || g.under);
-    else if (g.href != null) node = g.href[0] === '/' ? fileChip(g.label || base0(g.href)) : link(g.label || g.href, g.href);
+    else if (g.href != null) node = g.href[0] === '/' ? fileChip(g.label || base0(g.href), g.href) : link(g.label || g.href, g.href);
     else if (g.bare != null) node = link(g.bare, g.bare);
     else {
       const address = site.ticket ? site.ticket(g.ticket) : '';
       if (!/^https?:\/\//.test(address)) continue;
-      node = link('#' + g.ticket, address); node.classList.add('ov-tix');
+      node = link('#' + g.ticket, address); node.classList.add('ov-tix'); delete node.dataset.to;
     }
     if (m.index > last) out.push(text.slice(last, m.index));
     out.push(node); last = re.lastIndex;
@@ -1629,13 +1776,13 @@ function inlineNodes(text) {
   return out;
 }
 
-function codeBlock(lang, text) {
+function codeBlock(label, text) {
   const pre = el('pre', 'ov-code'), head = el('span', 'ov-codeh'), copy = el('button', 'ov-cp', 'Copy');
   copy.type = 'button'; copy.setAttribute('aria-label', 'Copy this code');
   copy.onclick = () => {
     if (navigator.clipboard) navigator.clipboard.writeText(text).then(() => { copy.textContent = 'Copied'; setTimeout(() => { copy.textContent = 'Copy'; }, 1200); }).catch(() => {});
   };
-  head.append(el('span', null, lang || 'text'), copy);
+  head.append(el('span', null, label || 'text'), copy);
   pre.append(head, el('code', null, text));
   return pre;
 }
@@ -1644,7 +1791,10 @@ function tableNode(rows, marks) {
   const table = el('table'), body = el('tbody'), side = marks.map((m) => /^:.*:$/.test(m) ? 'c' : /:$/.test(m) ? 'r' : null);
   rows.forEach((row, i) => {
     const tr = el('tr');
-    marks.forEach((_, j) => { const c = el(i ? 'td' : 'th', side[j]); c.append(...inlineNodes(row[j] || '')); if (!i) c.scope = 'col'; tr.append(c); });
+    for (let j = 0; j < Math.max(marks.length, row.length); j++) {   // a cell without a column is still text
+      const c = el(i ? 'td' : 'th', side[j] || null);
+      c.append(...inlineNodes(row[j] || '')); if (!i) c.scope = 'col'; tr.append(c);
+    }
     if (i) body.append(tr); else { const head = el('thead'); head.append(tr); table.append(head); }
   });
   table.append(body);
@@ -1673,7 +1823,7 @@ function mdNodes(src, depth = 0) {
       const ends = (l) => { const t = l.trim(); return t.length >= fence.length && t === fence[0].repeat(t.length); };
       while (++i < lines.length && !ends(lines[i])) body.push(lines[i].startsWith(indent) ? lines[i].slice(indent.length) : lines[i].trimStart());
       if (lang === 'quote' || lang === 'spoiler') quote((rest.length ? '**' + rest.join(' ') + '**\n' : '') + body.join('\n'));
-      else out.push(codeBlock(lang, body.join('\n')));
+      else out.push(codeBlock(info.trim(), body.join('\n')));   // all its words: a plan may hide something after the language
       continue;
     }
     if (/^\s*>/.test(line)) {
@@ -1729,8 +1879,9 @@ function mdNodes(src, depth = 0) {
 
 // ---- pictures and files that came with a message. A picture shows as one once the page has it; anything else, and a
 // picture that cannot be had, is a chip with its name.
-function fileChip(name) {
+function fileChip(name, to) {
   const c = el('span', 'ov-file');
+  if (to) c.dataset.to = to;
   c.append(icon('attach'), name);
   return c;
 }
@@ -2360,7 +2511,7 @@ function viewShell(o) {
   askText.append(el('b', null, 'Needs you at the pane.'), ' ' + o.name + ' waits for an answer there.');
   ask.append(askText, askGo); col.append(ask);
 
-  let extra = [], sessions = [], session = null, ctxItems = [], stepsOn = false, hasPane = false, pane = null, paneOn = false;
+  let extra = [], sessions = [], session = null, ctxItems = [], stepsOn = false, asking = false, hasPane = false, pane = null, paneOn = false;
   function setPane(on) {
     paneOn = on && hasPane;
     ov.classList.toggle('v-pane', paneOn);
@@ -2447,7 +2598,7 @@ function viewShell(o) {
       statsMenu.set(ctxItems);
       paintActions();
     },
-    setLive(row) { col.insertBefore(row, ask); },
+    setLive(...rows) { for (const row of rows) col.insertBefore(row, ask); },
     // What the agent says it is doing: a line under the header in the quick view, the status chip's tooltip in the tab.
     setNow(doing, waiting) {
       status.title = [doing, waiting].filter(Boolean).join(' ');
@@ -2463,12 +2614,13 @@ function viewShell(o) {
     },
     setActions(items) { extra = items || []; paintActions(); },
     // Whether this agent's pane can be opened here, and whether it waits for somebody at it.
-    setPaneState(has, needs) {
+    setPaneState(has, needs, asks) {
+      asking = asks;
       if (has !== hasPane) {
         hasPane = has; seg.hidden = !has; ov.classList.toggle('has-pane', has);
         if (has || paneOn) setPane(paneOn);
       }
-      ask.hidden = !(has && needs); ov.classList.toggle('asks', !ask.hidden);
+      ask.hidden = !(has && needs); ov.classList.toggle('asks', !ask.hidden || asking);
     },
     setPane,
     // The mounted pane.js view, or null.
@@ -2507,7 +2659,7 @@ export function mount(el0, ctx = {}) {
 
   let stopped = false, route = parseRoute(routeNow()), shown = null, view = null, agents = [];
   let shell = null, viewStatus = null, replies = [], session = null, working = false, hermesComp = false, gone = false;
-  let sessions = [], cfgInfo = {}, pane = null, nowLine = null;
+  let sessions = [], cfgInfo = {}, pane = null, nowLine = null, card = null;
   const items = new Map();
   let comp = null;
   paneNote = (text) => { if (shell) shell.setNote(text); else unsent.textContent = text; };
@@ -2529,8 +2681,8 @@ export function mount(el0, ctx = {}) {
       it.classList.toggle('grey', agent.status === 'grey');
       it.setAttribute('aria-current', String(agent.name === route.name));
       it.querySelector('.adir-nm').textContent = agent.name;
-      const label = agent.name === shown && viewStatus && !(summaryOf(agent.name) || {}).label && !paneNeeds(agent) ? viewStatus[1] : info.label;
-      it.querySelector('.adir-meta').replaceChildren(paneNeeds(agent) ? el('b', null, label) : label,
+      const label = agent.name === shown && viewStatus && !(summaryOf(agent.name) || {}).label && !needsYou(agent) ? viewStatus[1] : info.label;
+      it.querySelector('.adir-meta').replaceChildren(needsYou(agent) ? el('b', null, label) : label,
         ' · ' + [KIND[agent.kind] || agent.kind, ago(agent.age)].join(' · '));
       const at = list.children[i];
       if (at !== it) list.insertBefore(it, at || null);   // moving a link takes the keyboard focus off it
@@ -2565,9 +2717,11 @@ export function mount(el0, ctx = {}) {
 
   function updateHead(agent) {
     if (!shell) return;
-    shell.setPaneState(!!(agent.pane_url && agent.pane_open && ctx.canAct), paneNeeds(agent));
+    const hasPane = !!(agent.pane_url && agent.pane_open && ctx.canAct);
+    card.set(agent.ask, hasPane);
+    shell.setPaneState(hasPane, paneNeeds(agent), !!agent.ask);
     const info = describe(agent, summaryOf(agent.name));
-    const [state, label] = viewStatus && !(summaryOf(agent.name) || {}).label && !paneNeeds(agent) ? viewStatus : [info.state, info.label];
+    const [state, label] = viewStatus && !(summaryOf(agent.name) || {}).label && !needsYou(agent) ? viewStatus : [info.state, info.label];
     shell.setStatus(state, label);
     shell.setMeta({detail: info.detail, host: cfgInfo.host, model: info.model || cfgInfo.model, tokens: info.tokens,
       limit: info.limit, read: info.read, session: hermesComp ? session : null, sessions: hermesComp ? sessions : []});
@@ -2594,7 +2748,8 @@ export function mount(el0, ctx = {}) {
       onSession: (id) => navigate(makeRoute(agent.name, id)), onView: (on) => showPane(agent, mine, on)});
     shell.setActions([{label: 'Copy link', run: () => copyLink(agent.name)}]);
     nowLine = liveLine({name: agent.name, canAct: ctx.canAct, comp: () => comp, hermes: () => hermesComp, working: () => working});
-    shell.setLive(nowLine.row);
+    card = askCard({answer: (body) => agentPost(base, agent.name, 'answer', body), onPane: () => mine.setPane(true)});
+    shell.setLive(nowLine.row, card.root);
     detail.classList.add('full');
     detail.setAttribute('aria-label', agent.name);
     detail.replaceChildren(shell.ov);
@@ -2694,6 +2849,12 @@ export function mount(el0, ctx = {}) {
     renderList(); showRoute();
   };
   if (standalone) window.addEventListener('hashchange', onHash);
+  const onKey = (e) => {
+    if (!shell || !card || e.defaultPrevented || e.repeat || e.ctrlKey || e.metaKey || e.altKey || shell.ov.classList.contains('v-pane') ||
+      document.querySelector('dialog[open]') || (e.target && (/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || e.target.isContentEditable))) return;
+    if (card.key(e.key)) e.preventDefault();
+  };
+  document.addEventListener('keydown', onKey);
   // The open agent's own stream is quicker than the poll, whose answer may be the older one.
   function heard(agent) {
     if (!agent || agent.name !== shown) return;
@@ -2705,7 +2866,7 @@ export function mount(el0, ctx = {}) {
   }, error);
   showRoute();
   const cleanup = () => {
-    stopped = true; stopPoll();
+    stopped = true; stopPoll(); document.removeEventListener('keydown', onKey);
     if (standalone) window.removeEventListener('hashchange', onHash);
     closePane();
     if (view) { view.destroy(); view = null; }
@@ -3068,7 +3229,8 @@ export function quickView(el0, agentName, ctx = {}) {
     onSteps: () => !!(feed && feed.toggleSteps()),
     onEvery: () => !!(feed && feed.toggleEvery && feed.toggleEvery())});
   const nowLine = liveLine({name: agentName, canAct: ctx.canAct, comp: () => comp, hermes: () => mode === 'view', working: () => running});
-  shell.setLive(nowLine.row);
+  const card = askCard({answer: (body) => agentPost(base, agentName, 'answer', body)});
+  shell.setLive(nowLine.row, card.root);
   const wrap = el('div', 'aqv');
   // Presence errors (the poller clears its own on every success) stay apart from stream notes.
   const error = el('p', 'aqv-sub');
@@ -3080,12 +3242,12 @@ export function quickView(el0, agentName, ctx = {}) {
   function paintSummary() {
     const info = describe(agent, summaryOf());
     // Without a status from the host, the sidecar's own run state is the better signal than directory presence.
-    const [state, label] = running && !(summaryOf() || {}).label && !paneNeeds(agent) ? ['run', 'Working'] : [info.state, info.label];
+    const [state, label] = running && !(summaryOf() || {}).label && !needsYou(agent) ? ['run', 'Working'] : [info.state, info.label];
     shell.setStatus(state, label);
     shell.setMeta({detail: info.detail, host: cfgInfo.host, model: info.model || cfgInfo.model, tokens: info.tokens,
       limit: info.limit, read: info.read, session, sessions: []});
     shell.setNow(info.doing, info.waiting);
-    nowLine.set(agent);
+    nowLine.set(agent); card.set(agent && agent.ask, false); shell.setPaneState(false, false, !!(agent && agent.ask));
   }
 
   function paintComposer() {

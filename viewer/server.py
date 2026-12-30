@@ -69,6 +69,12 @@ def quick_replies(raw=None):
     return value
 
 
+def may_answer(user):
+    """Whether this person may answer what an agent asks, which can approve a command. Nobody, unless
+    AGENTDIR_ANSWER_USERS (comma-separated) names them."""
+    return bool(user) and user in [u.strip() for u in os.environ.get('AGENTDIR_ANSWER_USERS', '').split(',')]
+
+
 class UIAuth:
     def __init__(self, socket_peer=True, header='X-Forwarded-User', proxies='', basic=None):
         self.socket_peer, self.header, self.basic = socket_peer, header, basic
@@ -215,12 +221,17 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
                 return None
             return data
 
+        def agents(self):
+            """The directory's snapshot, for this viewer."""
+            can = auth.can_act(self.headers) and may_answer(auth.user(self.headers, self.peer()))
+            return [dict(a, ask=dict(a['ask'], can=can)) if 'ask' in a else a for a in directory.snapshot()]
+
         def do_POST(self):
             if not agent_api:
                 if not self.authorized():
                     return None
                 segments = urlsplit(self.path).path.split('/')
-                if len(segments) == 5 and segments[:3] == ['', 'api', 'agents'] and segments[4] in ('steer', 'interrupt', 'stop', 'picture'):
+                if len(segments) == 5 and segments[:3] == ['', 'api', 'agents'] and segments[4] in ('steer', 'interrupt', 'stop', 'picture', 'answer'):
                     self.close_connection = True
                     if not auth.can_act(self.headers):
                         return self.send(403, {'ok': False, 'error': 'read-only viewer'})
@@ -237,6 +248,10 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
                         name = unquote(segments[3])
                         if segments[4] == 'interrupt':
                             return self.send(200, directory.interrupt(name, data.get('id')))
+                        if segments[4] == 'answer':
+                            if not may_answer(auth.user(self.headers, self.peer())):
+                                raise Refused('you cannot answer for this agent', 403)
+                            return self.send(200, directory.answer(name, data))
                         if segments[4] == 'stop':
                             return self.send(200, directory.stop(name))
                         if segments[4] == 'picture':
@@ -254,7 +269,7 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
                 self.close_connection = True
                 return self.send(404, {'error': 'not found'})
             try:
-                limit = {'/v1/events': transcripts.BATCH_BYTES, '/v1/beat': transcripts.BATCH_BYTES,
+                limit = {'/v1/events': transcripts.BATCH_BYTES, '/v1/beat': LISTS_BYTES,
                          '/v1/lists': LISTS_BYTES, '/v1/show': LISTS_BYTES}.get(self.path, 16384)
                 length = int(self.headers.get('Content-Length', '-1'))
                 if (self.headers.get('Transfer-Encoding') or
@@ -319,7 +334,7 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
             if path == '/' and standalone:
                 return self.send(200, PAGE, 'text/html; charset=utf-8')
             if path == '/api/agents':
-                return self.send(200, {'agents': directory.snapshot(), 'quick_replies': quick_replies()})
+                return self.send(200, {'agents': self.agents(), 'quick_replies': quick_replies()})
             if path == '/fleet-index':
                 # Module host contract: names this viewer can show in a Fleet quick view.
                 # The objects say which of them are alive; a host that only knows names skips them.
@@ -346,7 +361,7 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
                     self.close_connection = True
                     try:
                         while True:
-                            current = next((e for e in directory.snapshot() if e['name'] == name), None)
+                            current = next((e for e in self.agents() if e['name'] == name), None)
                             self.wfile.write(('event: presence\ndata: ' + json.dumps(current) + '\n\n').encode())
                             self.wfile.flush()
                             if current is None:
@@ -371,8 +386,8 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
                 while True:
                     # The page polls the whole list every few seconds. Its open agent has a live line and a Stop
                     # button, so what changed about that one comes along here, within a second.
-                    agent = next((a for a in directory.snapshot() if a['name'] == name), None)
-                    now = agent and dict(agent, age=0, last_beat=0, context=None)
+                    agent = next((a for a in self.agents() if a['name'] == name), None)
+                    now = agent and dict(agent, age=0, last_beat=0, context=None, ask=dict(agent.get('ask') or {}, age=0))
                     if agent and now != told:
                         self.wfile.write(('event: presence\ndata: ' + json.dumps(agent) + '\n\n').encode())
                         told = now

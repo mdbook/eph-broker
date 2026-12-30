@@ -14,7 +14,7 @@ import time
 import uuid
 from collections import deque
 
-from .. import transcripts
+from .. import ask, transcripts
 from . import show
 from .errors import APIError
 from .lists import Session
@@ -247,7 +247,16 @@ class Pusher:
 
 
 PULL_SECONDS = 5  # how long a message from the Agents tab may wait before the hook can see it
-BUSY_PULL_S = 1   # while a turn runs that can be stopped from there: somebody may be waiting for that
+BUSY_PULL_S = 1   # while a turn runs that can be stopped from there, or a question is open: somebody may be waiting
+
+
+def open_question(client):
+    """The id of the question the agent waits on, or None. A folder that cannot be read is reported by the beat."""
+    try:
+        found = client.state.get('steer_dir') and ask.current(client.state['steer_dir'])
+    except (OSError, ValueError):
+        return None
+    return found['id'] if found else None
 
 
 def follow(client, path, alive, interval=0.5, lines=2000, pull_every=PULL_SECONDS):
@@ -262,7 +271,7 @@ def follow(client, path, alive, interval=0.5, lines=2000, pull_every=PULL_SECOND
     pusher = Pusher(client, follower)
     # An idle push only refreshes presence and notices a viewer reload, so it runs at the beat rate.
     idle, refresh = registration.get('ttl', 60) / 3, 0
-    pull, trouble = 0, None
+    pull, trouble, asking = 0, None, None
     try:
         while alive():
             follower.poll()
@@ -278,8 +287,10 @@ def follow(client, path, alive, interval=0.5, lines=2000, pull_every=PULL_SECOND
                 # retry; source + sequence make an ambiguous HTTP reply idempotent.
             # Only a beat carries operator messages, and an agent that tails has no other beat process. It has its
             # own try: a refused transcript push must not hold messages back, nor a bad inbox end the transcript.
-            if client.state.get('steer_dir') and time.monotonic() >= pull:
-                hurry = client.state.get('status') == 'busy' and client.state.get('interrupt_command')
+            asked = open_question(client)
+            if client.state.get('steer_dir') and (time.monotonic() >= pull or asked != asking):
+                hurry = asked or client.state.get('status') == 'busy' and client.state.get('interrupt_command')
+                asking = asked
                 pull = time.monotonic() + min(idle, pull_every, BUSY_PULL_S if hurry else pull_every)
                 try:
                     reply = client.call('beat')

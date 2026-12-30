@@ -62,6 +62,12 @@ def poll(now):
         return [box.seen for box in _state["boxes"]]
 
 
+def last_seen():
+    """What poll() returns, without starting a request."""
+    with _lock:
+        return [box.seen for box in _current()]
+
+
 def client(host):
     """The fleet_api.Client for the box `host` of the setting. Raises ValueError when it has no usable entry."""
     with _lock:

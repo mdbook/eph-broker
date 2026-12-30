@@ -1,0 +1,352 @@
+"""access_gate.py: the one check in front of every broker route.
+
+app.Handler makes a Request before it does anything else. It finds the line of the request in access.ROUTES, who asks and
+the rules in force, and says in `refusal` what to answer instead, or None when the caller may go on. The rules are taken
+once, so one request has the same ones from start to end. A path without a line is a 404 for everybody.
+
+Without a rules file the same lookup answers with the group settings, as the broker always did (_today). With one, those
+settings are not used, except a module's group, which stays in force on top.
+
+What a caller may not see answers exactly like a name that does not exist (_made_up), before any work is done for it.
+What they may see but not do is a 403. A caller without a name or without a rule gets a 401, and a page says why.
+"""
+import collections, logging, math, os, re, threading, time, urllib.parse
+
+import access
+import access_file
+import identity
+import oidc
+import tickets
+
+log = logging.getLogger("eph-broker.access")
+
+# note: logs the refusal. read_body: the body is read first, so a bad one is still a 400 or 413.
+Refusal = collections.namedtuple("Refusal", "code body note read_body")
+NOT_SIGNED_IN = {"ok": False, "error": "not signed in"}
+NO_ACCESS = {"ok": False, "error": "you have no access yet, ask an admin"}
+NOT_HERE = {"ok": False, "error": "you may not do this here"}
+NO_ACTION = {"ok": False, "error": "action not authorised"}
+NO_POST = {"error": "POST /event, /webhooks/gitlab, /webhooks/github, /rerun, /message, /reconcile, "
+                    "/drain or /catalog/refresh only"}
+# Rows whose work has no repo, so it goes by its kind. For any other row an unknown repo stays unknown.
+WITHOUT_REPO = ("inbox", "inbox-chat")
+IGNORED_SETTINGS = ("BROKER_STREAM_GROUP", "BROKER_ACTIONS_GROUP")
+NAMELESS_KEPT = 100             # user agents logged per day
+
+_announced = [False]
+_nameless_lock = threading.Lock()
+_nameless = {"day": None, "seen": set()}
+
+
+def _refusal(code, body, note=None, read_body=False):
+    return Refusal(code, body, note, read_body)
+
+
+def check_config():
+    """Called once at startup, before any worker. ValueError for a bad BROKER_ACCESS_ADMIN; a broken rules file never stops
+    the broker."""
+    access.emergency_admins(os.getenv("BROKER_ACCESS_ADMIN") or "")
+    try:
+        access_file.make_folder()
+    except OSError as e:
+        log.error("access rules: %s was not made (%s). Workers that start before it exists could read the last good rules and "
+                  "the access log", access_file.folder(), type(e).__name__)
+    rules = access_file.RULES.current()
+    if rules is None:
+        log.info("access rules: none, the group settings decide")
+    else:
+        _announce()
+
+
+def _announce():
+    """Say once what changes with a rules file."""
+    if _announced[0]:
+        return
+    _announced[0] = True
+    unused = [name for name in IGNORED_SETTINGS if os.getenv(name)]
+    if unused:
+        log.info("access rules: %s not used any more, the rules decide", ", ".join(unused))
+    if identity.mode() == "headers" and not os.getenv(os.getenv("BROKER_ACTIONS_PROXY_SECRET_ENV")
+                                                      or "BROKER_ACTIONS_PROXY_SECRET"):
+        log.error("access rules: the proxy secret is not set (BROKER_ACTIONS_PROXY_SECRET_ENV), so nobody who comes "
+                  "through the proxy has a name")
+
+
+def _note_nameless(route, headers):
+    """Once a day per path and user agent: who will need a token when there are rules."""
+    agent, day = str(headers.get("User-Agent") or "-")[:200], int(time.time() // 86400)
+    path = route.path.replace("{rest}", "<key>")
+    with _nameless_lock:
+        if _nameless["day"] != day:
+            _nameless.update(day=day, seen=set())
+        if (path, agent) in _nameless["seen"] or len(_nameless["seen"]) >= NAMELESS_KEPT:
+            return
+        _nameless["seen"].add((path, agent))
+    log.warning("access: somebody without a name reads %s, user agent %r. With access rules a script needs a token "
+                "(BROKER_ACCESS_TOKENS)", path, agent)
+
+
+def place_of(broker, key):
+    """The access.Place of a run, from its row and its live worker. What is not known for sure stays None."""
+    if not isinstance(key, str):
+        return access.Place(None, None)
+    row = (getattr(broker, "route_stamps", None) or {}).get(key)
+    row = row if isinstance(row, str) else ""
+    kind = row.split("/")[0].lower() or None
+    adapter = getattr(broker, "adapter", None)
+    lock, worker = getattr(adapter, "_lock", None), None
+    if lock is not None:
+        with lock:
+            worker = adapter._workers.get(key)
+    repo = getattr(worker, "repo", None)
+    if isinstance(repo, str) and repo.strip("/"):
+        return access.Place(kind, os.path.basename(repo.rstrip("/")))
+    if row:
+        from routing_overrides import templates
+        if getattr(templates().get(row), "capability", None) in WITHOUT_REPO:
+            return access.Place(kind, "")
+    return access.Place(kind, None)
+
+
+def look_up(handler, broker, method, path):
+    """The Request that app.Handler made for this, or a new one when a handler is called on its own."""
+    made = vars(handler).get("_access")
+    return made if isinstance(made, Request) and made.key == (method, path) else Request(handler, broker, method, path)
+
+
+class Request:
+    def __init__(self, handler, broker, method, path):
+        self.handler, self.broker = handler, broker
+        self.method, self.path = self.key = (method, path)
+        self.headers = getattr(handler, "headers", None) or {}
+        self.route, self.rest = access.find(method, path)
+        self.rules = access_file.RULES.current()
+        self.user = ""                          # the name for logs and modules, set by the check
+        self._caller = None
+        self.host = getattr(broker, "module_host", None)
+        on = self.route.on if self.route else ""
+        self.module = self.host.modules.get(self.rest.partition("/")[0]) if self.host and on == "module" else None
+        self.subject = self._subject(on)
+        if self.rules is not None:
+            _announce()
+        self.refusal = self._today() if self.rules is None else self._by_rules()
+        if self.refusal is None and self.route.name in ("state", "run") and self.caller.kind in ("local", "nobody"):
+            _note_nameless(self.route, self.headers)
+
+    @property
+    def caller(self):
+        if self._caller is None:
+            peer = getattr(self.handler, "client_address", None)
+            ask = identity.who if self.rules is None else identity.caller
+            self._caller = ask(self.headers, peer[0] if isinstance(peer, tuple) and peer else None)
+        return self._caller
+
+    def _subject(self, on):
+        """The subject key that the path names, None when it names none."""
+        if on == "run":
+            return urllib.parse.unquote(self.rest)
+        if on == "session":
+            return urllib.parse.unquote(self.rest.rpartition("/")[0])
+        if on == "task" and re.fullmatch(r"[0-9]{1,20}", self.rest):
+            return tickets.vikunja_ref(int(self.rest))
+        return None
+
+    # ------------------------------------------------------------ without a rules file
+
+    def _today(self):
+        """The refusal that the settings from before the rules give, or None."""
+        label = self.route.today if self.route else None
+        if label in ("open", "own"):
+            return None
+        if identity.mode() == "oidc" and label != "login":
+            if self.method == "GET":
+                kind = self.caller.kind
+                if kind != "person" and not (kind == "token" and label == "status"):
+                    return _refusal(401, NOT_SIGNED_IN)
+            elif self.path.startswith(("/viewer/", "/actions/")) and not identity.signed_in(self.headers):
+                return _refusal(401, NOT_SIGNED_IN, lambda: self._reject("", self.path.split("/")[2], "no-session"))
+        if self.route is None or label == "login" and identity.mode() != "oidc":
+            return self._not_found()
+        ask = {"stream": self._today_stream, "module": self._today_module, "view": self._today_view,
+               "action": self._today_action}.get(label)
+        return ask() if ask else None
+
+    def _today_stream(self):
+        import stream
+        if not stream.enabled():
+            return _refusal(404, {"error": "not found"})
+        allowed, self.user = stream.authorized(self.headers)
+        if allowed:
+            return None
+        return _refusal(403, {"error": "forbidden"}, lambda: stream.log.warning(
+            "%s DENY user=%r key=%r", self.route.name, self.user, self.subject))
+
+    def _today_view(self):
+        import actions
+        refused = actions._view_refusal(self.handler)
+        return _refusal(*refused) if refused else None
+
+    def _today_action(self):
+        import actions
+        if not actions.enabled():
+            return _refusal(404, {"error": "not found"})
+        allowed, self.user, why = actions.check(self.headers)
+        return None if allowed else _refusal(403, NO_ACTION, lambda: self._reject(self.user, self.rest_of_action(), why),
+                                             read_body=True)
+
+    def _today_module(self):
+        import actions
+        import modhost
+        if self.host is None:
+            return self._not_found()
+        if self.module is None:
+            return _refusal(404, {"error": "not found"})
+        allowed, self.user = modhost.allowed(self.headers, self.module)
+        if not allowed:
+            return _refusal(403, {"error": "forbidden"})
+        if self.method == "POST":
+            allowed, _, why = actions.check(self.headers)
+            if not actions.enabled() or not allowed:
+                return _refusal(403, {"error": "action not authorised"},
+                                lambda: self._reject(self.user, "module_post", why or "disabled"))
+        return None
+
+    # ------------------------------------------------------------ with a rules file
+
+    def can(self, permission, **thing):
+        return access.can(self.caller, permission, self.rules, **thing)
+
+    def _by_rules(self):
+        """The refusal that the rules give, or None."""
+        import actions
+        import stream
+        route = self.route
+        if route is None or route.needs == access.UNKNOWN or route.today == "login" and identity.mode() != "oidc":
+            return self._not_found()
+        if route.needs in (access.NOTHING, access.OWN):
+            return None
+        self.user = self.caller.name
+        if not access.rules_for(self.caller, self.rules):
+            return self._denied(401, NO_ACCESS if self.caller.kind == "person" else NOT_SIGNED_IN, "no-rule")
+        if route.switch and not {"stream": stream, "actions": actions}[route.switch].enabled():
+            return _refusal(404, {"error": "not found"})
+        if self.method == "POST":
+            why = actions.not_from_the_page(self.headers)
+            if why:
+                return self._denied(403, NO_ACTION, why)
+        if route.needs == access.ANY:
+            return None
+        if route.on == "module":
+            if self.module is None or not self.opens(self.module):
+                return self._denied(404, {"error": "not found"}, "hidden")
+            return None if self.method == "GET" or self.may_act() else self._denied(403, NOT_HERE, "no-permission")
+        if route.on == "body":                  # refused_in() asks again once the body says which run
+            allowed = all(access.somewhere(self.caller, p, self.rules) for p in route.needs)
+        elif route.on:
+            return self.refused_on(self.subject)
+        else:
+            allowed = all(self.can(p) for p in route.needs)
+        return None if allowed else self._denied(403, NOT_HERE, "no-permission")
+
+    def refused_on(self, key, extra=()):
+        """The refusal for one run, or None."""
+        place = place_of(self.broker, key)
+        if not self.can("work.see", work=place):
+            return self._denied(*self._made_up(key), "hidden", key)
+        missing = [p for p in self.route.needs + tuple(extra) if not self.can(p, work=place)]
+        return self._denied(403, NOT_HERE, "no-permission", key, missing[0]) if missing else None
+
+    def refused_in(self, body):
+        """The same for an action, whose run is in its JSON body. None without a rules file: that check is done."""
+        if self.rules is None or self.route.on != "body":
+            return None
+        if self.path != "/actions/rerun":
+            return self.refused_on(body.get("subject_key"))
+        try:
+            key = "vikunja:task:%d" % int(body.get("task_id"))      # the number Broker.ops_rerun reads from it
+        except (TypeError, ValueError, OverflowError):
+            key = None
+        return self.refused_on(key, () if body.get("model") is None else ("work.model",))
+
+    def _made_up(self, key):
+        """(code, body) that this route gives for a run that does not exist."""
+        import dash
+        import stream
+        name = self.path[len("/actions/"):] if self.route.name == "action" else self.route.name
+        if name == "run":
+            return dash.unknown_run(key)
+        return {"stream": (404, {"error": stream.GONE}),
+                "history": (404, {"error": stream.NOT_RECORDED}),
+                "rerun_options": (404, {"error": "Rerun model unavailable; no current row."}),
+                "cancel": (409, {"ok": False, "error": "no live worker on that subject"}),
+                "message": (409, {"ok": False, "error": "no live worker on that subject"}),
+                "rerun": (409, {"ok": False, "error": "ticket unreadable (fail-closed): ticket fetch returned no body"}),
+                "reconcile": (409, {"ok": False, "error": "no recovery entry for that subject"}),
+                "move-to-front": (409, {"ok": False, "error": "subject is not pending or waiting for a worker slot"}),
+                }[name]
+
+    def _denied(self, code, body, why, thing=None, permission=None):
+        """A refusal that the access log gets, and for a POST also the log of refused actions."""
+        needs = self.route.needs
+        permission = permission or (needs[0] if isinstance(needs, tuple) else needs)
+        who = self.caller.kind + (":" + self.caller.name if self.caller.name else "")
+
+        def note():
+            access_file.LOG.refused(who, permission, self.method + " " + self.route.path, thing or self.subject or self.rest)
+            if self.method == "POST":
+                self._reject(self.user, "module_post" if self.route.on == "module" else self.rest_of_action(), why)
+        return _refusal(code, body, note, read_body=self.route.name == "action")
+
+    # ------------------------------------------------------------ for the handlers
+
+    def opens(self, module):
+        """Whether the caller may open a dashboard module. No module can filter by agent yet, so with rules it takes the
+        right to read every agent, later ones too, and the module's own group on top."""
+        if self.rules is None:
+            import modhost
+            return modhost.allowed(self.headers, module)[0]
+        group = (os.getenv(module.config["group_var"]) or "").strip()
+        return self.can("agents.read") and self.caller.kind == "person" and bool(group) and group in self.caller.groups
+
+    def may_act(self):
+        """Whether the caller may act in a module that opens for them: with rules, only with every agent permission."""
+        import actions
+        import modhost
+        if self.rules is None:
+            return modhost.can_act(self.headers)
+        return actions.enabled() and all(self.can(p) for p in access.AGENT_PERMISSIONS)
+
+    def _has_session(self):
+        return self.rules is None or self.caller.kind == "person"
+
+    def still_valid(self):
+        """Whether a long answer may go on. A token or a local script has no session that could end."""
+        return not self._has_session() or identity.still_valid(self.headers)
+
+    def time_left(self):
+        return identity.time_left(self.headers) if self._has_session() else math.inf
+
+    def rest_of_action(self):
+        return self.path[len("/actions/"):]
+
+    @staticmethod
+    def _reject(user, verb, why):
+        import actions
+        actions.reject(user, verb, why)
+
+    def _not_found(self):
+        return _refusal(404, {"error": "not found"} if self.method == "GET" or self.path.startswith("/actions/") else NO_POST)
+
+    def refuse(self, refusal=None):
+        """Send the refusal."""
+        refusal = refusal or self.refusal
+        if refusal.read_body and self.refusal is refusal and self.handler._body() is None:
+            return None                         # the 400 or 413 is sent
+        if refusal.note:
+            refusal.note()
+        if refusal.code == 401 and self.method == "GET" and (
+                self.path.split("?", 1)[0] == "/dash.html" or "text/html" in (self.headers.get("Accept") or "")):
+            if identity.mode() == "oidc" and self.caller.kind != "person":
+                return oidc.redirect(self.handler, oidc.login_url(self.handler.path))
+            return oidc._answer(self.handler, 401, "You have no access yet. Ask an admin of this broker.")
+        return self.handler._reply(refusal.code, refusal.body)

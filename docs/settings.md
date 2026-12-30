@@ -252,7 +252,7 @@ The secrets themselves are in [configuration.md](configuration.md#secrets). Thes
 | `GITLAB_PUSH_TOKEN_ENV` | `GITLAB_PUSH_TOKEN` | Name of the variable holding the namespace push token ([repo-push-cred.md](repo-push-cred.md)). |
 | `CATALOG_REFRESH_TOKEN_ENV` | `BROKER_CATALOG_REFRESH_TOKEN` | Name of the variable holding the `/catalog/refresh` token. |
 | `BROKER_OIDC_CLIENT_SECRET_ENV` | `BROKER_OIDC_CLIENT_SECRET` | Name of the variable holding the OpenID Connect client secret. |
-| `BROKER_READ_TOKENS` | unset (none) | Comma list of `name=VARIABLE`: tokens that let scripts read `/state`, `/dash`, `/runs/*` and `/fleetctl/status` in `oidc` mode, sent as `Authorization: Bearer`. The variable holds the token, at least 16 characters; an unset or shorter one opens nothing. A malformed list refuses startup in that mode. |
+| `BROKER_READ_TOKENS` | unset (none) | Comma list of `name=VARIABLE`: tokens that let scripts read `/state`, `/dash`, `/runs/*` and `/fleetctl/status` in `oidc` mode, sent as `Authorization: Bearer`. The variable holds the token, at least 16 characters; an unset or shorter one opens nothing. A malformed list refuses startup in that mode, and in both when `BROKER_ACCESS_TOKENS` is set too. The older name of `BROKER_ACCESS_TOKENS`: both lists count together. |
 | `EVENTS_WEBHOOK_SECRET_ENV` | `EVENTS_WEBHOOK_SECRET` | Name of the variable holding the run event signing secret. |
 | `NOTIFY_WEBHOOK_SECRET_ENV` | `NOTIFY_WEBHOOK_SECRET` | Name of the variable holding the notification webhook secret. |
 | `NOTIFY_SMTP_PASSWORD_ENV` | `NOTIFY_SMTP_PASSWORD` | Name of the variable holding the SMTP password. |
@@ -553,6 +553,16 @@ SIGHUP; see [CD deploy paths](cd-deploy-paths.md#configdeploy-pathsjson) for com
 | `BROKER_OIDC_GROUPS_CLAIM` | `groups` | The id token claim with the groups, a list or one string. Without it the user has no groups. |
 | `BROKER_OIDC_SESSION_MAX_AGE_S` | `43200` | Seconds from sign-in until a session ends. |
 | `BROKER_OIDC_SESSIONS_PATH` | `oidc-sessions.json` next to the journal | Where the sessions are kept (mode 0600). Without a journal the default is `eph-broker/` under `XDG_STATE_HOME`. |
+
+## Access rules
+
+Who may see and do what ([configuration.md](configuration.md#access-rules)). Without a rules file the groups below decide.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `BROKER_ACCESS_FILE` | `CONFIG_DIR/access.json` | The rules file, read again when it changes. `off`: never look for one, the group settings decide. Elsewhere, give it a folder of its own: [running workers can read it](security.md#access-rules) after an edit when other files lie next to it. |
+| `BROKER_ACCESS_ADMIN` | unset | Emergency admin while there are rules: a comma list of `person:NAME` and `group:NAME`. A malformed list refuses startup. |
+| `BROKER_ACCESS_TOKENS` | unset (none) | Comma list of `name=VARIABLE`: named tokens for scripts, sent as `Authorization: Bearer`. The variable holds the token, at least 16 characters; an unset or shorter one opens nothing. With rules a token can do what the rules for its name say, in both sign-in modes. Without rules it opens the same as `BROKER_READ_TOKENS`, only in `oidc` mode. A malformed list refuses startup, and so does a name that `BROKER_READ_TOKENS` has with another variable, in both modes. |
 
 ## Live transcripts and the dashboard
 
@@ -867,6 +877,7 @@ variable when it needs it; it says nothing about whether a file reload applies.
 | Row `*_AGENT`, `*_ASSIGNEE`, `*_ROW_LABEL`, `*_ROW_SOURCE`, `*_ZBUS_ENV`, `INFRA_GENERAL_LABEL`, `GITHUB_ISSUE_SOURCE`, `GITLAB_ISSUE_SOURCE`, `GITHUB_BOT_LOGIN`, `<ROW>_GIT_NAME`, `<ROW>_GIT_EMAIL`, `<ROW>_GIT_IDENTITY_ENABLED`, `DEV_VIKUNJA_UID`, `MENTION_HANDOFF_USER`, `MENTION_HANDOFF_UID`, `RERUN_CALLER`, `PARKED_LABEL_ID` | Bootstrap identities | **Needs restart**: routing, provenance and audit identity must stay consistent |
 | `OPS_HANDLE`, `OPERATOR_DM_HANDLE`, `CD_ANSIBLE_HANDLE`, `INFRA_MR_NOTIFY_HANDLE`, `CD_MR_AUTHOR`, `NOTIFY_SMTP_USER`, `NOTIFY_EMAIL_FROM`, `NOTIFY_SMTP_HOST`, `NOTIFY_SMTP_PORT`, `NOTIFY_WEBHOOK_URL`, `EVENTS_WEBHOOK_URL`, `GITLAB_API`, `GITLAB_WEB_URL`, `REPO_CATALOG_NS`, `REPO_INFER_4B_URL`, `BROKER_STREAM_GROUP`, `BROKER_STREAM_USER_HEADER`, `BROKER_STREAM_GROUPS_HEADER`, `BROKER_STREAM_GROUPS_SEP`, `BROKER_ACTIONS_GROUP`, `BROKER_ACTIONS_PROXY_HEADER`, `BROKER_ACTIONS_AUDIT_HANDLE` | Bootstrap endpoints/identities | **Needs restart**: external endpoint and trusted-proxy identity wiring |
 | `BROKER_AUTH_MODE`, `BROKER_OIDC_ISSUER`, `BROKER_OIDC_CLIENT_ID`, `BROKER_OIDC_PUBLIC_URL`, `BROKER_OIDC_SCOPES`, `BROKER_OIDC_USER_CLAIM`, `BROKER_OIDC_GROUPS_CLAIM`, `BROKER_OIDC_SESSION_MAX_AGE_S`, `BROKER_OIDC_SESSIONS_PATH` | Bootstrap sign-in | **Needs restart**: checked once at startup |
+| `BROKER_ACCESS_FILE`, `BROKER_ACCESS_ADMIN`, `BROKER_ACCESS_TOKENS` | Bootstrap access | **Needs restart**: only the contents of the rules file are read live |
 | `REPO_CATALOG_CACHE`, `REPO_CLONE_ROOT`, `REPO_ALIASES_FILE`, `REPO_CRED_FILE`, `REPO_LOCAL_ROOTS`, `REPO_LOCAL_DIRS`, `REPO_LOCAL_MAP`, `REPO_COMPANIONS_FILE`, `REPO_INFER_SHADOW_LOG`, `LAYA_PICK_SOCK`, `EPH_WRITE_GRANT_DIR`, `EPH_WIKI_SKILLS_DIR`, `BROKER_STREAM_HISTORY`, `BROKER_STEER_ROOT`, `FLEET_STATUS_PATH`, `FLEET_MD_PATH`, `SUPERVISOR_STATUS_PATH`, `FLEET_STATUS_GEN` | Bootstrap paths | **Needs restart**: cache, journal, IPC and checkout locations; file contents may have their own reload contract |
 | `WORKER_READ_WRAPPER`, `LAUNCHER_BACKEND`, `LAUNCHER_FLEET_HOST`, `LAUNCHER_FLEET_HARNESS`, `LAUNCHER_PROMPT_FILE`, `LAUNCHER_LEASE_PATTERN`, `MODEL_LABEL_ALIASES`, `MODEL_BARE_LABELS`, `EPH_WRITE_DOCKER_SYNC_WRAPPER` | Startup; worker grants and label names are built once | **Needs restart** |
 | `EPH_WRITE_BUNDLES`, `EPH_WRITE_WRAPPERS`, `EPH_WRITE_AUDIT_TAGS` | Infrastructure live-write policy | **Needs restart**: comma lists of grant bundles (default none), bare wrapper names (default `mcp-rw.sh`) and journal tags (default `mcp-rw`); [defaults and examples](configuration.md#infrastructure-live-write-grants) |

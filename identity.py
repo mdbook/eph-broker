@@ -14,15 +14,19 @@ Any other value refuses startup (check_config), and counts as oidc until then: a
 
 who() answers with a Viewer:
   kind    person  signed in, by the proxy or by the broker
-          token   a script with one of the BROKER_READ_TOKENS (oidc mode only; app.py says which pages that opens)
+          token   a script with one of the tokens() (oidc mode only; access.ROUTES says which pages that opens)
           local   nobody, but the request comes straight from this machine
           nobody  everybody else
   name    of the person or the token, else ""
   groups  of the person, else ()
   ends    when the session ends (epoch seconds), None when that is not known
 
-"local" is a label and gives no rights. A proxy on this machine connects from loopback too, and one that adds no
+There "local" is a label and gives no rights. A proxy on this machine connects from loopback too, and one that adds no
 forwarding header makes its visitors look local.
+
+caller() gives the same Viewer for the rules file (docs/access-design.md, "Who is asking"), where "local" can have
+rights. It is stricter: the proxy has to send its secret with every request, tokens work in both modes, and a wrong
+secret, a wrong token or a trusted header sent twice makes the request nobody's.
 """
 import collections, hmac, ipaddress, logging, math, os, re, time
 
@@ -52,11 +56,14 @@ def check_config():
     """Called once at startup. Raises ValueError for an unknown mode or unusable OIDC settings."""
     if _raw_mode() not in MODES:
         raise ValueError("BROKER_AUTH_MODE must be one of " + ", ".join(MODES))
+    if token_list("BROKER_ACCESS_TOKENS"):      # with the older list alone, only the oidc mode needs a good one
+        tokens()
     if mode() == "oidc":
         oidc.settings()
-        for name, var in read_tokens().items():
+        for name, var in tokens().items():
             if not os.getenv(var):
-                log.error("BROKER_READ_TOKENS: %s is not set, so the token %s opens nothing", var, name)
+                log.error("BROKER_ACCESS_TOKENS or BROKER_READ_TOKENS: %s is not set, so the token %s opens nothing",
+                          var, name)
 
 
 # ---------------------------------------------------------------- trusted headers
@@ -116,17 +123,27 @@ def _header_person(headers):
     return Viewer("person", user, tuple(g.strip() for g in groups), None)
 
 
-# ---------------------------------------------------------------- read tokens
+# ---------------------------------------------------------------- tokens
 
-def read_tokens():
-    """BROKER_READ_TOKENS as {name: variable that holds the token}. ValueError for a bad list."""
+def token_list(setting):
+    """One list setting as {name: variable that holds the token}. ValueError for a bad list."""
     out = {}
-    for entry in filter(None, (e.strip() for e in (os.getenv("BROKER_READ_TOKENS") or "").split(","))):
+    for entry in filter(None, (e.strip() for e in (os.getenv(setting) or "").split(","))):
         found = _TOKEN_ENTRY.fullmatch(entry)
         if not found or found[1] in out:        # don't repeat the entry: it could be a token, put there by mistake
-            raise ValueError("BROKER_READ_TOKENS must be a comma list of name=VARIABLE, each name once")
+            raise ValueError("%s must be a comma list of name=VARIABLE, each name once" % setting)
         out[found[1]] = found[2]
     return out
+
+
+def tokens():
+    """BROKER_ACCESS_TOKENS and the older BROKER_READ_TOKENS as one list. ValueError for a bad one, or for a name that
+    means another variable in the other."""
+    new, old = token_list("BROKER_ACCESS_TOKENS"), token_list("BROKER_READ_TOKENS")
+    for name in new.keys() & old.keys():
+        if new[name] != old[name]:
+            raise ValueError("BROKER_ACCESS_TOKENS and BROKER_READ_TOKENS both have the name %s" % name)
+    return {**old, **new}
 
 
 def _token(headers):
@@ -135,7 +152,7 @@ def _token(headers):
     scheme, _, value = sent[0].partition(" ") if len(sent) == 1 else ("", "", "")
     if scheme.lower() != "bearer":
         return None
-    names = [name for name, var in read_tokens().items() if _matches(var, value.strip())]
+    names = [name for name, var in tokens().items() if _matches(var, value.strip())]
     return Viewer("token", names[0], (), None) if names else None
 
 
@@ -157,6 +174,44 @@ def who(headers, peer=None):
     else:
         found = _header_person(headers)
     return found or Viewer("local" if _is_local(headers, peer) else "nobody", "", (), None)
+
+
+def _copies(headers, name):
+    get_all = getattr(headers, "get_all", None)
+    return (get_all(name) or []) if get_all else [headers[name]] if name in headers else []
+
+
+def _forwarded(headers):
+    return any(k.lower().startswith("x-forwarded-") or k.lower() in ("forwarded", "x-real-ip", "via") for k in headers.keys())
+
+
+def caller(headers, peer=None):
+    """The Viewer behind a request while a rules file is in force. In doubt it is nobody."""
+    nobody = Viewer("nobody", "", (), None)
+    secret_header = (os.getenv("BROKER_ACTIONS_PROXY_HEADER") or "X-Broker-Proxy-Secret").strip()
+    secrets_sent = _copies(headers, secret_header)
+    if len(secrets_sent) > 1 or duplicated(headers) or secrets_sent and not _proxy_ok(headers):
+        return nobody
+    if mode() == "oidc":
+        record, left = oidc.session(headers)
+        if record:
+            return Viewer("person", record["user"], tuple(record["groups"]), time.time() + left)
+    else:
+        person = _header_person(headers)
+        if person:                              # without the secret: a proxy that forgot it, or somebody pretending
+            return person if secrets_sent else nobody
+        for var in ("BROKER_STREAM_USER_HEADER", "BROKER_STREAM_GROUPS_HEADER"):
+            if _copies(headers, _identity_header(var)):     # an empty one also comes from a proxy
+                return nobody
+    if _copies(headers, "Authorization"):
+        try:
+            return _token(headers) or nobody
+        except ValueError as e:                 # a bad BROKER_READ_TOKENS alone doesn't stop the header mode
+            log.error("%s: no token is accepted", e)
+            return nobody
+    if secrets_sent or _forwarded(headers) or not _is_local(headers, peer):
+        return nobody
+    return Viewer("local", "", (), None)
 
 
 def signed_in(headers):

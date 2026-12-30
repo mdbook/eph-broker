@@ -102,16 +102,18 @@ def settings():
                     _setting("BROKER_OIDC_GROUPS_CLAIM", "groups"))
 
 
-def sessions_path():
-    """BROKER_OIDC_SESSIONS_PATH, else oidc-sessions.json where the broker's journal goes, else in the state home."""
+def state_folder():
+    """Where the broker's journal goes, else eph-broker/ in the state home."""
     import coalescer
-    path = _setting("BROKER_OIDC_SESSIONS_PATH")
-    if path:
-        return os.path.abspath(os.path.expanduser(path))
     beside = os.getenv("BROKER_STATE_PATH") or coalescer.COMPLETED_PATH
-    folder = os.path.dirname(os.path.abspath(beside)) if beside else \
+    return os.path.dirname(os.path.abspath(beside)) if beside else \
         os.path.join(os.getenv("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "eph-broker")
-    return os.path.join(folder, "oidc-sessions.json")
+
+
+def sessions_path():
+    """BROKER_OIDC_SESSIONS_PATH, else oidc-sessions.json in state_folder()."""
+    path = _setting("BROKER_OIDC_SESSIONS_PATH")
+    return os.path.abspath(os.path.expanduser(path)) if path else os.path.join(state_folder(), "oidc-sessions.json")
 
 
 # ---------------------------------------------------------------- cookies

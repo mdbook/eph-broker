@@ -1,0 +1,139 @@
+{
+  "_about": [
+    "Test cases for the access check, in a form that every version of it can read (docs/access-design.md).",
+    "Each set has a rules file and questions: may `who` do `may`, on `on`? Without `on` the question is about everything,",
+    "later things too. `on` has agent and box, or kind and repo; a repo of \"\" means work without one, and what is left out",
+    "is not known. `at` is the time of the question. A version that only knows agents skips the work.* and broker.* ones."
+  ],
+  "sets": [
+    {
+      "name": "the built-in roles, everywhere",
+      "file": {"version": 1, "rules": [
+        {"group": "keepers", "role": "admin"},
+        {"group": "staff", "role": "operator"},
+        {"group": "guests", "role": "read-only"}
+      ]},
+      "cases": [
+        {"who": {"kind": "person", "name": "kim", "groups": ["keepers"]}, "may": "broker.roles", "yes": true},
+        {"who": {"kind": "person", "name": "kim", "groups": ["keepers"]}, "may": "agents.type", "on": {"agent": "atlas"}, "yes": true},
+        {"who": {"kind": "person", "name": "kim", "groups": ["keepers"]}, "may": "work.see", "on": {}, "yes": true},
+        {"who": {"kind": "person", "name": "robin", "groups": ["staff"]}, "may": "agents.stop", "on": {"agent": "atlas"}, "yes": true},
+        {"who": {"kind": "person", "name": "robin", "groups": ["staff"]}, "may": "agents.answer", "on": {"agent": "atlas"}, "yes": false},
+        {"who": {"kind": "person", "name": "robin", "groups": ["staff"]}, "may": "agents.pane", "on": {"agent": "atlas"}, "yes": false},
+        {"who": {"kind": "person", "name": "robin", "groups": ["staff"]}, "may": "work.model", "yes": true},
+        {"who": {"kind": "person", "name": "robin", "groups": ["staff"]}, "may": "broker.pause", "yes": false},
+        {"who": {"kind": "person", "name": "robin", "groups": ["staff"]}, "may": "broker.usage", "yes": true},
+        {"who": {"kind": "person", "name": "sam", "groups": ["guests"]}, "may": "agents.read", "yes": true},
+        {"who": {"kind": "person", "name": "sam", "groups": ["guests"]}, "may": "agents.message", "on": {"agent": "atlas"}, "yes": false},
+        {"who": {"kind": "person", "name": "sam", "groups": ["guests"]}, "may": "work.cancel", "yes": false},
+        {"who": {"kind": "person", "name": "sam", "groups": ["Guests"]}, "may": "work.see", "yes": false},
+        {"who": {"kind": "person", "name": "guests", "groups": []}, "may": "work.see", "yes": false},
+        {"who": {"kind": "person", "name": "sam", "groups": []}, "may": "work.see", "yes": false},
+        {"who": {"kind": "local"}, "may": "work.see", "yes": false},
+        {"who": {"kind": "nobody"}, "may": "work.see", "yes": false}
+      ]
+    },
+    {
+      "name": "which agents",
+      "file": {"version": 1, "rules": [
+        {"person": "kim", "role": "admin"},
+        {"group": "most", "role": "operator", "where": {"agents": {"all": true, "except": ["willow"]}}},
+        {"group": "some", "role": "read-only", "where": {"agents": ["atlas", "box:attic"]}},
+        {"group": "no-attic", "role": "read-only", "where": {"agents": {"all": true, "except": ["box:attic"]}}},
+        {"group": "none", "role": "read-only", "where": {"agents": []}}
+      ]},
+      "cases": [
+        {"who": {"kind": "person", "name": "a", "groups": ["most"]}, "may": "agents.read", "on": {"agent": "atlas"}, "yes": true},
+        {"who": {"kind": "person", "name": "a", "groups": ["most"]}, "may": "agents.read", "on": {"agent": "started-later"}, "yes": true},
+        {"who": {"kind": "person", "name": "a", "groups": ["most"]}, "may": "agents.see", "on": {"agent": "willow"}, "yes": false},
+        {"who": {"kind": "person", "name": "a", "groups": ["most"]}, "may": "agents.see", "yes": false},
+        {"who": {"kind": "person", "name": "a", "groups": ["most"]}, "may": "work.see", "on": {"kind": "code", "repo": "garden-site"}, "yes": false},
+        {"who": {"kind": "person", "name": "a", "groups": ["most"]}, "may": "broker.usage", "yes": true},
+        {"who": {"kind": "person", "name": "b", "groups": ["some"]}, "may": "agents.see", "on": {"agent": "atlas"}, "yes": true},
+        {"who": {"kind": "person", "name": "b", "groups": ["some"]}, "may": "agents.see", "on": {"agent": "maple", "box": "attic"}, "yes": true},
+        {"who": {"kind": "person", "name": "b", "groups": ["some"]}, "may": "agents.see", "on": {"agent": "maple", "box": "cellar"}, "yes": false},
+        {"who": {"kind": "person", "name": "b", "groups": ["some"]}, "may": "agents.see", "on": {"agent": "maple"}, "yes": false},
+        {"who": {"kind": "person", "name": "b", "groups": ["some"]}, "may": "agents.see", "on": {"agent": "box:attic"}, "yes": false},
+        {"who": {"kind": "person", "name": "b", "groups": ["some"]}, "may": "agents.see", "yes": false},
+        {"who": {"kind": "person", "name": "c", "groups": ["no-attic"]}, "may": "agents.see", "on": {"agent": "maple", "box": "cellar"}, "yes": true},
+        {"who": {"kind": "person", "name": "c", "groups": ["no-attic"]}, "may": "agents.see", "on": {"agent": "maple", "box": "attic"}, "yes": false},
+        {"who": {"kind": "person", "name": "c", "groups": ["no-attic"]}, "may": "agents.see", "on": {"agent": "maple"}, "yes": false},
+        {"who": {"kind": "person", "name": "d", "groups": ["none"]}, "may": "agents.see", "on": {"agent": "atlas"}, "yes": false},
+        {"who": {"kind": "person", "name": "d", "groups": ["none", "some"]}, "may": "agents.see", "on": {"agent": "atlas"}, "yes": true}
+      ]
+    },
+    {
+      "name": "which work: a run in a repo goes by its repo, another by its kind",
+      "file": {"version": 1, "rules": [
+        {"person": "kim", "role": "admin"},
+        {"group": "site", "role": "operator", "where": {"work": ["repo:garden-site", "kind:inbox"]}},
+        {"group": "not-secret", "role": "read-only", "where": {"work": {"all": true, "except": ["repo:secret-plans"]}}},
+        {"group": "everything", "role": "read-only", "where": {"work": "all"}},
+        {"group": "coders", "role": "read-only", "where": {"work": ["kind:Code"]}}
+      ]},
+      "cases": [
+        {"who": {"kind": "person", "name": "a", "groups": ["site"]}, "may": "work.cancel", "on": {"kind": "code", "repo": "garden-site"}, "yes": true},
+        {"who": {"kind": "person", "name": "a", "groups": ["site"]}, "may": "work.see", "on": {"kind": "code", "repo": "secret-plans"}, "yes": false},
+        {"who": {"kind": "person", "name": "a", "groups": ["site"]}, "may": "work.see", "on": {"kind": "inbox", "repo": ""}, "yes": true},
+        {"who": {"kind": "person", "name": "a", "groups": ["site"]}, "may": "work.see", "on": {"kind": "inbox", "repo": "secret-plans"}, "yes": false},
+        {"who": {"kind": "person", "name": "a", "groups": ["site"]}, "may": "work.see", "on": {"kind": "inbox"}, "yes": false},
+        {"who": {"kind": "person", "name": "a", "groups": ["site"]}, "may": "agents.see", "on": {"agent": "atlas"}, "yes": false},
+        {"who": {"kind": "person", "name": "b", "groups": ["not-secret"]}, "may": "work.read", "on": {"kind": "code", "repo": "garden-site"}, "yes": true},
+        {"who": {"kind": "person", "name": "b", "groups": ["not-secret"]}, "may": "work.read", "on": {"kind": "code", "repo": "secret-plans"}, "yes": false},
+        {"who": {"kind": "person", "name": "b", "groups": ["not-secret"]}, "may": "work.see", "on": {"kind": "code"}, "yes": false},
+        {"who": {"kind": "person", "name": "b", "groups": ["not-secret"]}, "may": "work.see", "on": {}, "yes": false},
+        {"who": {"kind": "person", "name": "b", "groups": ["not-secret"]}, "may": "work.see", "yes": false},
+        {"who": {"kind": "person", "name": "c", "groups": ["everything"]}, "may": "work.see", "on": {}, "yes": true},
+        {"who": {"kind": "person", "name": "c", "groups": ["everything"]}, "may": "work.see", "yes": true},
+        {"who": {"kind": "person", "name": "d", "groups": ["coders"]}, "may": "work.see", "on": {"kind": "code", "repo": ""}, "yes": true},
+        {"who": {"kind": "person", "name": "d", "groups": ["coders"]}, "may": "work.see", "on": {"kind": "code", "repo": "garden-site"}, "yes": false}
+      ]
+    },
+    {
+      "name": "one rule has to say yes alone, and a role gets what its permissions need",
+      "file": {"version": 1,
+        "roles": [{"id": "typist", "name": "Typist", "may": ["agents.type"]}, {"id": "watcher", "may": ["agents.see", "work.see"]}],
+        "rules": [
+          {"group": "keepers", "role": "admin"},
+          {"person": "alex", "role": "typist", "where": {"agents": ["atlas"]}},
+          {"person": "alex", "role": "watcher"},
+          {"anyone": true, "role": "watcher", "where": {"agents": ["maple"]}}
+        ]},
+      "cases": [
+        {"who": {"kind": "person", "name": "alex", "groups": []}, "may": "agents.type", "on": {"agent": "atlas"}, "yes": true},
+        {"who": {"kind": "person", "name": "alex", "groups": []}, "may": "agents.pane", "on": {"agent": "atlas"}, "yes": true},
+        {"who": {"kind": "person", "name": "alex", "groups": []}, "may": "agents.type", "on": {"agent": "maple"}, "yes": false},
+        {"who": {"kind": "person", "name": "alex", "groups": []}, "may": "agents.see", "on": {"agent": "willow"}, "yes": true},
+        {"who": {"kind": "person", "name": "alex", "groups": []}, "may": "agents.read", "on": {"agent": "atlas"}, "yes": false},
+        {"who": {"kind": "person", "name": "Alex", "groups": []}, "may": "agents.see", "on": {"agent": "willow"}, "yes": false},
+        {"who": {"kind": "person", "name": "stranger", "groups": []}, "may": "agents.see", "on": {"agent": "maple"}, "yes": true},
+        {"who": {"kind": "token", "name": "alex"}, "may": "agents.see", "on": {"agent": "maple"}, "yes": false},
+        {"who": {"kind": "local"}, "may": "agents.see", "on": {"agent": "maple"}, "yes": false},
+        {"who": {"kind": "nobody"}, "may": "agents.see", "on": {"agent": "maple"}, "yes": false}
+      ]
+    },
+    {
+      "name": "tokens, callers on the machine and end dates",
+      "file": {"version": 1, "rules": [
+        {"group": "keepers", "role": "admin"},
+        {"token": "wall-screen", "role": "read-only", "where": {"agents": "all", "work": "all"}},
+        {"local": true, "role": "read-only", "where": {"work": "all"}},
+        {"person": "alex", "role": "operator", "until": "2030-01-31T23:59Z"},
+        {"person": "jo", "role": "operator", "until": "2030-02-01T01:59+02:00"}
+      ]},
+      "cases": [
+        {"who": {"kind": "token", "name": "wall-screen"}, "may": "agents.read", "yes": true},
+        {"who": {"kind": "token", "name": "wall-screen"}, "may": "work.cancel", "yes": false},
+        {"who": {"kind": "token", "name": "other"}, "may": "work.see", "yes": false},
+        {"who": {"kind": "person", "name": "wall-screen", "groups": []}, "may": "work.see", "yes": false},
+        {"who": {"kind": "local"}, "may": "work.read", "yes": true},
+        {"who": {"kind": "local"}, "may": "agents.see", "on": {"agent": "atlas"}, "yes": false},
+        {"who": {"kind": "nobody"}, "may": "work.see", "yes": false},
+        {"who": {"kind": "person", "name": "alex", "groups": []}, "may": "work.cancel", "at": "2030-01-31T23:58Z", "yes": true},
+        {"who": {"kind": "person", "name": "alex", "groups": []}, "may": "work.cancel", "at": "2030-01-31T23:59Z", "yes": false},
+        {"who": {"kind": "person", "name": "jo", "groups": []}, "may": "work.cancel", "at": "2030-01-31T23:58Z", "yes": true},
+        {"who": {"kind": "person", "name": "jo", "groups": []}, "may": "work.cancel", "at": "2030-01-31T23:59Z", "yes": false}
+      ]
+    }
+  ]
+}

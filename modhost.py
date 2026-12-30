@@ -15,8 +15,10 @@ import stat
 import subprocess
 import threading
 import time
+import types
 import urllib.parse
 
+import access_gate
 import actions
 import identity
 import stream
@@ -302,11 +304,14 @@ class Host:
         module.reload_event.set()
         return 200, {"ok": True, "name": name}
 
-    def status(self, headers):
-        return {n: m.status() for n, m in self.modules.items() if allowed(headers, m)[0]}
+    def status(self, headers, opens=None):
+        """The state of the modules the caller may open, by `opens(module)` or else by their groups."""
+        opens = opens or (lambda module: allowed(headers, module)[0])
+        return {n: m.status() for n, m in self.modules.items() if opens(m)}
 
 
 def allowed(headers, module):
+    """What the module's group says, asked by access_gate when there is no rules file."""
     return (False, "") if identity.duplicated(headers) else identity.authorized(headers, module.config["group_var"])
 
 
@@ -316,24 +321,16 @@ def can_act(headers):
 
 def serve(handler, host):
     """Authenticated, bounded proxy. Only an explicit header allowlist crosses either way."""
-    raw = handler.path[len("/viewer/"):]
-    name, _, rest = raw.partition("/")
-    module = host.modules.get(name) if host else None
-    if module is None:
-        return handler._reply(404, {"error": "not found"})
-    ok, user = allowed(handler.headers, module)
-    if not ok:
-        return handler._reply(403, {"error": "forbidden"})
+    asked = access_gate.look_up(handler, types.SimpleNamespace(module_host=host), handler.command, handler.path.rstrip("/"))
+    if asked.refusal:
+        return asked.refuse()
+    module, user = asked.module, asked.user
+    name, _, rest = handler.path[len("/viewer/"):].partition("/")
     body = None
-    if handler.command == "POST":
-        ok, _, why = actions.check(handler.headers)
-        if not actions.enabled() or not ok:
-            actions.reject(user, "module_post", why or "disabled")
-            return handler._reply(403, {"error": "action not authorised"})
     if not module.slots.acquire(blocking=False):
         return handler._reply(503, {"error": "module request limit"})
     conn, response, timer, sent = None, None, None, False
-    deadline = time.monotonic() + max(0.01, min(stream.max_s(), identity.time_left(handler.headers)))
+    deadline = time.monotonic() + max(0.01, min(stream.max_s(), asked.time_left()))
     upstream_socket = None
     # Start before reading the body: an idle timeout cannot bound a trickling
     # upload. Retain the upstream socket after HTTPConnection detaches it, too.
@@ -366,7 +363,7 @@ def serve(handler, host):
         upstream_socket.settimeout(min(READ_S, remaining))
         headers = {k: handler.headers[k] for k in ("Accept", "Content-Type", "Last-Event-ID", "If-None-Match")
                    if handler.headers.get(k)}
-        headers.update({"X-Viewer-User": user, "X-Viewer-Can-Act": "1" if can_act(handler.headers) else "0"})
+        headers.update({"X-Viewer-User": user, "X-Viewer-Can-Act": "1" if asked.may_act() else "0"})
         conn.request(handler.command, module.config["base"] + "/" + rest, body=body, headers=headers)
         response = conn.getresponse()
         handler.send_response(response.status)
@@ -379,7 +376,7 @@ def serve(handler, host):
         handler.end_headers()
         while True:
             chunk = response.read1(65536)
-            if not chunk or not identity.still_valid(handler.headers):      # signed out in the meantime
+            if not chunk or not asked.still_valid():        # signed out in the meantime
                 break
             handler.wfile.write(chunk)
             handler.wfile.flush()

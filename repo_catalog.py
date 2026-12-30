@@ -498,6 +498,15 @@ def get_catalog():
         return _MEM["cat"]
 
 
+def known_paths():
+    """The folder of each repo in the last listing, or its path on GitLab. Never asks GitLab, waits for nobody, and is empty
+    when there is no listing yet."""
+    cat = _OVERRIDE or _MEM["cat"]
+    if cat is not None:
+        return [cat.local_path(r) for r in cat.repos]
+    return [e.get("local") or e["path"] for e in _read_cache() or ()]
+
+
 def refresh_now():
     """POST /catalog/refresh backing: a synchronous, real GitLab re-list, bypassing BOTH the memo
     and the stale-cache fallback get_catalog() uses for ordinary routing (ops wants to know whether the

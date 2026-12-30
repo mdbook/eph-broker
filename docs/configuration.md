@@ -1040,10 +1040,64 @@ BROKER_READ_TOKENS=n8n=N8N_READ_TOKEN,backup=BACKUP_READ_TOKEN
 curl -H "Authorization: Bearer $N8N_READ_TOKEN" https://broker.example.com/state
 ```
 
-A token opens `/state`, `/dash`, `/runs/<key>` and `/fleetctl/status`, nothing else.
+A token opens `/state`, `/dash`, `/runs/<key>` and `/fleetctl/status`, nothing else. With [access rules](#access-rules) it
+opens what the rules for its name say.
 
 **To turn it off again**, remove `BROKER_AUTH_MODE` (or set it to `headers`) and restart. First put the sign-in back in
-your proxy: in header mode the dashboard is open to everyone who can reach it.
+your proxy: in header mode the dashboard is open to everyone who can reach it, unless there are access rules.
+
+## Access rules
+
+By default three kinds of settings each open one thing to one group: transcripts, actions and modules. Everything else is
+open to whoever reaches the broker. A rules file replaces that: a **rule** gives a person, a group or a script a **role**,
+on some agents and work, until some date. [access-design.md](access-design.md) has all roles and permissions and says what
+is not built yet.
+
+Before you write the file:
+
+1. **With a proxy that signs people in**, let it send the proxy secret on every request, not only for actions
+   (`BROKER_ACTIONS_PROXY_SECRET_ENV`, `BROKER_ACTIONS_PROXY_HEADER`), and strip a client's own copy. A user header without
+   the secret counts for nothing once there are rules. With `BROKER_AUTH_MODE=oidc` the proxy needs no secret.
+2. **Give each script a token.** Scripts that read `/state` or `/runs/<key>` without a name stop working. The log says
+   which ones do it, once a day. List the tokens in `config/site.conf`, and put the tokens themselves (at least 16
+   characters) in the environment file:
+
+   ```sh
+   BROKER_ACCESS_TOKENS=wall-screen=WALL_SCREEN_TOKEN
+   BROKER_ACCESS_ADMIN=person:kim
+   ```
+
+   `BROKER_ACCESS_ADMIN` is always admin while there are rules, for the day a group turns out to be empty.
+3. Restart the broker.
+
+Then write `access.json` in `CONFIG_DIR` (or where `BROKER_ACCESS_FILE` says, best a folder with nothing else in it, so that
+[workers can't read it](security.md#access-rules)):
+
+```json
+{
+  "version": 1,
+  "rules": [
+    {"group": "broker-admins", "role": "admin"},
+    {"group": "staff", "role": "operator"},
+    {"person": "alex", "role": "operator", "where": {"work": ["repo:garden-site"]}, "until": "2030-01-31T23:59Z"},
+    {"token": "wall-screen", "role": "read-only"}
+  ]
+}
+```
+
+The broker reads it within a second, and again after every change. Write a temporary file and rename it, so that it never
+sees half of one. At least one rule without an end date has to make a person or a group `admin`.
+
+- **A mistake never opens anything.** With a typo in the file, or when it is gone, the last good rules stay in force, also
+  after a restart. The log names the line. If there never were good rules, only `BROKER_ACCESS_ADMIN` gets in.
+- **A name that nobody knows is a warning in the log**, not a mistake: a kind without a routing row, a repo that no setting
+  or listing has, an agent or box that is not in the fleet registry. Look for these after an edit, above all in an `except`
+  list, where a typo hides nothing.
+- **To go back to the group settings**, set `BROKER_ACCESS_FILE=off` and restart. Deleting the file is not enough.
+- **Limited rules show less than they will.** The broker can't filter its lists yet. Somebody whose rules leave out an
+  agent or some work gets a 403 for `/state`, so the dashboard stays empty for them, and modules stay closed.
+- `BROKER_STREAM_GROUP` and `BROKER_ACTIONS_GROUP` are not used any more, the log says so once. A module's own group still
+  counts on top of the rules.
 
 ## Live transcripts
 

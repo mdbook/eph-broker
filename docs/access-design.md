@@ -1,9 +1,28 @@
 # Access design: who sees and does what
 
-Status: design, nothing here is built yet. It covers roles, the rules file, the check on every route and what a person
-without access can find out. Signing in is a separate piece: this design starts where the broker knows who is asking.
+Status: partly built, see [What is built](#what-is-built). It covers roles, the rules file, the check on every route and what
+a person without access can find out. Signing in is a separate piece: this design starts where the broker knows who is asking.
 
-## Today
+## What is built
+
+The check (`access.py`), the rules file with its last good copy and the log (`access_file.py`), who is asking
+(`identity.caller`), and the lookup in `access.ROUTES` before every broker route that exists today (`access_gate.py`). Not
+yet: the `/access` routes and the page, "View as", passes for the terminal, the header for modules, closing an open stream
+when the rules change, and filtering inside lists.
+
+Until then, with a rules file:
+
+- **Lists are all or nothing.** `/state`, `/dash` and `/fleetctl/status` answer 403 to a caller who can't see everything in
+  them. The first two need `agents.see` on all agents and `work.see` on all work, the third `agents.see` on all agents.
+  `/viewer-status` needs `broker.modules`, because of `last_error`. `/health` gives the short answer instead of a 403.
+- **A run's repo is only known while its worker lives.** The broker doesn't record it yet. A run whose repo is not known is
+  covered by a plain `"all"` only. The repo is the name of the checkout's folder.
+- **A module is closed** to everybody but those named under [Modules](#modules) for one that doesn't know the header.
+- **An open stream** keeps running after its rule is gone, until `BROKER_STREAM_MAX_S`.
+- **A rule that ends while the broker is off** is not in the log. One that ended before is logged a second time after a
+  restart while the file is broken or gone, because the broker then only has the copy.
+
+## Before the rules
 
 - The broker has no login. A proxy in front signs people in and passes the user and the groups as headers.
 - Three settings each open one thing to one group: `BROKER_STREAM_GROUP` (run transcripts), `BROKER_ACTIONS_GROUP` (every
@@ -116,7 +135,7 @@ A role that lists a permission without what it needs gets the missing one added 
 
 ### When the file is broken
 
-The last good rules stay in force. A copy of them is kept beside `BROKER_STATE_PATH`, so a restart changes nothing. The
+The last good rules stay in force. A copy of them is kept in the folder `access` beside `BROKER_STATE_PATH`, so a restart changes nothing. The
 Access page and the log name the line and the mistake, and the page saves nothing until it is fixed or an admin goes
 back to the last good version.
 
@@ -341,7 +360,8 @@ Without a key in its config the pane server uses its group, as today.
   agent agrees to do.
 - `fleetctl serve` has its own port, and its `/health` and `/fleetctl/status` have no login. Keep it on loopback.
 - A process that runs as the broker's own user can change the rules file, like every other config file
-  ([same-user limits](security-residual-same-uid.md)). The worker sandbox has to hide the file and its copy.
+  ([same-user limits](security-residual-same-uid.md)). The worker sandbox hides the copy
+  and the log, and the rules file as far as its folder allows ([security.md](security.md#access-rules)).
 
 ### What the broker has to start recording
 
@@ -361,7 +381,7 @@ An admin can look at the site as a group, a person or a token: `?as=group:friend
 
 ## The log
 
-One line per change in a JSON lines file beside the state file: when, who, what, before and after. It has changes from
+One line per change in a JSON lines file, in the folder `access` beside the state file: when, who, what, before and after. It has changes from
 the page, edits by hand (seen when the file is read; "who" is then the file), rules that ended, refused tries, view as,
 and the actions that are audited today. Refused tries are limited to one a minute per caller and permission. The file is
 cut at 5 MB and one older file is kept. No message text and no tokens.

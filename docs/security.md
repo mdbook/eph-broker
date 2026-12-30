@@ -99,6 +99,35 @@ In `oidc` mode:
 
 The broker still speaks plain HTTP, so keep a proxy with TLS in front of it. The browser drops the cookie without https.
 
+### Access rules
+
+`access.ROUTES` lists every path the broker answers and what it needs. A request is looked up there before anything else,
+and a path without a line is a 404 for everybody. Without a rules file the lookup answers with the group settings. With one
+([setup](configuration.md#access-rules), [design](access-design.md)):
+
+- **Who is asking** is decided strictly. In header mode a user header counts only together with the proxy secret. A wrong
+  secret, a trusted header sent twice, a wrong token, or a forwarding header without the secret makes the caller nobody.
+- **Nobody gets only the short `/health`** and the redirect at `/`. So does a caller on the broker's own machine without a
+  token, until a rule names `local`. Every account and every process there counts as `local`, a named token is better.
+- **Tokens and `local` can only read**, whatever the file says. A rule that gives them more makes the file broken.
+- **What somebody may not see answers like a name that does not exist.** What they may see but not do is a 403.
+- **It fails closed.** A broken, unreadable or deleted file leaves the last good rules in force, also after a restart.
+- **Endpoints with a check of their own** (`/event`, `/webhooks/*`, `/rerun`, `/drain` and so on) never ask the rules.
+  Whoever has the rerun token can act on every ticket.
+- **A stream that is open** runs on when the rules change, for at most `BROKER_STREAM_MAX_S`. Then the new rules count.
+- **Repos go by their folder's name**, so two checkouts with the same name are one repo to the rules.
+- **The access log** (`access/access-log.jsonl` beside the journal) has every change of the rules, every action and refused
+  tries. It names agents and people, and never holds a message text or a token.
+- **Workers in the bwrap sandbox can't read the log or the last good copy.** Both are in the folder `access` beside the
+  journal, which the broker makes at startup and always hides as a whole.
+- **Keep the rules file in a hidden folder.** `CONFIG_DIR` is one when `site.conf` or the broker config is read from there,
+  and so is `/etc/eph-broker`. A folder that holds nothing but the rules file is hidden too. In any other folder only the
+  file itself is hidden, because workers may need the rest: **after an edit, workers that are already running can read a
+  rules file outside a hidden folder.** The same goes for one that is created there while they run. Workers that start later
+  can't. If the folder has to hold other things, and no worker needs them, list it in `WORKER_SANDBOX_HIDE`.
+- **A process that runs as the broker's own user** outside the sandbox can change the file, the copy and the log
+  ([same-uid residual](security-residual-same-uid.md)).
+
 ### Status requests from another box
 
 `python3 -m fleetctl serve` can answer `GET /fleet/v1/status`, the same fields as `/fleetctl/status`, to a broker on
@@ -465,8 +494,9 @@ the private ControlPath directory for these grants. Workers without a bridge gra
 and network policy.
 
 `~/.git-credentials`, `~/.config/eph-broker`, `/etc/eph-broker` (the conventional secret env-file directory),
-and the directories containing `BROKER_SITE_ENV` and
-`BROKER_CONFIG` (including their default locations) are hidden. Directories get empty tmpfs mounts; files get
+the directories containing `BROKER_SITE_ENV` and
+`BROKER_CONFIG` (including their default locations), and the [access rules](#access-rules) with their copy and log are
+hidden. Directories get empty tmpfs mounts; files get
 read-only `/dev/null` mounts, since tmpfs cannot mount on a regular file. Symlink targets are masked too,
 including env/config file symlinks whose targets lie outside their hidden parent directories.
 Missing paths are skipped, with no host placeholder files created.

@@ -54,6 +54,8 @@ import stream
 import repo_catalog
 import mention_handoff   # a human @dev mention assigns dev (MENTION_HANDOFF_ENABLED)
 import actions          # dashboard write path, POST /actions/<verb> (BROKER_ACTIONS_ENABLED)
+import access_file      # the rules file (BROKER_ACCESS_FILE)
+import access_gate      # the check in front of every route, from access.ROUTES
 import identity         # who is asking: trusted proxy headers, or the broker's own OIDC session
 import oidc             # that sign-in (BROKER_AUTH_MODE=oidc)
 import modhost          # optional UI subprocesses, isolated from worker dispatch
@@ -2518,62 +2520,61 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
-            return self._post()
+            return self._serve("POST")
         except StateError:
             log.exception("durable admission failed")
             return self._reply(503, {"ok": False, "error": "durable admission unavailable; not acknowledged"})
 
-    def _signed_in(self, path):
-        """OIDC mode: whether a GET may go on. Everything needs a session except /health, the bare "/" (which only
-        redirects) and, with a read token, the read-only status pages."""
-        kind = identity.who(self.headers, self.client_address[0]).kind
-        if path in ("", "/", "/health") or kind == "person":
-            return True
-        status = path in ("/dash", "/state", "/fleetctl/status") or path.startswith("/runs/")
-        return status and kind == "token"
+    def _serve(self, method):
+        """Look the request up in access.ROUTES, before anything else, and answer it with the method that its line names:
+        _route_<name>. A new route is a line there and a method here; without the line it is a 404 for everybody."""
+        self._access = asked = access_gate.Request(self, BROKER, method, self.path.rstrip("/"))
+        if asked.refusal:
+            return asked.refuse()
+        return getattr(self, "_route_" + asked.route.name)(asked)
 
-    def _ask_sign_in(self, path):
-        """A page goes to the login and comes back afterwards; a script or fetch() gets a plain 401."""
-        if path == "/dash.html" or "text/html" in (self.headers.get("Accept") or ""):
-            return oidc.redirect(self, oidc.login_url(self.path))
-        return self._reply(401, {"ok": False, "error": "not signed in"})
+    def _route_viewer(self, asked):
+        return modhost.serve(self, asked.host)
 
-    def _post(self):
-        path = self.path.rstrip("/")
-        if identity.mode() == "oidc" and path.startswith(("/viewer/", "/actions/")) \
-                and not identity.signed_in(self.headers):
-            actions.reject("", path.split("/")[2], "no-session")
-            return self._reply(401, {"ok": False, "error": "not signed in"})
-        if path.startswith("/viewer/") and getattr(BROKER, "module_host", None):
-            return modhost.serve(self, BROKER.module_host)
-        if path == "/webhooks/gitlab":
-            return self._forge_gitlab()
-        if path == "/webhooks/github":
-            return self._forge_github()
-        if path == "/drain":
-            return self._drain()
-        if path == "/canary":
-            return self._canary()
-        if path == "/forge/gitlab":
-            # Deprecated alias, kept for one release so an existing webhook or forwarder keeps working.
-            log.warning("DEPRECATED POST /forge/gitlab: point the webhook at /webhooks/gitlab, the old path goes away "
-                        "in the next release")
-            return self._forge_gitlab()
-        if path == "/rerun":
-            return self._rerun()
-        if path == "/reconcile":
-            return self._reconcile()
-        if path == "/move-to-front":
-            return self._move_to_front()
-        if path == "/message":
-            return self._message()
-        if path == "/catalog/refresh":
-            return self._catalog_refresh()
-        if path.startswith("/actions/"):
-            return actions.serve(self, BROKER, path[len("/actions/"):])
-        if path != "/event":
-            return self._reply(404, {"error": "POST /event, /webhooks/gitlab, /webhooks/github, /rerun, /message, /reconcile, "
-                                              "/drain or /catalog/refresh only"})
+    def _route_action(self, asked):
+        return actions.serve(self, BROKER, asked.rest_of_action())
+
+    _route_unknown_action = _route_action       # it answers what the actions are
+
+    def _route_webhook_gitlab(self, asked):
+        return self._forge_gitlab()
+
+    def _route_webhook_gitlab_old(self, asked):
+        # Deprecated alias, kept for one release so an existing webhook or forwarder keeps working.
+        log.warning("DEPRECATED POST /forge/gitlab: point the webhook at /webhooks/gitlab, the old path goes away "
+                    "in the next release")
+        return self._forge_gitlab()
+
+    def _route_webhook_github(self, asked):
+        return self._forge_github()
+
+    def _route_drain(self, asked):
+        return self._drain()
+
+    def _route_canary(self, asked):
+        return self._canary()
+
+    def _route_rerun(self, asked):
+        return self._rerun()
+
+    def _route_reconcile(self, asked):
+        return self._reconcile()
+
+    def _route_move_to_front(self, asked):
+        return self._move_to_front()
+
+    def _route_message(self, asked):
+        return self._message()
+
+    def _route_catalog_refresh(self, asked):
+        return self._catalog_refresh()
+
+    def _route_event(self, asked):
         raw = self._body()
         if raw is None:
             return
@@ -2815,107 +2816,114 @@ class Handler(BaseHTTPRequestHandler):
         self._reply(200, {"ok": True, "subject_key": key, "dropped": key is None})
 
     def do_GET(self):
-        path = self.path.rstrip("/")
-        if path.split("?", 1)[0] == "/canary":
-            try:
-                return self._canary(read=True)
-            except StateError:
-                return self._reply(503, {"ok": False, "error": "durable state unavailable"})
-        if identity.mode() == "oidc":
-            page = path.split("?", 1)[0]
-            if page in oidc.ROUTES:
-                return oidc.serve(self, page)
-            if not self._signed_in(page):
-                return self._ask_sign_in(page)
-        host = getattr(BROKER, "module_host", None)
-        if host and path.split("?", 1)[0] == "/viewer-status":
-            return self._reply(200, host.status(self.headers))
-        if host and path.startswith("/viewer/"):
-            return modhost.serve(self, host)
-        # Dashboard: READ-ONLY insight into what is running and its state. Its control verbs are a separate
-        # POST path, actions.py, which checks auth IN THE APP (loopback :8787 is reachable by anything on the
-        # host; the reverse-proxy IP guard is documented defense-in-depth only).
-        if path.split("?", 1)[0] in ("/dash", "/state"):
-            try:
-                return self._reply(200, dash.snapshot(BROKER, cap=CONCURRENCY, hist=dash.hist_param(self.path)))
-            except Exception as e:
-                log.exception("dash snapshot failed: %s", e)
-                return self._reply(500, {"ok": False, "error": str(e)})
-        if path.startswith("/runs/"):
-            # read-only status of one subject (dash.run_status); same exposure as /state
-            return self._reply(*dash.run_status(BROKER, urllib.parse.unquote(path.split("?", 1)[0][len("/runs/"):])))
-        if path.split("?", 1)[0] == "/fleetctl/status":
-            # read-only state of each standing agent (fleetctl/status.py); same exposure as /state
-            fleet = fleet_status.detail(*_fleet_parts())
-            if fleet is None:
-                return self._reply(404, {"ok": False, "error": "fleetctl is off"})
-            return self._reply(200, {"ok": True, **fleet})
-        if path.startswith("/stream/"):
-            # live transcript SSE (default OFF; auth + key/uuid checks + cap all live in stream.py).
-            return stream.serve(self, BROKER, path.split("?", 1)[0][len("/stream/"):])
-        if path.startswith("/stream-status/"):
-            # what /stream/<key> would answer (403/404/503), without opening a stream (for dash labels).
-            return stream.probe(self, BROKER, path.split("?", 1)[0][len("/stream-status/"):])
-        if path.startswith("/history/"):
-            # replay a PREVIOUS session's recorded transcript (same auth/cap as /stream; see stream.py).
-            return stream.serve_past(self, path.split("?", 1)[0][len("/history/"):])
-        if path == "/actions":
-            return actions.whoami(self)
-        if path == "/actions/settings":
-            return actions.settings_view(self)
-        if path.startswith("/actions/rerun/"):
-            return actions.rerun_view(self, BROKER, path[len("/actions/rerun/"):])
-        if path == "/dash.html":
-            b = dash.module_page([dict(name=n, label=m.config["label"], child=bool(m.config["cmd"]))
-                                  for n, m in host.modules.items() if modhost.allowed(self.headers, m)[0]]
-                                 if host else []).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(b)))
-            self._no_frame()
-            self.end_headers()
-            return self.wfile.write(b)
-        if path == "/health":
-            try:
-                drain = BROKER.drain_status()
-            except StateError:
-                return self._reply(503, {"ok": False, "error": "durable state unavailable"})
-            healthy = not (drain["error"] or drain["recovery_required"] or drain["dispatching"])
-            health = {"ok": healthy, "drain": drain,
-                      "pending": len(BROKER.coalescer.pending),
-                      "live_workers": drain["live_workers"],
-                      "echo_dropped": BROKER.echo_guard.dropped,
-                      "allowlist_rejected": BROKER.rejected,
-                      "deduped": BROKER.coalescer.deduped,
-                      "hmac": {"mode": hmac_mode(), **HMAC_STATS},
-                      "events": events.stats(),
-                      "worker_sandbox": _worker_sandbox(),
-                      # the EFFECTIVE allowlist this process enforces (usernames only; [] = issue intake off),
-                      # so an external check can prove a given account is not admitted without trusting files
-                      "issue_author_allowlist": sorted(routing.ISSUE_AUTHOR_ALLOWLIST)}
-            # zulip counters, only while a zulip listener can run; getattr: a minimal/fake broker may lack it
-            zh = BROKER.zulip_wake.health() if getattr(BROKER, "zulip_wake", None) else None
-            if zh and (zh.get("wake_enabled") or zh.get("autoreply_enabled")):
-                health["zulip"] = zh
-            # information only: a stuck sweep shows here and never changes `ok` or the status code
-            fleet = fleet_status.summary(*_fleet_parts())
-            if fleet is not None:
-                health["fleetctl"] = fleet
-            return self._reply(200 if healthy else 503, health)
-        if path == "":
-            # Requests to broker.example.test/ used to return this same JSON
-            # blob (it shared this branch with /health), which just looked like a dead JSON page in a
-            # browser. Land humans on the HTML dash instead; the JSON stays reachable at /health (and
-            # /dash, /state) for any script/consumer. A plain 302 is safe here because the reverse
-            # proxy's forward-auth gates the whole vhost (`handle {}`, no per-path matcher), so redirecting
-            # to /dash.html crosses no auth boundary. No caller of bare "/" was found in this repo or
-            # its known consumers (checked by grep).
-            self.send_response(302)
-            self.send_header("Location", "/dash.html")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
-        self._reply(404, {"error": "not found"})
+        return self._serve("GET")
+
+    def _route_canary_result(self, asked):
+        try:
+            return self._canary(read=True)
+        except StateError:
+            return self._reply(503, {"ok": False, "error": "durable state unavailable"})
+
+    def _route_sign_in(self, asked):
+        return oidc.serve(self, asked.route.path)
+
+    def _route_viewer_status(self, asked):
+        if not asked.host:
+            return self._reply(404, {"error": "not found"})
+        return self._reply(200, asked.host.status(self.headers, asked.opens))
+
+    # Dashboard: READ-ONLY insight into what is running and its state. Its control verbs are a separate
+    # POST path, actions.py. Every check is made IN THE APP (loopback :8787 is reachable by anything on the
+    # host; the reverse-proxy IP guard is documented defense-in-depth only).
+    def _route_state(self, asked):
+        try:
+            return self._reply(200, dash.snapshot(BROKER, cap=CONCURRENCY, hist=dash.hist_param(self.path)))
+        except Exception as e:
+            log.exception("dash snapshot failed: %s", e)
+            return self._reply(500, {"ok": False, "error": str(e)})
+
+    def _route_run(self, asked):
+        """Read-only status of one subject (dash.run_status)."""
+        return self._reply(*dash.run_status(BROKER, asked.subject))
+
+    def _route_fleet_status(self, asked):
+        """Read-only state of each standing agent (fleetctl/status.py)."""
+        fleet = fleet_status.detail(*_fleet_parts())
+        if fleet is None:
+            return self._reply(404, {"ok": False, "error": "fleetctl is off"})
+        return self._reply(200, {"ok": True, **fleet})
+
+    def _route_stream(self, asked):
+        """Live transcript SSE (default OFF; key/uuid checks + cap live in stream.py)."""
+        return stream.serve(self, BROKER, asked.rest)
+
+    def _route_stream_status(self, asked):
+        """What /stream/<key> would answer (403/404/503), without opening a stream (for dash labels)."""
+        return stream.probe(self, BROKER, asked.rest)
+
+    def _route_history(self, asked):
+        """Replay a PREVIOUS session's recorded transcript (same auth/cap as /stream; see stream.py)."""
+        return stream.serve_past(self, asked.rest, BROKER)
+
+    def _route_actions(self, asked):
+        return actions.whoami(self)
+
+    def _route_settings(self, asked):
+        return actions.settings_view(self)
+
+    def _route_rerun_options(self, asked):
+        return actions.rerun_view(self, BROKER, asked.rest)
+
+    def _route_page(self, asked):
+        b = dash.module_page([dict(name=n, label=m.config["label"], child=bool(m.config["cmd"]))
+                              for n, m in asked.host.modules.items() if asked.opens(m)]
+                             if asked.host else []).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(b)))
+        self._no_frame()
+        self.end_headers()
+        return self.wfile.write(b)
+
+    def _route_health(self, asked):
+        """With a rules file only `ok` and the status code, unless the caller may see all work."""
+        full = asked.rules is None or asked.can("work.see")
+        try:
+            drain = BROKER.drain_status()
+        except StateError:
+            return self._reply(503, {"ok": False, "error": "durable state unavailable"} if full else {"ok": False})
+        healthy = not (drain["error"] or drain["recovery_required"] or drain["dispatching"])
+        if not full:
+            return self._reply(200 if healthy else 503, {"ok": healthy})
+        health = {"ok": healthy, "drain": drain,
+                  "pending": len(BROKER.coalescer.pending),
+                  "live_workers": drain["live_workers"],
+                  "echo_dropped": BROKER.echo_guard.dropped,
+                  "allowlist_rejected": BROKER.rejected,
+                  "deduped": BROKER.coalescer.deduped,
+                  "hmac": {"mode": hmac_mode(), **HMAC_STATS},
+                  "events": events.stats(),
+                  "worker_sandbox": _worker_sandbox(),
+                  # the EFFECTIVE allowlist this process enforces (usernames only; [] = issue intake off),
+                  # so an external check can prove a given account is not admitted without trusting files
+                  "issue_author_allowlist": sorted(routing.ISSUE_AUTHOR_ALLOWLIST)}
+        # zulip counters, only while a zulip listener can run; getattr: a minimal/fake broker may lack it
+        zh = BROKER.zulip_wake.health() if getattr(BROKER, "zulip_wake", None) else None
+        if zh and (zh.get("wake_enabled") or zh.get("autoreply_enabled")):
+            health["zulip"] = zh
+        # information only: a stuck sweep shows here and never changes `ok` or the status code
+        fleet = fleet_status.summary(*_fleet_parts()) if asked.rules is None or asked.can("agents.see") else None
+        if fleet is not None:
+            health["fleetctl"] = fleet
+        return self._reply(200 if healthy else 503, health)
+
+    def _route_home(self, asked):
+        """People who open the bare address land on the dashboard; the JSON is at /health and /state. This only
+        redirects, so it needs no check: /dash.html makes its own."""
+        self.send_response(302)
+        self.send_header("Location", "/dash.html")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def _no_frame(self):
         # The dash carries write buttons; a page that frames it could trick a click onto one (clickjacking).
@@ -2956,10 +2964,12 @@ def _tick_loop():
 def _reload_on_hup():
     """SIGHUP handler. Config.reload doesn't raise, but an exception here would come out of serve_forever and
     stop the broker (and every worker thread with it), so anything unexpected is logged and the old config stays.
+    The access rules are only marked: the next request reads them, so nothing here waits for a lock.
     Also invalidate the repo catalog memo (cheap, no network here; the next get_catalog() call does
     the real GitLab re-list) so a SIGHUP-driven hot-reload picks up a just-added repo too, same as config/.
     repo_catalog.invalidate() is lock-free by design specifically so this signal handler (which always runs
     on the main thread) can never block on a worker thread's _LOCK held across a GitLab refresh's network I/O."""
+    access_file.RULES.reread = True
     try:
         BROKER.config.reload()
     except Exception:
@@ -2979,6 +2989,7 @@ def main():
     global BROKER
     sandbox.check()                         # fail closed before any broker threads or HTTP listener start
     identity.check_config()                 # same: an unknown BROKER_AUTH_MODE or unusable OIDC settings refuse startup
+    access_gate.check_config()              # same for BROKER_ACCESS_ADMIN; a broken rules file is only logged
     write_grant.log_startup()
     PromptLoader(PROMPTS_DIR, APPROVED_PROMPTS).warn_override_drift(
         os.path.join(config_paths.HERE, "approved-prompts.json"))

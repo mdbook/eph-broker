@@ -154,27 +154,27 @@ def test_native_endpoint_auth_json_author_gates_and_size_limit():
     with patch.dict(os.environ, {GH.GITHUB_WEBHOOK_SECRET_ENV: "test-only"}), \
             patch.object(app, "BROKER", broker), \
             patch.object(routing, "ISSUE_AUTHOR_ALLOWLIST", {"maintainer"}):
-        h._post()
+        h.do_POST()
         assert replies[-1][0] == 401 and not seen
         h.headers["X-Hub-Signature-256"] = _signature(raw)
-        h._post()
+        h.do_POST()
         assert replies[-1] == (200, {"ok": True, "subject_keys": ["github:owner/repo#9042"]})
         assert len(seen) == 1
         with patch.object(routing, "ISSUE_AUTHOR_ALLOWLIST", set()):
-            h._post()
+            h.do_POST()
             assert replies[-1][1]["subject_keys"] == [] and len(seen) == 1
         raw = b"bad json"
         h.headers["X-Hub-Signature-256"] = _signature(raw)
-        h._post()
+        h.do_POST()
         assert replies[-1][0] == 400
         raw = b"[]"
         h.headers["X-Hub-Signature-256"] = _signature(raw)
-        h._post()
+        h.do_POST()
         assert replies[-1] == (200, {"ok": True, "subject_keys": []})
         # _body already replied 413: the adapter must not parse or ingest anything further.
         h._body = lambda: None
         count = len(replies)
-        h._post()
+        h.do_POST()
         assert len(replies) == count and len(seen) == 1
 
 

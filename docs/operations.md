@@ -85,6 +85,8 @@ comment is made.
 | `EVENTS_LOG` | Every event that passed the echo guard and the routing check, one JSON object per line with `ts` and `subject_key`. Useful for seeing exactly what your tap sent. Mode 0600; at `EVENTS_LOG_MAX_BYTES` it becomes `events.jsonl.1`, replacing the previous one. |
 | `broker-state.sqlite3` (`BROKER_STATE_PATH`) | The journal: queued events, workers armed or running, tickets that already finished a run (what stops agents from re-firing them), the drain switch and results still to be posted. Mode 0600, one broker per file. See [drain.md](drain.md). |
 | `oidc-sessions.json` (`BROKER_OIDC_SESSIONS_PATH`) | Who is signed in, only with `BROKER_AUTH_MODE=oidc`. Mode 0600. Without it everybody has to sign in again. |
+| `access/access-last-good.json` beside the journal | The last good [access rules](configuration.md#access-rules), only when there is a rules file. Mode 0600. They stay in force while the file is broken or gone, so don't delete it to fix a mistake in the file. |
+| `access/access-log.jsonl` beside the journal | Who changed or used access, one JSON object per line, only when there is a rules file. Mode 0600; at 5 MB it becomes `access-log.jsonl.1`, replacing the previous one. The folder `access` has mode 0700, is made at startup also without a rules file, and is hidden from sandboxed workers. |
 | `completed.json`, `pending.json` | What older versions kept instead. The first start with a journal imports them, and after that they are neither read nor written. |
 
 The journal lives next to `EVENTS_LOG` when you set `EVENTS_LOG` explicitly, which you should (the shipped

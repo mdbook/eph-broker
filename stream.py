@@ -32,6 +32,7 @@ its forward-auth re-set them, so a request reaching here through the proxy carri
 the username header is non-empty AND BROKER_STREAM_GROUP is an exact member of the groups header.
 With BROKER_AUTH_MODE=oidc the broker's own session gives the user and groups instead, the two header settings
 don't matter, and a stream ends when its session does.
+With a rules file (access.py) the rules decide and BROKER_STREAM_GROUP is not used. access_gate.py makes that check.
 
 PATH SAFETY: the request key is only ever used as an exact dict lookup against the coalescer's live map.
 The filesystem path comes ONLY from the uuid the broker itself recorded (format-validated), globbed under
@@ -45,10 +46,11 @@ it as key + 8-char session prefix + start time (same exposure as the live rows),
 the same SSE framing, then `event: end`. Same auth + concurrency cap as /stream; the path again comes only
 from a uuid the broker recorded for that exact key; the request never names a file.
 """
-import collections, glob, json, logging, os, re, socket, threading, time, urllib.parse
+import collections, glob, json, logging, os, re, socket, threading, time
 
+import access_gate
 import steer
-from identity import authorized, still_valid
+from identity import authorized  # noqa: F401  what access_gate asks for BROKER_STREAM_GROUP
 
 log = logging.getLogger("eph-broker.stream")
 
@@ -345,26 +347,21 @@ def _event(line):
 
 # ---------------------------------------------------------------- handler entry
 
-def _precheck(headers, broker, key):
-    """(code, error, user, sid): what /stream/<key> would answer BEFORE taking a slot. code 200 = streamable."""
-    if not enabled():
-        return 404, "not found", "", None
-    allowed, user = authorized(headers)
-    if not allowed:
-        return 403, "forbidden", user, None
-    sid = lookup(broker, key)
-    if sid is None:
-        return 404, "no live worker with a streamable session", user, None
-    return 200, "", user, sid
+GONE = "no live worker with a streamable session"
+NOT_RECORDED = "no recorded transcript for that session"
 
 
 def probe(handler, broker, raw_key):
     """GET /stream-status/<raw_key> -> JSON {status, reason, max}: the status /stream/<key> would give,
     without opening a stream or taking a slot. The dash calls it when its EventSource closes on an HTTP error
     (EventSource itself can't see the status) so it can say WHY: not authorized / worker ended / limit."""
-    key = urllib.parse.unquote(raw_key)
-    code, err, _, _ = _precheck(handler.headers, broker, key)
-    if code == 200 and active() >= max_streams():
+    asked = access_gate.Request(handler, broker, "GET", "/stream/" + raw_key)
+    code, err = 200, ""
+    if asked.refusal:
+        code, err = asked.refusal.code, asked.refusal.body["error"]
+    elif lookup(broker, asked.subject) is None:
+        code, err = 404, GONE
+    elif active() >= max_streams():
         code, err = 503, "too many streams"
     reason = {200: "ok", 403: "forbidden", 503: "stream-limit"}.get(code, "gone")
     return handler._reply(200, {"status": code, "reason": reason, "error": err, "max": max_streams()})
@@ -372,12 +369,13 @@ def probe(handler, broker, raw_key):
 
 def serve(handler, broker, raw_key):
     """Called from app.Handler.do_GET for /stream/<raw_key>. Error replies go through handler._reply."""
-    key = urllib.parse.unquote(raw_key)
-    code, err, user, sid = _precheck(handler.headers, broker, key)
-    if code == 403:
-        log.warning("stream DENY user=%r key=%r", user, key)
-    if code != 200:
-        return handler._reply(code, {"error": err})
+    asked = access_gate.look_up(handler, broker, "GET", "/stream/" + raw_key)
+    if asked.refusal:
+        return asked.refuse()
+    user, key = asked.user, asked.subject
+    sid = lookup(broker, key)
+    if sid is None:
+        return handler._reply(404, {"error": GONE})
     if not _acquire():
         return handler._reply(503, {"error": "too many streams"})
     log.info("stream OPEN user=%s key=%s", user, key)
@@ -388,7 +386,7 @@ def serve(handler, broker, raw_key):
         handler.send_header("Cache-Control", "no-cache")
         handler.send_header("X-Accel-Buffering", "no")
         handler.end_headers()
-        why = pump(handler.wfile, broker, key, sid, lambda: still_valid(handler.headers))
+        why = pump(handler.wfile, broker, key, sid, asked.still_valid)
     except _CLIENT_GONE:
         why = "client-gone"
     except Exception as e:                       # never let a stream bug take a server thread down noisily
@@ -400,21 +398,17 @@ def serve(handler, broker, raw_key):
         log.info("stream CLOSE user=%s key=%s (%s)", user, key, why)
 
 
-def serve_past(handler, raw):
+def serve_past(handler, raw, broker=None):
     """Called from app.Handler.do_GET for /history/<quoted key>/<sid8>. One-shot replay of a recorded
     previous session's transcript, then `event: end` (the page closes its EventSource on that)."""
-    if not enabled():
-        return handler._reply(404, {"error": "not found"})
-    allowed, user = authorized(handler.headers)
-    qkey, _, sid8 = raw.rpartition("/")
-    key = urllib.parse.unquote(qkey)
-    if not allowed:
-        log.warning("history DENY user=%r key=%r", user, key)
-        return handler._reply(403, {"error": "forbidden"})
+    asked = access_gate.look_up(handler, broker, "GET", "/history/" + raw)
+    if asked.refusal:
+        return asked.refuse()
+    user, key, sid8 = asked.user, asked.subject, raw.rpartition("/")[2]
     sid = past_lookup(key, sid8)
     path = find_transcript(sid) if sid else None
     if not path:
-        return handler._reply(404, {"error": "no recorded transcript for that session"})
+        return handler._reply(404, {"error": NOT_RECORDED})
     if not _acquire():
         return handler._reply(503, {"error": "too many streams"})
     log.info("history OPEN user=%s key=%s session=%s", user, key, sid8)

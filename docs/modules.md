@@ -121,6 +121,10 @@ Identity headers set by the broker, never taken from client copies:
   same-origin `Sec-Fetch-Site` when present. The module still owns its own
   resource authorization and input validation.
 
+With [access rules](configuration.md#access-rules) a module can't filter by agent yet. So it opens only for a person who may
+read all agents, later ones too, and who is in the module's group. `X-Viewer-Can-Act` is `"1"`, and a POST gets through, only
+with every permission on every agent.
+
 Only Accept, Content-Type, Last-Event-ID and If-None-Match are copied to the
 upstream. Cookies, authorization, SSO headers and proxy secrets are not forwarded.
 Only Content-Type, Cache-Control and ETag are copied back; module cookies and

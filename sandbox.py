@@ -492,10 +492,11 @@ def hidden_paths(relay=False):
 
     A write relay's own hide list replaces the operator's worker entries, never the broker's own paths.
     """
+    import access_file
     import site_env
 
     hidden = [os.path.expanduser("~/.git-credentials"), os.path.expanduser("~/.config/eph-broker"),
-              "/etc/eph-broker",
+              "/etc/eph-broker", *access_file.private_paths(),
               os.path.dirname(site_env.SITE_ENV), os.path.dirname(site_env.BROKER_CONFIG),
               site_env.SITE_ENV, site_env.BROKER_CONFIG,
               *_paths("WORKER_SANDBOX_HIDE", relay)]

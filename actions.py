@@ -19,6 +19,9 @@ changes, one WEB-ACTION REJECT line):
      no-cors fetch can send neither without a CORS preflight, which the broker never answers), and a
      Sec-Fetch-Site, when the browser sends one, of same-origin.
 
+With a rules file (access.py) the rules say who may do what instead of BROKER_ACTIONS_GROUP; 1, 2 and 4 stay. Either way
+access_gate.py makes the check, from the line of the verb in access.ROUTES. A verb without a line there never runs.
+
 Verbs (JSON bodies):
   cancel     {"subject_key"}                     stop a live worker now (its turn is killed, the subject is
                                                  marked completed, buffered events are dropped)
@@ -42,6 +45,9 @@ Refusals always log a WEB-ACTION REJECT line; at most one a minute also goes to 
 """
 import json, logging, os, re, threading, time
 
+import access
+import access_file
+import access_gate
 import events
 import identity
 import notify
@@ -74,12 +80,18 @@ def check(headers):
     ok, user = identity.authorized(headers, group_var="BROKER_ACTIONS_GROUP")
     if not ok:
         return False, user, "identity"
+    why = not_from_the_page(headers)
+    return not why, user, why
+
+
+def not_from_the_page(headers):
+    """Why this is not a request from the dashboard's own page (4 above), or ""."""
     if headers.get("X-Broker-Action") != "1" or \
             not (headers.get("Content-Type") or "").split(";")[0].strip().lower() == "application/json":
-        return False, user, "not-same-origin"
+        return "not-same-origin"
     if (headers.get("Sec-Fetch-Site") or "same-origin") != "same-origin":
-        return False, user, "cross-site"
-    return True, user, ""
+        return "cross-site"
+    return ""
 
 
 def may_act(headers):
@@ -90,6 +102,7 @@ def may_act(headers):
 def audit(user, verb, target, result):
     line = f"WEB-ACTION user={_safe(user, 64)} verb={_safe(verb, 16)} target={_safe(target, 240)} result={_safe(result, 64)}"
     log.warning(line)
+    access_file.note_action(user, verb, target, result)
     _sink(line, target, user, verb, result)
 
 
@@ -182,6 +195,10 @@ def run(broker, verb, body, user):
             return 409, {"ok": False, "error": "could not save: the broker cannot write the routing overrides "
                                                "file, or it changed during the edit"}
         return 200, {"ok": True, "changes": changes, "settings": OVERRIDES.view()}
+    return _unknown(host)
+
+
+def _unknown(host):
     verbs = VERBS + (("module_reload",) if host else ())
     return 404, {"ok": False, "error": "unknown action; one of " + ", ".join(verbs)}
 
@@ -201,15 +218,13 @@ def _settings_target(body):
 
 def serve(handler, broker, verb):
     """POST /actions/<verb>. Auth before the body is parsed; every authorised request is audited."""
-    if not enabled():
-        return handler._reply(404, {"error": "not found"})
+    asked = access_gate.look_up(handler, broker, "POST", "/actions/" + verb)
+    if asked.refusal:
+        return asked.refuse()
     raw = handler._body()
     if raw is None:
         return None
-    ok, user, why = check(handler.headers)
-    if not ok:
-        reject(user, verb, why)
-        return handler._reply(403, {"ok": False, "error": "action not authorised"})
+    user = asked.user
     try:
         body = json.loads(raw or b"{}")
     except (ValueError, TypeError):
@@ -217,11 +232,15 @@ def serve(handler, broker, verb):
     if not isinstance(body, dict):
         audit(user, verb, "-", "bad-json")
         return handler._reply(400, {"ok": False, "error": "body must be a JSON object"})
+    refused = asked.refused_in(body)
+    if refused:
+        return asked.refuse(refused)
     target = _settings_target(body) if verb == "settings" else \
         body.get("name") if verb == "module_reload" and getattr(broker, "module_host", None) else \
         body.get("subject_key") or (f"vikunja:task:{body['task_id']}" if "task_id" in body else "-")
     try:
-        code, out = run(broker, verb, body, user)
+        code, out = _unknown(getattr(broker, "module_host", None)) if asked.route.needs == access.UNKNOWN else \
+            run(broker, verb, body, user)
     except BaseException as e:      # a verb that throws may already have changed state: audit, then let do_POST answer
         audit(user, verb, target, "error-" + type(e).__name__)
         raise
@@ -233,14 +252,23 @@ def serve(handler, broker, verb):
 
 def whoami(handler):
     """GET /actions: should the dash draw controls for this viewer? Same proxy + identity checks as a POST
-    (the CSRF half doesn't apply to a GET). Never says WHY a viewer is refused."""
-    if not enabled():
-        return handler._reply(200, {"enabled": False, "allowed": False})
-    return handler._reply(200, {"enabled": True, "allowed": may_act(handler.headers)})
+    (the CSRF half doesn't apply to a GET). Never says WHY a viewer is refused. With a rules file `allowed` means any
+    action on anything, and `may` lists the broker-wide permissions."""
+    asked = access_gate.look_up(handler, None, "GET", "/actions")
+    if asked.refusal:
+        return asked.refuse()
+    if asked.rules is None:
+        return handler._reply(200, {"enabled": enabled(), "allowed": enabled() and may_act(handler.headers)})
+    acting = {p for r in access.ROUTES if r.name == "action" for p in r.needs}
+    return handler._reply(200, {
+        "enabled": enabled(),
+        "allowed": enabled() and any(access.somewhere(asked.caller, p, asked.rules) for p in acting),
+        "may": sorted(p for p in access.BROKER_PERMISSIONS if asked.can(p))})
 
 
 def _view_refusal(handler):
-    """Shared gate for action-only read views; never expose backend names before auth."""
+    """What the settings say about the action-only read views, asked by access_gate when there is no rules file; never
+    expose backend names before auth."""
     if not enabled():
         return 404, {"error": "not found"}
     if not may_act(handler.headers):
@@ -250,15 +278,15 @@ def _view_refusal(handler):
 
 def settings_view(handler):
     """GET /actions/settings: the Settings card's data (routing_overrides.view)."""
-    refusal = _view_refusal(handler)
-    return handler._reply(*refusal) if refusal else handler._reply(200, OVERRIDES.view())
+    asked = access_gate.look_up(handler, None, "GET", "/actions/settings")
+    return asked.refuse() if asked.refusal else handler._reply(200, OVERRIDES.view())
 
 
 def rerun_view(handler, broker, task_id):
     """GET /actions/rerun/<task_id>: the current row's default and whether a one-run pick is allowed."""
-    refusal = _view_refusal(handler)
-    if refusal:
-        return handler._reply(*refusal)
+    asked = access_gate.look_up(handler, broker, "GET", "/actions/rerun/" + task_id)
+    if asked.refusal:
+        return asked.refuse()
     # Finished runs have no route stamp. Re-read the ticket, just as ops_rerun does, rather
     # than guessing a row from its old model or harness (or exposing ticket content in /state).
     if not re.fullmatch(r"[0-9]{1,20}", task_id):
@@ -276,5 +304,8 @@ def rerun_view(handler, broker, task_id):
         return handler._reply(503, {"error": "Rerun model unavailable; could not read the current row."})
     if route is None:
         return handler._reply(404, {"error": "Rerun model unavailable; no current row."})
-    return handler._reply(200, {"row": row, "pinned": route.backend_pinned,
-                                "model": route.backend if route.backend and route.backend != "claude" else route.model})
+    out = {"row": row, "pinned": route.backend_pinned,
+           "model": route.backend if route.backend and route.backend != "claude" else route.model}
+    if asked.rules is not None and not asked.can("work.model", work=access_gate.place_of(broker, key)):
+        del out["model"]
+    return handler._reply(200, out)

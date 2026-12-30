@@ -928,13 +928,20 @@ _RUN_STATUS = {"open_running": "running", "open_idle": "idle", "closing": "closi
 _RUN_KEY_RE = re.compile(r"[\x21-\x7e]{1,512}")   # printable ASCII, no spaces; subject keys are never longer
 
 
+def unknown_run(key):
+    """(http code, body) for a run that does not exist, or that the caller may not see."""
+    if not isinstance(key, str) or not _RUN_KEY_RE.fullmatch(key):
+        return 400, {"ok": False, "error": "bad subject key"}
+    return 404, {"ok": False, "subject_key": key, "status": "unknown"}
+
+
 def run_status(broker, key):
     """(http code, body) for GET /runs/<key>. Pure read, same lock discipline as snapshot (one lock at a time).
     status: pending (collecting a burst), waiting (repo lock / turn cap), running / idle / closing (live), stopped (the
     try limit stopped it, with reason and last failure), completed (finished cleanly
     and not re-armed since), else 404 unknown. completed_at is kept for the last MAX_COMPLETED subjects only."""
     if not isinstance(key, str) or not _RUN_KEY_RE.fullmatch(key):
-        return 400, {"ok": False, "error": "bad subject key"}
+        return unknown_run(key)
     now = time.time()
     c = broker.coalescer
     with c.lock:
@@ -956,7 +963,7 @@ def run_status(broker, key):
     elif done:
         status = "completed"
     else:
-        return 404, {"ok": False, "subject_key": key, "status": "unknown"}
+        return unknown_run(key)
     return 200, {"ok": True, "subject_key": key, "status": status, "row": (getattr(broker, "route_stamps", None) or {}).get(key),
                  "live": live, "pending": pend, "worker": worker, "completed_at": done}
 

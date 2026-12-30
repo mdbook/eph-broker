@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- After a clear by fleetctl, a Hermes agent's start-up reply is no longer posted to the operator's chat: the boot nudge is
+  sent with `silent`, like `/new`. A nudge that the gateway refuses as busy is sent again once the agent is idle. See
+  [docs/fleetctl.md](docs/fleetctl.md#hermes).
 - Access rules: a file, `access.json`, can say who sees and does what, with roles for people, groups and scripts, limits to
   some agents or repos, and end dates. The broker checks it on every route, and a broken or deleted file never opens
   anything. Named tokens (`BROKER_ACCESS_TOKENS`) work in both sign-in modes with it. Without the file nothing changes, except

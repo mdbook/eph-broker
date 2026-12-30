@@ -391,12 +391,27 @@ class HermesDriver(RuntimeDriver):
         # held: a turn started after the idle read, and /new runs when it ends.
         if err or reason not in ("finished", "held"):
             return _not_confirmed("/new", err, reason)
-        nudged, _ = hermes.call(row, {"op": "say", "text": ctx.nudge}, stop_on="accepted")
-        accepted, err, _ = control_socket.verdict(nudged)
-        if not accepted or err:
+        if not self._send_nudge(row, ctx):
             return ClearOutcome(False, "reset accepted but boot nudge was not accepted")
         ctx.cleared()
         return ClearOutcome(True, "reset accepted and boot nudge queued by the gateway")
+
+    def _send_nudge(self, row, ctx):
+        """Send the boot nudge and return whether the gateway took it. silent: the start-up turn runs in the operator's
+        chat, and nobody asked for its reply. Only a busy refusal is sent again, once the gateway is idle, for up to
+        idle_wait_s: after any other answer the nudge may have run already."""
+        deadline = ctx.clock() + ctx.gate.idle_wait_s
+        while True:
+            lines, _ = hermes.call(row, {"op": "say", "text": ctx.nudge, "when": "idle", "silent": True},
+                                   stop_on=("accepted", "held"))
+            accepted, err, reason = control_socket.verdict(lines)
+            if not err:
+                return accepted or reason == "held"
+            if not err.startswith("busy:") or ctx.clock() >= deadline:
+                return False
+            ctx.sleep(_poll_s(ctx))
+            if _await_idle(lambda: hermes.observe(row), ctx, "boot nudge"):
+                return False
 
     def compact(self, row, ctx):
         return _compact_over_socket(hermes, row, "/compress", ctx, silent=True)

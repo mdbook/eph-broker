@@ -431,7 +431,8 @@ class HermesTests(unittest.TestCase):
     held = [{"type": "held", "id": 1}]
     accepted = [{"type": "accepted", "id": 2}]
     new = {"op": "say", "text": "/new", "when": "idle", "silent": True}
-    nudge = {"op": "say", "text": NUDGE}
+    nudge = {"op": "say", "text": NUDGE, "when": "idle", "silent": True}
+    busy_refusal = [{"type": "error", "error": "busy: SECRET draft"}, {"type": "done", "reason": "rejected"}]
 
     def request(self, path, **fields):
         class NoPane(FakePane):
@@ -536,6 +537,30 @@ class HermesTests(unittest.TestCase):
             with self.subTest(reply=reply), CodexSocket([self.idle, self.held, reply]) as server:
                 drv, pager = self.request(server.path)
                 self.refused(drv, pager, "boot nudge was not accepted", True)
+                self.assertEqual(server.requests, [{"op": "queue"}, self.new, self.nudge])      # sent only once
+
+    def test_a_held_nudge_counts_as_taken(self):
+        with CodexSocket([self.idle, self.held, self.held]) as server:
+            drv, pager = self.request(server.path)
+            self.assertTrue(drv.results["agent-a"].ok, drv.results["agent-a"])
+            self.assertEqual((server.requests[-1], pager.pages), (self.nudge, []))
+
+    def test_a_nudge_refused_as_busy_is_sent_again_once_idle(self):
+        with CodexSocket([self.idle, self.finished, self.busy_refusal, self.busy, self.idle, self.accepted]) as server:
+            drv, pager = self.request(server.path)
+            self.assertTrue(drv.results["agent-a"].ok, drv.results["agent-a"])
+            self.assertEqual(server.requests, [{"op": "queue"}, self.new, self.nudge] + [{"op": "queue"}] * 2
+                             + [self.nudge])
+            self.assertEqual(pager.pages, [])
+
+    def test_a_nudge_that_stays_refused_as_busy_is_paged(self):
+        # Busy until the wait is over, and idle to every queue read but still refusing: both end, in one page.
+        for replies in ([self.busy] * 11, [self.idle, self.busy_refusal] * 10):
+            with self.subTest(replies=len(replies)), \
+                    CodexSocket([self.idle, self.finished, self.busy_refusal] + replies) as server:
+                drv, pager = self.request(server.path)
+                self.refused(drv, pager, "boot nudge was not accepted", True)
+                self.assertEqual(len(server.requests), 3 + len(replies))
 
     def test_wrong_peer_uid_is_refused_before_anything_is_sent(self):
         peer = os.getuid() + 1

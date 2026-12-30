@@ -243,7 +243,10 @@ limit and byte cap as Codex:
 - A clear waits up to `FLEETCTL_IDLE_WAIT_S` for idle, asking again when a reply takes over 5 seconds, then sends
   `{"op":"say","text":"/new","when":"idle","silent":true}` with a 20-second limit. `finished` or `held` without an error
   means the reset was accepted. `held` means a turn started in between and `/new` runs when that turn ends. The boot
-  nudge then goes out as a second `say` and queues behind it.
+  nudge then goes out as a second `say`, also with `"when":"idle","silent":true`, so the agent's start-up reply is not
+  posted to the operator's chat. An agent that has something to say sends the message itself. `accepted` or `held` means
+  the nudge was taken. When it is refused with `busy:`, fleetctl waits up to `FLEETCTL_IDLE_WAIT_S` for idle and sends it
+  again. A nudge that is not taken pages once.
 - An error starting with `busy:` refuses the clear and starts no cooldown. Any other answer refuses it and starts the
   cooldown, since the reset may have run. A socket that cannot be used refuses it without a cooldown. Every refusal
   pages once, and never with the gateway's own text.

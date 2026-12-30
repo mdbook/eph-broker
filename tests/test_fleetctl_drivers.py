@@ -210,6 +210,23 @@ class UnknownHarnessTests(unittest.TestCase):
                 self.assertEqual(act(r, Untouchable()), D.ClearOutcome(False, "unsupported session harness"))
         self.assertEqual((used, drv._last), ([], {}))
 
+    def test_every_say_to_a_hermes_gateway_is_silent(self):
+        sent = []
+
+        def call(path, request, *a, **kw):
+            sent.append(request)
+            return [{"type": "queue", "busy": False}, {"type": "accepted"}, {"type": "done", "reason": "finished"}], None
+
+        r = row(harness="hermes", hermes_socket="/run/a.sock")
+        ctx = Mock(nudge="Start up.", clock=lambda: 0.0)
+        ctx.gate.idle_wait_s, ctx.gate.poll_s = 5, 1
+        with patch.object(D.control_socket, "call", side_effect=call):
+            for act in ("clear", "compact"):
+                self.assertTrue(getattr(D.driver_for(r, FakeRuntime()), act)(r, ctx).ok)
+        says = [q for q in sent if q["op"] == "say"]
+        self.assertEqual([q["text"] for q in says], ["/new", "Start up.", "/compress"])
+        self.assertTrue(all(q.get("silent") is True and q.get("when") == "idle" for q in says), says)
+
 
 if __name__ == "__main__":
     unittest.main()

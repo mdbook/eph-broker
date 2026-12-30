@@ -231,7 +231,7 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
                 if not self.authorized():
                     return None
                 segments = urlsplit(self.path).path.split('/')
-                if len(segments) == 5 and segments[:3] == ['', 'api', 'agents'] and segments[4] in ('steer', 'interrupt', 'stop', 'picture', 'answer'):
+                if len(segments) == 5 and segments[:3] == ['', 'api', 'agents'] and segments[4] in ('steer', 'interrupt', 'stop', 'command', 'picture', 'answer'):
                     self.close_connection = True
                     if not auth.can_act(self.headers):
                         return self.send(403, {'ok': False, 'error': 'read-only viewer'})
@@ -254,6 +254,8 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
                             return self.send(200, directory.answer(name, data))
                         if segments[4] == 'stop':
                             return self.send(200, directory.stop(name))
+                        if segments[4] == 'command':
+                            return self.send(200, directory.command(name, data.get('what')))
                         if segments[4] == 'picture':
                             return self.send(200, directory.add_picture(name, data.get('data')))
                         return self.send(200, directory.queue_message(

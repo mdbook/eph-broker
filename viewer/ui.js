@@ -554,6 +554,8 @@ const BASE_CSS = `
 .ov-dlg::backdrop{background:rgba(15,18,22,.5)}
 .ov-btns{display:flex;flex-wrap:wrap;gap:8px}
 .ov-sec{background:var(--ground);color:var(--ink);border-color:var(--rule2)}.ov-sec:hover:not(:disabled){background:var(--panel)}
+.ov-dlg h3{margin:0 0 8px;font-size:18px;font-weight:650}.ov-dlg p{margin:0 0 16px;color:var(--dim)}
+.ov-btns.end{justify-content:flex-end}.ov-db .ov-btns{margin-top:12px}.ov-db .ov-btns+.ov-lead{margin:8px 0 0}
 .ov-dlg.big{width:auto;max-width:calc(100vw - 32px);padding:12px}
 .ov-dlg.big img{display:block;max-width:100%;max-height:calc(100dvh - 120px);border-radius:6px;margin:0 auto}
 .ov-dlg.big .ov-btns{margin-top:10px;align-items:center;justify-content:space-between;color:var(--dim);font-size:13px}
@@ -1705,7 +1707,9 @@ function plusMinus(f) { const n = el('span', 'ov-pm'); n.append(el('i', null, '+
 const howLong = (seconds) => seconds < 60 ? Math.round(seconds) + 's' : seconds < 5400 ? Math.round(seconds / 60) + ' min' : seconds < 172800 ? Math.round(seconds / 3600) + ' h' : Math.round(seconds / 86400) + ' days';
 const limitName = (minutes) => minutes === 10080 ? 'This week' : minutes % 1440 ? Math.round(minutes / 60) + ' hours' : minutes / 1440 + ' days';
 const ranFor = (r) => r.running ? 'running' + (r.ran != null ? ' for ' + howLong(r.ran) : '') : (r.failed ? 'failed' : 'finished') + (r.ran != null ? ' after ' + howLong(r.ran) : '');
-// o: {name, onClose(), insert(text) or null}. set(report), now({tokens, limit, read, model, todo}), fail(why).
+// o: {name, onClose(), insert(text) or null, run(command), confirm(title, text, yes, then)}. set(report), fail(why),
+// now({tokens, limit, model, todo, can: [command], command: the last one, free: whether it is idle}).
+const COMMANDS = {compact: 'Compact', clear: 'Clear…'}, DOING = {compact: 'Compacting…', clear: 'Clearing…'};
 function detailsPanel(o) {
   const root = el('aside', 'ov-det'), tabs = el('div', 'ov-dt'), list = el('div'), body = el('div', 'ov-db');
   root.setAttribute('aria-label', 'Details'); root.hidden = true;
@@ -1715,7 +1719,26 @@ function detailsPanel(o) {
   shut.onclick = () => o.onClose();
   tabs.append(list, shut); root.append(tabs, body);
   root.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); o.onClose(); } });
-  let tab = null, d = null, live = {todo: []}, kind = null, painted = '', why = '';
+  let tab = null, d = null, live = {todo: [], can: []}, kind = null, painted = '', why = '', sent = null, refused = '';
+  // Asked for here: the button waits, and a refusal shows here and not to everybody who opens the panel later.
+  async function run(what) {
+    sent = what; refused = ''; paint();
+    try { await o.run(what); live.command = {what, state: 'asked'}; } catch (err) { sent = null; refused = err.message; }
+    paint();
+  }
+  function commands() {
+    if (!live.can.length) return [];
+    const now = live.command || {}, busy = now.state === 'asked' ? now.what : null, row = el('div', 'ov-btns');
+    for (const what of live.can) {
+      const b = press('ov-cb ov-sec', busy === what ? DOING[what] : COMMANDS[what], () => what !== 'clear' ? run(what) :
+        o.confirm('Clear ' + o.name + '?', 'It forgets this conversation and starts empty. Files it changed stay as they are.', 'Clear', () => run(what)));
+      b.dataset.k = 'do' + what; b.disabled = !live.free || !!busy; row.append(b);
+    }
+    const text = refused || (sent && now.state === 'failed' ? now.note || 'it did not say why' : '');
+    const note = el('p', 'ov-lead', text ? 'Not done: ' + text + '.' : live.free || busy ? '' : 'Possible once ' + o.name + ' is idle.');
+    note.setAttribute('role', 'status'); note.hidden = !note.textContent;
+    return [row, note];
+  }
   const open = new Set();
   const flip = (k) => { if (!open.delete(k)) open.add(k); paint(k); };
   // A row that opens. Its key finds it again after a repaint, so that the keyboard stays on it.
@@ -1731,7 +1754,7 @@ function detailsPanel(o) {
       if (live.tokens != null) big.append(el('b', null, kTok(live.tokens)), (live.limit ? ' of ' + kTok(live.limit) : ' tokens') + ' used');
       const total = d.files.reduce((n, f) => ({plus: n.plus + f.plus, minus: n.minus + f.minus}), {plus: 0, minus: 0});
       const least = d.partial ? 'at least ' : '';
-      return [live.tokens != null ? part('Context', big, share != null ? meter(share) : null) : null,
+      return [part('Context', live.tokens != null ? big : null, share != null ? meter(share) : null, ...commands()),
         part('How it works', live.model || d.model ? kv('Model', live.model || shortModel(d.model)) : null, d.effort ? kv('Effort', d.effort) : null, d.mode ? kv('Permissions', d.mode) : null),
         part('This session', d.work_s ? kv('Working time', least + howLong(d.work_s)) : null,
           d.cost ? kv('Cost, estimated', '$' + d.cost.usd.toFixed(2) + (d.cost.age >= 60 ? ', ' + ago(d.cost.age) : '')) : null,
@@ -2187,6 +2210,12 @@ function dialog(root, label) {
   d.addEventListener('keydown', (e) => e.stopPropagation());
   root.append(d);
   return d;
+}
+// Before something that cannot be undone. Cancel has the focus.
+function confirmBox(root, title, text, go, run) {
+  const d = dialog(root, title), row = el('div', 'ov-btns end');
+  row.append(press('ov-cb ov-sec', 'Cancel', () => d.close()), press('ov-cb ov-pri', go, () => { d.close(); run(); }));
+  d.append(el('h3', null, title), el('p', null, text), row); d.showModal();
 }
 
 const clock = (ms) => new Date(ms).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
@@ -2720,7 +2749,7 @@ function viewShell(o) {
   col.append(log); mid.append(col); ov.append(bar, search, qnow, note, mid);
 
   // The Details panel, once the agent's client can fill it (offerDetails). Until then the model and context are a menu.
-  const det = o.details ? detailsPanel({name: o.name, insert: o.details.insert, onClose: () => openDetails(null)}) : null;
+  const det = o.details ? detailsPanel({...o.details, name: o.name, onClose: () => openDetails(null), confirm: (...all) => confirmBox(ov, ...all)}) : null;
   const tabButtons = [[stats, 'session'], [changes, 'changes'], [keeps, 'memory']], cx = press('ov-cx', null, () => openDetails('session'));
   let detOn = false, from = null;
   changes.hidden = keeps.hidden = cx.hidden = true;
@@ -2843,7 +2872,7 @@ function viewShell(o) {
         statsMenu.wrap.hidden = false; stats.removeAttribute('aria-haspopup'); stats.removeAttribute('aria-expanded');
         if (!known) stats.textContent = 'Details';
         stats.setAttribute('aria-label', 'Details' + (shareOf ? ': ' + shareOf : ''));
-        det.now({tokens: m.tokens, limit: m.limit, model: m.model});
+        det.now({tokens: m.tokens, limit: m.limit, model: m.model, ...m.commands});
       } else { stats.setAttribute('aria-haspopup', 'menu'); stats.setAttribute('aria-expanded', 'false'); stats.removeAttribute('aria-label'); }
       cx.hidden = !detOn; cx.replaceChildren(...(share != null ? [shareOf.replace(' of context', ''), meter(share)] : [shareOf || 'Details']));
       cx.setAttribute('aria-label', 'Details' + (shareOf ? ': ' + shareOf : ''));
@@ -2966,6 +2995,8 @@ export function mount(el0, ctx = {}) {
     } catch (err) { if (shell === mine) { mine.setPane(false); mine.setNote('The pane did not load. Reload the page to try again. ' + err.message); } }
   }
 
+  const commandsOf = (agent) => ({can: ctx.canAct && agent.can_command || [], command: agent.command,
+    free: agent.status !== 'busy' && agent.status !== 'grey' && agent.compacting == null && !agent.ask});
   function updateHead(agent) {
     if (!shell) return;
     const hasPane = !!(agent.pane_url && agent.pane_open && ctx.canAct);
@@ -2975,7 +3006,7 @@ export function mount(el0, ctx = {}) {
     const [state, label] = viewStatus && !(summaryOf(agent.name) || {}).label && !needsYou(agent) ? viewStatus : [info.state, info.label];
     shell.setStatus(state, label);
     shell.setMeta({detail: info.detail, host: cfgInfo.host, model: info.model || cfgInfo.model, tokens: info.tokens,
-      limit: info.limit, read: info.read, details: !!agent.can_detail, session: hermesComp ? session : null, sessions: hermesComp ? sessions : []});
+      limit: info.limit, read: info.read, details: !!agent.can_detail, commands: commandsOf(agent), session: hermesComp ? session : null, sessions: hermesComp ? sessions : []});
     shell.setNow(info.doing, info.waiting);
     nowLine.set(agent);
     if (!comp) return;
@@ -2997,7 +3028,7 @@ export function mount(el0, ctx = {}) {
       onSteps: live ? () => !!(view && view.toggleSteps()) : null,
       onEvery: agent.can_tail ? () => !!(view && view.toggleEvery()) : null,
       onSession: (id) => navigate(makeRoute(agent.name, id)), onView: (on) => showPane(agent, mine, on),
-      details: agent.can_tail ? {onOpen: () => loadDetails(), insert: agent.can_steer_pull && ctx.canAct ? (text) => {
+      details: agent.can_tail ? {onOpen: () => loadDetails(), run: (what) => agentPost(base, agent.name, 'command', {what}), insert: agent.can_steer_pull && ctx.canAct ? (text) => {
         if (mine.ov.clientWidth <= 980) mine.openDetails(null);   // there the panel lies over the box
         if (comp) comp.insert(text);
       } : null} : null});

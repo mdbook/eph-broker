@@ -247,6 +247,13 @@ class Interrupt(ViewerTest):
         self.now += 1
         register('--steer-dir', client.state['steer_dir'], '--interrupt-command', "turn --prompt 'read it'")
         assert Client(client.path).state['interrupt_command'] == ['turn', '--prompt', 'read it']
+        assert Client(client.path).state['page_commands'] == []
+        for flags in (('--interrupt-command', 'turn', '--page-commands', 'clear,model'), ('--page-commands', 'clear')):
+            with self.assertRaises(SystemExit), open(os.devnull, 'w') as quiet, patch('sys.stderr', quiet):
+                register('--steer-dir', client.state['steer_dir'], *flags)
+        self.now += 1
+        register('--steer-dir', client.state['steer_dir'], '--interrupt-command', 'turn', '--page-commands', 'compact,clear')
+        assert Client(client.path).state['page_commands'] == ['compact', 'clear']
         assert directory.snapshot()[0]['can_interrupt']
         self.now += 1
         register('--steer-dir', client.state['steer_dir'])
@@ -315,6 +322,78 @@ class Interrupt(ViewerTest):
         assert post(False) == 403 and 'stop' not in directory.snapshot()[0]
         assert post(True) == 200 and directory.snapshot()[0]['stop'] == {'state': 'asked'}
         assert not self.agent_without_command()['can_stop']
+
+    def test_a_command_is_typed_once_for_an_idle_agent_that_allows_it(self):
+        directory, client = self.agent()
+        self.pull(client)
+        assert directory.snapshot()[0]['can_command'] == []
+        with self.assertRaisesRegex(Refused, 'does not offer clear'):
+            directory.command('demo', 'clear')
+        client.state['page_commands'] = ['compact']
+        self.answers.update(compact=(0, b''), clear=(0, b''))
+        self.pull(client)
+        assert directory.snapshot()[0]['can_command'] == ['compact']
+        for what, why in (('clear', 'does not offer clear'), ('model', 'unknown command'), ({}, 'unknown command'), ('compact', 'is working')):
+            with self.assertRaisesRegex(Refused, why):
+                directory.command('demo', what)
+        client.call('beat', {'status': 'idle'})
+        assert directory.command('demo', 'compact') == dict(ok=True, state='asked') == directory.command('demo', 'compact')
+        assert directory.snapshot()[0]['command'] == dict(what='compact', state='asked')
+        reply = client.call('beat')   # a hook does not act
+        with self.run_command(client):
+            with patch.object(client, 'call', side_effect=OSError), self.assertRaises(OSError):
+                client.interrupts(reply)   # typed, but the report is lost
+            assert self.steps == [(['turn', 'compact'], 0)] and self.pull(client) and not self.pull(client)
+        assert len(self.steps) == 1 and 'command' not in directory.snapshot()[0]
+        # The directory cannot have more typed than the agent allows.
+        with self.run_command(client):
+            client.interrupts({'steer_command': {'id': 'x', 'what': 'clear'}})
+        assert len(self.steps) == 1 and client.state['commanded']['note'] == 'this agent does not allow it'
+        directory.command('demo', 'compact')
+        reply = client.call('beat')
+        with patch.object(client, 'run_interrupt', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            client.interrupts(reply)   # the process ends in the middle: not typed a second time
+        assert self.pull(client) and directory.snapshot()[0]['command']['note'] == 'nobody knows whether it was typed'
+
+    def test_a_command_waits_for_nothing_else(self):
+        directory, client = self.agent()
+        client.state['page_commands'] = ['compact', 'clear']
+        self.answers['clear'] = (1, b'there is unsent text in its prompt\n')
+        client.call('beat', {'status': 'idle'})
+        failed = lambda: directory.snapshot()[0]['command']
+        directory.command('demo', 'clear')
+        with self.assertRaisesRegex(Refused, 'last command'):
+            directory.command('demo', 'compact')
+        with self.run_command(client):
+            self.pull(client)
+        assert failed() == dict(what='clear', state='failed', note='there is unsent text in its prompt')
+        directory.command('demo', 'clear')
+        client.call('beat', {'status': 'busy'})   # an old click must not hit what it does next
+        client.call('beat', {'status': 'idle'})
+        assert failed()['note'] == 'it started on something else' and 'steer_command' not in client.call('beat')
+        directory.command('demo', 'clear')
+        self.now += INTERRUPT_S
+        client.call('beat', {'status': 'idle'})
+        assert failed()['note'] == 'no answer from the agent'
+        directory.queue_message('demo', 'read this first', 'operator')
+        with self.assertRaisesRegex(Refused, 'message still waits'):
+            directory.command('demo', 'clear')
+        for bad in ([], {'ok': 1}, {'ok': True, 'note': 3}):
+            with self.assertRaisesRegex(ValueError, 'invalid command report'):
+                client.call('beat', {'steer_commanded': bad})
+
+    def test_a_command_needs_a_person_who_may_act(self):
+        from test_viewer_ui import request
+        directory, client = self.agent()
+        client.state['page_commands'] = ['clear']
+        client.call('beat', {'status': 'idle'})
+        body = b'{"what": "clear"}'
+
+        def post(act):
+            headers = 'X-Forwarded-User: operator\r\nContent-Type: application/json\r\nContent-Length: %d\r\n' % len(body)
+            return request(directory, '/api/agents/demo/command', headers + 'X-Viewer-Can-Act: 1\r\n' * act, method='POST', body=body)[0]
+        assert post(False) == 403 and 'command' not in directory.snapshot()[0]
+        assert post(True) == 200 and directory.snapshot()[0]['command'] == dict(what='clear', state='asked')
 
     def agent_without_command(self):
         (self.tmp_path / 'other').mkdir()
@@ -400,6 +479,16 @@ class TmuxTurn(ViewerTest):
         assert 'Enter' not in pane.keys and 'BSpace' in pane.keys
         pane = Pane('idle-ruled', echo='my own words ' + PROMPT)
         assert 'did not take the line' in self.turn(pane, 'resume') and pane.keys == [PROMPT]
+
+    def test_compact_and_clear_go_only_into_an_empty_idle_prompt(self):
+        for step in ('compact', 'clear'):
+            pane = Pane('idle-ruled')
+            assert self.turn(pane, step) is None and pane.keys == ['/' + step, 'Enter']
+            for screen in ('busy-ruled', 'dialog-permission', 'unsent-ruled', 'unknown-shell'):
+                pane = Pane(screen)
+                assert self.turn(pane, step) and pane.keys == [], (screen, step)
+            pane = Pane('idle-ruled', echo='/clear-something-else')
+            assert 'did not take the line' in self.turn(pane, step) and 'Enter' not in pane.keys
 
     def test_the_page_knows_the_line(self):
         # Else the line that starts a turn shows as a message somebody typed.

@@ -283,8 +283,13 @@ class Page(BrowserTest):
                            'steer_messages': [], 'context': dict(model='claude-opus-5-6', used=124000, window=200000, age=3)}, **agent)
         self.answers, self.asked = answers or [(200, dict(ok=True, ready=True, details=REPORT))], 0
 
+        self.commands, self.command_answer = [], (200, dict(ok=True, state='asked'))
+
         def answer(route):
             path = route.request.url.split('?')[0].split('.test')[1]
+            if path.endswith('/command'):
+                self.commands.append(json.loads(route.request.post_data)['what'])
+                return route.fulfill(status=self.command_answer[0], body=json.dumps(self.command_answer[1]), content_type='application/json')
             if path.endswith('/details'):
                 self.asked += 1
                 status, body = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
@@ -332,6 +337,39 @@ class Page(BrowserTest):
         assert 'deploy-notes' in self.tab(page, 'Memory')
         page.get_by_role('button', name='Memory', exact=True).last.click()
         assert 'does not share its memory' in page.locator('.ov-db').inner_text()
+
+    def test_compact_and_clear(self):
+        for width in (1440, 390):
+            with self.subTest(width):
+                page = self.open(width, can_command=['compact', 'clear'])
+                page.locator('.ov-stats' if width > 720 else '.ov-cx').click()
+                compact, clear = page.get_by_role('button', name='Compact'), page.get_by_role('button', name='Clear…')
+                compact.wait_for()
+                shot(page, 'details-commands-%d.png' % width)
+                clear.click()
+                box = page.locator('dialog[open]')
+                assert 'Clear kestrel?' in box.inner_text() and page.evaluate('document.activeElement.textContent') == 'Cancel'
+                shot(page, 'details-clear-%d.png' % width)
+                page.keyboard.press('Enter')
+                page.wait_for_function("!document.querySelector('dialog')")
+                assert self.commands == []
+                self.command_answer = (409, dict(ok=False, error='a message still waits for it'))
+                compact.click()
+                page.get_by_text('Not done: a message still waits for it.').wait_for()
+                self.command_answer = (200, dict(ok=True, state='asked'))
+                clear.click()
+                page.locator('dialog[open]').get_by_role('button', name='Clear', exact=True).click()
+                page.get_by_role('button', name='Clearing…').wait_for()
+                assert compact.is_disabled() and self.commands == ['compact', 'clear']
+                self.agent['command'] = dict(what='clear', state='failed', note='there is unsent text in its prompt')
+                page.get_by_text('Not done: there is unsent text in its prompt.').wait_for()
+                self.agent['status'] = 'busy'
+                page.wait_for_function("[...document.querySelectorAll('.ov-db .ov-btns button')].every((b) => b.disabled)")
+                assert page.evaluate('document.documentElement.scrollWidth') == width
+        page = self.open()
+        page.locator('.ov-stats').click()
+        page.get_by_text('Working time').wait_for()
+        assert page.get_by_role('button', name='Compact').count() == 0
 
     def test_keys_and_focus(self):
         page = self.open()

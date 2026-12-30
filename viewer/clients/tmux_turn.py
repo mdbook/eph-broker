@@ -1,13 +1,14 @@
-"""tmux_turn.py: end the turn of a Claude Code agent in tmux, and start a new one with one fixed line.
+"""tmux_turn.py: end the turn of a Claude Code agent in tmux, start a new one with one fixed line, or type a command.
 
-    python3 -m viewer.clients.tmux_turn --socket PATH --session NAME [--prompt LINE] stop|resume
+    python3 -m viewer.clients.tmux_turn --socket PATH --session NAME [--prompt LINE] stop|resume|compact|clear
 
-The agent directory's client runs this for an urgent message from the Agents tab (`register --interrupt-command`):
+The agent directory's client runs this for the Agents tab (`register --interrupt-command`):
 
 - `stop` presses Escape once, and only when the pane shows a running turn. A turn that has already ended is fine.
   On an open question Escape would answer it, so that refuses, and so does a prompt with unsent text in it.
 - `resume` types the fixed line and Enter into the empty prompt. The message itself is never typed: the agent's
   UserPromptSubmit hook (viewer/steer.py) hands it over with that line.
+- `compact` and `clear` type /compact or /clear and Enter, also only into the empty prompt of an idle agent.
 
 Exit 0 means done. Otherwise the first line of output says why not, in words for the page.
 """
@@ -60,20 +61,29 @@ class Turn:
             ended = 0 if self.read() else ended + 1
 
     def resume(self):
+        self.type(self.prompt)
+
+    def compact(self):
+        self.type('/compact')
+
+    def clear(self):
+        self.type('/clear')
+
+    def type(self, line):
         self.leave_copy_mode()
         if self.read():
             raise Refused('it went on with something else')
-        if not self.runtime.send_literal(self.name, self.prompt):
+        if not self.runtime.send_literal(self.name, line):
             raise Refused('its pane could not be reached')
         for _ in range(3):   # until the prompt is redrawn
             self.sleep(POLL_S)
             typed = self.gate.observe(self.name)
-            if typed.composer == self.prompt and typed.exact and not typed.dim:
+            if typed.composer == line and typed.exact and not typed.dim:
                 break
         else:
-            if self.prompt.startswith(typed.composer or ''):   # else somebody else is typing there too: leave it
+            if line.startswith(typed.composer or ''):   # else somebody else is typing there too: leave it
                 self.gate.force_clear(self.name)
-            raise Refused('its prompt did not take the line that starts a new turn')
+            raise Refused('its prompt did not take the line')
         if not self.runtime.send_keys(self.name, 'Enter'):
             raise Refused('its pane could not be reached')
 
@@ -83,7 +93,7 @@ def main(argv=None):
     parser.add_argument('--socket', default='', help="the tmux server's socket path (default: your own server)")
     parser.add_argument('--session', required=True)
     parser.add_argument('--prompt', default=PROMPT, help='one short line (default: %(default)s)')
-    parser.add_argument('step', choices=('stop', 'resume'))
+    parser.add_argument('step', choices=('stop', 'resume', 'compact', 'clear'))
     args = parser.parse_args(argv)
     if not args.prompt.strip() or not args.prompt.isprintable():
         parser.error('--prompt must be one line of text')

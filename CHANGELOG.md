@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The Details panel on the Agents page can have **Compact** and **Clear** buttons for an idle Claude Code agent. Off until the
+  agent registers with `--page-commands compact,clear`. See [docs/agent-directory.md](docs/agent-directory.md#compact-and-clear).
 - The Agents page has a Details panel (the model and context in the header, or `d`): context, model, effort, permissions,
   time, cost, folder and branch, the files the session changed with the edits, its helpers and background commands, and its
   skills. An agent's notes show only with `agentdir tail --share-memory DIR`. `AGENTDIR_CONTEXT_WINDOWS` adds a percentage for

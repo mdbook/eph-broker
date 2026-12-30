@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import threading
 import time
 from decimal import Decimal, InvalidOperation
@@ -27,6 +28,7 @@ DOUBTFUL = ('wake channel failed', EXPIRED)
 # frame, so it is history, not an outstanding message.
 TERMINAL = ('delivered', 'not_delivered', 'dm_sent')
 INTERRUPT_S = 60     # an interrupt or a stop the agent's client has not answered by then has failed
+COMMANDS = ('compact', 'clear')   # what the page can have typed for an agent that allows it
 COMPACT_S = 300      # a compaction takes about half a minute; a note older than this was left behind
 LISTS_S = 30         # older than this, the lists of a message box are asked for again
 DETAILS_S = 4        # the same for the Details panel, which a reader keeps open
@@ -310,6 +312,8 @@ class Directory:
                         entry['status'] = data['status']
                         if data['status'] == 'idle' and entry.get('stop', {}).get('state') == 'asked':
                             del entry['stop']   # the turn is over: it must not end the next one
+                        if data['status'] == 'busy' and self._command(entry).get('state') == 'asked':
+                            entry['command'].update(state='failed', note='it started on something else')
                     entry['last_beat'] = self.clock()
                     return self._beat_messages(entry, data)
                 elif path in ('/v1/lists', '/v1/details', '/v1/picture', '/v1/show'):
@@ -610,6 +614,32 @@ class Directory:
                 entry['stop'] = dict(state='asked', at=self.clock())
             return dict(ok=True, state='asked')
 
+    def command(self, name, what):
+        """Have one of COMMANDS typed into the idle agent's prompt. Action-gated like queue_message.
+
+        Marked like a stop, and like a stop not kept over a restart. The id lets the client run it once at most."""
+        with self.lock:
+            if what not in COMMANDS:
+                raise Refused('unknown command')
+            entry = self._box(name, what)
+            if entry['status'] == 'busy' or 'compacting' in entry or 'ask' in entry:
+                raise Refused('it is working: wait until it is idle', 409)
+            if any(m['state'] in ('pending', 'queued', 'waking') for m in self._aged(entry['messages'])):
+                raise Refused('a message still waits for it', 409)
+            now = self._command(entry)
+            if now.get('state') != 'asked':
+                entry['command'] = dict(id=secrets.token_hex(8), what=what, state='asked', at=self.clock())
+            elif now['what'] != what:
+                raise Refused('it has not done the last command yet', 409)
+            return dict(ok=True, state='asked')
+
+    def _command(self, entry):
+        """The last command from the page, {} without one or once it worked."""
+        command = entry.get('command', {})
+        if command.get('state') == 'asked' and self.clock() - command['at'] >= INTERRUPT_S:
+            command.update(state='failed', note='no answer from the agent')
+        return command
+
     @staticmethod
     def _asked(ask):
         """What an agent asks, checked and with secrets masked like in its transcript. `masked` says that some were."""
@@ -805,7 +835,7 @@ class Directory:
         # Not a cap: a directory from before this refuses caps it does not know, and ignores a field like this.
         entry['stops'] = data.get('steer_stops', entry.get('stops')) is True
         box = data.get('steer_box', entry.get('box', []))
-        entry['box'] = [what for what in ('lists', 'details', 'pictures', 'show') if isinstance(box, list) and what in box]
+        entry['box'] = [what for what in ('lists', 'details', 'pictures', 'show', *COMMANDS) if isinstance(box, list) and what in box]
         stopped = data.get('steer_stopped')
         if stopped is not None:
             if (not isinstance(stopped, dict) or type(stopped.get('ok')) is not bool or
@@ -815,6 +845,16 @@ class Directory:
                 entry.pop('stop', None)
             elif self._stop(entry).get('state') == 'asked':
                 entry['stop'].update(state='failed', note=one_line(stopped.get('note', '')))
+        commanded = data.get('steer_commanded')
+        if commanded is not None:
+            if (not isinstance(commanded, dict) or type(commanded.get('ok')) is not bool or
+                    not isinstance(commanded.get('note', ''), str)):
+                raise Refused('invalid command report')
+            if commanded.get('id') == entry.get('command', {}).get('id'):
+                if commanded['ok']:
+                    entry.pop('command', None)
+                else:
+                    entry['command'].update(state='failed', note=one_line(commanded.get('note', '')))
         messages = [dict(m) for m in entry['messages']]
         for message in messages:
             result = interrupted.get(message['id'])
@@ -857,6 +897,8 @@ class Directory:
             reply['steer_interrupt'] = asked
         elif self._stop(entry).get('state') == 'asked':
             reply['steer_stop'] = True
+        elif self._command(entry).get('state') == 'asked':
+            reply['steer_command'] = {k: entry['command'][k] for k in ('id', 'what')}
         if withdraw:
             reply['steer_withdraw'] = withdraw
         if (entry['status'] == 'idle' and 'interrupt' in entry['caps'] and
@@ -917,7 +959,7 @@ class Directory:
             for entry in sorted(self.entries.values(), key=lambda e: e['name']):
                 public = {k: v for k, v in entry.items() if k not in (
                     'kid', 'view_url', 'messages', 'stops', 'stop', 'box', 'lists', 'want_lists', 'shown', 'ask', 'answer',
-                    'compacting', 'details', 'want_details')}
+                    'compacting', 'details', 'want_details', 'command')}
                 public['steer_messages'] = [{k: m[k] for k in ('id', 'state', 'via', 'reason', 'interrupt', 'note')
                                              if k in m}
                                             for m in self._aged(entry['messages'])]
@@ -941,6 +983,9 @@ class Directory:
                 public['can_show'], public['can_detail'] = self._offers(entry, 'show'), self._offers(entry, 'details')
                 if self._stop(entry):
                     public['stop'] = {k: v for k, v in entry['stop'].items() if k != 'at'}
+                public['can_command'] = [what for what in COMMANDS if self._offers(entry, what)]
+                if self._command(entry):
+                    public['command'] = {k: v for k, v in entry['command'].items() if k not in ('at', 'id')}
                 public['can_dm'] = bool(self.dm_channels.get(entry['name']) or entry['wake'])
                 public['can_tail'] = transcripts.can_tail(entry)
                 context = entry['name'] in self.tails and self.tails[entry['name']].context

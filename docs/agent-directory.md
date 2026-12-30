@@ -408,6 +408,22 @@ question too. The reason then shows under the message box. A message that still 
 The client says that it knows this with `steer_stops: true` in its beats. Without it the page shows no button, so the
 directory and the clients can be upgraded in any order. A stop is not kept over a restart of the directory.
 
+### Compact and Clear
+
+The [Details](#details) panel can have two buttons under the context meter: **Compact** types `/compact` into the agent's
+pane, **Clear** asks first and then types `/clear`. Both are off by default. Name the ones you want when the agent registers,
+next to its [interrupt command](#interrupt-now): `--page-commands compact,clear`. Whoever may send messages may press them, and
+Clear drops the whole conversation, so leave it out for an agent that has to save its notes first.
+
+They work only for an idle agent with an empty prompt, no open question and no message waiting. Nothing else can be typed this
+way: the page sends one of the two words, and the client checks it against its own list. The client runs the interrupt command
+with `compact` or `clear` added, under the same rules as `stop`. A click is typed once at most. It is dropped when the agent
+starts on something else first, and it is not kept over a restart of the directory.
+
+`POST /api/agents/NAME/command` takes `{what: "compact"}` and answers `{ok: true, state: "asked"}`. Beat responses carry
+`steer_command: {id, what}` until the client reports `steer_commanded: {id, ok, note}`. The client names what it allows in
+`steer_box`, and the agent list shows that as `can_command`. The directory and the clients can be upgraded in any order.
+
 ### Questions and permissions
 
 When a Claude Code agent asks something in its pane, the page can show it in place of the message box: a command or an

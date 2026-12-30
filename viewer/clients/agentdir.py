@@ -118,6 +118,9 @@ class Client:
         if reply.get('steer_stop'):
             self.stop()
             return True
+        if reply.get('steer_command'):
+            self.command(reply['steer_command'])
+            return True
         return bool(reply.get('steer_resume')) and self.resume()
 
     def resume(self):
@@ -166,6 +169,22 @@ class Client:
         if ok:
             report['status'] = 'idle'   # no hook says so
         self.call('beat', report)
+
+    def command(self, asked):
+        """Type one of the commands this agent allows, once for each click: when the report of it is lost, the directory
+        asks again, and gets the first answer."""
+        if self.state.get('commanded', {}).get('id') != asked['id']:
+            if asked['what'] in self.state.get('page_commands', []):
+                self.commanded(asked['id'], False, 'nobody knows whether it was typed')   # in case this process ends here
+                self.commanded(asked['id'], *self.run_interrupt(asked['what']))
+            else:
+                self.commanded(asked['id'], False, 'this agent does not allow it')
+        self.call('beat', {'steer_commanded': self.state['commanded']})
+
+    def commanded(self, cid, ok, note):
+        with self.locked():
+            self.state['commanded'] = {'id': cid, 'ok': ok, 'note': note}
+            self.save()
 
     def take_inbox(self):
         """Take the inbox files away before a turn is cut off, until fill_inbox: a hook that runs just then would
@@ -241,7 +260,7 @@ class Client:
             data['steer_stops'] = bool(self.state.get('interrupt_command'))
             # What its message box can offer. Pictures need a way to start a turn: no wake carries them.
             data['steer_box'] = (['lists', 'show', 'details'] if 'tail' in self.state.get('registration', {}).get('caps', []) else []) + (
-                ['pictures'] if self.state.get('interrupt_command') else [])
+                ['pictures'] + self.state.get('page_commands', []) if self.state.get('interrupt_command') else [])
             asked = ask.current(self.state['steer_dir'])
             if asked:
                 at = asked.pop('at')   # relative on the wire, so the two hosts' clocks need not agree
@@ -355,6 +374,8 @@ def main(argv=None):
     register.add_argument('--interrupt-command', type=shlex.split, help='ends and restarts the agent\'s turn for '
                           'an urgent message, for example viewer.clients.tmux_turn; run without a shell, with "stop" '
                           'and then "resume" added; needs --steer-dir')
+    register.add_argument('--page-commands', default='', help='comma-separated compact,clear: buttons on the page for '
+                          'whoever may send messages; run through --interrupt-command with that word added (default: none)')
     beat = commands.add_parser('beat')
     beat.add_argument('--every', type=float, help='defaults to registered ttl/3')
     lifetime = beat.add_mutually_exclusive_group()
@@ -400,12 +421,18 @@ def main(argv=None):
                 data['view_url'] = args.view_url
             if args.interrupt_command and not args.steer_dir:
                 raise ValueError('--interrupt-command needs --steer-dir')
+            page_commands = list(filter(None, args.page_commands.split(',')))
+            if set(page_commands) - {'compact', 'clear'}:
+                raise ValueError('--page-commands takes compact and clear')
+            if page_commands and not args.interrupt_command:
+                raise ValueError('--page-commands needs --interrupt-command')
             if args.steer_dir:
                 if client.state.get('steer_pending') and client.state.get('steer_dir') != os.path.abspath(args.steer_dir):
                     raise ValueError('cannot move steer directory with pending messages')
                 inbox.sync(args.steer_dir, {})
                 client.state['steer_dir'] = os.path.abspath(args.steer_dir)
                 client.state['interrupt_command'] = args.interrupt_command or []
+                client.state['page_commands'] = page_commands
                 client.save()
             delivered = [] if args.steer_dir else client.steer_off()
             if delivered:  # before registering: the server takes receipts only while messages are on

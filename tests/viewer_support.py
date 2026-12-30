@@ -16,6 +16,15 @@ def shot(page, name):
         page.screenshot(path=os.path.join(os.environ['VIEWER_SHOTS'], name))
 
 
+# Rounded elements whose border is not the same on all four sides: a bar on one side that follows the corners.
+ONE_SIDED = """() => [...document.querySelectorAll('body *')].filter((e) => {
+  const c = getComputedStyle(e), sides = ['Top', 'Right', 'Bottom', 'Left'];
+  if (!e.offsetParent || !['TopLeft', 'TopRight', 'BottomLeft', 'BottomRight'].some((k) => parseFloat(c['border' + k + 'Radius']) > 0)) return false;
+  const seen = sides.map((k) => /, 0\\)$|^transparent$/.test(c['border' + k + 'Color']) ? '0' : c['border' + k + 'Width'] + (parseFloat(c['border' + k + 'Width']) ? c['border' + k + 'Color'] : ''));
+  return new Set(seen).size > 1 || /inset/.test(c.boxShadow);
+}).map((e) => e.tagName + '.' + e.className + ' ' + e.textContent.slice(0, 30))"""
+
+
 class ViewerTest(unittest.TestCase):
     def setUp(self):
         # Broker socket self-tests change the process-wide mask (including directory

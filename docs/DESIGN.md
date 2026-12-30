@@ -118,7 +118,7 @@ status color for chips and pills, 8% `--block` for the error banner, 16% for sta
 - **Row list** (`.rows`): status icon, title plus muted detail line, time, actions. Whole row is clickable and
   hovers `--s2`.
 - **Table** (`.tbl`): 12px/500 `--t2` headers, 14px cells, numeric columns tabular and right-aligned (`.r`).
-  A selected row gets the 7% brand tint and a 3px inset `--brand` bar on the left. On phones each row becomes
+  A selected row gets the 7% brand tint, no bar at its edge. On phones each row becomes
   a title line plus one muted detail line.
 - **Quick view button** (Fleet): at the right edge of the Agent column, level with the name; on phones at the right edge of the row, under the status. Every row keeps its place free, so it never changes a row's height.
 - **Side panel** (`.side`): ref, 18px title, key/value list (`.kv`, label left `--t2`, value right 600), then
@@ -180,6 +180,8 @@ status color for chips and pills, 8% `--block` for the error banner, 16% for sta
   name, status dot, `⋯`) over one truncated line, and the header tools move into `⋯`. On a phone the card
   goes edge to edge and the composer is one row with Stop and Interrupt behind a `···` control. Menus are
   a 10px-radius `--s1` popover. No gradients or per-view theme switch.
+- **No bar on one side of something rounded**: an element with a border radius has the same border on all four sides, or
+  none. A picked item is filled instead. `ONE_SIDED` in `tests/viewer_support.py` finds offenders.
 - **Focus**: every interactive element shows a 2px `--brand` outline, offset 2px (`:focus-visible`).
 - **Theme**: the header button cycles auto, light, dark and remembers the choice in `localStorage`
   (`eph-theme`).

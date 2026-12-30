@@ -1180,7 +1180,6 @@ PAGE = r"""<!DOCTYPE html>
   .tbl .s2{font-size:13px;color:var(--t2)}
   .tbl tr.pick{cursor:pointer} .tbl tr.pick:hover td{background:var(--s2)}
   .tbl tr.sel td{background:color-mix(in srgb,var(--brand) 7%,var(--s1))}
-  .tbl tr.sel td:first-child{box-shadow:inset 3px 0 0 var(--brand)}
   .runc{display:flex;gap:12px;align-items:flex-start;min-width:0} .runc .st{margin-top:3px} .runc > div{min-width:0}
   .stw{display:inline-flex;align-items:center;gap:8px;white-space:nowrap}
   .nw{white-space:nowrap}
@@ -1336,7 +1335,7 @@ PAGE = r"""<!DOCTYPE html>
     .tbl td.m-sub{grid-column:1;font-size:13px;color:var(--t2)}
     .tbl td.m-end{grid-column:2;grid-row:1;text-align:right;font-size:13px;color:var(--t2)}
     .tbl td .btn{display:none}
-    .tbl tr.sel td,.tbl tr.sel td:first-child{background:none;box-shadow:none}
+    .tbl tr.sel td{background:none}
     .set-tbl tr{grid-template-columns:1fr 1fr;gap:6px 12px}
     .set-tbl td:first-child,.set-tbl td[data-l=Policy]{grid-column:1 / -1}
     .set-tbl .pick-sel:not(.num){width:100%}

@@ -341,6 +341,7 @@ def alive(pid=None, tmux=None):
         except PermissionError:
             pass
     if tmux is not None:
+        tmux = tmux[1:] if tmux.startswith('=') else tmux   # a caller's own exact-match mark; it is added below
         # Standalone clients keep their local tmux behavior. On a fleetctl host, the same session name may
         # exist on several servers: resolve the registry row instead of probing the broker's default server.
         if os.environ.get('FLEETCTL_REGISTRY_PATH', '').strip():

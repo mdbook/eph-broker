@@ -10,7 +10,7 @@ from viewer.clients import details
 from viewer.clients.agentdir import Client
 from viewer.clients.tail import Follower
 from viewer.directory import DETAILS_S, LISTS_BYTES, Directory, Refused, context_windows, session_details
-from viewer_support import KEY, BrowserTest, ViewerTest, shot
+from viewer_support import ONE_SIDED, KEY, BrowserTest, ViewerTest, shot
 
 AT = '2026-12-29T22:%02d:00.000Z'
 SECRET = 'glpat-' + 'a1B2c3D4e5F6g7H8i9J0'
@@ -301,7 +301,11 @@ class Page(BrowserTest):
         page = self.browser.new_page(viewport={'width': width, 'height': 900 if width > 720 else 844}, has_touch=width < 720)
         self.addCleanup(page.close)
         page.set_default_timeout(8000)
-        page.add_init_script('window.EventSource = class { addEventListener() {} close() {} };')
+        page.add_init_script("""window.EventSource = class {
+          constructor() { this.on = {}; window.stream = this; }
+          addEventListener(kind, run) { this.on[kind] = run; }
+          tell(kind, lastEventId, data = {}) { (kind === 'message' ? this.onmessage : this.on[kind]).call(this, {lastEventId, data: JSON.stringify(data)}); }
+          close() {} };""")
         page.route('**/*', answer)
         page.goto('http://view.example.test/#kestrel')
         page.evaluate("""async () => { (await import('/ui.js')).mount(document.querySelector('main'), {canAct: true}); }""")
@@ -399,6 +403,36 @@ class Page(BrowserTest):
         asked = self.asked
         page.wait_for_timeout(5600)
         assert asked == self.asked == 2
+
+    def test_a_silent_reporter_is_said_beside_and_in_the_transcript(self):
+        page = self.open(answers=[(200, dict(ok=True, ready=False, details=None))])
+        page.locator('.ov-stats').click()
+        silent = 'kestrel has not answered yet. The reporter that runs beside it may have stopped.'
+        assert page.locator('.ov-db').inner_text() == page.locator('.log .ov-empty').inner_text() == 'Loading…'
+        page.wait_for_function('(t) => [".ov-db", ".log .ov-empty"].every((q) => document.querySelector(q).innerText === t)', arg=silent, timeout=7500)
+        shot(page, 'details-silent.png')
+        page.evaluate("stream.tell('cursor', '')")   # what the directory sends while it has no transcript at all
+        page.wait_for_timeout(100)
+        assert page.locator('.log .ov-empty').inner_text() == silent
+        page.evaluate("stream.tell('cursor', 'e:0')")
+        page.get_by_text('Nothing said yet.').wait_for()
+        self.answers = [(200, dict(ok=True, ready=True, details=REPORT))]
+        page.get_by_text('Working time').wait_for(timeout=3000)   # it keeps asking every second
+
+    def test_no_border_on_one_side_of_something_rounded(self):
+        for width in (1440, 390):
+            page = self.open(width)
+            page.evaluate("""() => { stream.tell('message', 'e:1', {type: 'assistant', message: {content: [{type: 'tool_use', id: 't', name: 'Bash', input: {command: 'make'}}]}});
+              stream.tell('message', 'e:2', {type: 'user', message: {content: [{type: 'tool_result', tool_use_id: 't', is_error: true, content: 'Exit code 2'}]}}); }""")
+            page.locator('.ov-tally').first.wait_for()
+            page.locator('.ov-tally button').first.click()
+            page.locator('.ov-term.failed').wait_for()
+            assert page.evaluate(ONE_SIDED) == []
+            page.locator('.ov-stats' if width > 720 else '.ov-cx').click()
+            page.get_by_text('Working time').wait_for()
+            for name in ('Session', 'Changes', 'Running', 'Memory'):
+                self.tab(page, name)
+                assert page.evaluate(ONE_SIDED) == [], name
 
     def test_a_refusal_is_said(self):
         page = self.open(answers=[(403, dict(error='this agent does not offer details'))])

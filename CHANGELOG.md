@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- When an agent's reporter does not answer, the Agents page says so after five seconds, in the Details panel and in place of
+  the transcript. It used to say "Loading…" for up to 13 seconds, and "Nothing said yet." in the transcript.
+- A picked tab, agent or run is filled instead of having a bar on one side, and the box of a failed command has a red border all around.
+- `agentdir --while-tmux` also takes a session name that starts with `=`. It used to end at once, as if the session were gone.
 - The release canary's result has two new fields, `gate_decisions` and `gate_stops`: how many tool calls the Portcullis gate
   answered in the run, and how many stops it had. See [docs/drain.md](docs/drain.md#one-shot-release-canary).
 - The Details panel on the Agents page can have **Compact** and **Clear** buttons for an idle Claude Code agent. Off until the

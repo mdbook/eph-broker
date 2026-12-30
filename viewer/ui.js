@@ -164,8 +164,8 @@ const BASE_CSS = `
 
 /* tool wells: terminal blocks with the command, its output, exit code and duration */
 .ov-term{position:relative;background:var(--well);border-radius:4px;padding:.55rem .8rem;margin:.35rem 0 .5rem;
-  font:12.5px/1.55 var(--mono);color:var(--w-term);overflow-wrap:anywhere;border:1px solid var(--w-edge);border-left-width:2px}
-.ov-term.failed{border-left-color:var(--w-bad)}
+  font:12.5px/1.55 var(--mono);color:var(--w-term);overflow-wrap:anywhere;border:1px solid var(--w-edge)}
+.ov-term.failed{border-color:var(--w-bad)}
 .ov-term pre{margin:0;font:inherit;white-space:pre-wrap;overflow-wrap:anywhere}
 .ov-cmd{color:var(--w-ink)}
 .ov-ps{color:var(--w-amber);user-select:none}
@@ -474,11 +474,11 @@ const BASE_CSS = `
 .ov-hb[aria-pressed=true]{color:var(--ink);background:var(--panel)}
 .ov-det{flex:0 0 400px;min-width:0;display:flex;flex-direction:column;border-left:1px solid var(--rule);background:var(--ground)}
 .ov-det[hidden]{display:none}
-.ov-dt{flex:none;display:flex;align-items:center;justify-content:space-between;padding:0 12px;border-bottom:1px solid var(--rule)}
-.ov-dt > div{display:flex;min-width:0}
-.ov-dt [role=tab]{display:flex;align-items:center;gap:6px;height:44px;padding:0 8px;border:0;border-bottom:3px solid transparent;margin-bottom:-1px;background:none;color:var(--dim);font:14px var(--sans);cursor:pointer;white-space:nowrap}
-.ov-dt [role=tab]:hover{color:var(--ink)}.ov-dt [aria-selected=true]{color:var(--ink);font-weight:600;border-bottom-color:var(--iris)}
-.ov-dt [role=tab]:focus-visible{outline-offset:-3px}
+.ov-dt{flex:none;display:flex;align-items:center;justify-content:space-between;padding:6px 12px;border-bottom:1px solid var(--rule)}
+.ov-dt > div{display:flex;gap:2px;min-width:0}
+.ov-dt [role=tab]{display:flex;align-items:center;gap:4px;height:32px;padding:0 8px;border:0;border-radius:8px;background:none;position:relative;color:var(--dim);font:13px var(--sans);cursor:pointer;white-space:nowrap}
+.ov-dt [role=tab]:hover{color:var(--ink)}.ov-dt [aria-selected=true]{color:var(--ink);font-weight:600;background:var(--panel)}
+.ov-dt [role=tab]::after{content:"";position:absolute;inset:-6px 0}.ov-dt [role=tab]:focus-visible{outline-offset:-2px}
 .ov-cnt{min-width:18px;box-sizing:border-box;padding:0 5px;border-radius:99px;background:var(--s3,var(--panel));color:var(--dim);font:600 12px/18px var(--sans);text-align:center}
 .ov-db{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding:4px 20px calc(24px + env(safe-area-inset-bottom));outline-offset:-2px}
 .ov-db section{padding:16px 0}.ov-db section+section{border-top:1px solid var(--rule)}
@@ -509,15 +509,14 @@ const BASE_CSS = `
 @container ov (max-width:980px){.ov-det{position:absolute;z-index:5;top:0;right:0;bottom:0;width:min(400px,100%);box-shadow:var(--pop)}}
 @container ov (max-width:720px){
   .ov-det{width:100%;border-left:0;box-shadow:none}
-  .ov-dt{padding:0 16px 0 8px}.ov-dt > div{flex:1}.ov-dt [role=tab]{flex:1;justify-content:center;padding:0 4px}
-  .ov-dt [role=tab]:first-child{justify-content:flex-start;padding-left:8px}
+  .ov-dt{padding:0 16px}.ov-dt > div{flex:1}.ov-dt [role=tab]{flex:1;justify-content:center;padding:0 4px}
   .ov-sub > .ov-cx:not([hidden]){display:inline-flex;align-items:center;gap:6px;padding:0;border:0;background:none;color:var(--dim);font:inherit;cursor:pointer;min-height:24px;position:relative}
   .ov-sub:has(.ov-cx:not([hidden])) .ov-hz{display:none}.ov-hz[hidden] + *::before,.ov-sub .ov-cx::before{content:none}
   .ov-cx::after{content:"";position:absolute;inset:-10px -8px}
   .ov-cx .ov-meter{width:32px}
   .ov-db{padding-left:16px;padding-right:16px}
 }
-@container ov (max-width:360px){.ov-dt .ov-cnt{display:none}.ov-dt [role=tab]{padding:0 2px;font-size:13px}.ov-dt [role=tab]:first-child{padding-left:8px}}
+@container ov (max-width:360px){.ov-dt .ov-cnt{display:none}.ov-dt [role=tab]{padding:0 2px;font-size:13px}}
 @media (pointer:coarse){.ov-chips button{min-height:44px;min-width:44px}}
 /* messages: people and agents write markdown; people keep the page's sans, the agent its serif */
 .ov-tx.ov-md{white-space:normal}
@@ -569,11 +568,11 @@ const CSS = BASE_CSS + `
 .adir-detail{position:sticky;top:80px;max-height:calc(100dvh - 96px);overflow:auto}
 .adir-detail.full{display:flex;flex-direction:column;height:calc(100dvh - 96px);overflow:hidden}
 .adir-list{padding:4px 0}
-.adir-it{display:flex;align-items:center;gap:12px;padding:16px 20px 16px 17px;border-left:3px solid transparent;
+.adir-it{display:flex;align-items:center;gap:12px;padding:16px 20px;
   color:inherit;text-decoration:none}
 .adir-it:hover{background:var(--s2,transparent)}
 .adir-it:focus-visible{outline-offset:-2px}
-.adir-it[aria-current=true]{background:color-mix(in srgb,var(--brand) 7%,var(--s1));border-left-color:var(--brand,currentColor)}
+.adir-it[aria-current=true]{background:color-mix(in srgb,var(--brand) 7%,var(--s1))}
 .adir-it.grey{color:var(--t2,inherit)}.adir-grow{flex:1;min-width:0}.adir-nm{font-weight:600;overflow-wrap:anywhere}
 .adir-meta,.adir-sub{font-size:13px;color:var(--t2,inherit)}
 .adir-meta b{font-weight:600;color:var(--wait)}
@@ -1841,19 +1840,22 @@ function detailsPanel(o) {
 }
 // Keeps an open panel up to date. The agent's own client reads the numbers once somebody looks, so the first answer can
 // take a few seconds. ask(): the directory's answer; panel(): the open panel, or null once nobody looks.
-const DETAILS_MS = 5000, DETAILS_SOON_MS = 1000, DETAILS_SOON = 12;
+const DETAILS_MS = 5000, DETAILS_SOON_MS = 1000, DETAILS_SOON = 12, SILENT_MS = 5000;
+const silent = (name) => name + ' has not answered yet. The reporter that runs beside it may have stopped.';
 function detailsLoop(ask, panel, name) {
-  let timer = null, going = false;
+  let timer = null, going = false, since = 0;   // since when somebody has been looking
   async function look(tries) {
     clearTimeout(timer); timer = null;
+    if (!panel()) since = 0;
     if (going || !panel()) return;
     going = true;
     let soon = false;
+    since = since || Date.now();
     try {
       const got = document.hidden ? null : await ask(), p = panel();
       if (p && got && got.details) p.set(got.details);
       soon = !!got && !got.ready && tries > 0;
-      if (p && got && !got.details && !soon) p.fail(name + ' has not answered yet. Its own reporter reads this, and it may be offline.');
+      if (p && got && !got.details && Date.now() - since >= SILENT_MS) p.fail(silent(name));
     } catch (err) { const p = panel(); if (p) p.fail('Could not load this: ' + err.message); }
     going = false;
     if (panel()) timer = setTimeout(() => look(soon ? tries - 1 : DETAILS_SOON), soon ? DETAILS_SOON_MS : DETAILS_MS);
@@ -2595,7 +2597,10 @@ const TAIL_CAP = 1000;
 function tailView(log, o) {
   const items = new Map(), twins = new Map(), notes = new Map(), openKeys = new Set(), openText = new Set();
   let es = null, retry = null, stopped = false, follow = true, allOpen = false, every = false, seq = 0, frame = 0;
+  // Whether the agent's reporter has ever sent a transcript: only then does the stream have a position.
+  let sends = false, late = false;
   const lw = el('div', 'ov-lw'), latest = latestButton(log, () => { follow = true; });
+  const wait = setTimeout(() => { late = true; if (!sends) schedule(); }, SILENT_MS);
   log.replaceChildren(lw);
   function put(list) {
     for (const one of list) {
@@ -2613,7 +2618,7 @@ function tailView(log, o) {
     if (!every) list = list.filter((it) => !extra(it));
     if (o.limit) list = newest(list, o.limit);
     const nodes = turnNodes(groupTurns(list), openKeys, allOpen, {name: o.name, open: openText, onNow: o.onNow, onRetry: o.onRetry, picture: o.picture, changed: schedule});
-    if (!nodes.length) nodes.push(el('p', 'ov-empty', o.empty || 'Nothing said yet.'));
+    if (!nodes.length) nodes.push(el('p', 'ov-empty', sends ? o.empty || 'Nothing said yet.' : late ? silent(o.name) : 'Loading…'));
     const at = document.activeElement, held = at && at.dataset.now;
     lw.replaceChildren(...nodes, latest);
     // New rows replace the old ones: a focused button keeps the keyboard.
@@ -2630,7 +2635,10 @@ function tailView(log, o) {
     if (es) es.close();
     const current = es = new EventSource(o.url);
     current.onopen = () => o.onNote && o.onNote('');
+    const position = (m) => { if (m.lastEventId && !sends) { sends = true; schedule(); } };
+    current.addEventListener('cursor', position);
     current.onmessage = (m) => {
+      position(m);
       let r; try { r = JSON.parse(m.data); } catch (e) { return; }
       put(recordItems(r, o.name, 'k' + (m.lastEventId || 'n' + seq++)));
       schedule();
@@ -2663,7 +2671,7 @@ function tailView(log, o) {
   paint();
   connect();
   return {
-    destroy() { stopped = true; clearTimeout(retry); cancelAnimationFrame(frame); if (es) es.close(); },
+    destroy() { stopped = true; clearTimeout(retry); clearTimeout(wait); cancelAnimationFrame(frame); if (es) es.close(); },
     seek() {},
     // A web message this page just sent (the composer's receipt), shown at once and updated by the stream.
     note(rec) { if (!notes.has(rec.id)) follow = true; notes.set(rec.id, rec); put(recordItems(rec, o.name)); schedule(); },

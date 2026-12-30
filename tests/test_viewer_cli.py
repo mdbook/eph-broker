@@ -65,6 +65,8 @@ class CLI(ViewerTest):
             run.return_value.returncode = 0
             assert alive(tmux='local-session')
             assert run.call_args.args[0] == ['tmux', 'has-session', '-t', '=local-session']
+            assert alive(tmux='=local-session')   # a caller that adds the mark itself
+            assert run.call_args.args[0] == ['tmux', 'has-session', '-t', '=local-session']
 
     def test_standalone_tmux_owner_matches_the_whole_session_name(self):
         sessions = {'dev', 'dev-2'}

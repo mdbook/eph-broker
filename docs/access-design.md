@@ -7,9 +7,10 @@ a person without access can find out. Signing in is a separate piece: this desig
 
 The check (`access.py`), the rules file with its last good copy and the log (`access_file.py`), who is asking
 (`identity.caller`), the lookup in `access.ROUTES` before every broker route that exists today (`access_gate.py`), the
-filter for lists, counts, errors and free text in the broker's own answers (`access_view.py`), and the kind and repo of
-every run (`places.py`, and `stream.py` for the history). Not yet: the `/access` routes and the page, "View as", passes for
-the terminal, the header for modules, and closing an open stream when the rules change.
+filter for lists, counts, errors and free text in the broker's own answers (`access_view.py`), the kind and repo of every
+run (`places.py`, and `stream.py` for the history), the header for modules with the filter in the Agents module
+(`access.for_module`, `viewer/access.py`), and open streams that end with the right to them (`Request.still_valid`). Not yet:
+the `/access` routes and the page, "View as", and passes for the terminal.
 
 Until then, with a rules file:
 
@@ -23,8 +24,9 @@ Until then, with a rules file:
   left out for everybody who can't see all agents.
 - **The fleet view stops at 200 agents**, before the filter. In a bigger fleet somebody with limited rules can miss agents
   they may see.
-- **A module is closed** to everybody but those named under [Modules](#modules) for one that doesn't know the header.
-- **An open stream** keeps running after its rule is gone, until `BROKER_STREAM_MAX_S`.
+- **The live terminal** goes by the pane server's own group. `agents.pane` only decides whether the page shows the switch,
+  and `agents.message` whether it offers to send through that server. The server itself doesn't know the rules yet.
+- **The access log has no line for what a module refuses**, only for what the broker does.
 - **A rule that ends while the broker is off** is not in the log. One that ended before is logged a second time after a
   restart while the file is broken or gone, because the broker then only has the copy.
 
@@ -280,10 +282,13 @@ All `POST /actions/*` and `POST /access/*` keep the browser protections: `X-Brok
 | `POST /api/a/<name>/cmd` | Compact and clear: `agents.compact`. Approve and deny: `agents.answer`. Any other command: both, and `agents.message` |
 | `POST /v1/*` (agent listener) | the agent's own signature, unchanged |
 
-The builder has to check whether a Hermes `say` that starts with `/` runs as a command. If so, it counts as `cmd`.
+A Hermes `say` or `steer` that starts with `/` counts as that `cmd`, and needs `agents.message` too. What becomes of such a
+message is up to the agent's sidecar, which is not part of this project: some pass it on as plain text, but the broker can't
+tell. A body without a text in `message` counts as "any other command". For compact and clear, `compress` is a name too.
 
 A row in `/api/agents` without `agents.read` has name, status, model and the one line about its work. The question an
-agent asks, the text of queued messages and the context reading need `agents.read`.
+agent asks, the text of queued messages and the context reading need `agents.read`. What the agent's client answered to a message, a stop
+or a command is also there for whoever may do that.
 
 Every row in `/state` and `/api/agents` gets `may`, the list of what this caller can do with it. The page draws its
 buttons from that and never works out permissions itself.
@@ -298,7 +303,9 @@ The broker sends the caller's agent rights to a module in one header, `X-Viewer-
            {"may": ["see", "read", "message"], "only": ["atlas", "maple"]}]}
 ```
 
-- The broker resolves `box:` to names first, because a module doesn't know the boxes. Ended rules are not in it.
+- The broker resolves `box:` to names first, because a module doesn't know the boxes. Ended rules are not in it. An agent
+  that no registry, box or fleet status names has no known box, so a rule with a `box:` in it, also after `except`, leaves
+  it out.
 - `X-Viewer-User` stays. `X-Viewer-Can-Act` stays for old modules. Client copies of all three are dropped, as today.
 - A header over 32 KB is not cut: the request fails with 503 and the log says why.
 - The check in the module is about ten lines. One file of test cases, `tests/access-vectors.json`, runs against both the
@@ -313,10 +320,11 @@ A viewer that runs alone, without the broker in front, has no rules. Whoever pas
 
 ### Long streams
 
-A stream is checked when it opens and again while it runs. The broker keeps a list of open streams with the caller and
-what they needed. It closes a stream when the rules change so that the caller no longer has that right, when a rule or
-the session ends, or when `box:` now means other agents. It does this for module streams too, since they run through it.
-The browser reconnects by itself and gets the new answer.
+A stream is checked when it opens and again while it runs: before it sends something, and at most once a second, it asks
+whether the same request would still be let in. So it closes when the rules change so that the caller no longer has that
+right, when a rule or the session ends, or when `box:` now means other agents. Module streams run through the broker, so
+the same goes for them. There the broker doesn't know which agent a stream is about, and closes it whenever the caller's
+header would now be another one. The browser reconnects by itself and gets the new answer.
 
 ### The pane server
 

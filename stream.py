@@ -451,7 +451,7 @@ def serve_past(handler, raw, broker=None):
 
 
 def pump(wfile, broker, key, sid, may_go_on=lambda: True):
-    """Backfill + tail loop. Returns why it stopped: 'max-duration' | 'signed-out' | 'worker-ended'. Follows a session
+    """Backfill + tail loop. Returns why it stopped: 'max-duration' | 'no-access' | 'worker-ended'. Follows a session
     rotation (worker got a fresh uuid) by switching files. Client disconnects raise out of wfile.write."""
     start = time.monotonic()
     deadline, last_ping = start + max_s(), start
@@ -461,7 +461,7 @@ def pump(wfile, broker, key, sid, may_go_on=lambda: True):
         if now >= deadline:
             return "max-duration"                # plain close -> EventSource reconnects -> forward_auth again
         if not may_go_on():
-            return "signed-out"
+            return "no-access"             # signed out, or the rules changed
         cur = lookup(broker, key)
         if cur is None:
             wfile.write(b"event: end\ndata: worker-ended\n\n")

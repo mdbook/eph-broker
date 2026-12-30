@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import adapters, assets, transcripts
+from . import access, adapters, assets, transcripts
 from .directory import LISTS_BYTES, Refused
 from .pictures import PICTURE_BYTES
 
@@ -97,6 +97,10 @@ class UIAuth:
         # Only the broker module host (socket mode) sets this; a standalone client could forge it.
         return self.socket_peer and headers.get('X-Viewer-Can-Act', '') == '1'
 
+    def access(self, headers):
+        """The access rules of the broker for this request, None when there are none. Socket mode only, like can_act."""
+        return access.of(headers) if self.socket_peer else None
+
     def accepts(self, headers, peer):
         if self.socket_peer:
             return bool(headers.get(self.header, '').strip())
@@ -153,13 +157,41 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
                 return False
             return True
 
+        def allowed(self, segment, *needs):
+            """(the agent's name in a path, whether to go on). An agent that this person may not see gives '', which no
+            agent is called, so every route answers for it as for a made-up name. Seen, but without a right in `needs`:
+            the 403 is sent."""
+            name, rules = unquote(segment), auth.access(self.headers)
+            if rules is None:
+                return name, True
+            with directory.lock:
+                directory.reap()
+                known = name in directory.entries
+            if not known or not rules.can('see', name):
+                return '', True
+            if all(rules.can(what, name) for what in needs):
+                return name, True
+            self.close_connection = self.close_connection or self.command == 'POST'   # its body is still unread
+            self.send(403, {'ok': False, 'error': 'you may not do this here'})
+            return name, False
+
+        def acting(self):
+            """Whether a POST may go on as far as the host's one answer for all agents counts. With rules, allowed() asks."""
+            return auth.access(self.headers) is not None or auth.can_act(self.headers)
+
+        def may_answer(self):
+            return auth.can_act(self.headers) and may_answer(auth.user(self.headers, self.peer()))
+
         def agent_view(self, method):
             """/api/a/NAME/ROUTE: the agent's adapter view, read routes GET and actions POST."""
             parts = urlsplit(self.path)
             segments = parts.path.split('/')
             if len(segments) != 5 or segments[:3] != ['', 'api', 'a']:
                 return self.send(404, {'error': 'not found'})
-            name, route = unquote(segments[3]), segments[4]
+            route = segments[4]
+            name, go_on = self.allowed(segments[3], *(('read',) if method == 'GET' else ()))
+            if not go_on:
+                return None
             with directory.lock:
                 directory.reap()
                 entry = dict(directory.entries.get(name) or {})
@@ -167,12 +199,12 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
             if not entry or not entry['view_url'] or 'view' not in entry['caps'] or not hasattr(adapter, 'READ'):
                 self.close_connection = method == 'POST'
                 return self.send(404, {'error': 'agent has no view'})
-            body = b''
+            body, query = b'', parts.query
             if method == 'POST':
                 self.close_connection = True  # a refusal below leaves the body unread on the socket
                 if route not in adapter.ACT:
                     return self.send(404, {'error': 'not found'})
-                if not auth.can_act(self.headers):
+                if not self.acting():
                     return self.send(403, {'error': 'read-only viewer'})
                 if 'steer' not in entry['caps']:
                     return self.send(403, {'error': 'this agent does not accept actions'})
@@ -181,10 +213,21 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
                     return None
                 if self.headers.get('Content-Type', '').split(';')[0].strip().lower() != 'application/json':
                     return self.send(415, {'error': 'send application/json'})
+                if auth.access(self.headers) is not None:
+                    try:
+                        data = json.loads(body)
+                        if not isinstance(data, dict):
+                            raise ValueError()
+                    except (ValueError, RecursionError):
+                        return self.send(400, {'error': 'expected a JSON object'})
+                    if not self.allowed(segments[3], *access.hermes_needs(route, data))[1]:
+                        return None
+                    # Only what was checked goes on: one value for a key that was there twice, and no query string.
+                    body, query = json.dumps(data).encode(), ''
             elif route not in adapter.READ:
                 return self.send(404, {'error': 'not found'})
             reply = adapter.view(entry, directory.allowlist, dict(
-                route=route, method=method, query=parts.query, body=body, user=auth.user(self.headers, self.peer()),
+                route=route, method=method, query=query, body=body, user=auth.user(self.headers, self.peer()),
                 headers={k: self.headers[k] for k in ('Accept', 'Last-Event-ID', 'If-None-Match') if self.headers.get(k)}))
             if reply.stream is None:
                 return self.send(reply.status, reply.body, reply.content_type, reply.headers)
@@ -223,8 +266,12 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
 
         def agents(self):
             """The directory's snapshot, for this viewer."""
-            can = auth.can_act(self.headers) and may_answer(auth.user(self.headers, self.peer()))
-            return [dict(a, ask=dict(a['ask'], can=can)) if 'ask' in a else a for a in directory.snapshot()]
+            rules, found = auth.access(self.headers), directory.snapshot()
+            if rules is None:
+                can = self.may_answer()
+                return [dict(a, ask=dict(a['ask'], can=can)) if 'ask' in a else a for a in found]
+            return [rules.row(dict(a, ask=dict(a['ask'], can=rules.can('answer', a['name']))) if 'ask' in a else a)
+                    for a in found if rules.can('see', a['name'])]
 
         def do_POST(self):
             if not agent_api:
@@ -233,8 +280,12 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
                 segments = urlsplit(self.path).path.split('/')
                 if len(segments) == 5 and segments[:3] == ['', 'api', 'agents'] and segments[4] in ('steer', 'interrupt', 'stop', 'command', 'picture', 'answer'):
                     self.close_connection = True
-                    if not auth.can_act(self.headers):
+                    if not self.acting():
                         return self.send(403, {'ok': False, 'error': 'read-only viewer'})
+                    name, go_on = self.allowed(segments[3], {'interrupt': 'stop', 'stop': 'stop', 'command': 'compact',
+                                                             'answer': 'answer'}.get(segments[4], 'message'))
+                    if not go_on:
+                        return None
                     if self.headers.get('Content-Type', '').split(';')[0].strip().lower() != 'application/json':
                         return self.send(415, {'ok': False, 'error': 'send application/json'})
                     # 4000 characters, including escaped surrogate pairs; a picture is base64
@@ -245,11 +296,12 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
                         data = json.loads(body)
                         if not isinstance(data, dict):
                             raise Refused('expected a JSON object')
-                        name = unquote(segments[3])
+                        if segments[4] == 'steer' and data.get('interrupt') is True and not self.allowed(segments[3], 'stop')[1]:
+                            return None
                         if segments[4] == 'interrupt':
                             return self.send(200, directory.interrupt(name, data.get('id')))
                         if segments[4] == 'answer':
-                            if not may_answer(auth.user(self.headers, self.peer())):
+                            if auth.access(self.headers) is None and not self.may_answer():
                                 raise Refused('you cannot answer for this agent', 403)
                             return self.send(200, directory.answer(name, data))
                         if segments[4] == 'stop':
@@ -295,27 +347,33 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
                 return self.send(404, {'error': 'not found'})
             path = urlsplit(self.path).path
             if path == '/healthz':
-                return self.send(200, {'ok': True})
+                # `access`: it goes by X-Viewer-Access. On its own it doesn't (UIAuth.access), so there it must not say so.
+                return self.send(200, {'ok': True, 'access': 1} if auth and auth.socket_peer else {'ok': True})
             if not self.authorized():
                 return None
             if path.startswith('/api/a/'):
                 return self.agent_view('GET')
             box = path.split('/')
+            if len(box) == 5 and box[:3] == ['', 'api', 'agents']:
+                name, go_on = self.allowed(box[3], *{'transcript': ('read',), 'details': ('read',), 'picture': ('read',),
+                                                     'lists': ('message',)}.get(box[4], ()))
+                if not go_on:
+                    return None
             if len(box) == 5 and box[:3] == ['', 'api', 'agents'] and box[4] == 'lists':
-                if not auth.can_act(self.headers):   # it makes the agent's client look, and only a sender needs it
+                if not self.acting():   # it makes the agent's client look, and only a sender needs it
                     return self.send(403, {'error': 'read-only viewer'})
                 try:
-                    return self.send(200, directory.lists(unquote(box[3])))
+                    return self.send(200, directory.lists(name))
                 except Refused as exc:
                     return self.send(exc.status, {'error': str(exc)})
             if len(box) == 5 and box[:3] == ['', 'api', 'agents'] and box[4] == 'details':
                 try:
-                    return self.send(200, directory.details(unquote(box[3])))
+                    return self.send(200, directory.details(name))
                 except Refused as exc:
                     return self.send(exc.status, {'error': str(exc)})
             if len(box) == 5 and box[:3] == ['', 'api', 'agents'] and box[4] == 'picture':
                 try:
-                    found = directory.show(unquote(box[3]), (parse_qs(urlsplit(self.path).query).get('of') or [''])[0])
+                    found = directory.show(name, (parse_qs(urlsplit(self.path).query).get('of') or [''])[0])
                 except Refused as exc:
                     return self.send(exc.status, {'error': str(exc)})
                 if found is None:
@@ -345,13 +403,12 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
             if path == '/fleet-index':
                 # Module host contract: names this viewer can show in a Fleet quick view.
                 # The objects say which of them are alive; a host that only knows names skips them.
-                entries = directory.snapshot()
+                entries = self.agents()
                 return self.send(200, [e['name'] for e in entries] +
                                  [{'name': e['name'], 'status': e['status']} for e in entries if e['status'] != 'grey'])
-            parts = path.split('/')
-            if len(parts) == 5 and parts[:3] == ['', 'api', 'agents']:
-                name, action = unquote(parts[3]), parts[4]
-                entries = [e for e in directory.snapshot() if e['name'] == name]
+            if len(box) == 5 and box[:3] == ['', 'api', 'agents']:
+                action = box[4]
+                entries = [e for e in self.agents() if e['name'] == name]
                 if not entries:
                     return self.send(404, {'error': 'agent not found'})
                 if action == 'transcript':

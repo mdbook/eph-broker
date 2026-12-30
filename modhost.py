@@ -6,6 +6,8 @@ request semaphore; reload only signals that supervisor, never waits on a child.
 import hashlib
 import http.client
 import ipaddress
+import json
+import logging
 import os
 import re
 import shlex
@@ -28,6 +30,9 @@ READ_S = 10
 HEALTH_S = 10
 POLL_S = 0.2
 STOP_GRACE_S = 2
+ACCESS_MAX_BYTES = 32 * 1024    # X-Viewer-Access: a longer one is never cut, the request fails
+HEALTH_MAX_BYTES = 4096
+log = logging.getLogger("eph-broker.modhost")
 _NAME = re.compile(r"[a-z][a-z0-9_]*\Z")
 
 
@@ -90,6 +95,15 @@ def configuration():
     return out
 
 
+def _knows_access(body):
+    """Whether a /healthz answer has "access": 1. Any other answer is from a module that can't hide an agent."""
+    try:
+        answer = json.loads(body)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(answer, dict) and type(answer.get("access")) is int and answer["access"] == 1
+
+
 class Module:
     def __init__(self, config):
         self.config = config
@@ -98,6 +112,7 @@ class Module:
         self.stop_event, self.reload_event = threading.Event(), threading.Event()
         self.thread = None
         self.child = None
+        self.access = False             # it filters by agent itself (X-Viewer-Access), as its last good /healthz said
         self.state, self.since = "starting", time.time()
         self.restarts, self.last_error, self.version = 0, "", ""
         self.attempts, self.failures, self.backoff = 0, 0, 1
@@ -185,7 +200,14 @@ class Module:
             timer.start()
             conn.request("GET", self.config["base"] + "/healthz")
             response = conn.getresponse()
-            return response.status == 200
+            if response.status != 200:
+                return False
+            # Set before the state says "up", so no request meets a module that was replaced by one that can't filter.
+            try:
+                self.access = _knows_access(response.read(HEALTH_MAX_BYTES))
+            except (OSError, http.client.HTTPException):
+                self.access = False         # the status alone says that it is up
+            return True
         finally:
             if timer:
                 timer.cancel()
@@ -347,6 +369,11 @@ def serve(handler, host):
         timer.start()
         if module.status()["state"] != "up":
             return handler._reply(503, {"error": "module unavailable"})
+        told = asked.module_access()
+        if told is not None and len(told) > ACCESS_MAX_BYTES:
+            log.error("module %s: what the access rules give %s is %d bytes, over the %d of X-Viewer-Access. Name fewer "
+                      "agents in the rules", name, user, len(told), ACCESS_MAX_BYTES)
+            return handler._reply(503, {"error": "too many access rules for this module"})
         if handler.command == "POST":
             body = handler._body()
             if body is None:
@@ -364,6 +391,8 @@ def serve(handler, host):
         headers = {k: handler.headers[k] for k in ("Accept", "Content-Type", "Last-Event-ID", "If-None-Match")
                    if handler.headers.get(k)}
         headers.update({"X-Viewer-User": user, "X-Viewer-Can-Act": "1" if asked.may_act() else "0"})
+        if told is not None:
+            headers["X-Viewer-Access"] = told
         conn.request(handler.command, module.config["base"] + "/" + rest, body=body, headers=headers)
         response = conn.getresponse()
         handler.send_response(response.status)
@@ -376,7 +405,7 @@ def serve(handler, host):
         handler.end_headers()
         while True:
             chunk = response.read1(65536)
-            if not chunk or not asked.still_valid():        # signed out in the meantime
+            if not chunk or not asked.still_valid():        # signed out, or another right by now
                 break
             handler.wfile.write(chunk)
             handler.wfile.flush()

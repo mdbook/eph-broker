@@ -101,7 +101,8 @@ start with `LC_`, `XDG_` or `AGENTDIR_`, its own `<prefix>_*` settings and what
 `<prefix>_ENV` lists. Bind the supplied Unix socket,
 serve HTTP/1.0 or HTTP/1.1 and support:
 
-- `GET /healthz`: 200 when ready. Do not require viewer headers on this endpoint.
+- `GET /healthz`: 200 when ready. Do not require viewer headers on this endpoint. JSON with `"access": 1` says that the
+  module goes by the [access rules](#module-server-contract) it is sent.
 - `GET /ui.js`: JavaScript ES module, `Content-Type: text/javascript`.
 - `GET /fleet-index`: JSON array of agent names **this viewer may see**. Empty
   array is valid. It is polled every five seconds; a failed poll clears hooks.
@@ -121,9 +122,28 @@ Identity headers set by the broker, never taken from client copies:
   same-origin `Sec-Fetch-Site` when present. The module still owns its own
   resource authorization and input validation.
 
-With [access rules](configuration.md#access-rules) a module can't filter by agent yet. So it opens only for a person who may
-read all agents, later ones too, and who is in the module's group. `X-Viewer-Can-Act` is `"1"`, and a POST gets through, only
-with every permission on every agent.
+With [access rules](configuration.md#access-rules) a module has to hide agents itself, or it stays closed to everybody with
+limited rules. One that can do it says so with `"access": 1` in its `/healthz` answer, such as `{"ok": true, "access": 1}`.
+Then:
+
+- It opens for every person in its group who may see at least one agent, and every POST of theirs gets through to it.
+- Each request has `X-Viewer-Access`, JSON with what this person may do with which agent:
+
+  ```json
+  {"v": 1, "rules": [{"may": ["read", "see"], "all": true, "except": ["willow"]},
+                     {"may": ["message", "read", "see"], "only": ["atlas", "maple"]}]}
+  ```
+
+  One rule has to give a right alone. The rights are `see`, `read`, `message`, `stop`, `compact`, `answer`, `pane` and
+  `type`. An agent without `see` must answer exactly like a name that does not exist. No header means no rules file: then
+  `X-Viewer-Can-Act` counts, as before. Refuse everything when you can't read the header.
+- A header over 32 KB is never cut: the request gets a 503 and the log says why.
+- A stream closes when the header of that person would change, so the module need not look again while it runs.
+
+`viewer/access.py` is a complete check in Python. `tests/access-vectors.json` has cases for one of your own.
+
+A module without `"access": 1` opens only for a person who may read all agents, later ones too, and who is in its group.
+`X-Viewer-Can-Act` is `"1"`, and a POST gets through, only with every permission on every agent.
 
 Only Accept, Content-Type, Last-Event-ID and If-None-Match are copied to the
 upstream. Cookies, authorization, SSO headers and proxy secrets are not forwarded.

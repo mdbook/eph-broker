@@ -123,6 +123,17 @@ class View:
         acts = actions.enabled()
         return sorted(p for p in access.AGENT_PERMISSIONS if (p in LOOKING or acts) and self.can_agent(p, name, hosts))
 
+    def module_access(self):
+        """What a module that knows X-Viewer-Access is told, the same as may_agent() says for each agent."""
+        import actions
+
+        def agents():
+            import dash
+            hosts = {row["name"]: row.get("hosts") or () for row in dash.fleet_snapshot().get("agents") or ()}
+            return {name: self._on(name, hosts.get(name, ())) for name in {*self._agents(), *hosts}}
+        may = access.AGENT_PERMISSIONS if actions.enabled() else access.AGENT_PERMISSIONS & LOOKING
+        return access.for_module(self.asked.caller, self.asked.rules, agents, may)
+
     def runs(self, rows, waits=None):
         """The rows the caller sees, each with its `may`. `waits` as in access_gate.place_of()."""
         return self.placed((row, self.asked.place_of(row["key"], waits)) for row in rows)

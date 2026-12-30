@@ -34,6 +34,7 @@ run 1 python3 tests/test_broker.py
 run 1 python3 tests/test_companions.py
 run 1 python3 tests/test_hermes.py
 run 1 python3 tests/test_hermes_gate.py
+run 1 python3 tests/test_access_modules.py
 run 2 python3 tests/test_codex.py
 run 2 python3 tests/test_sandbox.py -v
 run 2 python3 tests/test_worker_processes.py -v

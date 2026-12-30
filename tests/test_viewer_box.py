@@ -326,6 +326,52 @@ class Page(BrowserTest):
         self.sent(page)
         assert self.posts == [('steer', {'text': '@nothing'})] and self.asked == 2
 
+    def test_buttons_follow_what_the_broker_says_this_reader_may_do(self):
+        every = ['agents.' + what for what in ('see', 'read', 'message', 'stop', 'compact')]
+        extra = dict(can_stop=True, can_detail=True, can_command=['compact'], status='busy')
+        page = self.open(may=every, **extra)
+        box, stop, force = page.locator('.ov-msg'), page.get_by_role('button', name='Stop', exact=True), page.locator('.ov-force')
+        stop.first.wait_for()
+        force.first.wait_for()
+        assert box.is_enabled()
+        box.fill('half a thought')
+        self.agent = dict(self.agent, may=['agents.see', 'agents.read', 'agents.message'], can_stop=False, can_command=[])
+        force.first.wait_for(state='hidden')
+        assert box.is_enabled() and box.input_value() == 'half a thought' and not stop.count()
+        self.agent = dict(self.agent, may=['agents.see', 'agents.read'], can_list=False, can_attach=False)
+        page.wait_for_function("document.querySelector('.ov-msg').disabled")
+        page.get_by_text('Read-only: you may not send messages to kestrel.').first.wait_for()
+        assert not page.get_by_text('broker actions permission').count()
+        self.agent = dict(self.agent, may=['agents.see'], can_tail=False, can_detail=False)
+        page.get_by_text('but not read it').wait_for()
+        # Without all agents' rights the host says canAct false; what counts is the agent's own `may`.
+        page = self.open(may=every, **extra)
+        page.evaluate("""async () => { (await import('/ui.js')).mount(document.querySelector('main'), {canAct: false}); }""")
+        page.wait_for_function("document.querySelector('.ov-msg') && !document.querySelector('.ov-msg').disabled")
+
+    def test_the_quick_view_follows_them_too(self):
+        every = ['agents.see', 'agents.read', 'agents.message', 'agents.stop']
+        views = (dict(can_stop=True), dict(kind='hermes', can_tail=False, can_steer_pull=False, can_interrupt=False, can_view=True, can_steer=True))
+        for kind in views:
+            page = self.open(may=every, **kind)
+            page.evaluate("""async () => { sessionStorage.clear();
+              (await import('/ui.js')).quickView(document.querySelector('main'), 'kestrel', {canAct: true}); }""")
+            page.wait_for_selector('.aqv .ov-msg:enabled')
+            box = page.locator('.ov-msg')
+            box.fill('half a thought')
+            if kind.get('can_stop'):
+                page.locator('.ov-force').first.wait_for()
+            page.evaluate("document.querySelector('.aqv .ov').dataset.first = '1'")
+            page.wait_for_timeout(5500)     # a poll with the same rights draws nothing anew
+            assert page.locator('.aqv .ov[data-first]').count() == 1
+            self.agent = dict(self.agent, may=every[:3], can_stop=False)
+            page.wait_for_selector('.aqv .ov:not([data-first]) .ov-msg:enabled')
+            assert page.locator('.aqv .ov').count() == 1 and box.input_value() == 'half a thought'
+            assert not page.locator('.ov-force:visible').count() and not page.locator('.ov-lstop:visible').count()
+            self.agent = dict(self.agent, may=every[:2])
+            page.get_by_text('Read-only: you may not send messages to kestrel.').first.wait_for()
+            assert box.is_disabled()
+
     def test_an_agent_that_offers_neither(self):
         page = self.open(can_list=False, can_attach=False)
         page.locator('.ov-msg').press_sequentially('/ship')

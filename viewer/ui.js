@@ -748,6 +748,9 @@ function statusLine(m, name) {
 }
 
 // An idle agent runs no hook. If its pane server takes messages, that server sends them, not the directory.
+// With access rules every agent says in `may` what this reader can do with it. Without them the host has one answer for all.
+const mayDo = (agent, what, canAct) => agent && agent.may ? agent.may.includes('agents.' + what) : !!canAct;
+const mayCut = (agent) => !!agent.can_interrupt && mayDo(agent, 'stop', true);
 const takesPane = (agent) => !!(agent && agent.pane_url && agent.pane_messages);
 const viaPane = (agent) => takesPane(agent) && agent.status === 'idle';
 const paneBase = (agent) => agent.pane_url + '/' + encodeURIComponent(agent.name) + '/';
@@ -1284,7 +1287,7 @@ function steerOpts(base, name, current) {
     return response.json();
   };
   if (agent.can_stop) opts.stop = () => agentPost(base, name, 'stop', {});
-  if (!agent.can_interrupt) return opts;
+  if (!mayCut(agent)) return opts;
   return {...opts, interrupt: steerSend(base, name, current, true), now: (id) => agentPost(base, name, 'interrupt', {id})};
 }
 // What this page asks of an agent besides taking a message.
@@ -1328,7 +1331,7 @@ async function pictureData(file) {
 // Where the page gets a picture of an agent's transcript, or null while its client cannot bring one.
 const pictureFrom = (base, name, current) => (ref) => (current() || {}).can_show
   ? base + 'api/agents/' + encodeURIComponent(name) + '/picture?of=' + encodeURIComponent(ref) : null;
-const interruptible = (agent) => !!agent.can_interrupt && agent.status === 'busy';
+const interruptible = (agent) => mayCut(agent) && agent.status === 'busy';
 
 function nowButton(run) {
   const b = el('button', 'ov-do ov-now', 'Interrupt now');
@@ -1361,7 +1364,9 @@ export function viewActions(api, session) {
     }};
 }
 
-const READ_ONLY = 'Read-only: sending needs the broker actions permission.';
+const READ_ONLY = (agent) => agent.may ? 'Read-only: you may not send messages to ' + agent.name + '.'
+  : 'Read-only: sending needs the broker actions permission.';
+const NOT_READ = (name) => 'You can see that ' + name + ' is there, but not read it.';
 const NO_MESSAGES = (name) => name + ' does not accept messages from here.';
 
 // ---- transcript items. Everything below turns a sidecar row or a tail record into
@@ -1655,7 +1660,7 @@ function todoRows(todo) {
 }
 const STOPPING_MS = 10000;   // a hermes agent that still works this long after a stop gets its button back
 // The live line of one open agent. It uses the busy signal of the buttons under it, so the two never disagree.
-// o: {name, canAct, comp(): the composer or null, hermes(): whether its sidecar says what runs, working()}.
+// o: {name, canAct(agent): whether it may be stopped from here, comp(): the composer or null, hermes(): whether its sidecar says what runs, working()}.
 function liveLine(o) {
   let agent = null, doing = {}, asked = 0, posting = false, failed = null, open = {}, packing = null;
   const line = liveRow(stop);
@@ -1678,7 +1683,7 @@ function liveLine(o) {
     const ask = agent.ask;
     if (ask && ask.id !== open.id) open = {id: ask.id, since: Date.now() - ask.age * 1000};
     packing = agent.compacting == null ? null : packing || Date.now() - agent.compacting * 1000;
-    const can = o.canAct && !!o.comp() && (hermes ? agent.can_steer : agent.can_stop);
+    const can = o.canAct(agent) && !!o.comp() && (hermes ? agent.can_steer : agent.can_stop);
     const state = agent.status === 'grey' ? {state: 'off', label: 'Offline', what: agent.age != null ? 'Last seen ' + ago(agent.age) : ''}
       : ask ? {state: 'wait', label: ask.can && ask.options.length ? 'Waiting for your answer' : 'Waiting for an answer', since: open.since}
       : paneNeeds(agent) ? {state: 'wait', label: 'Waiting for you at the pane'}
@@ -2920,6 +2925,8 @@ function viewShell(o) {
 
 const newer = (a, b) => a && a.last_beat > b.last_beat ? a : b;
 export function mount(el0, ctx = {}) {
+  const hostActs = !!ctx.canAct;
+  ctx = {...ctx};   // from here on canAct says whether the open agent takes a message from this reader
   const standalone = !ctx.openAgent;
   const navigate = standalone ? (route) => { location.hash = '#' + encodeURIComponent(route); } : ctx.openAgent;
   const hrefOf = (route) => standalone ? '#' + encodeURIComponent(route)
@@ -2945,7 +2952,7 @@ export function mount(el0, ctx = {}) {
   wrap.append(listCard, detail);
   el0.replaceChildren(style, wrap);
 
-  let stopped = false, route = parseRoute(routeNow()), shown = null, view = null, agents = [];
+  let stopped = false, route = parseRoute(routeNow()), shown = null, shownMay = '', view = null, agents = [];
   let shell = null, viewStatus = null, replies = [], session = null, working = false, hermesComp = false, gone = false;
   let sessions = [], cfgInfo = {}, pane = null, nowLine = null, card = null;
   const items = new Map();
@@ -3003,11 +3010,12 @@ export function mount(el0, ctx = {}) {
     } catch (err) { if (shell === mine) { mine.setPane(false); mine.setNote('The pane did not load. Reload the page to try again. ' + err.message); } }
   }
 
-  const commandsOf = (agent) => ({can: ctx.canAct && agent.can_command || [], command: agent.command,
+  const commandsOf = (agent) => ({can: mayDo(agent, 'compact', hostActs) && agent.can_command || [], command: agent.command,
     free: agent.status !== 'busy' && agent.status !== 'grey' && agent.compacting == null && !agent.ask});
   function updateHead(agent) {
+    ctx.canAct = mayDo(agent, 'message', hostActs);
     if (!shell) return;
-    const hasPane = !!(agent.pane_url && agent.pane_open && ctx.canAct);
+    const hasPane = !!(agent.pane_url && agent.pane_open && mayDo(agent, 'pane', hostActs));
     card.set(agent.ask, hasPane);
     shell.setPaneState(hasPane, paneNeeds(agent), !!agent.ask);
     const info = describe(agent, summaryOf(agent.name));
@@ -3019,16 +3027,16 @@ export function mount(el0, ctx = {}) {
     nowLine.set(agent);
     if (!comp) return;
     if (hermesComp) {
-      comp.update(ctx.canAct && agent.can_steer, ctx.canAct ? NO_MESSAGES(agent.name) : READ_ONLY, replies, [], '');
+      comp.update(ctx.canAct && agent.can_steer, ctx.canAct ? NO_MESSAGES(agent.name) : READ_ONLY(agent), replies, [], '');
       comp.working(working);
     } else {
-      comp.update(ctx.canAct, READ_ONLY, replies, agent.steer_messages, steerHint(agent));
+      comp.update(ctx.canAct, READ_ONLY(agent), replies, agent.steer_messages, steerHint(agent));
       comp.working(interruptible(agent));
     }
   }
 
   async function showAgent(agent) {
-    shown = agent.name;
+    shown = agent.name; shownMay = String(agent.may); ctx.canAct = mayDo(agent, 'message', hostActs);
     comp = null; viewStatus = null; session = route.session || null; working = hermesComp = gone = false; sessions = []; cfgInfo = {};
     const live = agent.can_tail || agent.can_view;
     closePane();
@@ -3047,7 +3055,7 @@ export function mount(el0, ctx = {}) {
       return got;
     }, () => !stopped && shell === mine && mine.details && mine.details.tab ? mine.details : null, agent.name);
     shell.setActions([{label: 'Copy link', run: () => copyLink(agent.name)}]);
-    nowLine = liveLine({name: agent.name, canAct: ctx.canAct, comp: () => comp, hermes: () => hermesComp, working: () => working});
+    nowLine = liveLine({name: agent.name, canAct: (a) => mayDo(a, 'stop', hostActs), comp: () => comp, hermes: () => hermesComp, working: () => working});
     card = askCard({answer: (body) => agentPost(base, agent.name, 'answer', body), onPane: () => mine.setPane(true)});
     shell.setLive(nowLine.row, card.root);
     detail.classList.add('full');
@@ -3070,7 +3078,7 @@ export function mount(el0, ctx = {}) {
     }
     if (!agent.can_view) {
       updateHead(agent);
-      shell.log.append(el('p', 'adir-note', agent.kind === 'hermes'
+      shell.log.append(el('p', 'adir-note', !mayDo(agent, 'read', true) ? NOT_READ(agent.name) : agent.kind === 'hermes'
         ? agent.name + ' has not registered a live view, so only its presence shows here.'
         : agent.name + ' does not share its transcript, so only its presence shows here.'));
       if (comp) shell.col.append(comp.form);
@@ -3081,7 +3089,7 @@ export function mount(el0, ctx = {}) {
     const acts = viewActions(api, () => session);
     hermesComp = true;
     comp = composer({name: agent.name, max: 8000, slash: true, signal: ctx.signal,
-      send: acts.say, interrupt: acts.interrupt, stop: acts.stop});
+      send: acts.say, ...(mayDo(agent, 'stop', true) && {interrupt: acts.interrupt, stop: acts.stop})});
     shell.col.append(comp.form);
     shell.setNote('Connecting to ' + agent.name + '…');
     updateHead(agent);
@@ -3135,6 +3143,10 @@ export function mount(el0, ctx = {}) {
       return;
     }
     if (gone && shell) { gone = false; shell.setNote(''); }
+    if (shown === agent.name && shownMay !== String(agent.may)) {   // other rights by now: draw it anew, a draft stays
+      if (view) { view.destroy(); view = null; }
+      shown = null;
+    }
     if (shown !== agent.name) showAgent(agent);
     else updateHead(agent);
   }
@@ -3518,26 +3530,34 @@ export function foldResults(items) {
 }
 
 export function quickView(el0, agentName, ctx = {}) {
+  const hostActs = !!ctx.canAct;
+  ctx = {...ctx};   // as in mount()
   const base = ctx.baseUrl || '/';
   site.ticket = ctx.ticketUrl || null;
   const api = base + 'api/a/' + encodeURIComponent(agentName) + '/';
   const summaryOf = () => { try { return ctx.agentSummary ? ctx.agentSummary(agentName) : null; } catch (e) { return null; } };
   let stopped = false, started = false, session = null, running = false, agent = null, gone = false,
-    replies = [], comp = null, mode = null, feed = null, cfgInfo = {};
+    replies = [], comp = null, mode = null, feed = null, cfgInfo = {}, shownMay = '', shell, nowLine, card;
   const controller = new AbortController();
   const acts = viewActions(api, () => session);
-  const shell = viewShell({name: agentName, quick: true,
-    onSteps: () => !!(feed && feed.toggleSteps()),
-    onEvery: () => !!(feed && feed.toggleEvery && feed.toggleEvery())});
-  const nowLine = liveLine({name: agentName, canAct: ctx.canAct, comp: () => comp, hermes: () => mode === 'view', working: () => running});
-  const card = askCard({answer: (body) => agentPost(base, agentName, 'answer', body)});
-  shell.setLive(nowLine.row, card.root);
   const wrap = el('div', 'aqv');
   // Presence errors (the poller clears its own on every success) stay apart from stream notes.
   const error = el('p', 'aqv-sub');
   error.setAttribute('role', 'status');
-  shell.col.insertBefore(error, shell.log);
-  wrap.append(shell.ov);
+  // An empty view. The next show() fills it.
+  function frame() {
+    if (feed) { feed.destroy(); feed = null; }
+    started = running = false; session = comp = mode = null; cfgInfo = {};
+    shell = viewShell({name: agentName, quick: true,
+      onSteps: () => !!(feed && feed.toggleSteps()),
+      onEvery: () => !!(feed && feed.toggleEvery && feed.toggleEvery())});
+    nowLine = liveLine({name: agentName, canAct: (a) => mayDo(a, 'stop', hostActs), comp: () => comp, hermes: () => mode === 'view', working: () => running});
+    card = askCard({answer: (body) => agentPost(base, agentName, 'answer', body)});
+    shell.setLive(nowLine.row, card.root);
+    shell.col.insertBefore(error, shell.log);
+    wrap.replaceChildren(shell.ov);
+  }
+  frame();
   el0.replaceChildren(el('style', null, QUICK_CSS), wrap);
 
   function paintSummary() {
@@ -3553,8 +3573,9 @@ export function quickView(el0, agentName, ctx = {}) {
 
   function paintComposer() {
     if (!comp || !agent) return;
+    ctx.canAct = mayDo(agent, 'message', hostActs);
     const ok = !!ctx.canAct && (mode === 'tail' ? agent.can_steer_pull : agent.can_steer);
-    comp.update(ok, ctx.canAct ? NO_MESSAGES(agentName) : READ_ONLY,
+    comp.update(ok, ctx.canAct ? NO_MESSAGES(agentName) : READ_ONLY(agent),
       replies, agent.steer_messages, mode === 'tail' ? steerHint(agent) : '');
     comp.working(mode === 'view' ? running : interruptible(agent));
   }
@@ -3564,7 +3585,7 @@ export function quickView(el0, agentName, ctx = {}) {
     mode = 'tail';
     feed = tailView(shell.log, {name: agentName, from: agent.pane_from, picture: pictureFrom(base, agentName, () => agent),
       url: base + 'api/agents/' + encodeURIComponent(agentName) + '/transcript',
-      onAgent: (a) => { if (a && !stopped) { agent = a; paintSummary(); paintComposer(); } }, onDoing: (d) => nowLine.doing(d),
+      onAgent: (a) => { if (a && !stopped) { agent = a; show(); } }, onDoing: (d) => nowLine.doing(d),
       limit: QUICK_ROWS, onNow: (id) => comp && comp.now(id), onRetry: (id) => comp && comp.retry(id),
       onNote: (text) => shell.setNote(text), onPaint: () => shell.refind(), onCount: (n) => shell.setHidden(n)});
   }
@@ -3572,11 +3593,12 @@ export function quickView(el0, agentName, ctx = {}) {
   // hermes: the sidecar's event stream, through this module's proxy, in the tab's own renderer.
   async function startView() {
     mode = 'view';
+    const mine = shell;
     try {
       const r = await viewFetch(api + 'cfg', {signal: controller.signal});
       const cfg = await r.json();
       if (!r.ok) throw new Error(cfg.error || 'HTTP ' + r.status);
-      if (stopped) return;
+      if (stopped || shell !== mine) return;
       session = cfg.session && cfg.session !== '*' ? cfg.session : cfg.main;
       cfgInfo = {host: text0(cfg.host), model: text0(cfg.model)};
       if (agent) paintSummary();
@@ -3587,8 +3609,29 @@ export function quickView(el0, agentName, ctx = {}) {
         onPaint: () => shell.refind(),
         onWork: (w) => { running = !!w; if (agent) paintSummary(); paintComposer(); }});
     } catch (err) {
-      if (!stopped) shell.setNote('Live view unavailable: ' + err.message);
+      if (!stopped && shell === mine) shell.setNote('Live view unavailable: ' + err.message);
     }
+  }
+
+  function show() {
+    if (started && shownMay !== String(agent.may)) frame();   // other rights by now: draw it anew, a draft stays
+    if (!started) {
+      started = true; shownMay = String(agent.may);
+      if (agent.can_tail) startTail();
+      else if (agent.can_view) startView();
+      else shell.setNote(mayDo(agent, 'read', true) ? agentName + ' does not share its transcript, so only its presence shows here.' : NOT_READ(agentName));
+      if (agent.can_steer_pull && mode === 'tail') {
+        comp = composer({name: agentName, signal: controller.signal, sink: () => feed && feed.note,
+          ...steerOpts(base, agentName, () => agent)});
+        comp.recall(agent.steer_messages);
+      } else if (mode === 'view') {
+        comp = composer({name: agentName, max: 8000, slash: true, signal: controller.signal,
+          send: acts.say, ...(mayDo(agent, 'stop', true) && {interrupt: acts.interrupt, stop: acts.stop})});
+      }
+      if (comp) shell.col.append(comp.form);
+    }
+    paintSummary();
+    paintComposer();
   }
 
   const stopPoll = poller(ctx, (agents, quick) => {
@@ -3601,23 +3644,7 @@ export function quickView(el0, agentName, ctx = {}) {
       return;
     }
     if (gone) { gone = false; shell.setNote(''); }
-    if (!started) {
-      started = true;
-      if (agent.can_tail) startTail();
-      else if (agent.can_view) startView();
-      else shell.setNote(agentName + ' does not share its transcript, so only its presence shows here.');
-      if (agent.can_steer_pull && mode === 'tail') {
-        comp = composer({name: agentName, signal: controller.signal, sink: () => feed && feed.note,
-          ...steerOpts(base, agentName, () => agent)});
-        comp.recall(agent.steer_messages);
-      } else if (mode === 'view') {
-        comp = composer({name: agentName, max: 8000, slash: true, signal: controller.signal,
-          send: acts.say, interrupt: acts.interrupt, stop: acts.stop});
-      }
-      if (comp) shell.col.append(comp.form);
-    }
-    paintSummary();
-    paintComposer();
+    show();
   }, error);
 
   const cleanup = () => {

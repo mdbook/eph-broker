@@ -116,7 +116,12 @@ and a path without a line is a 404 for everybody. Without a rules file the looku
 - **It fails closed.** A broken, unreadable or deleted file leaves the last good rules in force, also after a restart.
 - **Endpoints with a check of their own** (`/event`, `/webhooks/*`, `/rerun`, `/drain` and so on) never ask the rules.
   Whoever has the rerun token can act on every ticket.
-- **A stream that is open** runs on when the rules change, for at most `BROKER_STREAM_MAX_S`. Then the new rules count.
+- **A stream that is open** is checked again before it sends something, at most once a second, and ends with the right to it.
+- **The Agents module filters by agent itself**, from the rights that the broker sends in `X-Viewer-Access`. A client's own
+  copy of that header is dropped. A module that does not say it can do this is open only to who may read every agent. The
+  broker learns that from the health check every 10 seconds, so don't replace an external module by an older version
+  while limited people use it: stop it first.
+- **The live terminal is not under these rules yet.** The pane server's own group decides.
 - **Repos go by their folder's name**, so two checkouts with the same name are one repo to the rules.
 - **The access log** (`access/access-log.jsonl` beside the journal) has every change of the rules, every action and refused
   tries. It names agents and people, and never holds a message text or a token.

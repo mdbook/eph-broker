@@ -128,7 +128,7 @@ class UI(ViewerTest):
         assert not UIAuth(socket_peer=False, basic=b'demo:password').can_act({'X-Viewer-Can-Act': '1'})
         script = request(directory, '/ui.js', 'X-Forwarded-User: operator\r\n')[1]
         assert b'Waiting for ' in script and b'next tool call' in script and b"'Read'" in script
-        assert b'input.maxLength = opts.max || 4000' in script and b'comp.update(ctx.canAct, READ_ONLY' in script
+        assert b'input.maxLength = opts.max || 4000' in script and b'comp.update(ctx.canAct, READ_ONLY(agent)' in script
         assert b'if (agent.can_steer_pull)' in script and b'b.disabled = !canSend || busy' in script
         assert b"const ok = !!ctx.canAct && (mode === 'tail' ? agent.can_steer_pull : agent.can_steer)" in script
 

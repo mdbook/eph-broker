@@ -120,6 +120,33 @@ def somewhere(caller, permission, rules, now=None):
         for r in rules_for(caller, rules, now))
 
 
+def for_module(caller, rules, agents, may=AGENT_PERMISSIONS, now=None):
+    """What the caller may do with agents, for a module that checks it itself (viewer/access.py reads it): the value of the
+    header X-Viewer-Access. A module doesn't know the boxes, so what a rule with "box:" gives is said by name.
+
+    `agents()` gives {agent: the boxes it could be on} and is only asked for such a rule. An agent that it doesn't have is
+    not covered by one. `may`: leave out all other permissions."""
+    now = time.time() if now is None else now
+    may = may if caller.kind == "person" else may & READING
+    short = lambda permissions: sorted(p[len("agents."):] for p in permissions)
+    out, boxed = [], False
+    for rule in rules_for(caller, rules, now):
+        if not rule.may & may or rule.agents == NOWHERE:
+            continue
+        if any(name.startswith("box:") for name in rule.agents.names):
+            boxed = True
+            continue
+        names = sorted(rule.agents.names)
+        out.append({"may": short(rule.may & may), **({"all": True, "except": names} if rule.agents.all else {"only": names})})
+    by_rights = {}
+    for name, hosts in sorted(agents().items()) if boxed else ():
+        rights = tuple(short(p for p in may if all(can(caller, p, rules, agent=name, box=box, now=now) for box in hosts)))
+        if rights:
+            by_rights.setdefault(rights, []).append(name)
+    out += [{"may": list(rights), "only": names} for rights, names in sorted(by_rights.items())]
+    return {"v": 1, "rules": out}
+
+
 def visible(caller, permission, rows, rules, thing, now=None):
     """The rows this caller has the permission on. `thing(row)` gives can()'s keywords for a row."""
     return [row for row in rows if can(caller, permission, rules, now=now, **thing(row))]

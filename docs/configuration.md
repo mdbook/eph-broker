@@ -1098,7 +1098,12 @@ sees half of one. At least one rule without an end date has to make a person or 
 - **To go back to the group settings**, set `BROKER_ACCESS_FILE=off` and restart. Deleting the file is not enough.
 - **Limited rules hide without a trace.** Somebody whose rules leave out an agent or some work finds neither in any list,
   count or error of the broker. A title or status line that names a hidden agent is left out. A ticket that waits has no
-  known repo yet, so with rules for some repos it shows up once its run starts. Modules stay closed for them.
+  known repo yet, so with rules for some repos it shows up once its run starts.
+- **The Agents tab follows the same rules**, for each agent and each button. Its own group (`BROKER_MODULE_AGENTS_GROUP`)
+  still decides who gets the tab at all, and `AGENTDIR_ANSWER_USERS` is not used any more: give `agents.answer`. Upgrade the
+  viewer together with the broker. An older one, or [another module](modules.md#module-server-contract) that can't filter,
+  stays closed to people with limited rules. The live terminal still goes by the pane server's own group.
+- **An open transcript closes within seconds** when the right to it ends.
 - `BROKER_STREAM_GROUP` and `BROKER_ACTIONS_GROUP` are not used any more, the log says so once. A module's own group still
   counts on top of the rules.
 

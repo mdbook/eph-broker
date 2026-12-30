@@ -14,6 +14,10 @@
   errors and titles are filtered for each caller. Every row in `/state` says in `may` what the caller can do with it, and the
   dashboard draws its buttons from that. The broker now keeps the kind and repo of each run. Older history has neither, so
   only a rule for all work shows it.
+- With access rules, the Agents tab hides agents too, and shows only the buttons that somebody may use on each one. An open
+  transcript closes when the right to it ends. Upgrade the viewer together with the broker: an older viewer stays closed to
+  people with limited rules. Other modules can do the same, see [docs/modules.md](docs/modules.md#module-server-contract).
+  `AGENTDIR_ANSWER_USERS` does not count while there are rules, the permission `agents.answer` does.
 - Signing in through the broker: the dashboard has a sign-out link, and says so when a transcript stops because you are
   signed out. A sessions file that can't be read for a moment no longer signs everybody out, and a broken one is kept as
   `oidc-sessions.json.unreadable`. While the provider does not answer, or what is in front of it

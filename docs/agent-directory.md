@@ -878,7 +878,10 @@ The command can reach agents on any box, so one server can take messages for age
   (comma-separated CIDRs) plus the identity header your proxy sets (`AGENTDIR_IDENTITY_HEADER`,
   here `X-Forwarded-User` by default). A trusted proxy must strip
   spoofed headers and authenticate users. Nontrusted peers cannot use forward-auth headers.
-  Use TLS for remote browser access. `/healthz` is public and contains only `{"ok":true}`.
+  Use TLS for remote browser access. `/healthz` is public and contains only `{"ok":true}`. The `"access":1` of
+  socket mode is not there, because a standalone UI ignores the broker's
+  [access rules](modules.md#module-server-contract): whoever passes its login sees every agent. A broker with rules
+  that has one as a module opens it only for people who may read all agents.
 
 UI routes are `/healthz`, the page's own files (`/ui.js`, `/pane.js`, `/transcript.js`, `/transcript.css`,
 `/vendor/...`, `/hermes-ui/...`, and `/` in standalone mode), `/fleet-index`, `/api/agents`,
@@ -955,7 +958,9 @@ serves its HTML or JavaScript, so a compromised agent cannot run script in the b
   `search`, `browse`, `skill`, `queue`, `cmds` and `brand`. The query string passes through.
 * `POST /api/a/NAME/ROUTE` for `say`, `stop`, `steer` and `cmd`, JSON only. Allowed only when the
   module host sends `X-Viewer-Can-Act: 1` (the broker actions permission) and the agent registered
-  the `steer` cap. Standalone mode ignores that header and is read-only.
+  the `steer` cap. Standalone mode ignores that header and is read-only. With
+  [access rules](configuration.md#access-rules) each route needs its own right on that agent instead. A message that starts
+  with `/` then counts as a command, because the sidecar may run it as one, and the query string of a POST is dropped.
 
 Each request connects to the registered address again (allowlist checked and pinned), sets
 `Host` to the `view_url` host, adds the forward-auth and proxy-secret headers below, and on POST

@@ -10,7 +10,7 @@ settings are not used, except a module's group, which stays in force on top.
 What a caller may not see answers exactly like a name that does not exist (_made_up), before any work is done for it.
 What they may see but not do is a 403. A caller without a name or without a rule gets a 401, and a page says why.
 """
-import collections, logging, math, os, re, threading, time, urllib.parse
+import collections, json, logging, math, os, re, threading, time, urllib.parse
 
 import access
 import access_file
@@ -134,7 +134,12 @@ class Request:
         self.user = ""                          # the name for logs and modules, set by the check
         self._caller = None
         self._view = None
+        self._module_access = ()                # what module_access() gives, () until it is needed
+        self._looked, self._valid = float("-inf"), True         # still_valid(): when it last looked, and what it found
         self.host = getattr(broker, "module_host", None)
+        # Module.access is read once, like the rules: a health check in the middle of a request can change it, and who was
+        # let in because the module filters must not then reach it without X-Viewer-Access.
+        self._filtering = {id(m) for m in self.host.modules.values() if getattr(m, "access", False)} if self.host else set()
         on = self.route.on if self.route else ""
         self.module = self.host.modules.get(self.rest.partition("/")[0]) if self.host and on == "module" else None
         self.subject = self._subject(on)
@@ -260,7 +265,8 @@ class Request:
         if route.on == "module":
             if self.module is None or not self.opens(self.module):
                 return self._denied(404, {"error": "not found"}, "hidden")
-            return None if self.method == "GET" or self.may_act() else self._denied(403, NOT_HERE, "no-permission")
+            return None if self.method == "GET" or self._filters(self.module) or self.may_act() \
+                else self._denied(403, NOT_HERE, "no-permission")
         if route.on == "body":                  # refused_in() asks again once the body says which run
             allowed = all(access.somewhere(self.caller, p, self.rules) for p in route.needs)
         elif route.on:
@@ -325,29 +331,55 @@ class Request:
 
     # ------------------------------------------------------------ for the handlers
 
+    def _filters(self, module):
+        """Whether a dashboard module goes by X-Viewer-Access itself, as its /healthz said when this request came in."""
+        return id(module) in self._filtering
+
     def opens(self, module):
-        """Whether the caller may open a dashboard module. No module can filter by agent yet, so with rules it takes the
-        right to read every agent, later ones too, and the module's own group on top."""
+        """Whether the caller may open a dashboard module. With rules one that filters by agent (Module.access) opens for
+        everybody who sees an agent. Any other can't hide one, so it takes the right to read every agent, later ones too.
+        The module's own group stays in force on top."""
         if self.rules is None:
             import modhost
             return modhost.allowed(self.headers, module)[0]
         group = (os.getenv(module.config["group_var"]) or "").strip()
-        return self.can("agents.read") and self.caller.kind == "person" and bool(group) and group in self.caller.groups
+        allowed = access.somewhere(self.caller, "agents.see", self.rules) if self._filters(module) else self.can("agents.read")
+        return allowed and self.caller.kind == "person" and bool(group) and group in self.caller.groups
 
     def may_act(self):
-        """Whether the caller may act in a module that opens for them: with rules, only with every agent permission."""
+        """Whether the caller may act in a module that opens for them: with rules, only with every agent permission. One
+        that filters by agent goes by module_access() instead."""
         import actions
         import modhost
         if self.rules is None:
             return modhost.can_act(self.headers)
         return actions.enabled() and all(self.can(p) for p in access.AGENT_PERMISSIONS)
 
+    def module_access(self):
+        """The value of X-Viewer-Access for this request, None when the module is not told: without rules, or because it
+        doesn't know the header."""
+        if self._module_access == ():
+            self._module_access = json.dumps(self.view.module_access(), separators=(",", ":")) \
+                if self.view and self.module and self._filters(self.module) else None
+        return self._module_access
+
     def _has_session(self):
         return self.rules is None or self.caller.kind == "person"
 
     def still_valid(self):
-        """Whether a long answer may go on. A token or a local script has no session that could end."""
-        return not self._has_session() or identity.still_valid(self.headers)
+        """Whether a long answer may go on. It may not once the session is over, or once the rules, as they are now, would
+        refuse the same request. For a module the broker doesn't know which agent an answer is about, so there any change
+        of what the module was told ends it: the browser asks again by itself. The rules are asked at most once in
+        access_file.CHECK_S. A token or a local script has no session that could end."""
+        if self._has_session() and not identity.still_valid(self.headers):
+            return False
+        now = time.monotonic()
+        if self._valid and now - self._looked >= access_file.CHECK_S:
+            self._looked = now
+            if self.rules is not None or access_file.RULES.current() is not None:
+                again = Request(self.handler, self.broker, self.method, self.path)
+                self._valid = again.refusal is None and again.module_access() == self.module_access()
+        return self._valid
 
     def time_left(self):
         return identity.time_left(self.headers) if self._has_session() else math.inf

@@ -1735,7 +1735,7 @@ function detailsPanel(o) {
       b.dataset.k = 'do' + what; b.disabled = !live.free || !!busy; row.append(b);
     }
     const text = refused || (sent && now.state === 'failed' ? now.note || 'it did not say why' : '');
-    const note = el('p', 'ov-lead', text ? 'Not done: ' + text + '.' : live.free || busy ? '' : 'Possible once ' + o.name + ' is idle.');
+    const note = el('p', 'ov-lead', text ? 'Not done: ' + text + '.' : sent && now.state === 'sent' ? 'Sent, but ' + now.note + '.' : live.free || busy ? '' : 'Possible once ' + o.name + ' is idle.');
     note.setAttribute('role', 'status'); note.hidden = !note.textContent;
     return [row, note];
   }

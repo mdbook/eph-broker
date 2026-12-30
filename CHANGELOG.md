@@ -5,7 +5,8 @@
 - The release canary's result has two new fields, `gate_decisions` and `gate_stops`: how many tool calls the Portcullis gate
   answered in the run, and how many stops it had. See [docs/drain.md](docs/drain.md#one-shot-release-canary).
 - The Details panel on the Agents page can have **Compact** and **Clear** buttons for an idle Claude Code agent. Off until the
-  agent registers with `--page-commands compact,clear`. See [docs/agent-directory.md](docs/agent-directory.md#compact-and-clear).
+  agent registers with `--page-commands compact,clear`. A word that is not submitted is deleted from the prompt again, also for
+  messages that start a turn. See [docs/agent-directory.md](docs/agent-directory.md#compact-and-clear).
 - The Agents page has a Details panel (the model and context in the header, or `d`): context, model, effort, permissions,
   time, cost, folder and branch, the files the session changed with the edits, its helpers and background commands, and its
   skills. An agent's notes show only with `agentdir tail --share-memory DIR`. `AGENTDIR_CONTEXT_WINDOWS` adds a percentage for

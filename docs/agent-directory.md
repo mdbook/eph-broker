@@ -420,8 +420,15 @@ way: the page sends one of the two words, and the client checks it against its o
 with `compact` or `clear` added, under the same rules as `stop`. A click is typed once at most. It is dropped when the agent
 starts on something else first, and it is not kept over a restart of the directory.
 
+`tmux_turn` looks at the pane once more before it presses Enter. When a turn has started meanwhile, or the prompt does not hold
+exactly the word, it deletes its own word again and says why. Text somebody else types stays. Clear is also refused while a
+background command runs, and in a pane too short to show whether a turn has started (about 11 rows). After Enter it waits for
+the prompt to let go of the word. If the pane does not show that, the panel says "Sent, but its pane did not show whether it was
+taken".
+
 `POST /api/agents/NAME/command` takes `{what: "compact"}` and answers `{ok: true, state: "asked"}`. Beat responses carry
-`steer_command: {id, what}` until the client reports `steer_commanded: {id, ok, note}`. The client names what it allows in
+`steer_command: {id, what}` until the client reports `steer_commanded: {id, ok, note}`. A note with `ok: true` means sent, but
+not seen to be taken; an interrupt command of your own says that with a line of output and exit 0. The client names what it allows in
 `steer_box`, and the agent list shows that as `can_command`. The directory and the clients can be upgraded in any order.
 
 ### Questions and permissions

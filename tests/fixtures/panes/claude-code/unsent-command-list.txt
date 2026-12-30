@@ -1,0 +1,14 @@
+
+✻ Cooked for 2s · done 9:11 PM
+
+────────────────────────────────────────────────────────────────────────────────
+❯{NBSP}/compact
+────────────────────────────────────────────────────────────────────────────────
+  ❯ /compact                        Free up context by summarizing the
+                                    conversation so far
+    /autocompact                    Set how full the context gets before
+                                    auto-summarizing
+    /computer-use                   Read this skill before the first step of
+                                    any request to do something in an app on …
+    …erification-before-completion  Run the verifying command and read its
+                                    output before claiming done/fixed/passing…

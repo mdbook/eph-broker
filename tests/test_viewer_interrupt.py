@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
+from fleetctl.panes import ClaudeCodeClassifier
 from fleetctl.runtime import PaneFacts
 from viewer import auth, steer
 from viewer.clients import tmux_turn
@@ -376,11 +377,42 @@ class Interrupt(ViewerTest):
         client.call('beat', {'status': 'idle'})
         assert failed()['note'] == 'no answer from the agent'
         directory.queue_message('demo', 'read this first', 'operator')
-        with self.assertRaisesRegex(Refused, 'message still waits'):
-            directory.command('demo', 'clear')
+        entry = directory.entries['demo']
+        for state in ('pending', 'queued', 'waking'):
+            entry['messages'][-1]['state'] = state
+            with self.assertRaisesRegex(Refused, 'message still waits'):
+                directory.command('demo', 'clear')
+        entry['messages'].clear()
+        for key in ('compacting', 'ask'):
+            entry[key] = {}
+            with self.assertRaisesRegex(Refused, 'it is working'):
+                directory.command('demo', 'clear')
+            del entry[key]
+        assert directory.command('demo', 'clear')['state'] == 'asked'
         for bad in ([], {'ok': 1}, {'ok': True, 'note': 3}):
             with self.assertRaisesRegex(ValueError, 'invalid command report'):
                 client.call('beat', {'steer_commanded': bad})
+
+    def test_a_command_nobody_saw_taken_is_only_sent(self):
+        directory, client = self.agent()
+        client.state['page_commands'] = ['compact']
+        client.call('beat', {'status': 'idle'})
+        shown = lambda: directory.snapshot()[0].get('command')
+        self.answers['compact'] = (0, b'its pane did not show whether it was taken\n')
+        directory.command('demo', 'compact')
+        first = directory.entries['demo']['command']['id']
+        with self.run_command(client):
+            assert self.pull(client) and not self.pull(client)
+        assert shown() == dict(what='compact', state='sent', note='its pane did not show whether it was taken')
+        assert directory.command('demo', 'compact')['state'] == 'asked'   # it does not stand in the way of the next one
+        client.call('beat', {'steer_commanded': {'id': first, 'ok': True, 'note': ''}})
+        assert shown() == dict(what='compact', state='asked'), 'the report of an older click'
+        with self.run_command(client):
+            self.pull(client)
+        assert shown()['state'] == 'sent'
+        self.now += INTERRUPT_S
+        client.call('beat', {'status': 'idle'})
+        assert shown() is None
 
     def test_a_command_needs_a_person_who_may_act(self):
         from test_viewer_ui import request
@@ -389,10 +421,10 @@ class Interrupt(ViewerTest):
         client.call('beat', {'status': 'idle'})
         body = b'{"what": "clear"}'
 
-        def post(act):
-            headers = 'X-Forwarded-User: operator\r\nContent-Type: application/json\r\nContent-Length: %d\r\n' % len(body)
+        def post(act, kind='application/json'):
+            headers = 'X-Forwarded-User: operator\r\nContent-Type: %s\r\nContent-Length: %d\r\n' % (kind, len(body))
             return request(directory, '/api/agents/demo/command', headers + 'X-Viewer-Can-Act: 1\r\n' * act, method='POST', body=body)[0]
-        assert post(False) == 403 and 'command' not in directory.snapshot()[0]
+        assert post(False) == 403 and post(True, 'text/plain') == 415 and 'command' not in directory.snapshot()[0]
         assert post(True) == 200 and directory.snapshot()[0]['command'] == dict(what='clear', state='asked')
 
     def agent_without_command(self):
@@ -404,9 +436,11 @@ class Interrupt(ViewerTest):
 
 
 class Pane:
-    """A Claude Code pane: screens by name, then its prompt once something is typed."""
-    def __init__(self, *screens, after=(), echo=None, copy=True):
+    """A Claude Code pane: screens by name, then its prompt once something is typed. `typed_screen` names a recording to
+    show meanwhile, `above` is what stands over the prompt by then, `enter` is what Enter leaves in the prompt."""
+    def __init__(self, *screens, after=(), echo=None, copy=True, typed_screen=None, above=None, enter='', style='%s'):
         self.screens, self.after, self.echo, self.copy = list(screens), list(after), echo, copy
+        self.typed_screen, self.above, self.enter, self.style = typed_screen, above, enter, style
         self.keys, self.typed = [], ''
 
     def pane_facts(self, name):
@@ -416,17 +450,23 @@ class Pane:
         return self.copy
 
     def capture_styled(self, name):
+        def screen(name):
+            return (PANES / (name + '.txt')).read_text(encoding='utf-8').replace('{NBSP}', '\u00a0')
+        if self.typed and self.typed_screen:
+            return screen(self.typed_screen)
         if self.typed:
-            return '─' * 40 + '\n❯ ' + self.typed + '\n' + '─' * 40 + '\n'
-        name = self.screens.pop(0) if len(self.screens) > 1 else self.screens[0]
-        return (PANES / (name + '.txt')).read_text(encoding='utf-8').replace('{NBSP}', '\u00a0')
+            above = self.above or ClaudeCodeClassifier().above_prompt(screen(self.screens[-1]))
+            return above + '\n' + '─' * 40 + '\n❯ ' + self.style % self.typed + '\n' + '─' * 40 + '\n'
+        return screen(self.screens.pop(0) if len(self.screens) > 1 else self.screens[0])
 
     def send_keys(self, name, *keys):
         self.keys += keys
         if keys == ('Escape',) and self.after:
             self.screens = self.after
         elif 'BSpace' in keys:
-            self.typed = ''
+            self.typed = self.typed[:-len(keys)]
+        elif keys == ('Enter',):
+            self.typed = self.enter
         return True
 
     def send_literal(self, name, text):
@@ -439,7 +479,7 @@ class TmuxTurn(ViewerTest):
     def turn(self, pane, step):
         clock = iter(range(1000))
         try:
-            getattr(tmux_turn.Turn(pane, 'demo', clock=lambda: next(clock), sleep=lambda s: None), step)()
+            return getattr(tmux_turn.Turn(pane, 'demo', clock=lambda: next(clock), sleep=lambda s: None), step)()
         except tmux_turn.Refused as exc:
             return str(exc)
 
@@ -490,6 +530,69 @@ class TmuxTurn(ViewerTest):
             pane = Pane('idle-ruled', echo='/clear-something-else')
             assert 'did not take the line' in self.turn(pane, step) and 'Enter' not in pane.keys
 
+    def test_a_refusal_takes_back_exactly_its_own_word(self):
+        # As recorded: the list of commands hides the prompt's upper rule in a pane of 9 rows.
+        pane = Pane('idle-before-command-list', typed_screen='unsent-command-list')
+        assert self.turn(pane, 'compact') is None and pane.keys == ['/compact', 'Enter']
+        pane = Pane('idle-before-command-list', typed_screen='unknown-command-list-short')
+        assert self.turn(pane, 'compact') == 'its prompt did not take the line'
+        assert pane.keys == ['/compact'] + ['BSpace'] * 8 and pane.typed == ''
+        # Not exactly the word, or partly drawn dim: no Enter.
+        for style in ('\x1b[2m/\x1b[0m%.0s\x1b[39mcompact', '%s\n─── x'):
+            pane = Pane('idle-ruled', style=style)
+            assert self.turn(pane, 'compact') == 'its prompt did not take the line' and 'Enter' not in pane.keys, style
+        # Older versions draw a box around the prompt, where its exact text cannot be read.
+        pane = Pane('idle-boxed')
+        box = '╭' + '─' * 40 + '╮\n│ > %-37s │\n╰' + '─' * 40 + '╯\n'
+        with patch.object(pane, 'capture_styled', lambda name: '● Done.\n' + box % pane.typed):
+            assert self.turn(pane, 'compact') == 'its prompt did not take the line' and 'Enter' not in pane.keys
+        # Somebody else is typing there: nothing of theirs is touched, and half a command may be theirs too.
+        for echo in ('hello/compact', '/compact now', '/c'):
+            pane = Pane('idle-ruled', echo=echo)
+            assert self.turn(pane, 'compact') == 'its prompt did not take the line'
+            assert pane.keys == ['/compact'] and pane.typed == echo
+        # A program that is not Claude Code gets no keys, whatever is still on its screen.
+        pane = Pane('idle-ruled', typed_screen='unknown-command-list-short')
+        facts = [pane.pane_facts('demo')]
+        with patch.object(pane, 'pane_facts', lambda name: facts[0]._replace(command='bash' if pane.typed else 'claude')):
+            assert self.turn(pane, 'compact') and pane.keys == ['/compact']
+
+    def test_no_enter_once_a_turn_has_started(self):
+        # As recorded: with text in the prompt neither the footer nor a spinner says that an answer is being written.
+        pane = Pane('idle-before-command-list', typed_screen='unsent-command-list-in-a-turn')
+        assert self.turn(pane, 'compact') == 'it went on with something else'
+        assert pane.keys == ['/compact'] + ['BSpace'] * 8 and pane.typed == ''
+        pane = Pane('idle-ruled')
+        capture = pane.capture_styled
+        with patch.object(pane, 'capture_styled', lambda name: capture(name) + ('  esc to interrupt\n' if pane.typed else '')):
+            assert self.turn(pane, 'compact') == 'it went on with something else' and 'Enter' not in pane.keys
+        for step, count in (('clear', 6), ('resume', len(PROMPT))):
+            for above in ('❯ go on\n\n✻ Pondering…', '❯ go on\n\n● Sure.'):
+                pane = Pane('idle-ruled', above=above)
+                assert self.turn(pane, step) == 'it went on with something else', (step, above)
+                assert 'Enter' not in pane.keys and pane.keys[1:] == ['BSpace'] * count
+
+    def test_clear_needs_to_see_that_nothing_runs(self):
+        assert self.turn(Pane('busy-background-shell'), 'compact') is None
+        pane = Pane('busy-background-shell')
+        assert self.turn(pane, 'clear') == 'a background command still runs in it' and pane.keys == []
+        assert self.turn(Pane('idle-ruled', above='\n'), 'compact') is None
+        pane = Pane('idle-ruled', above='\n')
+        assert self.turn(pane, 'clear') == 'its pane is too short to see what it does'
+        assert 'Enter' not in pane.keys and pane.typed == ''
+
+    def test_a_command_counts_as_taken_only_when_the_prompt_let_go_of_it(self):
+        pane = Pane('idle-ruled', enter='/compact')
+        assert self.turn(pane, 'compact') == 'its prompt kept the line after Enter'
+        assert pane.keys == ['/compact', 'Enter'] + ['BSpace'] * 8
+        assert self.turn(Pane('idle-ruled', enter='next thing'), 'compact') is None
+        for left in ('dialog-permission', 'unknown-shell'):
+            pane = Pane('idle-ruled')
+            capture = pane.capture_styled
+            with patch.object(pane, 'capture_styled', lambda name: Pane(left).capture_styled(name) if 'Enter' in pane.keys else capture(name)):
+                assert self.turn(pane, 'compact') == 'its pane did not show whether it was taken'
+            assert pane.keys == ['/compact', 'Enter']
+
     def test_the_page_knows_the_line(self):
         # Else the line that starts a turn shows as a message somebody typed.
         script = (Path(tmux_turn.__file__).parent.parent / 'ui.js').read_text()
@@ -501,6 +604,9 @@ class TmuxTurn(ViewerTest):
         out = io.StringIO()
         with patch('fleetctl.tmux.TmuxRuntime', lambda socket: Pane('dialog-question')), contextlib.redirect_stdout(out):
             assert tmux_turn.main(['--socket', '/run/x.sock', '--session', 'demo', 'stop']) == 1
-        assert out.getvalue() == 'a question is open in its pane\n'
+            for note in (None, 'its pane did not show whether it was taken'):
+                with patch.object(tmux_turn.Turn, 'compact', lambda self: note):
+                    assert tmux_turn.main(['--session', 'demo', 'compact']) == 0
+        assert out.getvalue() == 'a question is open in its pane\nits pane did not show whether it was taken\n'
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             tmux_turn.main(['--session', 'demo', '--prompt', 'two\nlines', 'resume'])

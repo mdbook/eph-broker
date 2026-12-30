@@ -363,6 +363,9 @@ class Page(BrowserTest):
                 assert compact.is_disabled() and self.commands == ['compact', 'clear']
                 self.agent['command'] = dict(what='clear', state='failed', note='there is unsent text in its prompt')
                 page.get_by_text('Not done: there is unsent text in its prompt.').wait_for()
+                self.agent['command'] = dict(what='clear', state='sent', note='its pane did not show whether it was taken')
+                page.get_by_text('Sent, but its pane did not show whether it was taken.').wait_for()
+                assert compact.is_enabled()
                 self.agent['status'] = 'busy'
                 page.wait_for_function("[...document.querySelectorAll('.ov-db .ov-btns button')].every((b) => b.disabled)")
                 assert page.evaluate('document.documentElement.scrollWidth') == width

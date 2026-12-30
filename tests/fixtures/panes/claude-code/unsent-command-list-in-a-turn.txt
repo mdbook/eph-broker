@@ -1,0 +1,19 @@
+  looking at, and that a sudden drop in the swell meant a squall was coming off
+  the headland. She had never once been seasick, which she considered her single
+  real accomplishment.
+
+  On the last Tuesday in October, the company sent a letter. The Halden Star was
+  being retired. A new catamaran would replace her in spring, faster and
+  quieter, with a café and charging ports for phones. The letter was polite. It
+
+────────────────────────────────────────────────────────────────────────────────
+❯{NBSP}/compact
+────────────────────────────────────────────────────────────────────────────────
+  ❯ /compact                        Free up context by summarizing the
+                                    conversation so far
+    /autocompact                    Set how full the context gets before
+                                    auto-summarizing
+    /computer-use                   Read this skill before the first step of
+                                    any request to do something in an app on …
+    …erification-before-completion  Run the verifying command and read its
+                                    output before claiming done/fixed/passing…

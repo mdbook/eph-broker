@@ -37,6 +37,13 @@ EXPECTED = {
     "busy-footer-nbsp.txt": (BUSY, ""),
     "idle-footer-nbsp.txt": (IDLE, ""),
     "idle-automode-banner.txt": (IDLE, ""),
+    # Claude Code 2.1.358 at 80 columns, before and after `/compact` is typed. The list of commands covers the footer. In
+    # a pane of 9 rows it also pushes the prompt's upper rule off the screen, and during a turn nothing says so.
+    "idle-before-command-list.txt": (IDLE, ""),
+    "unsent-command-list.txt": (UNSENT, "/compact"),
+    "unknown-command-list-short.txt": (UNKNOWN, None),
+    "unsent-command-list-in-a-turn.txt": (UNSENT, "/compact"),
+    "busy-background-shell.txt": (BUSY, ""),
 }
 
 

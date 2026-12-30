@@ -634,8 +634,11 @@ class Directory:
             return dict(ok=True, state='asked')
 
     def _command(self, entry):
-        """The last command from the page, {} without one or once it worked."""
+        """The last command from the page, {} without one or once it worked. `sent`: typed, but nobody saw it taken."""
         command = entry.get('command', {})
+        if command.get('state') == 'sent' and self.clock() - command['at'] >= INTERRUPT_S:
+            del entry['command']
+            return {}
         if command.get('state') == 'asked' and self.clock() - command['at'] >= INTERRUPT_S:
             command.update(state='failed', note='no answer from the agent')
         return command
@@ -851,10 +854,13 @@ class Directory:
                     not isinstance(commanded.get('note', ''), str)):
                 raise Refused('invalid command report')
             if commanded.get('id') == entry.get('command', {}).get('id'):
-                if commanded['ok']:
+                note = one_line(commanded.get('note', ''))
+                if commanded['ok'] and note:
+                    entry['command'].update(state='sent', note=note, at=self.clock())
+                elif commanded['ok']:
                     entry.pop('command', None)
                 else:
-                    entry['command'].update(state='failed', note=one_line(commanded.get('note', '')))
+                    entry['command'].update(state='failed', note=note)
         messages = [dict(m) for m in entry['messages']]
         for message in messages:
             result = interrupted.get(message['id'])

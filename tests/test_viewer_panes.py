@@ -73,6 +73,18 @@ class Stream:
 class PaneServer(ViewerTest):
     def setUp(self):
         super().setUp()
+        # The server's threads are daemons, so stopping it does not wait for the attach commands, and those write
+        # into the temp folder on hangup. Registered here, this runs after the streams close and before the folder goes.
+        self.attached, attach = [], panes.Panes.attach
+
+        def record(*args):
+            pane = attach(*args)
+            self.attached.append(pane)
+            return pane
+        recording = patch.object(panes.Panes, 'attach', record)
+        recording.start()
+        self.addCleanup(recording.stop)
+        self.addCleanup(self.wait_for_attached)
         self.secret, self.size, self.mark = (self.tmp_path / n for n in ('secret', 'size', 'hangup'))
         self.secret.write_text(SECRET + '\n')
         self.secret.chmod(0o400)
@@ -83,6 +95,10 @@ class PaneServer(ViewerTest):
                      'secret_header': 'X-Proxy-Secret', 'secret_file': str(self.secret)},
             'targets': [{'match': 'demo(-[a-z]+)?', 'size': ['cat', str(self.size)],
                          'attach': [sys.executable, '-c', ATTACH, '{name}', str(self.mark)]}]}
+
+    def wait_for_attached(self):
+        for pane in self.attached:
+            pane.process.wait(10)
 
     def load(self, **changes):
         path = self.tmp_path / 'panes.json'
@@ -194,6 +210,21 @@ class PaneServer(ViewerTest):
         assert self.get('/demo/stream')[0] == 503
         stream.close()
         self.wait(lambda: isinstance(self.get('/demo/stream'), Stream))   # the slot comes back
+
+    def test_the_folder_outlives_a_slow_hangup(self):
+        """Cleanup waits for an attach command that is still busy with its hangup when the test is over."""
+        inner = PaneServer()
+        inner.setUp()
+        slow = ATTACH.replace('def hup(*a):\n', 'def hup(*a):\n    import time; time.sleep(0.5)\n')
+        assert slow != ATTACH
+        inner.config['targets'][0]['attach'] = [sys.executable, '-c', slow, '{name}', str(self.mark)]
+        try:
+            inner.serve()
+            inner.get('/demo/stream').until('SIZE')   # from here on it handles a hangup
+        finally:
+            clean = inner.doCleanups()
+        assert clean and not inner.tmp_path.exists()
+        assert self.mark.exists(), 'the folder went before the attach command had ended'
 
     # ---- who gets in ----
 

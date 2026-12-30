@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The Agents page has a Details panel (the model and context in the header, or `d`): context, model, effort, permissions,
+  time, cost, folder and branch, the files the session changed with the edits, its helpers and background commands, and its
+  skills. An agent's notes show only with `agentdir tail --share-memory DIR`. `AGENTDIR_CONTEXT_WINDOWS` adds a percentage for
+  Claude Code. Upgrade the directory before the clients. See [docs/agent-directory.md](docs/agent-directory.md#details).
+- The text of a transcript no longer jumps when the "Latest" button comes or goes; a click at that moment could miss.
 - The live line on the Agents page says "Compacting…" while a Claude Code agent sums up its context, and for how long. Off
   until the agent runs the `steer.py` hook on PreCompact and PostCompact too. See
   [docs/agent-directory.md](docs/agent-directory.md#mid-turn-steering-posttooluse).

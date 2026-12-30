@@ -290,8 +290,8 @@ directory and puts its path at the start of the message, so the agent has to be 
 [interrupt command](#interrupt-now), because an idle agent gets a message with pictures by starting a turn: a wake, a DM and
 the pane server carry text only. Leaving the agent's page drops pictures that were not sent yet.
 
-* Clients say what they can do in `steer_box: ["lists", "pictures"]` on a beat; the agent list shows it as `can_list` and
-  `can_attach`. With clients from before this, both stay off.
+* Clients say what they can do in `steer_box: ["lists", "details", "pictures"]` on a beat; the agent list shows it as `can_list`,
+  `can_detail` and `can_attach`. With clients from before this, they stay off.
 * Action-gated `GET /api/agents/NAME/lists` returns `{ok, ready, commands: [{name, note}], files: [...]}`. While `ready` is
   false the beat response carries `want_lists: true`, and the client answers with a signed `POST /v1/lists`
   `{commands, files}`, at most 256 KB. The lists stay in memory and are asked for again after 30 seconds.
@@ -320,6 +320,33 @@ name any picture the agent's account can read; readers of the page would see it.
   reason. The beat response names up to four in `want_pictures`. The client answers with signed `POST /v1/show`
   `{ref, at, size, data}`, one request per 180 KB, or `{ref, error}`. The directory keeps pictures in memory for ten minutes,
   64 MB for all agents together.
+
+### Details
+
+The model and context in the header open a panel beside the transcript (key `d`; on a narrow view it lies over it):
+
+* **Session:** context used, model, effort, permissions, working time, cost, folder, branch, merge request, plan limits.
+* **Changes:** the files the session edited, with the edits.
+* **Running:** the to-do list, helpers (subagents) with their last words, background commands with the end of their output.
+* **Memory:** the session's skills, and the agent's own notes if it shares them.
+
+Any agent that [tails](#transcript-tail-claude-code-codex-and-other-harnesses) its session and has a steer directory gets it,
+without a setting. The numbers come from the records the harness writes, so a line that a harness does not write is left out:
+
+* Claude Code names no context window. Set `AGENTDIR_CONTEXT_WINDOWS` for the directory to see a percentage, for example
+  `claude-opus-*=1000000,claude-*=200000` (use the sizes your plan has; the first match counts). It writes the cost only when a
+  session closes, and no plan limits at all.
+* Codex has no cost, helpers or background commands here.
+* Of a session file over 8 MB the middle is not read. Its sums say "at least".
+
+**Who sees it:** everybody who may read the transcript. It is made of the same records, with secrets masked the same way,
+plus the end of the output of background commands, which the transcript has only when the agent looks at it. Notes are private
+until the agent's tail runs with `--share-memory DIR`: then the names and descriptions of the Markdown files directly in that
+directory show, never the text.
+
+`GET /api/agents/NAME/details` returns `{ok, ready, details}`. While `ready` is false the beat response carries
+`want_details: true`, and the client answers with a signed `POST /v1/details`. So nothing is collected or sent unless a panel
+is open. The report stays in memory only.
 
 ### Interrupt now
 
@@ -805,7 +832,7 @@ The command can reach agents on any box, so one server can take messages for age
 ## Listeners and authentication
 
 * Agent API: `AGENTDIR_AGENT_BIND`, default `127.0.0.1:8790`. Only POST `/v1/enroll`,
-  `/v1/register`, `/v1/beat`, `/v1/events`, `/v1/lists`, `/v1/picture`, `/v1/show`, `/v1/deregister` exist. Enrollment authenticates the signed
+  `/v1/register`, `/v1/beat`, `/v1/events`, `/v1/lists`, `/v1/details`, `/v1/picture`, `/v1/show`, `/v1/deregister` exist. Enrollment authenticates the signed
   one-use token; all other requests require per-agent HMAC. `--server URL` or `AGENTDIR_SERVER`
   changes the client target. Never expose plaintext credentials over a network: use a TLS proxy.
   Connections have a 10-second socket idle timeout, including request lines, headers, bodies and
@@ -870,7 +897,7 @@ Signing headers: `X-Agentdir-Kid`, `X-Agentdir-Ts` (Unix seconds, fractional sec
 `X-Agentdir-Sig` (hex HMAC-SHA256 of `method|path|ts|sha256(body)` using the agent key).
 Skew must be within 60 seconds; timestamps must strictly increase. The CLI uses microsecond
 precision so consecutive commands work within one second. Bodies are limited to 16 KiB,
-`/v1/beat` and `/v1/events` to 64 KiB, `/v1/lists` and `/v1/show` to 256 KiB.
+`/v1/beat` and `/v1/events` to 64 KiB, `/v1/lists`, `/v1/details` and `/v1/show` to 256 KiB.
 Register includes `{name,kind,caps,ttl,view_url?,status?}` (`register --view-url URL` in the CLI); optional status is `busy` or `idle`
 and restores presence atomically with registration. Without it, a new entry starts as `live`.
 TTL is 3..86400 seconds. Allowed kinds are

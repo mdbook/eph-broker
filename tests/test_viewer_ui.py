@@ -481,7 +481,7 @@ assert(describe({status: 'busy', pane: 'dialog'}, {state: 'block', label: 'Down'
 assert(describe({status: 'grey', pane: 'dialog'}, null).label === 'Offline' && !paneNeeds({status: 'idle', pane: 'busy'}), 'pane gated');
 const host = {model: 'opus', context_tokens: 70000, context_limit: 200000}, read = {model: 'claude-sonnet-5-6', used: 51042, window: 1000000, age: 90};
 d = describe({status: 'busy', context: read}, host);
-assert(d.model === 'sonnet 5.6' && d.tokens === 51042 && d.limit === 200000 && d.read === 90, 'the transcript beats the host');
+assert(d.model === 'sonnet 5.6' && d.tokens === 51042 && d.limit === 1000000 && d.read === 90, 'the transcript beats the host');
 d = describe({status: 'busy', context: read}, null);
 assert(d.tokens === 51042 && d.limit === 1000000, 'an agent the host does not list');
 d = describe({status: 'busy', context: {model: null, used: null, window: null, age: null}}, host);
@@ -1206,6 +1206,9 @@ class Pages(BrowserTest):
             assert m['mark'] == ['mark-rail'] and m['icon'] == 'none', m
             assert (m['rail'] if width > 720 else m['edge']) == 'dashed', m
             shot(page, 'unified-build-%dx%d.png' % (width, height))
+            # The Latest button takes no room: the text must not move under the pointer when it comes and goes.
+            assert page.evaluate("(l) => { const b = l.querySelector('.ov-latest'), h = [true, false].map((on) => { b.hidden = on; return l.scrollHeight; }); b.hidden = true; return h[0] === h[1]; }",
+                                 page.query_selector('.adir-detail .log'))
             if width > 720:
                 page.click('.ov-every')
                 assert page.locator('.adir-detail .ov-sys').count() == 1
@@ -1406,6 +1409,15 @@ class Pages(BrowserTest):
             shot(page, 'todo-%dx%d%s.png' % (width, height, '-quick' * quick))
             todo(3, 'completed', 'completed', 'in_progress')
             assert panel.is_visible() and ring.inner_text().startswith('2 of 3'), 'the open list follows along'
+            # A long list keeps to the room it has, and can be scrolled, also when a question comes up under it.
+            todo(4, 'completed', 'completed', *['pending'] * 30)
+            tell(last_beat=100.5, ask={'id': 'a' * 16, 'kind': 'command', 'title': 'Run this command?', 'why': '', 'cmd': 'x\n' * 60, 'age': 1, 'options': [{'label': 'Yes'}],
+                      'can': True, 'masked': False, 'free': False, 'diff': False})
+            page.wait_for_selector('.ov-qa')
+            page.wait_for_function("document.querySelector('.ov-tdp').getBoundingClientRect().top >= document.querySelector('.ov-col').getBoundingClientRect().top")
+            assert panel.is_visible() and panel.bounding_box()['height'] > 60 and panel.evaluate('(p) => p.scrollHeight > p.clientHeight')
+            shot(page, 'todo-ask-%dx%d%s.png' % (width, height, '-quick' * quick))
+            tell(last_beat=100.6)
             page.keyboard.press('Escape')
             assert panel.is_hidden() and ring.evaluate('(b) => b === document.activeElement')
             ring.click()

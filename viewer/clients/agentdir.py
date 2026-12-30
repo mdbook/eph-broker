@@ -240,7 +240,7 @@ class Client:
             self.save()
             data['steer_stops'] = bool(self.state.get('interrupt_command'))
             # What its message box can offer. Pictures need a way to start a turn: no wake carries them.
-            data['steer_box'] = (['lists', 'show'] if 'tail' in self.state.get('registration', {}).get('caps', []) else []) + (
+            data['steer_box'] = (['lists', 'show', 'details'] if 'tail' in self.state.get('registration', {}).get('caps', []) else []) + (
                 ['pictures'] if self.state.get('interrupt_command') else [])
             asked = ask.current(self.state['steer_dir'])
             if asked:
@@ -375,6 +375,8 @@ def main(argv=None):
                       '"" follows every source)')
     tail.add_argument('--pull-every', type=float, default=5, help='seconds between checks for messages from the '
                       'Agents tab, with a steer directory (default 5, at most ttl/3)')
+    tail.add_argument('--share-memory', metavar='DIR', help='show the names and descriptions of the Markdown notes in this '
+                      'directory to everyone who may read the transcript (default: not shared)')
     tail.add_argument('--lines', type=int, default=2000, help='local replay ring (1..10000)')
     owner = tail.add_mutually_exclusive_group()
     owner.add_argument('--while-pid', type=int)
@@ -454,7 +456,7 @@ def main(argv=None):
             path = args.transcript or (NewestCodex(args.transcript_dir, args.cwd, skip=skip) if codex
                                        else Newest(args.transcript_dir))
             follow(client, path, lambda: alive(args.while_pid, args.while_tmux), lines=args.lines,
-                   pull_every=args.pull_every)
+                   pull_every=args.pull_every, memory_dir=args.share_memory)
         else:
             client.call('deregister')
     except KeyboardInterrupt:

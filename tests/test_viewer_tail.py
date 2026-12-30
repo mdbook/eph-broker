@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from viewer import assets, auth, steer, transcripts, wake
-from viewer.clients.agentdir import Client
+from viewer.clients.agentdir import APIError, Client
 from viewer.clients.tail import Follower, Newest, NewestCodex, Pusher, follow
 from viewer.directory import Directory, Refused
 from viewer.server import handler
@@ -717,6 +717,22 @@ if (todoOf([plan]).map((t) => t.text + ' ' + t.state).join() !== 'Read done,Fix 
             self.run_tail(client, path, 30, each)
         assert err.getvalue().count('cannot fetch messages') == 1, err.getvalue()  # once, not every five seconds
         assert self.states() == ['queued']
+
+    def test_a_refused_report_does_not_cost_a_stop(self):
+        path = self.tmp_path / 'stop.jsonl'
+        path.write_text(message('first') + '\n')
+        client, _ = self.steer_client()
+        call, acted = client.call, []
+
+        def refuse(action, *args, **more):
+            if action in ('lists', 'details'):
+                raise APIError(413, 'too large')
+            reply = call(action, *args, **more)
+            return dict(reply, want_lists=True, want_details=True, steer_stop=True) if action == 'beat' else reply
+        with patch.object(client, 'call', refuse), patch.object(client, 'interrupts', lambda reply: acted.append(reply['steer_stop'])), \
+                patch('sys.stderr', new_callable=io.StringIO) as err:
+            self.run_tail(client, path, 12)
+        assert len(acted) >= 2 and 'too large' in err.getvalue(), (acted, err.getvalue())
 
     def test_quiet_agent_writes_its_state_once_per_call(self):
         from viewer import auth

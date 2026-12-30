@@ -265,12 +265,12 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
                     except OSError:
                         return self.send(503, {'ok': False, 'error': 'steering queue storage unavailable'})
                 return self.agent_view('POST')
-            if self.path not in ('/v1/enroll', '/v1/register', '/v1/beat', '/v1/deregister', '/v1/events', '/v1/lists', '/v1/picture', '/v1/show'):
+            if self.path not in ('/v1/enroll', '/v1/register', '/v1/beat', '/v1/deregister', '/v1/events', '/v1/lists', '/v1/details', '/v1/picture', '/v1/show'):
                 self.close_connection = True
                 return self.send(404, {'error': 'not found'})
             try:
                 limit = {'/v1/events': transcripts.BATCH_BYTES, '/v1/beat': LISTS_BYTES,
-                         '/v1/lists': LISTS_BYTES, '/v1/show': LISTS_BYTES}.get(self.path, 16384)
+                         '/v1/lists': LISTS_BYTES, '/v1/details': LISTS_BYTES, '/v1/show': LISTS_BYTES}.get(self.path, 16384)
                 length = int(self.headers.get('Content-Length', '-1'))
                 if (self.headers.get('Transfer-Encoding') or
                         len(self.headers.get_all('Content-Length', [])) != 1 or not 0 <= length <= limit):
@@ -304,6 +304,11 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
                     return self.send(403, {'error': 'read-only viewer'})
                 try:
                     return self.send(200, directory.lists(unquote(box[3])))
+                except Refused as exc:
+                    return self.send(exc.status, {'error': str(exc)})
+            if len(box) == 5 and box[:3] == ['', 'api', 'agents'] and box[4] == 'details':
+                try:
+                    return self.send(200, directory.details(unquote(box[3])))
                 except Refused as exc:
                     return self.send(exc.status, {'error': str(exc)})
             if len(box) == 5 and box[:3] == ['', 'api', 'agents'] and box[4] == 'picture':

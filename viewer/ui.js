@@ -108,7 +108,7 @@ const BASE_CSS = `
 .ov-hb.ov-ic{padding:0}
 .ov-stats{color:var(--faint);font-variant-numeric:tabular-nums}.ov-stats b{font-weight:500;color:var(--dim)}
 .ov-steps[aria-pressed=true]{color:var(--ink);border-color:var(--rule2)}
-.ov .ad-menu .ov-c{display:none}
+.ov .ad-menu :is(.ov-c,.ov-m){display:none}
 
 /* search row, under the header; lines up with the transcript column */
 .ov-search{flex:none;display:flex;align-items:center;gap:8px;border-bottom:1px solid var(--rule);
@@ -307,12 +307,13 @@ const BASE_CSS = `
 /* the Latest button rides the bottom of the transcript while you read older turns */
 .ov-latest,.ov-qmo{position:sticky;bottom:10px;display:flex;margin:8px 5px 0 auto;align-items:center;gap:6px;height:32px;padding:0 12px;border-radius:99px;
   border:1px solid var(--rule2);background:var(--ground);color:var(--ink);font:600 .8rem var(--sans);box-shadow:var(--pop);cursor:pointer}
+.ov-latest{margin-top:-32px}   /* takes no room, so the text stays put under the pointer when it comes and goes */
 
 /* Transcript | Pane, for agents whose terminal can be opened here (the pane itself is pane.js) */
 .ov-seg{display:inline-flex;flex:none;box-sizing:border-box;height:var(--ctl);padding:3px;gap:2px;border-radius:9px;background:var(--s3,var(--panel))}
 .ov-seg button{min-width:88px;padding:0 12px;border:0;border-radius:7px;background:none;color:var(--dim);font:600 13px var(--sans);cursor:pointer;white-space:nowrap}
 .ov-seg button[aria-pressed=true]{background-color:var(--ground);color:var(--ink);box-shadow:var(--shadow,none)}
-.ov.v-pane > :is(.ov-col,.ov-search,.ov-note),.ov.v-pane :is(.ov-sesswrap,.ov-sessname,.ov-txt){display:none}
+.ov.v-pane > :is(.ov-mid,.ov-search,.ov-note),.ov.v-pane :is(.ov-sesswrap,.ov-sessname,.ov-txt){display:none}
 .ov:not(.v-pane) .ov-pt{display:none}
 .ov-brk{display:none}
 .ov-ask{flex:none;display:flex;align-items:center;gap:12px;padding:10px 20px calc(10px + env(safe-area-inset-bottom));border-top:1px solid var(--rule);
@@ -341,7 +342,7 @@ const BASE_CSS = `
   .ov-sesswrap{display:none!important}
   .ov-sessname{display:inline;font:inherit;color:var(--ink)}
   .ov-grow,.ov-tools{display:none}
-  .ov .ad-menu .ov-c{display:flex}
+  .ov .ad-menu :is(.ov-c,.ov-m){display:flex}
   .ov .ad-menu .ad-lbl.ov-c,.ov .ad-menu .ad-note.ov-c,.ov .ad-menu hr.ov-c{display:block}
   .ov-search{padding:8px 16px 10px}
   .ov-qnow,.ov-note{padding:8px 16px}
@@ -375,7 +376,7 @@ const BASE_CSS = `
   .ov-msg{font-size:16px}
   .ov-reply{font-size:16px}
   .ov-tgl{min-height:var(--ctl)}
-  .ov-latest,.ov-qmo{height:var(--ctl)}
+  .ov-latest,.ov-qmo{height:var(--ctl)}.ov-latest{margin-top:calc(-1 * var(--ctl))}
   .ov-cnotes:not(.ov-err){display:none}
   .ov-qr,.ov-force{display:none}
   .ov-attach{margin-left:-4px}
@@ -418,6 +419,7 @@ const BASE_CSS = `
 
 /* ---- the live line: what the agent is doing, right above the message box, and the button that ends it. One control
    tall in every state, so nothing under it ever moves. */
+.ov-mid{flex:1;min-height:0;display:flex;position:relative}
 .ov-col{container:ovcol/inline-size;flex:1;min-width:0;min-height:0;display:flex;flex-direction:column}
 .ov-live{flex:none;position:relative;z-index:2;border-top:1px solid var(--rule);background:var(--ground)}
 /* the right edge is Send's: the box's border and padding are 5px */
@@ -447,7 +449,7 @@ const BASE_CSS = `
   -webkit-mask:radial-gradient(circle,transparent 4.5px,black 5px);mask:radial-gradient(circle,transparent 4.5px,black 5px)}
 .ov-tdw{position:relative;flex:none}
 .ov-tdw > .ov-hb{font-size:.84rem;font-variant-numeric:tabular-nums}
-.ov-tdp{position:absolute;right:0;bottom:calc(100% + 8px);width:min(24rem,calc(100cqw - 32px));max-height:min(22rem,50vh);overflow:auto;box-sizing:border-box;
+.ov-tdp{position:absolute;right:0;bottom:calc(100% + 8px);width:min(24rem,calc(100cqw - 32px));max-height:min(22rem,50vh,var(--room,100vh));overflow:auto;box-sizing:border-box;
   padding:12px 16px;border:1px solid var(--rule);border-radius:10px;background:var(--ground);box-shadow:var(--pop)}
 .ov-tdp h4{margin:0 0 8px;font:600 14px/20px var(--sans);color:var(--ink)}
 .ov-todos{list-style:none;margin:0;padding:0;display:grid;gap:4px}
@@ -465,6 +467,58 @@ const BASE_CSS = `
   .ov-ltx .ov-what{grid-row:2;grid-column:1/-1;font-size:.8rem}.ov-ltx .ov-what:empty{display:none}
 }
 @container ovcol (max-width:340px){.ov-for{display:none}}
+/* ---- Details: one panel, four tabs, beside the transcript, or over it when there is no room */
+.ov-meter{display:block;height:6px;border-radius:3px;background:var(--s3,var(--panel));overflow:hidden}
+.ov-meter i{display:block;height:100%;border-radius:3px;background:var(--iris)}.ov-meter .warm{background:var(--amber)}.ov-meter .hot{background:var(--bad)}
+.ov-stats .ov-meter{width:36px}
+.ov-hb[aria-pressed=true]{color:var(--ink);background:var(--panel)}
+.ov-det{flex:0 0 400px;min-width:0;display:flex;flex-direction:column;border-left:1px solid var(--rule);background:var(--ground)}
+.ov-det[hidden]{display:none}
+.ov-dt{flex:none;display:flex;align-items:center;justify-content:space-between;padding:0 12px;border-bottom:1px solid var(--rule)}
+.ov-dt > div{display:flex;min-width:0}
+.ov-dt [role=tab]{display:flex;align-items:center;gap:6px;height:44px;padding:0 8px;border:0;border-bottom:3px solid transparent;margin-bottom:-1px;background:none;color:var(--dim);font:14px var(--sans);cursor:pointer;white-space:nowrap}
+.ov-dt [role=tab]:hover{color:var(--ink)}.ov-dt [aria-selected=true]{color:var(--ink);font-weight:600;border-bottom-color:var(--iris)}
+.ov-dt [role=tab]:focus-visible{outline-offset:-3px}
+.ov-cnt{min-width:18px;box-sizing:border-box;padding:0 5px;border-radius:99px;background:var(--s3,var(--panel));color:var(--dim);font:600 12px/18px var(--sans);text-align:center}
+.ov-db{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding:4px 20px calc(24px + env(safe-area-inset-bottom));outline-offset:-2px}
+.ov-db section{padding:16px 0}.ov-db section+section{border-top:1px solid var(--rule)}
+.ov-db h4{margin:0 0 8px;font:600 14px/20px var(--sans);color:var(--ink)}
+.ov-big{margin:0 0 8px;color:var(--dim)}.ov-big b{font-size:20px;font-weight:650;color:var(--ink)}
+.ov-big + .ov-meter{height:10px;border-radius:5px}
+.ov-kv{display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:32px;font-size:14px}
+.ov-kv > :first-child{flex:none;color:var(--dim)}.ov-kv > :last-child{min-width:0;text-align:right;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.ov-kv a{color:var(--iris)}.ov-db code{font:12.5px var(--mono)}
+.ov-lr{display:flex;align-items:center;gap:10px;width:calc(100% + 16px);min-height:var(--ctl);margin:0 -8px;padding:6px 8px;border:0;border-radius:8px;background:none;color:var(--ink);font:14px/1.4 var(--sans);text-align:left;cursor:pointer}
+.ov-lr:hover{background:var(--panel)}
+.ov-lr > .gr{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ov-lr .fp{font:13px var(--mono)}
+.ov-db small{display:block;color:var(--dim);font-size:13px;font-weight:400}
+.ov-pm{flex:none;font:12px var(--mono);white-space:nowrap}.ov-pm i{font-style:normal;color:var(--agent)}.ov-pm s{text-decoration:none;color:var(--bad)}
+.ov-lead{margin:0 0 8px;color:var(--dim);font-size:14px}
+.ov-dot{flex:none;width:8px;height:8px;border-radius:50%;background:var(--faint)}.ov-dot.run{background:var(--agent)}.ov-dot.bad{background:var(--bad)}
+.ov-job{display:flex;align-items:center;gap:10px;min-height:var(--ctl)}.ov-job > .gr{flex:1;min-width:0}
+.ov-job code{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden;overflow-wrap:anywhere}
+.ov-db .ov-term{margin-left:0;margin-right:0;max-height:24rem;overflow:auto}
+.ov-sub2{margin:2px 0 8px 18px;font:1rem/1.55 var(--serif);white-space:pre-line;overflow-wrap:anywhere}
+.ov-chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
+.ov-chips button{min-height:32px;padding:0 12px;border:1px solid var(--rule2);border-radius:99px;background:none;color:var(--dim);font:13px var(--sans);cursor:pointer}
+.ov-chips button:hover{background:var(--panel)}.ov-chips [aria-pressed=true]{background:color-mix(in srgb,var(--iris) 10%,var(--ground));border-color:var(--iris);color:var(--ink);font-weight:600}
+.ov-ent{padding:12px 0;font-size:14px;overflow-wrap:anywhere}.ov-ent+.ov-ent{border-top:1px solid var(--rule)}.ov-ent b{display:block;font-weight:600}.ov-ent span{color:var(--dim)}
+.ov-cx{display:none}
+/* the tab row and the header, as they lose room */
+@container ov (min-width:721px) and (max-width:1000px){.ov-hz,.ov-steps,.ov-every,.ov-tool2{display:none}.ov .ad-menu .ov-m{display:flex}}
+@container ov (max-width:980px){.ov-det{position:absolute;z-index:5;top:0;right:0;bottom:0;width:min(400px,100%);box-shadow:var(--pop)}}
+@container ov (max-width:720px){
+  .ov-det{width:100%;border-left:0;box-shadow:none}
+  .ov-dt{padding:0 16px 0 8px}.ov-dt > div{flex:1}.ov-dt [role=tab]{flex:1;justify-content:center;padding:0 4px}
+  .ov-dt [role=tab]:first-child{justify-content:flex-start;padding-left:8px}
+  .ov-sub > .ov-cx:not([hidden]){display:inline-flex;align-items:center;gap:6px;padding:0;border:0;background:none;color:var(--dim);font:inherit;cursor:pointer;min-height:24px;position:relative}
+  .ov-sub:has(.ov-cx:not([hidden])) .ov-hz{display:none}.ov-hz[hidden] + *::before,.ov-sub .ov-cx::before{content:none}
+  .ov-cx::after{content:"";position:absolute;inset:-10px -8px}
+  .ov-cx .ov-meter{width:32px}
+  .ov-db{padding-left:16px;padding-right:16px}
+}
+@container ov (max-width:360px){.ov-dt .ov-cnt{display:none}.ov-dt [role=tab]{padding:0 2px;font-size:13px}.ov-dt [role=tab]:first-child{padding-left:8px}}
+@media (pointer:coarse){.ov-chips button{min-height:44px;min-width:44px}}
 /* messages: people and agents write markdown; people keep the page's sans, the agent its serif */
 .ov-tx.ov-md{white-space:normal}
 .ov-tx.ov-md p{margin:.35em 0}
@@ -587,6 +641,7 @@ const ICONS = {
   check: [['path', {d: 'M3.4 8.4l3 3 6.2-6.6'}]],
   alert: [['path', {d: 'M8 2.6 14 13.2H2ZM8 6.6v3M8 11.5v.1'}]],
   x: [['path', {d: 'm4 4 8 8M12 4l-8 8'}]],
+  changes: [['path', {d: 'M8 2.5v7M4.5 6h7M4.5 13h7'}]],
   folder: [['path', {d: 'M2.5 3.5h4l1.5 1.5h5.5v7.5h-11ZM2.5 7h11'}]],
   search: [['circle', {cx: '7', cy: '7', r: '4.6'}], ['path', {d: 'M10.4 10.4 14 14'}]],
   attach: [['path', {d: 'M10.5 4.5 5.4 9.6a1.4 1.4 0 0 0 2 2l5.3-5.3a2.8 2.8 0 0 0-4-4L3.4 7.6a4.2 4.2 0 0 0 6 6l4.1-4.1'}]],
@@ -742,7 +797,7 @@ export function describe(agent, summary) {
   const c = agent && agent.context && typeof agent.context === 'object' ? agent.context : null;
   return {state: STATES.has(s.state) ? s.state : state, label: typeof s.label === 'string' && s.label ? s.label : label,
     ...splitNow(typeof s.doing === 'string' ? s.doing : ''), model: shortModel(c && c.model) || (typeof s.model === 'string' ? s.model : ''),
-    tokens: num(c ? c.used : s.context_tokens), limit: num(s.context_limit) || num(c && c.window), read: num(c && c.age),
+    tokens: num(c ? c.used : s.context_tokens), limit: num(c && c.window) || num(s.context_limit), read: num(c && c.age),
     detail: typeof s.detail === 'string' && s.detail ? s.detail : agent ? KIND[agent.kind] || agent.kind : '',
     age: agent ? agent.age : null};
 }
@@ -1149,6 +1204,8 @@ function composer(opts) {
   restore();
   paint();
   return {form,
+    // Puts text at the end of what is typed, for somebody who goes on typing.
+    insert(text) { input.value = input.value.trim() ? input.value.replace(/\s*$/, ' ') + text : text; store.draft(input.value); grow(); input.focus(); },
     // ok: may send now; reason: shown when it may not; list: quick replies; states: the agent's steer_messages.
     update(ok, reason, quick, states, deliveryHint) {
       why = !ok ? reason || '' : canSend ? why : '';   // allowed again: the old reason goes
@@ -1542,7 +1599,14 @@ function liveRow(onStop) {
   function flip(on) {
     todoP.hidden = !on; todoB.setAttribute('aria-expanded', String(on));
     document[on ? 'addEventListener' : 'removeEventListener']('pointerdown', shut, true);
+    fit();
+    if (!room) return;
+    room.disconnect();
+    if (on) for (const n of row.parentNode.children) room.observe(n);
   }
+  // The list ends below the page's header, also when a question takes most of the height under an open list.
+  function fit() { if (!todoP.hidden) todoP.style.setProperty('--room', row.getBoundingClientRect().top - row.parentNode.getBoundingClientRect().top - 8 + 'px'); }
+  const room = globalThis.ResizeObserver ? new ResizeObserver(fit) : null;
   todoB.onclick = () => flip(todoP.hidden);
   todoW.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !todoP.hidden) { e.preventDefault(); e.stopPropagation(); flip(false); todoB.focus(); } });
   todoW.append(todoB, todoP);
@@ -1624,6 +1688,154 @@ function liveLine(o) {
     line.set({...state, todo: doing.todo});
   }
   return {row: line.row, set(next) { agent = next; paint(); }, doing(d) { doing = d; paint(); }};
+}
+
+// ---- Details: context, changes, what runs beside the turn, what the agent keeps. viewer/clients/details.py says what is
+// in it; a line it has no number for is left out.
+const TABS = [['session', 'Session'], ['changes', 'Changes'], ['running', 'Running'], ['memory', 'Memory']];
+function meter(p) {
+  const m = el('span', 'ov-meter'), i = el('i', p >= 80 ? 'hot' : p >= 60 ? 'warm' : null);
+  i.style.width = Math.min(100, p) + '%'; m.append(i);
+  return m;
+}
+function press(cls, label, run) { const b = el('button', cls, label); b.type = 'button'; b.onclick = run; return b; }
+function kv(k, v) { const r = el('div', 'ov-kv'), d = el('span'); d.append(v); r.append(el('span', null, k), d); return r; }
+function part(title, ...nodes) { const n = el('section'); if (title) n.append(el('h4', null, title)); n.append(...nodes.filter(Boolean)); return n; }
+function plusMinus(f) { const n = el('span', 'ov-pm'); n.append(el('i', null, '+' + f.plus), ' ', el('s', null, '−' + f.minus)); return n; }
+const howLong = (seconds) => seconds < 60 ? Math.round(seconds) + 's' : seconds < 5400 ? Math.round(seconds / 60) + ' min' : seconds < 172800 ? Math.round(seconds / 3600) + ' h' : Math.round(seconds / 86400) + ' days';
+const limitName = (minutes) => minutes === 10080 ? 'This week' : minutes % 1440 ? Math.round(minutes / 60) + ' hours' : minutes / 1440 + ' days';
+const ranFor = (r) => r.running ? 'running' + (r.ran != null ? ' for ' + howLong(r.ran) : '') : (r.failed ? 'failed' : 'finished') + (r.ran != null ? ' after ' + howLong(r.ran) : '');
+// o: {name, onClose(), insert(text) or null}. set(report), now({tokens, limit, read, model, todo}), fail(why).
+function detailsPanel(o) {
+  const root = el('aside', 'ov-det'), tabs = el('div', 'ov-dt'), list = el('div'), body = el('div', 'ov-db');
+  root.setAttribute('aria-label', 'Details'); root.hidden = true;
+  list.setAttribute('role', 'tablist'); list.setAttribute('aria-label', 'Details');
+  body.setAttribute('role', 'tabpanel'); body.tabIndex = 0;
+  const shut = iconButton('ov-hb ov-ic', 'x', 'Close details');
+  shut.onclick = () => o.onClose();
+  tabs.append(list, shut); root.append(tabs, body);
+  root.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); o.onClose(); } });
+  let tab = null, d = null, live = {todo: []}, kind = null, painted = '', why = '';
+  const open = new Set();
+  const flip = (k) => { if (!open.delete(k)) open.add(k); paint(k); };
+  // A row that opens. Its key finds it again after a repaint, so that the keyboard stays on it.
+  function row(k, ...inside) {
+    const b = press('ov-lr', null, () => flip(k));
+    b.append(...inside); b.dataset.k = k; b.setAttribute('aria-expanded', String(open.has(k)));
+    return b;
+  }
+  const dot = (r) => el('span', 'ov-dot' + (r.running ? ' run' : r.failed ? ' bad' : ''));
+  const VIEW = {
+    session() {
+      const big = el('p', 'ov-big'), share = live.tokens != null && live.limit ? live.tokens / live.limit * 100 : null;
+      if (live.tokens != null) big.append(el('b', null, kTok(live.tokens)), (live.limit ? ' of ' + kTok(live.limit) : ' tokens') + ' used');
+      const total = d.files.reduce((n, f) => ({plus: n.plus + f.plus, minus: n.minus + f.minus}), {plus: 0, minus: 0});
+      const least = d.partial ? 'at least ' : '';
+      return [live.tokens != null ? part('Context', big, share != null ? meter(share) : null) : null,
+        part('How it works', live.model || d.model ? kv('Model', live.model || shortModel(d.model)) : null, d.effort ? kv('Effort', d.effort) : null, d.mode ? kv('Permissions', d.mode) : null),
+        part('This session', d.work_s ? kv('Working time', least + howLong(d.work_s)) : null,
+          d.cost ? kv('Cost, estimated', '$' + d.cost.usd.toFixed(2) + (d.cost.age >= 60 ? ', ' + ago(d.cost.age) : '')) : null,
+          d.files.length ? kv('Lines changed', plusMinus(total)) : null, d.folder ? kv('Folder', el('code', null, d.folder)) : null,
+          d.branch ? kv('Branch', el('code', null, d.branch)) : null, d.request ? kv('Merge request', link(d.request.label, d.request.url)) : null),
+        d.limits.length ? part('Plan limits', ...d.limits.flatMap((l) => [kv(limitName(l.minutes), l.used + '% used, resets in ' + howLong(l.resets_in)), meter(l.used)])) : null]
+        .filter((n) => n && n.children.length > 1);
+    },
+    changes() {
+      if (!d.files.length) return [el('p', 'ov-lead', 'No files changed in this session.')];
+      return [part(null, el('p', 'ov-lead', d.files.length + (d.files.length === 1 ? ' file' : ' files') + (d.branch ? ' on ' + d.branch : '')), ...d.files.flatMap((f) => {
+        const k = 'f' + f.path, name = el('span', 'gr fp', f.path), b = row(k, name, plusMinus(f));
+        name.title = f.path;
+        if (!open.has(k)) return [b];
+        const t = el('div', 'ov-term'), pre = el('pre');
+        for (const l of f.diff ? f.diff.split('\n') : []) pre.append(el('span', l[0] === '+' ? 'ov-add' : l[0] === '-' ? 'ov-del' : l.startsWith('@@') ? 'ov-hunk' : null, l), '\n');
+        if (f.cut) pre.append(el('span', 'ov-hunk', f.diff ? '… older or longer changes are not shown' : 'Too much changed to show it here.'));
+        t.append(pre);
+        return [b, t, o.insert ? press('ov-tgl', 'Ask about this file', () => o.insert('@' + f.path + ' ')) : null].filter(Boolean);
+      }))];
+    },
+    running() {
+      const out = [];
+      if (live.todo.length) out.push(part('To do', todoRows(live.todo)));
+      if (d.helpers.length) out.push(part('Helpers', ...d.helpers.flatMap((h, i) => {
+        const k = 'h' + (d.helpers.length - i), words = el('span', 'gr');
+        words.append(h.name, el('small', null, [shortModel(h.model), ranFor(h)].filter(Boolean).join(', ')));
+        return [row(k, dot(h), words), open.has(k) ? el('p', 'ov-sub2', h.said || 'It has not said anything yet.') : null].filter(Boolean);
+      })));
+      if (d.jobs.length) out.push(part('Background commands', ...d.jobs.flatMap((j) => {
+        const r = el('div', 'ov-job'), words = el('span', 'gr'), t = el('div', 'ov-term');
+        words.append(el('code', null, j.cmd || 'Command'), el('small', null, ranFor(j))); r.append(dot(j), words);
+        t.append(el('pre', null, j.out.trimEnd()));
+        return j.out.trim() ? [r, t] : [r];
+      })));
+      return out.length ? out : [el('p', 'ov-lead', 'Nothing runs beside the conversation.')];
+    },
+    memory() {
+      const all = [['Memory', d.memory, o.name + ' does not share its memory here.', 'It keeps no notes.'], ['Skills', d.skills, 'No skills reported.', 'No skills reported.']];
+      const on = all.find((a) => a[0] === kind) || all.find((a) => a[1] && a[1].length) || all[0], chips = el('div', 'ov-chips');
+      for (const [n] of all) {
+        const b = press(null, n, () => { kind = n; paint('c' + n); });
+        b.dataset.k = 'c' + n; b.setAttribute('aria-pressed', String(n === on[0])); chips.append(b);
+      }
+      return [part(null, chips, ...(on[1] || []).map((x) => { const e = el('div', 'ov-ent'); e.append(el('b', null, x.name), el('span', null, x.note)); return e; }),
+        on[1] && on[1].length ? null : el('p', 'ov-lead', on[1] ? on[3] : on[2]))];
+    }};
+  function paint(focus) {
+    if (!tab) return;
+    const nums = d ? {changes: d.files.length, running: [...d.helpers, ...d.jobs].filter((x) => x.running).length} : {};
+    const had = document.activeElement, held = had && list.contains(had);
+    const key = focus || (had && body.contains(had) && had.dataset.k);
+    list.replaceChildren(...TABS.map(([k, label], i) => {
+      const b = press(null, label, () => show(k)); b.setAttribute('role', 'tab'); b.setAttribute('aria-selected', String(k === tab)); b.tabIndex = k === tab ? 0 : -1;
+      if (nums[k]) b.append(el('span', 'ov-cnt', String(nums[k])));
+      b.onkeydown = (e) => {
+        const way = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? TABS.length - 1 : 0;
+        if (way) { e.preventDefault(); show(TABS[(i + way) % TABS.length][0]); }
+      };
+      return b;
+    }));
+    if (held) list.querySelector('[aria-selected=true]').focus();
+    const top = body.scrollTop;
+    body.replaceChildren(...(d ? VIEW[tab]() : [el('p', 'ov-lead', why || 'Loading…')]));
+    body.scrollTop = top;
+    const again = key && [...body.querySelectorAll('[data-k]')].find((b) => b.dataset.k === key);
+    if (again) again.focus({preventScroll: true});
+  }
+  function show(k) {
+    if (k !== tab) body.scrollTop = 0;
+    tab = k; root.hidden = !k; paint();
+  }
+  // Polled: what somebody reads, or has marked to copy, stays as it is while nothing changed.
+  function repaint() {
+    const key = JSON.stringify([d, live, why]);
+    if (key === painted) return;
+    painted = key; paint();
+  }
+  return {root, show, get tab() { return tab; },
+    focus() { list.querySelector('[aria-selected=true]').focus(); },
+    set(next) { d = next; why = ''; repaint(); },
+    now(next) { live = {...live, ...next}; repaint(); },
+    fail(text) { if (!d) { why = text; repaint(); } }};
+}
+// Keeps an open panel up to date. The agent's own client reads the numbers once somebody looks, so the first answer can
+// take a few seconds. ask(): the directory's answer; panel(): the open panel, or null once nobody looks.
+const DETAILS_MS = 5000, DETAILS_SOON_MS = 1000, DETAILS_SOON = 12;
+function detailsLoop(ask, panel, name) {
+  let timer = null, going = false;
+  async function look(tries) {
+    clearTimeout(timer); timer = null;
+    if (going || !panel()) return;
+    going = true;
+    let soon = false;
+    try {
+      const got = document.hidden ? null : await ask(), p = panel();
+      if (p && got && got.details) p.set(got.details);
+      soon = !!got && !got.ready && tries > 0;
+      if (p && got && !got.details && !soon) p.fail(name + ' has not answered yet. Its own reporter reads this, and it may be offline.');
+    } catch (err) { const p = panel(); if (p) p.fail('Could not load this: ' + err.message); }
+    going = false;
+    if (panel()) timer = setTimeout(() => look(soon ? tries - 1 : DETAILS_SOON), soon ? DETAILS_SOON_MS : DETAILS_MS);
+  }
+  return () => look(DETAILS_SOON);
 }
 
 // ---- what the agent asks, in place of the message box while it waits. viewer/ask.py says what is in it.
@@ -2471,8 +2683,7 @@ function viewShell(o) {
   sub.append(hz, sess.wrap, sessName);
   const stats = el('button', 'ov-hb ov-stats'), statsMenu = popMenu(stats, []);
   stats.title = 'Model and context';
-  const files = popMenu(iconButton('ov-hb ov-ic', 'folder', 'Files and memory'),
-    [{heading: 'Files and memory'}, {text: o.name + ' does not share its files or memory here yet.'}]);
+  const changes = iconButton('ov-hb ov-ic ov-tool2', 'changes', 'Changed files'), keeps = iconButton('ov-hb ov-ic ov-tool2', 'folder', 'Memory and skills');
   const find = iconButton('ov-hb ov-ic', 'search', 'Search this session');
   const steps = el('button', 'ov-hb ov-steps', 'Show steps');
   steps.type = 'button'; steps.setAttribute('aria-pressed', 'false'); steps.title = 'Show or hide the tool steps in every turn';
@@ -2482,10 +2693,10 @@ function viewShell(o) {
   every.title = 'Also show system events: hooks, compaction and harness records';
   hn.hidden = true; every.append(' ', hn);
   const tools = el('div', 'ov-tools');
-  for (const n of [statsMenu.wrap, files.wrap, find, every, steps]) n.classList.add('ov-txt');
+  for (const n of [statsMenu.wrap, changes, keeps, find, every, steps]) n.classList.add('ov-txt');
   const copy = el('button', 'ov-hb ov-pt', 'Copy text'), zoom = el('button', 'ov-hb ov-pt');
   copy.type = zoom.type = 'button'; copy.title = 'Copy what is on the screen'; copy.hidden = zoom.hidden = true;
-  tools.append(statsMenu.wrap, files.wrap, find, every, steps, zoom, copy);
+  tools.append(statsMenu.wrap, changes, keeps, find, every, steps, zoom, copy);
   const seg = el('div', 'ov-seg'), toLog = el('button', null, 'Transcript'), toPane = el('button', null, 'Pane');
   seg.setAttribute('role', 'group'); seg.setAttribute('aria-label', 'View'); seg.hidden = true;
   toLog.type = toPane.type = 'button';
@@ -2505,8 +2716,27 @@ function viewShell(o) {
   const qnow = el('p', 'ov-qnow'), note = el('p', 'ov-note'), log = el('div', 'log');
   qnow.hidden = true; note.hidden = true; note.setAttribute('role', 'status');
   log.tabIndex = 0; log.setAttribute('aria-label', o.name + ' conversation');
-  const col = el('div', 'ov-col');
-  col.append(log); ov.append(bar, search, qnow, note, col);
+  const mid = el('div', 'ov-mid'), col = el('div', 'ov-col');
+  col.append(log); mid.append(col); ov.append(bar, search, qnow, note, mid);
+
+  // The Details panel, once the agent's client can fill it (offerDetails). Until then the model and context are a menu.
+  const det = o.details ? detailsPanel({name: o.name, insert: o.details.insert, onClose: () => openDetails(null)}) : null;
+  const tabButtons = [[stats, 'session'], [changes, 'changes'], [keeps, 'memory']], cx = press('ov-cx', null, () => openDetails('session'));
+  let detOn = false, from = null;
+  changes.hidden = keeps.hidden = cx.hidden = true;
+  if (det) { mid.append(det.root); sub.append(cx); }
+  function openDetails(tab) {
+    if (!det || tab && !detOn) return;
+    const was = det.tab, back = !tab && det.root.contains(document.activeElement);
+    if (tab && !was) from = document.activeElement;
+    det.show(tab);
+    for (const [b, k] of tabButtons) if (detOn) b.setAttribute('aria-pressed', String(k === tab));
+    if (tab && !was) { det.focus(); o.details.onOpen(); }
+    if (back) (from && from.isConnected && from !== document.body && from.getClientRects().length ? from : log).focus();
+  }
+  for (const [b, k] of tabButtons.slice(1)) b.onclick = () => openDetails(det.tab === k ? null : k);
+  // Before popMenu's own listener, which would open the menu.
+  stats.addEventListener('click', (e) => { if (detOn) { e.stopImmediatePropagation(); openDetails(det.tab === 'session' ? null : 'session'); } }, true);
 
   // Shown under the transcript while the agent waits on something only its pane can answer.
   const ask = el('div', 'ov-ask'), askText = el('span'), askGo = el('button', 'ov-cb ov-pri', 'Open the pane');
@@ -2514,7 +2744,7 @@ function viewShell(o) {
   askText.append(el('b', null, 'Needs you at the pane.'), ' ' + o.name + ' waits for an answer there.');
   ask.append(askText, askGo); col.append(ask);
 
-  let extra = [], sessions = [], session = null, ctxItems = [], stepsOn = false, asking = false, hasPane = false, pane = null, paneOn = false;
+  let shareOf = '', extra = [], sessions = [], session = null, ctxItems = [], stepsOn = false, asking = false, hasPane = false, pane = null, paneOn = false;
   function setPane(on) {
     paneOn = on && hasPane;
     ov.classList.toggle('v-pane', paneOn);
@@ -2573,15 +2803,16 @@ function viewShell(o) {
       return;
     }
     if (sessions.length > 1) items.push({heading: 'Session', cls: c}, ...sessionItems(c), {hr: c});
-    if (ctxItems.length) items.push(...ctxItems.map((it) => ({...it, cls: c})));
+    if (detOn) items.push(...TABS.map(([k, label]) => ({label, cls: 'ov-m', note: k === 'session' ? shareOf : '', run: () => openDetails(k)})), {hr: c});
+    else if (ctxItems.length) items.push(...ctxItems.map((it) => ({...it, cls: c})));
     items.push({label: 'Search', cls: c, run: openFind});
-    if (o.onEvery && !every.hidden) items.push({label: everyOn ? 'Hide system events' : 'Show system events', cls: c, run: toggleEvery});
-    if (o.onSteps) items.push({label: stepsOn ? 'Hide steps' : 'Show steps', cls: c, run: toggleSteps});
+    if (o.onEvery && !every.hidden) items.push({label: everyOn ? 'Hide system events' : 'Show system events', cls: 'ov-m', run: toggleEvery});
+    if (o.onSteps) items.push({label: stepsOn ? 'Hide steps' : 'Show steps', cls: 'ov-m', run: toggleSteps});
     if (extra.length) items.push({hr: c}, ...extra);
     actions.set(items);
   }
   paintActions();
-  return {ov, log, col,
+  return {ov, log, col, details: det, openDetails,
     setStatus(st, label) { status.replaceChildren(chip(st, label)); },
     // m: {detail, host, model, tokens, limit, read, session, sessions}
     setMeta(m) {
@@ -2594,11 +2825,28 @@ function viewShell(o) {
       sessName.classList.toggle('ov-solo', sessions.length <= 1);
       const known = !!m.model || m.tokens != null;
       stats.replaceChildren(m.model || '');
-      if (m.tokens != null) stats.append(m.model ? ', ' : '', el('b', null, kTok(m.tokens)), ' tokens');
+      const share = m.tokens != null && m.limit ? Math.round(m.tokens / m.limit * 100) : null;
+      shareOf = [m.model, share != null ? share + '% of context' : m.tokens != null ? kTok(m.tokens) + ' tokens' : ''].filter(Boolean).join(', ');
+      if (share != null) stats.append(m.model ? ', ' : '', el('b', null, share + '%'), meter(share));
+      else if (m.tokens != null) stats.append(m.model ? ', ' : '', el('b', null, kTok(m.tokens)), ' tokens');
+      stats.title = m.tokens != null ? kTok(m.tokens) + (m.limit ? ' of ' + kTok(m.limit) : '') + ' context used' : 'Model and context';
       ctxItems = known ? [{heading: m.tokens != null ? kTok(m.tokens) + (m.limit ? ' of ' + kTok(m.limit) : '') + ' context' : 'Model'},
         {text: m.model || 'Model not reported.'}] : [];
       if (m.tokens != null && m.read != null) ctxItems.push({text: 'Measured ' + ago(m.read)});
-      statsMenu.set(ctxItems);
+      if (det && m.details !== detOn) {
+        if (!m.details) openDetails(null);
+        detOn = m.details; changes.hidden = keeps.hidden = !detOn;
+        for (const [b, k] of tabButtons) if (detOn) b.setAttribute('aria-pressed', String(k === det.tab)); else b.removeAttribute('aria-pressed');
+      }
+      statsMenu.set(detOn ? [] : ctxItems);
+      if (detOn) {
+        statsMenu.wrap.hidden = false; stats.removeAttribute('aria-haspopup'); stats.removeAttribute('aria-expanded');
+        if (!known) stats.textContent = 'Details';
+        stats.setAttribute('aria-label', 'Details' + (shareOf ? ': ' + shareOf : ''));
+        det.now({tokens: m.tokens, limit: m.limit, model: m.model});
+      } else { stats.setAttribute('aria-haspopup', 'menu'); stats.setAttribute('aria-expanded', 'false'); stats.removeAttribute('aria-label'); }
+      cx.hidden = !detOn; cx.replaceChildren(...(share != null ? [shareOf.replace(' of context', ''), meter(share)] : [shareOf || 'Details']));
+      cx.setAttribute('aria-label', 'Details' + (shareOf ? ': ' + shareOf : ''));
       paintActions();
     },
     setLive(...rows) { for (const row of rows) col.insertBefore(row, ask); },
@@ -2686,7 +2934,7 @@ export function mount(el0, ctx = {}) {
       it.querySelector('.adir-nm').textContent = agent.name;
       const label = agent.name === shown && viewStatus && !(summaryOf(agent.name) || {}).label && !needsYou(agent) ? viewStatus[1] : info.label;
       it.querySelector('.adir-meta').replaceChildren(needsYou(agent) ? el('b', null, label) : label,
-        ' · ' + [KIND[agent.kind] || agent.kind, ago(agent.age)].join(' · '));
+        ' · ' + [(KIND[agent.kind] || agent.kind).replace(' ', '\u00a0'), agent.age >= 60 ? ago(agent.age) : ''].filter(Boolean).join(' · '));
       const at = list.children[i];
       if (at !== it) list.insertBefore(it, at || null);   // moving a link takes the keyboard focus off it
     }
@@ -2727,7 +2975,7 @@ export function mount(el0, ctx = {}) {
     const [state, label] = viewStatus && !(summaryOf(agent.name) || {}).label && !needsYou(agent) ? viewStatus : [info.state, info.label];
     shell.setStatus(state, label);
     shell.setMeta({detail: info.detail, host: cfgInfo.host, model: info.model || cfgInfo.model, tokens: info.tokens,
-      limit: info.limit, read: info.read, session: hermesComp ? session : null, sessions: hermesComp ? sessions : []});
+      limit: info.limit, read: info.read, details: !!agent.can_detail, session: hermesComp ? session : null, sessions: hermesComp ? sessions : []});
     shell.setNow(info.doing, info.waiting);
     nowLine.set(agent);
     if (!comp) return;
@@ -2748,7 +2996,17 @@ export function mount(el0, ctx = {}) {
     const mine = shell = viewShell({name: agent.name, back: standalone ? '#' : location.hash.split('/').slice(0, 2).join('/'),
       onSteps: live ? () => !!(view && view.toggleSteps()) : null,
       onEvery: agent.can_tail ? () => !!(view && view.toggleEvery()) : null,
-      onSession: (id) => navigate(makeRoute(agent.name, id)), onView: (on) => showPane(agent, mine, on)});
+      onSession: (id) => navigate(makeRoute(agent.name, id)), onView: (on) => showPane(agent, mine, on),
+      details: agent.can_tail ? {onOpen: () => loadDetails(), insert: agent.can_steer_pull && ctx.canAct ? (text) => {
+        if (mine.ov.clientWidth <= 980) mine.openDetails(null);   // there the panel lies over the box
+        if (comp) comp.insert(text);
+      } : null} : null});
+    const loadDetails = detailsLoop(async () => {
+      const response = await viewFetch(base + 'api/agents/' + encodeURIComponent(agent.name) + '/details');
+      const got = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(got.error || 'HTTP ' + response.status);
+      return got;
+    }, () => !stopped && shell === mine && mine.details && mine.details.tab ? mine.details : null, agent.name);
     shell.setActions([{label: 'Copy link', run: () => copyLink(agent.name)}]);
     nowLine = liveLine({name: agent.name, canAct: ctx.canAct, comp: () => comp, hermes: () => hermesComp, working: () => working});
     card = askCard({answer: (body) => agentPost(base, agent.name, 'answer', body), onPane: () => mine.setPane(true)});
@@ -2766,7 +3024,7 @@ export function mount(el0, ctx = {}) {
       view = tailView(shell.log, {name: agent.name, from: agent.pane_from,
         picture: pictureFrom(base, agent.name, () => agents.find((a) => a.name === agent.name) || agent),
         url: base + 'api/agents/' + encodeURIComponent(agent.name) + '/transcript', onNow: (id) => comp && comp.now(id), onRetry: (id) => comp && comp.retry(id),
-        onAgent: heard, onDoing: (d) => nowLine.doing(d),
+        onAgent: heard, onDoing: (d) => { nowLine.doing(d); if (mine.details) mine.details.now({todo: d.todo || []}); },
         onNote: (text) => shell.setNote(text), onPaint: () => shell.refind(), onCount: (n) => shell.setHidden(n)});
       if (comp) comp.recall(agent.steer_messages);
       return;
@@ -2856,6 +3114,7 @@ export function mount(el0, ctx = {}) {
     if (!shell || !card || e.defaultPrevented || e.repeat || e.ctrlKey || e.metaKey || e.altKey || shell.ov.classList.contains('v-pane') ||
       document.querySelector('dialog[open]') || (e.target && (/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || e.target.isContentEditable))) return;
     if (card.key(e.key)) e.preventDefault();
+    else if (e.key === 'd' && shell.details) { e.preventDefault(); shell.openDetails(shell.details.tab ? null : 'session'); }
   };
   document.addEventListener('keydown', onKey);
   // The open agent's own stream is quicker than the poll, whose answer may be the older one.

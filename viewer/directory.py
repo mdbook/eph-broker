@@ -8,6 +8,7 @@ import re
 import threading
 import time
 from decimal import Decimal, InvalidOperation
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 from . import adapters, auth, pictures, transcripts, wake
@@ -28,7 +29,8 @@ TERMINAL = ('delivered', 'not_delivered', 'dm_sent')
 INTERRUPT_S = 60     # an interrupt or a stop the agent's client has not answered by then has failed
 COMPACT_S = 300      # a compaction takes about half a minute; a note older than this was left behind
 LISTS_S = 30         # older than this, the lists of a message box are asked for again
-LISTS_BYTES = 262144  # one request: lists, a part of a picture, or a beat with a long question
+DETAILS_S = 4        # the same for the Details panel, which a reader keeps open
+LISTS_BYTES = 262144  # one request: lists, details, a part of a picture, or a beat with a long question
 SHOWN_BYTES = 64 << 20   # pictures of transcripts kept in memory, all agents together
 SHOWN_S = 600
 SHOW_AGAIN_S = 30    # after the agent's client said why it cannot bring one
@@ -128,6 +130,56 @@ def one_line(note):
     return ' '.join(''.join(c if c.isprintable() else ' ' for c in note).split())[:NOTE_CHARS]
 
 
+def session_details(data):
+    """A client's details report (clients/details.py) as the page may have it: known fields only, texts redacted."""
+    def words(value, cap):
+        return transcripts._redact_secretish(value)[:cap] if isinstance(value, str) else ''
+
+    def count(value):
+        return round(value) if type(value) in (int, float) and 0 <= value < 1e15 else 0
+
+    def rows(field, most):
+        found = data.get(field) or []
+        if not isinstance(found, list) or len(found) > most or not all(isinstance(r, dict) for r in found):
+            raise Refused('invalid details')
+        return found
+
+    def ran(row):
+        return dict(running=row.get('running') is True, failed=row.get('failed') is True, **({'ran': count(row['ran'])} if 'ran' in row else {}))
+
+    report = {k: words(data.get(k), 500) for k in ('model', 'effort', 'mode', 'folder', 'branch') if data.get(k)}
+    report.update(
+        partial=data.get('partial') is True, work_s=count(data.get('work_s')),
+        limits=[{k: count(r.get(k)) for k in ('minutes', 'used', 'resets_in')} for r in rows('limits', 4)],
+        helpers=[dict(name=words(r.get('name'), 200), model=words(r.get('model'), 80), said=words(r.get('said'), 2000), **ran(r))
+                 for r in rows('helpers', 100)],
+        jobs=[dict(cmd=words(r.get('cmd'), 600), out=words(r.get('out'), 4000), **ran(r)) for r in rows('jobs', 100)],
+        files=[dict(path=words(r.get('path'), 500), plus=count(r.get('plus')), minus=count(r.get('minus')), cut=r.get('cut') is True,
+                    diff=words(r.get('diff'), 32000)) for r in rows('files', 500)])
+    for field in ('skills', 'memory'):
+        if data.get(field) is not None:   # memory is only there when the agent shares it
+            report[field] = [dict(name=words(r.get('name'), 100), note=words(r.get('note'), 300)) for r in rows(field, 500)]
+    cost, request = data.get('cost'), data.get('request')
+    if isinstance(cost, dict) and type(cost.get('usd')) in (int, float) and 0 <= cost['usd'] < 1e9:
+        report['cost'] = dict(usd=cost['usd'], age=None if cost.get('age') is None else count(cost['age']))
+    if isinstance(request, dict) and re.match('https?://', str(request.get('url'))):
+        report['request'] = dict(label=words(request.get('label'), 40), url=words(request['url'], 500))
+    return report
+
+
+def context_windows(raw=None):
+    """AGENTDIR_CONTEXT_WINDOWS: 'model pattern=tokens', comma-separated, the first match counts. For harnesses whose
+    transcript does not say how large the model's context is (Claude Code)."""
+    found = []
+    for item in (os.environ.get('AGENTDIR_CONTEXT_WINDOWS', '') if raw is None else raw).split(','):
+        if item.strip():
+            pattern, _, size = item.strip().rpartition('=')
+            if not pattern.strip() or not size.strip().isdigit() or int(size) < 1:
+                raise ValueError("AGENTDIR_CONTEXT_WINDOWS: 'model pattern=tokens' expected, not %r" % item.strip())
+            found.append((pattern.strip(), int(size)))
+    return found
+
+
 class Refused(ValueError):
     def __init__(self, message, status=400):
         super().__init__(message)
@@ -144,6 +196,7 @@ class Directory:
         # pane, whatever its own busy beat says. Read on demand, no polling of its own.
         self.pane_path = os.environ.get('SUPERVISOR_STATUS_PATH', '') if pane_path is None else pane_path
         self._pane_cache = []
+        self.windows = context_windows()
         self.pane_hosts = pane_hosts()
         self.wake_channels = wake.channels()
         self.wake_sender = wake_sender or wake.send
@@ -259,11 +312,12 @@ class Directory:
                             del entry['stop']   # the turn is over: it must not end the next one
                     entry['last_beat'] = self.clock()
                     return self._beat_messages(entry, data)
-                elif path in ('/v1/lists', '/v1/picture', '/v1/show'):
+                elif path in ('/v1/lists', '/v1/details', '/v1/picture', '/v1/show'):
                     entry = self.entries.get(name)
                     if entry is None or entry['kid'] != kid:
                         raise Refused('register first', 409)
-                    return {'/v1/lists': self._take_lists, '/v1/picture': self._give_picture, '/v1/show': self._take_shown}[path](entry, data)
+                    return {'/v1/lists': self._take_lists, '/v1/details': self._take_details, '/v1/picture': self._give_picture,
+                            '/v1/show': self._take_shown}[path](entry, data)
                 elif path == '/v1/deregister':
                     # {"revoke": false} only removes the entry, for agents that restart with their key.
                     if type(data.get('revoke', True)) is not bool:
@@ -326,11 +380,12 @@ class Directory:
                                       view_url=url, ttl=ttl,
                                       status=data.get('status', previous['status'] if previous else 'live'),
                                       last_beat=self.clock(), messages=messages, wake=self.wake_channels.get(name),
-                                      **{k: previous[k] for k in ('box', 'lists', 'want_lists', 'shown') if previous and k in previous})
+                                      **{k: previous[k] for k in ('box', 'lists', 'want_lists', 'details', 'want_details', 'shown')
+                                         if previous and k in previous})
         return {'ok': True}
 
     def _box(self, name, what):
-        """The entry of an agent whose client can do `what` for the page: 'lists', 'pictures' or 'show'."""
+        """The entry of an agent whose client can do `what` for the page: 'lists', 'details', 'pictures' or 'show'."""
         self.reap()
         entry = self.entries.get(name)
         if entry is None:
@@ -364,6 +419,23 @@ class Directory:
         entry['lists'] = dict(at=self.clock(), files=files, commands=[
             dict(name=c['name'], note=transcripts._redact_secretish(c['note'])) for c in commands])
         entry.pop('want_lists', None)
+        return {'ok': True}
+
+    def details(self, name):
+        """What the Details panel shows of an agent's session. Like lists(): only an open panel asks. Read from the
+        records its transcript is made of, so whoever may read the transcript may see it."""
+        with self.lock:
+            entry = self._box(name, 'details')
+            known = entry.get('details')
+            ready = bool(known) and self.clock() - known['at'] < DETAILS_S
+            if not ready:
+                entry['want_details'] = True
+            return dict(ok=True, ready=ready, details=known and known['report'])
+
+    def _take_details(self, entry, data):
+        """Checked for its shape here, so that no page has to; every text is redacted, diffs and output included."""
+        entry['details'] = dict(at=self.clock(), report=session_details(data))
+        entry.pop('want_details', None)
         return {'ok': True}
 
     def _wanted_pictures(self):
@@ -733,7 +805,7 @@ class Directory:
         # Not a cap: a directory from before this refuses caps it does not know, and ignores a field like this.
         entry['stops'] = data.get('steer_stops', entry.get('stops')) is True
         box = data.get('steer_box', entry.get('box', []))
-        entry['box'] = [what for what in ('lists', 'pictures', 'show') if isinstance(box, list) and what in box]
+        entry['box'] = [what for what in ('lists', 'details', 'pictures', 'show') if isinstance(box, list) and what in box]
         stopped = data.get('steer_stopped')
         if stopped is not None:
             if (not isinstance(stopped, dict) or type(stopped.get('ok')) is not bool or
@@ -794,6 +866,8 @@ class Directory:
             reply['steer_answer'] = {k: v for k, v in entry['answer'].items() if k != 'at'}
         if entry.get('want_lists') and self._offers(entry, 'lists'):
             reply['want_lists'] = True
+        if entry.get('want_details') and self._offers(entry, 'details'):
+            reply['want_details'] = True
         wanted = [ref for ref, p in entry.get('shown', {}).items() if p['state'] == 'asked' and self.clock() - p['at'] < SHOWN_S]
         if wanted and self._offers(entry, 'show'):
             reply['want_pictures'] = wanted[:SHOW_PER_BEAT]
@@ -843,7 +917,7 @@ class Directory:
             for entry in sorted(self.entries.values(), key=lambda e: e['name']):
                 public = {k: v for k, v in entry.items() if k not in (
                     'kid', 'view_url', 'messages', 'stops', 'stop', 'box', 'lists', 'want_lists', 'shown', 'ask', 'answer',
-                    'compacting')}
+                    'compacting', 'details', 'want_details')}
                 public['steer_messages'] = [{k: m[k] for k in ('id', 'state', 'via', 'reason', 'interrupt', 'note')
                                              if k in m}
                                             for m in self._aged(entry['messages'])]
@@ -864,7 +938,7 @@ class Directory:
                 public['can_interrupt'] = 'steer-pull' in entry['caps'] and 'interrupt' in entry['caps']
                 public['can_stop'] = self._can_stop(entry)
                 public['can_list'], public['can_attach'] = self._offers(entry, 'lists'), self._offers(entry, 'pictures')
-                public['can_show'] = self._offers(entry, 'show')
+                public['can_show'], public['can_detail'] = self._offers(entry, 'show'), self._offers(entry, 'details')
                 if self._stop(entry):
                     public['stop'] = {k: v for k, v in entry['stop'].items() if k != 'at'}
                 public['can_dm'] = bool(self.dm_channels.get(entry['name']) or entry['wake'])
@@ -872,7 +946,9 @@ class Directory:
                 context = entry['name'] in self.tails and self.tails[entry['name']].context
                 if context:
                     # `age` of the reading, so that a page need not compare its clock with the agent's.
-                    public['context'] = dict({k: context[k] for k in ('model', 'used', 'window')},
+                    window = context['window'] or next(
+                        (size for pattern, size in self.windows if context['model'] and fnmatchcase(context['model'], pattern)), None)
+                    public['context'] = dict(model=context['model'], used=context['used'], window=window,
                                              age=None if context['at'] is None else max(0, now - context['at']))
                 public['pane_url'], public['pane_messages'], public['pane_open'], public['pane_from'] = next(
                     (rest for match, *rest in self.pane_hosts if match.fullmatch(entry['name'])), (None, False, False, None))

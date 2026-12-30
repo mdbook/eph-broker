@@ -62,9 +62,11 @@ class Session:
             return None
         return folder if isinstance(folder, str) and os.path.isabs(folder) else None
 
+    def skills(self):
+        return [dict(name=n[:100], note=short(note)) for n, note in sorted(self.commands.items())][:COMMANDS]
+
     def report(self):
-        commands = [dict(name=n[:100], note=short(note)) for n, note in sorted(self.commands.items())][:COMMANDS]
-        return dict(commands=commands, files=files(self.folder()))
+        return dict(commands=self.skills(), files=files(self.folder()))
 
 
 def short(note):

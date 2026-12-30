@@ -101,7 +101,7 @@ def transport(host, monkeypatch, chunks=(b"data: one\n\n", b"data: two\n\n", b""
     module._state("up")
     response = Mock(status=200)
     response.read1.side_effect = chunks
-    response.getheader.side_effect = lambda k: {"Content-Type": "text/event-stream"}.get(k)
+    response.getheader.side_effect = lambda k: {"Content-Type": "text/event-stream", "X-Content-Type-Options": "nosniff"}.get(k)
     conn = Mock()
     conn.getresponse.return_value = response
     monkeypatch.setattr(module, "connection", Mock(return_value=conn))
@@ -184,7 +184,7 @@ def test_proxy_sse_header_stripping_and_slot_isolation(configured, monkeypatch):
                          "Authorization": "do-not-forward", "Cookie": "do-not-forward"})
     modhost.serve(h, configured)
     assert h.code == 200 and h.wfile.getvalue() == b"data: one\n\ndata: two\n\n"
-    assert h.flushes == 2 and h.response_headers["X-Frame-Options"] == "DENY"
+    assert h.flushes == 2 and h.response_headers["X-Frame-Options"] == "DENY" and h.response_headers["X-Content-Type-Options"] == "nosniff"
     args, kwargs = conn.request.call_args
     assert args == ("GET", "/events?q=1")
     assert kwargs["headers"]["X-Viewer-User"] == "alice"

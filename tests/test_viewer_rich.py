@@ -6,7 +6,7 @@ import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import test_viewer_box as box
 from viewer import directory as directory_module
@@ -58,6 +58,19 @@ class Pictures(ViewerTest):
             self.now += 10
             client.call('beat')
         assert directory.show('demo', str(big)) is None
+        for _ in range(SHOWN_S // 10):   # never brought, and no page asks any more
+            self.now += 10
+            wanted = client.call('beat').get('want_pictures')
+        assert wanted is None
+
+    def test_pictures_do_not_hold_up_the_next_beat(self):
+        client = Mock(state={'steer_dir': self.tmp_path})
+        with patch.object(show.time, 'monotonic', side_effect=[0, .5, 1.5]):
+            show.send(client, ['/a.png', '/b.png', '/c.png'], [])
+        assert [c.args[1]['ref'] for c in client.call.call_args_list] == ['/a.png', '/b.png']
+        with patch.object(show.time, 'monotonic', side_effect=[0]):
+            show.send(client, ['/c.png'], [])   # one always goes
+        assert client.call.call_args.args[1]['ref'] == '/c.png'
 
     def test_only_what_the_transcript_names_as_attached_leaves_the_box(self):
         directory, client = self.agent()
@@ -263,6 +276,20 @@ class Messages(BrowserTest):
                 page.keyboard.press('Escape')
                 page.wait_for_function("!document.querySelector('dialog')")
                 assert not page.evaluate('document.documentElement.scrollWidth > innerWidth')
+
+    def test_a_busy_server_is_asked_again_and_only_two_load_at_a_time(self):
+        page = self.open([self.said('hello')])
+        names = ['%d.png' % n for n in range(6)]
+        self.pictures = {'of=%2Fin%2F' + n: [(503, '{"error": "module busy"}'), (200, png(60, 30))] for n in names}
+        page.evaluate('''() => { const real = window.fetch; window.now = window.most = 0;
+          window.fetch = async (url, init) => {
+            if (!String(url).includes('/picture')) return real(url, init);
+            window.most = Math.max(window.most, ++window.now);
+            try { await new Promise((go) => setTimeout(go, 50)); return await real(url, init); } finally { window.now--; }
+          }; }''')
+        page.evaluate('(all) => window.say(all)', [json.loads(heard('sender="a@b.c" image_path="%s"' % ','.join('/in/' + n for n in names)))])
+        page.wait_for_function("document.querySelectorAll('.ov-pic').length === 6")
+        assert page.evaluate('window.most') == 2 and len(self.asked) == 12
 
     def test_without_a_client_that_brings_them_pictures_are_names(self):
         page = self.open([json.loads(heard('sender="a@b.c" image_path="/in/one.png"'))], can_show=False)

@@ -700,7 +700,7 @@ class Directory:
             reply['steer_resume'] = True
         if entry.get('want_lists') and self._offers(entry, 'lists'):
             reply['want_lists'] = True
-        wanted = [ref for ref, p in entry.get('shown', {}).items() if p['state'] == 'asked']
+        wanted = [ref for ref, p in entry.get('shown', {}).items() if p['state'] == 'asked' and self.clock() - p['at'] < SHOWN_S]
         if wanted and self._offers(entry, 'show'):
             reply['want_pictures'] = wanted[:SHOW_PER_BEAT]
         return reply

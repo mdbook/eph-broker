@@ -371,7 +371,7 @@ def serve(handler, host):
         response = conn.getresponse()
         handler.send_response(response.status)
         sent = True
-        for key in ("Content-Type", "Cache-Control", "ETag"):
+        for key in ("Content-Type", "Cache-Control", "ETag", "X-Content-Type-Options"):
             if response.getheader(key):
                 handler.send_header(key, response.getheader(key))
         handler.send_header("X-Accel-Buffering", "no")

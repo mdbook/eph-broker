@@ -1737,13 +1737,26 @@ function fileChip(name) {
 const PICTURE = /\.(png|jpe?g|gif|webp)$/i, SHOW_TRIES = 25, SHOW_AGAIN_MS = 60000;
 // By address, for as long as the page is open: the transcript is painted again with every record.
 const pictures = new Map();
+// Two at a time: the page's other requests share the server's few places with them.
+let fetching = 0;
+const fetchNext = [];
+async function fetchPicture(address) {
+  if (fetching === 2) await new Promise((go) => fetchNext.push(go)); else fetching++;
+  try {
+    const r = await viewFetch(address);
+    if (r.status === 202 || r.status === 503) return null;   // on its way, or every place is taken
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'HTTP ' + r.status);
+    return await r.blob();
+  } finally {
+    if (fetchNext.length) fetchNext.shift()(); else fetching--;
+  }
+}
 async function loadPicture(p, address) {
   let url = address;
   for (let tries = 0; !address.startsWith('blob:'); tries++) {
-    const r = await viewFetch(address);
-    if (r.ok && r.status !== 202) { url = URL.createObjectURL(await r.blob()); break; }
-    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'HTTP ' + r.status);
-    if (tries === SHOW_TRIES) throw new Error('the agent did not send it');
+    const data = await fetchPicture(address);
+    if (data) { url = URL.createObjectURL(data); break; }
+    if (tries === SHOW_TRIES) throw new Error('it did not come in time');
     await new Promise((go) => setTimeout(go, tries < 4 ? 500 : 1500));   // the agent's client brings it
   }
   const img = new Image();

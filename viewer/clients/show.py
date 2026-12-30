@@ -10,11 +10,13 @@ import json
 import os
 import re
 import stat
+import time
 from pathlib import Path
 
 from .. import pictures
 
 SHOW_BYTES = 8 << 20
+SEND_S = 1   # no further picture after this long in one beat: messages and Stop wait behind them
 PART_BYTES = 180 * 1024   # as base64 in JSON below the directory's limit for one request
 SENT = re.compile('sent/([0-9a-f]{16}-[1-9])')
 # The event's own tag at the start of the text. A tag further on can be something a person typed.
@@ -49,7 +51,7 @@ def attached(line):
             for row in text[tag.end():].splitlines():
                 try:
                     own = json.loads(row) if row.startswith('{') else {}
-                except ValueError:
+                except (ValueError, RecursionError):
                     continue
                 if isinstance(own.get('image_path'), str):
                     found.append(own['image_path'])
@@ -85,8 +87,12 @@ def read(ref, lines, steer_dir):
 
 
 def send(client, refs, lines):
-    """Bring what the directory asked for, in parts. One that cannot be shown is answered with the reason."""
-    for ref in refs:
+    """Bring what the directory asked for, in parts. One that cannot be shown is answered with the reason. What there is
+    no time for is asked for again in the next beat."""
+    until = time.monotonic() + SEND_S
+    for n, ref in enumerate(refs):
+        if n and time.monotonic() >= until:
+            return
         try:
             data = read(ref, lines, client.state['steer_dir'])
         except ValueError as exc:

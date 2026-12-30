@@ -118,7 +118,7 @@ Zulip message. A `#` with a number links to that ticket when the broker has a `T
 is read as HTML, and links go to `http` and `https` addresses only. [Pictures](#pictures-in-messages) show below their
 message and open at full size; other files show their name.
 
- A channel message is marked with a dashed rule by default;
+A channel message is marked with a dashed rule by default;
 **Settings › Display** switches that to a small icon or nothing, per browser. For a tailing agent,
 **Everything** in the header also shows harness records and routine system events (hooks,
 compaction) and says how many are hidden; errors always show. File edits show as a diff in their
@@ -298,7 +298,9 @@ client deletes its copy.
 Whoever may read the transcript may see its pictures. Text in a transcript is masked where it looks like a secret; a picture
 cannot be. The client decides what leaves the box, not the directory: only a file that the tag of a channel message in this
 transcript names, or one from the message box in the steer directory, and only if it is a PNG, JPEG, GIF or WebP by its first
-bytes and at most 8 MB. A path somebody typed into a message does not count. This needs a client with a steer directory.
+bytes and at most 8 MB. A path further on in a message does not count. The tag counts only at the very start of a message,
+where the harness puts it. If your harness stores what a person types without a tag of its own, that person can type one and
+name any picture the agent's account can read; readers of the page would see it. This needs a client with a steer directory.
 
 * Clients offer it with `show` in `steer_box`; the agent list shows it as `can_show`.
 * `GET /api/agents/NAME/picture?of=PATH` returns the picture, 202 `{"ready": false}` while it is on its way, or 404 with the

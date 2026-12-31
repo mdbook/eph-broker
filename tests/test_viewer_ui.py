@@ -51,6 +51,17 @@ def posted(page, posts, count, seconds=10):
     assert len(posts) >= count, '%d of %d requests after %s seconds: %r' % (len(posts), count, seconds, posts)
 
 
+NOON = 1796126400   # 2026-12-01 12:00 UTC, for a page whose clock stands still
+
+
+def until(page, true, arg=None, seconds=60):
+    """Wait until something is so in the page. Asked from here, because wait_for_function needs the page's clock to run."""
+    deadline = time.monotonic() + seconds   # only for a page that never gets there
+    while not page.evaluate(true, arg):
+        assert time.monotonic() < deadline, 'not so after %s seconds: %s %r' % (seconds, true, arg)
+        page.wait_for_timeout(10)   # lets the request handler run
+
+
 @contextlib.contextmanager
 def agent_listener(directory, timeout=10):
     started, finished = threading.Event(), threading.Event()
@@ -1373,22 +1384,32 @@ class Pages(BrowserTest):
                           ('<!doctype html><meta name="viewport" content="width=device-width"><style>' + css + '</style><main></main>', 'text/html'))
             route.fulfill(body=body, content_type=kind)
         stream = """window.EventSource = class {
-          constructor() { window.stream = this; this.on = {}; } addEventListener(k, f) { this.on[k] = f; } close() {} };"""
+          constructor() { window.stream = this; this.on = {}; } addEventListener(k, f) { this.on[k] = f; } close() {} };
+        // How many answers the page has read and dealt with: of the poll by its address, of a POST by none (viewFetch makes a new Response).
+        window.read = {};
+        const json = Response.prototype.json;
+        Response.prototype.json = async function () {
+          try { return await json.call(this); } finally { const k = this.url.split('/').pop() || 'post'; read[k] = (read[k] || 0) + 1; }
+        };"""
         for width, height, quick in ((1440, 900, False), (390, 844, False), (1440, 900, True)):
             posts.clear(); listed[:] = [first]
             page = self.browser.new_page(viewport={'width': width, 'height': height}, reduced_motion='reduce')
-            page.clock.install()
+            # The page's clock stands still but for run_for(), so no poll or second comes between two checks on a slow machine.
+            page.clock.install(time=NOON)
+            page.clock.pause_at(NOON + 1)
             page.add_init_script(stream)
             page.route('**/*', answer)
 
             def tell(**changes):
                 page.evaluate("(a) => stream.on.presence({data: JSON.stringify(a)})", dict(first, **changes))
                 page.clock.run_for(50)
+
+            def answered(what, count):
+                until(page, '([k, n]) => (read[k] || 0) >= n', [what, count])
             page.goto('http://view.example.test/#kestrel')
             page.evaluate("""async (quick) => { const ui = await import('/ui.js'), box = document.querySelector('main');
               if (quick) ui.quickView(box, 'kestrel', {canAct: true}); else ui.mount(box, {canAct: true}); }""", quick)
             page.wait_for_selector('.ov-live.run')
-            page.clock.pause_at(page.evaluate('Date.now()') / 1000 + 5)   # else the seconds depend on how fast the machine is
             page.evaluate("""() => { const at = (s) => new Date(Date.now() + s * 1000).toISOString();
               [{type: 'user', timestamp: at(-30), message: {content: 'Fix the tests'}},
                {type: 'assistant', timestamp: at(-12), message: {content: [{type: 'tool_use', id: 'c', name: 'Bash', input: {command: 'pytest -q'}}]}},
@@ -1396,7 +1417,6 @@ class Pages(BrowserTest):
             page.clock.run_for(100)
             words, stop = page.locator('.ov-ltx'), page.locator('.ov-lstop')
             assert re.sub(r'\s+', ' ', words.inner_text()) in ('Working… Running pytest -q 0:12', 'Working… 0:12 Running pytest -q'), words.inner_text()
-            page.clock.resume()
             assert page.locator('.ov-live [role=status]').inner_text() == 'Working'
             right = page.locator('.ov-send').bounding_box()
             box = stop.bounding_box()
@@ -1431,7 +1451,7 @@ class Pages(BrowserTest):
             tell(last_beat=100.5, ask={'id': 'a' * 16, 'kind': 'command', 'title': 'Run this command?', 'why': '', 'cmd': 'x\n' * 60, 'age': 1, 'options': [{'label': 'Yes'}],
                       'can': True, 'masked': False, 'free': False, 'diff': False})
             page.wait_for_selector('.ov-qa')
-            page.wait_for_function("document.querySelector('.ov-tdp').getBoundingClientRect().top >= document.querySelector('.ov-col').getBoundingClientRect().top")
+            until(page, "() => document.querySelector('.ov-tdp').getBoundingClientRect().top >= document.querySelector('.ov-col').getBoundingClientRect().top")
             assert panel.is_visible() and panel.bounding_box()['height'] > 60 and panel.evaluate('(p) => p.scrollHeight > p.clientHeight')
             shot(page, 'todo-ask-%dx%d%s.png' % (width, height, '-quick' * quick))
             tell(last_beat=100.6)
@@ -1441,8 +1461,8 @@ class Pages(BrowserTest):
             page.mouse.click(3, 3)
             assert panel.is_hidden()
             stop.click()
-            page.wait_for_function("document.querySelector('.ov-ltx b').textContent === 'Stopping…'")
-            posted(page, posts, 1)
+            answered('post', 1)
+            assert words.locator('b').inner_text() == 'Stopping…'
             page.clock.run_for(100)
             assert posts == [('stop', {})] and stop.is_disabled()
             tell(last_beat=101, stop={'state': 'asked'})
@@ -1452,25 +1472,24 @@ class Pages(BrowserTest):
             assert stop.is_enabled() and words.locator('b').inner_text() == 'Working…'
             assert page.inner_text('.ov-cnotes') == 'Could not stop: a question is open in its pane'
             stop.click()
-            page.wait_for_function("document.querySelector('.ov-ltx b').textContent === 'Stopping…'")
-            posted(page, posts, 2)
+            answered('post', 2)
+            assert words.locator('b').inner_text() == 'Stopping…'
             page.clock.run_for(100)
             assert len(posts) == 2
             tell(last_beat=103, status='idle')
             assert words.inner_text().startswith('Idle since ') and stop.is_hidden()
             # A poll that was asked before the turn ended does not bring the button back.
-            with page.expect_response('**/api/agents'):
-                page.clock.run_for(5100)
+            polls = page.evaluate('read.agents')
+            page.clock.run_for(5100)
+            answered('agents', polls + 1)
             page.clock.run_for(100)
             assert stop.is_hidden()
             tell(last_beat=104, status='busy', pane='dialog')
             assert words.inner_text().startswith('Waiting for you at the pane') and stop.is_hidden()
-            page.clock.pause_at(page.evaluate('Date.now()') / 1000 + 5)
             tell(last_beat=104, compacting=12)
             page.clock.run_for(3000)
             assert re.sub(r'\s+', ' ', words.inner_text()) in ('Compacting… Summing up earlier turns to free context 0:15',
                                                                'Compacting… 0:15 Summing up earlier turns to free context'), words.inner_text()
-            page.clock.resume()
             assert page.locator('.ov-live [role=status]').inner_text() == 'Compacting…' and stop.is_hidden()
             shot(page, 'compacting-%dx%d%s.png' % (width, height, '-quick' * quick))
             tell(last_beat=104)

@@ -24,6 +24,7 @@ from access import Place
 from fleetctl import boxes
 
 WIDE, NARROW = (1440, 900), (390, 844)
+ANSWER = 60000      # ms. Not a measure: the broker answers when it is done, and this only ends a test whose answer never comes.
 AGENTS = {"atlas": ("den", "Research", "Comparing three backup tools"), "harbor": ("attic", "Backups", "Nightly copy finished"),
           "juniper": ("den", "Planner", "Splitting the garden site into tasks"),
           "kestrel": ("attic", "Builder", "Wants to run a database migration"),
@@ -166,6 +167,7 @@ class Page:
                                                 color_scheme=scheme, extra_http_headers=headers(who), service_workers="block")
         self.page = pg = self.context.new_page()
         pg.set_default_timeout(5000)
+        pg.set_default_navigation_timeout(ANSWER)
         self.errors, self.asked = [], []
         pg.on("pageerror", lambda e: self.errors.append(str(e)))
         pg.on("dialog", lambda d: d.accept(answers))

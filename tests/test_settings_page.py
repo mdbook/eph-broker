@@ -16,7 +16,7 @@ from broker_state import BrokerState
 import web_files
 
 ROOT = HERE.parent
-WIDE, NARROW = access_page.WIDE, access_page.NARROW
+WIDE, NARROW, ANSWER = access_page.WIDE, access_page.NARROW, access_page.ANSWER
 ADMIN = {"BROKER_ACCESS_ADMIN": "person:kim"}
 TOKEN, PUSH, TRACKER = "synthetic-gitlab-token", "synthetic-push-token", "synthetic-tracker-token"
 # Made-up instructions for the pictures. They are signed in the folder of the test only.
@@ -271,8 +271,10 @@ class Page(access_page.Page):
         super().do(action, value)
 
     def ready(self, a="setsel"):
+        # First the broker's answer, as long as that takes. The limit of the page only starts once it has something to draw.
+        self.page.wait_for_function("() => { const t = document.querySelector('#settings-page').innerText.trim(); return t && !t.includes('Loading the settings'); }",
+                                    timeout=ANSWER)
         self.at(a).wait_for()
-        self.page.wait_for_function("!document.querySelector('#settings-page').innerText.includes('Loading the settings')")
         return self
 
     def tab(self, name):
@@ -304,7 +306,13 @@ class Page(access_page.Page):
 
     def done(self, says="Saved"):
         self.page.wait_for_function("t => { const e = document.querySelector('.toast.fr:not([hidden])'); return e && e.innerText.includes(t); }",
-                                    arg=says, timeout=60000)
+                                    arg=says, timeout=ANSWER)
+
+    def refused(self, action, value):
+        """A save that the broker has to say no to. Its answer is waited for, not a number of seconds."""
+        with self.page.expect_response("**/actions/setup", timeout=ANSWER) as answer:
+            self.do(action, value)
+        self.test.assertEqual(answer.value.status, 400)
 
     def on(self, action, value):
         return self.at(action, value).get_attribute("aria-checked") == "true"
@@ -584,7 +592,7 @@ class SettingsPage(BrowserTest):
             find("<ROW>_GIT_IDENTITY_ENABLED"); p.page.locator("#evk").fill("general"); p.do("varflip", "<ROW>_GIT_IDENTITY_ENABLED")
             self.assertEqual(p.page.locator("#evi").get_attribute("aria-checked"), "false", "it starts from its default, on")
             p.do("varsave", "<ROW>_GIT_IDENTITY_ENABLED"); p.done("GENERAL_GIT_IDENTITY_ENABLED")
-            find("TICK"); p.page.locator("#evi").fill("0"); p.do("varsave", "TICK"); p.page.locator(".eve .err").wait_for()
+            find("TICK"); p.page.locator("#evi").fill("0"); p.refused("varsave", "TICK"); p.page.locator(".eve .err").wait_for()
             self.assertIn("more than 0", p.page.locator(".eve .err").inner_text())
             site.restart(); p.again(); p.ready("sec")
             want = {"CD_RETRY_MAX": 30, "REPO_INFER_SHADOW": not settings_table.find("REPO_INFER_SHADOW").default, "MODEL_BARE_LABELS": "sonnet",

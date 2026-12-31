@@ -3280,51 +3280,83 @@ def test_phase2b_multidomain_load_threads_route_domain():
 
 
 def test_concurrency_cap():
-    # Warm workers no longer auto-exit after one turn (they idle in the command loop until torn down),
-    # and the concurrency cap is acquired PER TURN. So this measures time-to-all-SEED-turns-done under
-    # a cap, then tears the warm workers down. cap=1 serializes the seed turns; cap=3 runs them at once.
-    with tempfile.TemporaryDirectory() as d:
-        fake = _write_fake_claude(d)
-        class _WT:
-            def make(self, key): return d
-            def remove(self, key): pass
-        class _PL:
-            def load(self, cls, domain=None): return "SYS"
-        class _R:
-            # FAKE_SLEEP rides route.env (the worker env is scrubbed to an allowlist,
-            # so os.environ no longer reaches the worker).
-            def route(self, key, brief):
-                return Route(domain="ansible", repo="/srv/ansible", prompt_class="read-report", agent="ansible",
-                             read_only=True, env={"ZBUS_ENV": "ansible", "FAKE_SLEEP": "0.25"},
-                             model="claude-sonnet-5")
-        def _run(cap):
-            sem = threading.BoundedSemaphore(cap)
+    # Warm workers no longer auto-exit after one turn (they idle in the command loop until torn down), and the cap is
+    # acquired PER TURN. Each fake turn stays open until the test ends it, so what overlaps doesn't depend on speed:
+    # cap=1 has one seed turn open and turns the other two away meanwhile, cap=3 has all three open at once.
+    held_claude = FAKE_CLAUDE.replace('time.sleep(float(os.environ.get("FAKE_SLEEP", "0")))\n', r'''
+def say(word):
+    with open("turns.log", "a") as f:
+        f.write("%s %d\n" % (word, os.getpid()))
+say("start")
+while not (os.path.exists("go-%d" % os.getpid()) or os.path.exists("go-all")):
+    time.sleep(0.02)
+say("end")
+''')
+    assert held_claude != FAKE_CLAUDE
+
+    class _Cap(threading.BoundedSemaphore):
+        refused = frozenset()                 # the threads that asked for a slot and did not get one
+        def acquire(self, *args, **kw):
+            got = super().acquire(*args, **kw)
+            if not got:
+                self.refused |= {threading.get_ident()}
+            return got
+
+    def _run(cap):
+        with tempfile.TemporaryDirectory() as d:
+            fake = _write_fake_claude(d)
+            pathlib.Path(fake).write_text(held_claude)
+            class _WT:
+                def make(self, key): return d
+                def remove(self, key): pass
+            class _PL:
+                def load(self, cls, domain=None): return "SYS"
+            class _R:
+                def route(self, key, brief): return _route()
+            sem, log = _Cap(cap), pathlib.Path(d, "turns.log")
             a = CCAdapter(router=_R(), worktree_mgr=_WT(), prompt_loader=_PL(),
                           envelope_parser=EnvelopeParser(), semaphore=sem, claude_bin=fake, cmd_poll_s=0.05,
                           # a Vikunja subject fail-closes on a None fetch, so wire a non-None fetcher.
                           ticket_fetcher=lambda tid: "**id:** x\n**done:** false\n")
             keys = [f"vikunja:task:{i}" for i in range(3)]
-            t0 = time.time()
-            for k in keys:                    # task_id is the int the coalescer briefs (a non-numeric one makes no fetch)
-                a.spawn(k, {"n_events": 1, "task_id": int(k.rsplit(":", 1)[1])})
-            # wait until all three SEED turns have completed (worker.turns >= 1 each)
-            deadline = time.time() + 10
-            while time.time() < deadline:
-                with a._lock:
-                    done = sum(1 for w in a._workers.values() if w.turns >= 1)
-                if done >= 3:
-                    break
-                time.sleep(0.02)
-            dt = time.time() - t0
-            for k in keys:                    # tear the warm workers down so their threads exit
-                a.teardown(k)
-                a._join(k, timeout=5)
-            return dt
-        serial = _run(1)      # cap 1 -> 3x0.25s seed turns serialized ~>=0.6s
-        parallel = _run(3)    # cap 3 -> all seed turns at once ~0.25-0.4s
-    assert serial > parallel, (serial, parallel)
-    assert serial >= 0.6, serial
-    ok(f"concurrency cap (per-turn): cap=1 serialized seeds ({serial:.2f}s) > cap=3 parallel ({parallel:.2f}s)")
+
+            def turns():
+                return [line.split() for line in log.read_text().splitlines()] if log.exists() else []
+
+            def is_open():
+                seen = turns()
+                return {pid for word, pid in seen if word == "start"} - {pid for word, pid in seen if word == "end"}
+
+            def until(true):
+                deadline = time.monotonic() + 120         # only for a broken cap, which may never get there
+                while not true():
+                    what = "cap=%d: %s, turned away: %d" % (cap, turns(), len(sem.refused))
+                    assert len(is_open()) <= cap and time.monotonic() < deadline, what
+                    time.sleep(0.01)
+            try:
+                for k in keys:                # task_id is the int the coalescer briefs (a non-numeric one makes no fetch)
+                    a.spawn(k, {"n_events": 1, "task_id": int(k.rsplit(":", 1)[1])})
+                for left in range(3, 0, -cap):
+                    until(lambda: len(is_open()) == cap)
+                    held, sem.refused = is_open(), frozenset()
+                    until(lambda: len(sem.refused) == left - cap)       # each of the others asks while these are open
+                    assert is_open() == held, turns()
+                    for pid in held:
+                        pathlib.Path(d, "go-" + pid).touch()
+                    until(lambda: not held & is_open())
+                def done():
+                    with a._lock:
+                        return sum(1 for w in a._workers.values() if w.turns >= 1) == 3
+                until(done)
+                return [word for word, _ in turns()]
+            finally:
+                pathlib.Path(d, "go-all").touch()
+                for k in keys:                # tear the warm workers down so their threads exit
+                    a.teardown(k)
+                    a._join(k, timeout=30)
+    assert _run(1) == ["start", "end"] * 3
+    assert _run(3) == ["start"] * 3 + ["end"] * 3
+    ok("concurrency cap (per-turn): cap=1 runs the seed turns one after the other, cap=3 has all three open at once")
 
 
 def test_worktree_charter_strip():

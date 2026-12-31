@@ -125,6 +125,12 @@ and a path without a line is a 404 for everybody. Without a rules file the looku
   It then wants a pass that the broker signed, for one person and one agent. A pass ends within a minute and counts once.
   Whoever has the key can make passes for everybody, so it belongs to the broker and the pane servers only, never to the
   proxy. Without a key the pane server's own group decides, whatever the rules say.
+- **"View as" is worked out by the broker**, for people with `broker.roles` only. It gives the answers that the other person
+  would get, refuses every `POST`, and the log says who looked as whom. For everybody else the parameter does nothing.
+- **A save from the Access page** has the checks of every other action (proxy secret or session, same origin), carries the
+  version it was made for, and is refused when it would leave nobody, or not you, in charge of access.
+- **`access/access-seen.json` beside the journal** names the people who came by, with their groups and last visit. No secret
+  is in it. Mode 0600, in the same hidden folder as the log.
 - **Repos go by their folder's name**, so two checkouts with the same name are one repo to the rules.
 - **The access log** (`access/access-log.jsonl` beside the journal) has every change of the rules, every action and refused
   tries. It names agents and people, and never holds a message text or a token.

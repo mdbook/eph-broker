@@ -21,6 +21,7 @@ import site_env  # noqa: F401
 import access
 import access_file
 import access_gate
+import access_people
 import actions
 import app
 import identity
@@ -112,6 +113,8 @@ class Broker:
             patch.dict(os.environ, env), patch.object(app, "BROKER", self.fake), patch.object(access_file, "CHECK_S", 0),
             patch.object(access_file, "RULES", access_file.RulesFile()), patch.object(access_file, "LOG", access_file.Log()),
             patch.dict(access_gate._nameless, {"day": None, "seen": set()}), patch.object(access_gate, "_announced", [False]),
+            patch.object(access_people, "SEEN", access_people.Seen()), patch.dict(access_gate._viewed, clear=True),
+            patch.dict(access_gate._unproven, clear=True),
             patch.object(stream, "PROJECTS_DIR", self.tmp.name), patch.object(stream, "HISTORY_PATH", ""),
             patch.object(stream, "_hist", None), patch.object(stream, "POLL_S", 0.01),
             patch.object(app.dash, "snapshot", lambda *a, **kw: {"ok": True}),
@@ -386,7 +389,7 @@ def test_a_copy_that_cannot_be_written():
     with Broker(FILE) as b, patch.object(access_file, "_write", side_effect=OSError(28, "full")):
         with patch.object(access_file.log, "error") as error:
             assert b.code("/state", person("staff")) == b.code("/state", person("staff")) == 200
-            assert error.call_count == 1, "said once"
+            assert sum("last good copy" in c.args[0] for c in error.call_args_list) == 1, "said once"
         assert not os.path.exists(access_file.copy_path())
     with Broker(FILE) as b:
         with patch.object(access_file, "_write", side_effect=OSError(28, "full")):
@@ -525,6 +528,12 @@ CASES = (
     ("POST", "/actions/setup-import", {}, (401, 401, 403, 403, 403, 403, 409, 403)),
     ("POST", "/actions/made-up", {}, (404,) * 8),
     ("POST", "/access/pane-pass", {"agent": "willow"}, (401, 401, 403, 403, 403, 200, 200, 404)),
+    ("GET", "/access", None, (401, 401, 403, 403, 403, 403, 200, 403)),
+    ("GET", "/access/file", None, (401, 401, 403, 403, 403, 403, 200, 403)),
+    ("GET", "/access/log", None, (401, 401, 403, 403, 403, 403, 200, 403)),
+    ("POST", "/access/start", {}, (401, 401, 403, 403, 403, 403, 409, 403)),        # there are rules already
+    ("POST", "/access/save", {}, (401, 401, 403, 403, 403, 403, 400, 403)),         # and this body has nothing in it
+    ("GET", "/web/frame.js", None, (401, 401, 200, 200, 200, 200, 200, 200)),
     ("POST", "/event", {"source": "x"}, OWN),
     ("POST", "/webhooks/gitlab", {}, OWN),
     ("POST", "/webhooks/github", {}, OWN),
@@ -566,7 +575,7 @@ def test_code_and_table_have_the_same_routes():
         app.Handler._route_forgotten = lambda self, asked: self._reply(200, {"secret": True})
         try:
             for method, path in (("GET", "/forgotten"), ("POST", "/forgotten"), ("GET", "/forgotten/"), ("GET", "/state/x"),
-                                 ("GET", "/access"), ("GET", "/_route_state"), ("GET", "/runs"), ("GET", "/actions/cancel")):
+                                 ("GET", "/access/made-up"), ("GET", "/_route_state"), ("GET", "/runs"), ("GET", "/actions/cancel")):
                 for headers in CALLERS.values():
                     assert b.code(path, headers, method=method) == 404, path
             # the same without a rules file, and for a route of today whose line is gone
@@ -663,7 +672,7 @@ def test_actions_keep_their_other_checks():
             assert b.code("/actions/rerun", staff, method="POST", body={**body, "model": model}) == 403, "needs work.model"
         assert "model" not in json.loads(b.open("/actions/rerun/9001", staff)[1])
         assert "model" in json.loads(b.open("/actions/rerun/9001", admin)[1])
-        assert json.loads(b.open("/actions", staff)[1]) == {"enabled": True, "allowed": True, "may": []}
+        assert json.loads(b.open("/actions", staff)[1]) == {"enabled": True, "allowed": True, "may": [], "sees": ["work"]}
         assert json.loads(b.open("/actions", admin)[1])["may"] == sorted(access.BROKER_PERMISSIONS)
     ok("actions: page checks and switches count for admins too, a model needs its own permission")
 
@@ -870,7 +879,7 @@ def test_the_folder_of_the_copy_and_the_log_is_always_hidden():
         assert os.path.realpath(folder) in sandbox.hidden_paths(), "before either file exists"
         b.save(FILE)
         b.code("/state", CALLERS["hidden"])
-        assert sorted(os.listdir(folder)) == ["access-last-good.json", "access-log.jsonl"]
+        assert sorted(os.listdir(folder)) == ["access-last-good.json", "access-log.jsonl", "access-seen.json"]
         with patch.dict(os.environ, {"BROKER_ACCESS_FILE": "off"}):
             assert os.path.realpath(folder) in sandbox.hidden_paths()
         with patch.object(access_file, "make_folder", side_effect=OSError(30, "read-only")), \

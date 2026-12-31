@@ -777,7 +777,7 @@ def test_dash_run_sheet_focus_survives_repaint():
     def js_between(start, end):
         return dash.PAGE[dash.PAGE.index(start):dash.PAGE.index(end)]
 
-    js = js_between("function esc(s)", "// ---- theme")
+    js = "const window = {};\n" + js_between("function esc(s)", "// ---- theme")
     js += js_between("function title(key)", "// ---- Fleet:")
     js += js_between("function tid(key)", "// ---- views.")
     js += js_between("const NATIVE =", "function paintSettings()")
@@ -16344,7 +16344,7 @@ def test_dash_pending_runs_paused_for_drain_rendering():
     def js_between(start, end):
         return page[page.index(start):page.index(end)]
 
-    js = js_between("function esc(s)", "// ---- theme")
+    js = "const window = {};\n" + js_between("function esc(s)", "// ---- theme")
     js += js_between("function title(key)", "// ---- Fleet:")
     js += js_between("function tid(key)", "// ---- views.")
     harness = r'''
@@ -16725,7 +16725,7 @@ const esc = s => String(s).replaceAll('&', '&amp;').replaceAll('<', '&lt;').repl
 let settings = {models: ['sonnet', 'sol', 'opus']}, lastState = null, can = true, showHarness = false;
 const rerunModel = {}, rerunOptions = new Map(), key = 'vikunja:task:42';
 const tid = () => '42', runName = () => ({ref: 'run-a'}), ticketUrl = () => '', stamp = s => s;
-const agoT = s => s, dur = s => s, HARNESS = {};
+const agoT = s => s, dur = s => s, HARNESS = {}, window = {};
 let paints = 0;
 const paint = () => paints++;
 """
@@ -16859,11 +16859,14 @@ const listeners = {}, document = {querySelectorAll: () => [], querySelector: () 
 const window = {addEventListener: (k,f) => { const p = listeners[k]; listeners[k] = p ? e => { p(e); f(e); } : f; }}, location = {hash: ''};
 const PHONE = {matches: false, addEventListener(){}};
 let selected = null, lastState = null, runsFilter, fleetFilter;
+const looksAs = null, brokerSees = null;    // the viewer's own page, without access rules
+function showAccess(){}      // The Access page is exercised in test_access_browser.
 function select(key,past){ selected = [key,past]; }
 function closeStream(){}
 function syncDetailRoute(){}  // Detail focus/scroll is exercised separately in test_dash_detail_surfaces.
 '''
     cases = r'''
+for(const view in SUBTABS) for(const t of SUBTABS[view]) $('tab-'+view+'-'+t).hidden = t === 'access';    // as the page starts
 for(const [hash, view, tab] of [['#settings/groups','settings','groups'], ['#now/queue','now','queue'],
   ['#queue','queue','waiting'], ['#queue/waiting','queue','waiting'], ['#queue/next','queue','next'],
   ['#queue/source','queue','source'], ['#now/recent','now','recent'],
@@ -16908,7 +16911,7 @@ def test_dash_queue_preview_metadata_and_stages():
         SKIPPED.append('dash queue preview execution: node unavailable')
         return
     page = dash.PAGE
-    js = page[page.index('function esc(s)'):page.index('// ---- theme')]
+    js = 'const window = {};\n' + page[page.index('function esc(s)'):page.index('// ---- theme')]
     js += page[page.index('function title(key)'):page.index('// ---- Fleet:')]
     js += page[page.index('function tid(key)'):page.index('// ---- views.')]
     js += page[page.index('function actAttrs('):page.index('async function act(')]

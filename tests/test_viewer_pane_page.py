@@ -181,6 +181,8 @@ class PanePageTest(BrowserTest):
                 if self.path == '/access/pane-pass' and test.rights is not None:
                     test.passes += 1
                     name = json.loads(self.rfile.read(int(self.headers['Content-Length'])))['agent']
+                    if test.rights == 'no rule':        # access_gate.NO_ACCESS
+                        return self.serve(b'{"ok": false, "error": "you have no access yet, ask an admin"}', 'application/json', 401)
                     if not test.rights:
                         return self.serve(b'{"ok": false}', 'application/json', 404)
                     return self.serve(json.dumps({'ok': True, 'pass': pane_pass.issue('kim', name, test.rights)}).encode(),
@@ -688,6 +690,23 @@ class PanePageTest(BrowserTest):
             self.shot(page, 'pass-gone')
         with patch.object(pane_pass, 'PASS_S', 3):
             self.browse(run)
+
+    def test_the_broker_says_why_there_is_no_pass(self):
+        self.with_passes('pane', 'message')
+
+        def run(page):
+            self.open(page)
+            self.shows(page, 'demo harness')
+            page.goto('about:blank')
+            self.rights = 'no rule'
+            self.open(page)
+            page.wait_for_selector('.ov-blank:has-text("The broker says: you have no access yet, ask an admin.")')
+            assert not page.locator('text=sign-in ran out').count()
+            page.click('.ov-blank button:has-text("Open the transcript")')
+            page.fill('.ov-cin textarea', 'hello')
+            page.click('.ov-cin button[type=submit]')
+            page.wait_for_selector('text=you have no access yet, ask an admin')
+        self.browse(run)
 
     def test_a_message_goes_with_a_pass(self):
         self.with_passes('message')

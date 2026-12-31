@@ -177,7 +177,7 @@ const PANE_CSS = `
 const BLANK = {
   none: (name) => ['There is no pane for ' + name + ' right now', 'It may be stopped, or just starting. This page keeps looking. ' +
     'The transcript still has what it did.', 'Open the transcript'],
-  denied: () => ['You cannot open this pane', 'Live panes are limited to some people, and the server did not let this page in.',
+  denied: (name, why) => ['You cannot open this pane', why ? 'The broker says: ' + why + '.' : 'Live panes are limited to some people, and the server did not let this page in.',
     'Open the transcript'],
   signin: () => ['Your sign-in ran out', 'Reload the page to sign in again.', 'Reload'],
   broken: () => ['The terminal did not load', 'Reload the page to try again.', 'Reload'],
@@ -352,7 +352,7 @@ export function paneView(o) {
       hint.replaceChildren(el('b', null, b), rest);
     }
     if (!shown) {
-      const [title, text, label] = BLANK[state](o.name), card = el('div');
+      const [title, text, label] = BLANK[state](o.name, why), card = el('div');
       card.append(el('h3', null, title), el('p', null, text),
         button('ov-cb ov-sec', label, () => label === 'Reload' ? location.reload() : o.onTranscript()));
       blank.replaceChildren(card);
@@ -474,6 +474,7 @@ export function paneView(o) {
       return ended === 'ended' ? ['none'] : ended === 'renew' ? ['renew'] : lost;
     } catch (err) {
       if (err.signin) return ['signin'];
+      if (err.denied) return ['denied', err.message];
       return ended === 'away' ? ['away', 'The pane was closed while this page was in the background.'] : lost;
     } finally {
       clearInterval(watch); clearTimeout(hiding); mine.abort();

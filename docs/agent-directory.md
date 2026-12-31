@@ -804,6 +804,11 @@ can follow the same rules, agent by agent. It then wants a pass that the broker 
 | `agents.type` | Type into it |
 | `agents.message` | `POST /NAME/message` |
 
+**`agents.type` on one agent reaches every session on the same tmux socket.** Whoever types into a pane can run `tmux`
+there, and it opens the sessions of all other agents on that socket, also of agents that are hidden from them. A pass can't
+prevent that. To keep agents apart, give them separate tmux sockets that the other's account can't open, or run them under
+separate accounts.
+
 The page does the rest. It gets a new pass every 30 seconds while a pane is open, and the server closes a pane whose last
 pass has run out. So a right that is taken away ends in an open pane within a minute. The same happens when the broker is
 down for that long. The clocks of the broker and the pane server have to agree to within a few seconds.

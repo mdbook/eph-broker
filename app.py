@@ -57,9 +57,11 @@ import repo_catalog
 import mention_handoff   # a human @dev mention assigns dev (MENTION_HANDOFF_ENABLED)
 import actions          # dashboard write path, POST /actions/<verb> (BROKER_ACTIONS_ENABLED)
 import access_file      # the rules file (BROKER_ACCESS_FILE)
+import access_page
 import access_gate      # the check in front of every route, from access.ROUTES
 import identity         # who is asking: trusted proxy headers, or the broker's own OIDC session
 import oidc             # that sign-in (BROKER_AUTH_MODE=oidc)
+import web_files        # scripts and styles that the dashboard loads when it needs them
 import pane_pass        # passes for the live terminal (BROKER_PANE_PASS_KEY_ENV)
 import modhost          # optional UI subprocesses, isolated from worker dispatch
 import fleet_launcher    # interactive agents on another box (LAUNCHER_BACKEND=fleet)
@@ -2569,6 +2571,24 @@ class Handler(BaseHTTPRequestHandler):
     def _route_pane_pass(self, asked):
         return pane_pass.serve(self, asked)
 
+    def _route_access(self, asked):
+        return access_page.show(self, asked)
+
+    def _route_access_file(self, asked):
+        return access_page.show_file(self, asked)
+
+    def _route_access_log(self, asked):
+        return access_page.show_log(self, asked)
+
+    def _route_access_start(self, asked):
+        return access_page.start(self, asked)
+
+    def _route_access_save(self, asked):
+        return access_page.save(self, asked)
+
+    def _route_web(self, asked):
+        return web_files.serve(self, asked.rest)
+
     def _route_webhook_gitlab(self, asked):
         return self._forge_gitlab()
 
@@ -2916,7 +2936,10 @@ class Handler(BaseHTTPRequestHandler):
     def _route_page(self, asked):
         b = dash.module_page([dict(name=n, label=m.config["label"], child=bool(m.config["cmd"]))
                               for n, m in asked.host.modules.items() if asked.opens(m)]
-                             if asked.host else [], sign_out=identity.mode() == "oidc").encode()
+                             if asked.host else [], sign_out=identity.mode() == "oidc" and not asked.looks_as)
+        if asked.looks_as:
+            b = access_page.look(b, asked)
+        b = b.encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(b)))

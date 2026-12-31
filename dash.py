@@ -17,6 +17,7 @@ SAFETY: what this deliberately does NOT expose:
 """
 
 import datetime
+import html
 import json
 import logging
 import math
@@ -1264,6 +1265,10 @@ PAGE = r"""<!DOCTYPE html>
                background:var(--s1);border-bottom:1px solid var(--line)}
   .detail-head h2{margin:0;flex:1;font-size:18px;overflow-wrap:anywhere}
   body.detail-open{overflow:hidden}
+  .nothing{max-width:440px;margin:96px auto;text-align:center}
+  .nothing h1{font-size:22px;font-weight:650;margin:0 0 8px}
+  /* Access (web/access.js) is a page of its own among the settings. */
+  #v-settings:has(> #settings-access:not([hidden])) :is(#s-look,#s-unavailable,#s-w){display:none}
   #r-side{position:sticky;top:80px;max-height:calc(100dvh - 96px);overflow:auto}
   @media (max-width:720px){
     .detail-sheet{width:calc(100% - 16px);max-height:calc(100dvh - 16px - env(safe-area-inset-bottom))}
@@ -1442,6 +1447,8 @@ PAGE = r"""<!DOCTYPE html>
     .subtabs a:hover{background:none}
     .subtabs a[aria-selected=true]{background:var(--s1);color:var(--t1);box-shadow:0 1px 3px rgba(0,0,0,.12)}
     .subtabs .cnt{background:none;padding:0;font-size:11px;color:var(--t3)}
+    #v-settings .subtabs{grid-auto-columns:auto} #v-settings .subtabs a{padding:0 2px}
+    .nothing{margin:64px 16px}
     .subtabs + div > .sec:first-child,.subtabs + div > .card:first-child{margin-top:12px}
     #now-running > .sec{margin-top:12px}
     /* One compact row everywhere: two-line title, one muted line, the time on the right. */
@@ -1586,6 +1593,7 @@ PAGE = r"""<!DOCTYPE html>
     <a id="tab-settings-groups" role="tab" href="#settings/groups" aria-controls="settings-groups">Groups</a>
     <a id="tab-settings-modules" role="tab" href="#settings/modules" aria-controls="settings-modules">Modules</a>
     <a id="tab-settings-display" role="tab" href="#settings/display" aria-controls="settings-display">Display</a>
+    <a id="tab-settings-access" role="tab" href="#settings/access" aria-controls="settings-access" hidden>Access</a>
   </nav>
   <div class="sec m-only" id="s-look"><h2>Appearance</h2><div class="card qrow"><span>Theme</span><span></span>
     <div class="seg" id="s-theme" role="group" aria-label="Theme"></div></div></div>
@@ -1610,7 +1618,11 @@ PAGE = r"""<!DOCTYPE html>
     <div class="card qrow"><span>Channel messages</span><span class="sub">How agent transcripts mark a message that arrived over a chat channel.</span>
       <div class="seg" id="s-mark" role="group" aria-label="Channel message mark"></div></div>
   </div>
+  <div class="acc" id="settings-access" role="tabpanel" aria-labelledby="tab-settings-access" hidden></div>
 </section>
+
+<section id="v-nothing" class="nothing" hidden><h1>Nothing here for you yet</h1>
+  <p class="sub">You are signed in. Ask whoever runs this broker for access.</p></section>
 
 <section id="v-run" hidden>
   <nav class="crumb"><a href="#runs" id="sv-x">Runs</a> › <span id="d-ref"></span></nav>
@@ -2061,9 +2073,12 @@ function runCard(r, inView){
     + '<dl class="kv">' + kv.map(([k, v]) => '<dt>' + esc(k) + '</dt><dd>' + esc(v) + '</dd>').join('') + '</dl>'
     + (open || url || ctl ? '<div class="acts">' + open + (url ? '<a class="btn" href="' + esc(url) + '" target="_blank" rel="noopener">Open ticket</a>' : '') + ctl + '</div>' : '');
 }
+const looksAs = window.brokerLooksAs || null;    // set on the page of "View as" (LOOK_JS), where nothing can be done
+let brokerSees = null;       // with access rules: whether there are agents or work to see for this viewer
 // What this viewer may press. With access rules every row of /state has `may` and GET /actions lists the broker-wide
 // permissions. Without them brokerMay stays null and `can` alone decides.
 let brokerMay = null;
+let accessOn = true;         // false with BROKER_ACCESS_FILE=off: there is no Access page
 function allowed(row, permission){ return can && (!brokerMay || !!(row && row.may && row.may.includes(permission))); }
 function allowedHere(permission){ return can && (!brokerMay || brokerMay.includes(permission)); }
 function drainHead(dr, long){
@@ -2139,7 +2154,7 @@ function paint(d){
   document.querySelectorAll('.upd:not(#f-gen)').forEach(u => { u.textContent = 'Updated ' + clock(d.now); u.classList.remove('bad'); });
   $('inst').textContent = d.instance || '';
   $('paused').hidden = !paused;
-  $('foot').textContent = can ? 'Refreshes every 5 seconds. Every action you take here is logged with your name.' : 'Read-only, refreshes every 5 seconds';
+  $('foot').textContent = can && !looksAs ? 'Refreshes every 5 seconds. Every action you take here is logged with your name.' : 'Read-only, refreshes every 5 seconds';
 
   // Now
   $('n-strip').innerHTML = cell('Running', D.used, D.cap != null ? 'of ' + D.cap + ' slots' : 'workers', pips(D.used, D.cap), '#now/running')
@@ -2253,8 +2268,9 @@ function paintQueue(d, D){
 }
 
 // ---- views. Hash routes include sub-tabs; old view-only bookmarks use their default tab.
-const VIEWS = {now: 'v-now', runs: 'v-runs', queue: 'v-queue', fleet: 'fleet-view', settings: 'v-settings', run: 'v-run'};
-const SUBTABS = {now: ['running', 'queue', 'recent'], queue: ['waiting', 'next', 'source'], settings: ['workers', 'groups', 'modules', 'display']};
+const VIEWS = {now: 'v-now', runs: 'v-runs', queue: 'v-queue', fleet: 'fleet-view', settings: 'v-settings', run: 'v-run', nothing: 'v-nothing'};
+const SUBTABS = {now: ['running', 'queue', 'recent'], queue: ['waiting', 'next', 'source'], settings: ['workers', 'groups', 'modules', 'display', 'access']};
+const NEEDS = {now: ['agents', 'work'], runs: ['work'], queue: ['work'], fleet: ['agents']};    // what a tab can show
 function showSubtab(view, tab){
   for(const name of SUBTABS[view] || []){
     const active = name === tab, a = $('tab-' + view + '-' + name);
@@ -2266,7 +2282,7 @@ function showSubtab(view, tab){
 document.addEventListener('keydown', e => {
   const tab = e.target.closest('[role=tab]');
   if(!tab || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
-  const tabs = [...tab.closest('[role=tablist]').querySelectorAll('[role=tab]')], i = tabs.indexOf(tab);
+  const tabs = [...tab.closest('[role=tablist]').querySelectorAll('[role=tab]:not([hidden])')], i = tabs.indexOf(tab);
   const next = e.key === 'Home' ? 0 : e.key === 'End' ? tabs.length - 1
     : (i + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
   e.preventDefault(); tabs[next].focus(); location.hash = tabs[next].hash;
@@ -2275,10 +2291,16 @@ function showTab(v){
   syncDetailRoute();
   for(const [k, id] of Object.entries(VIEWS)) $(id).hidden = k !== v;
   const navLink = document.querySelector('#tabbar [data-view="' + (v === 'run' ? 'runs' : v) + '"], header nav [data-view="' + v + '"]');
-  $('vt').textContent = v === 'run' ? 'Run' : v === 'settings' ? 'Settings' : navLink ? navLink.textContent.trim() : '';
+  $('vt').textContent = v === 'run' ? 'Run' : v === 'settings' ? 'Settings' : v === 'nothing' ? 'eph-broker' : navLink ? navLink.textContent.trim() : '';
   const nav = v === 'run' ? 'runs' : v;
   document.querySelectorAll('[data-view]').forEach(a => a.setAttribute('aria-current', a.dataset.view === nav ? 'page' : 'false'));
   if(v !== 'run' && selected){ closeStream(); selected = null; selectedPast = null; }
+}
+// With access rules a tab where somebody can never see anything is gone. Without any tab the page says so.
+function opens(v){
+  const seen = k => !brokerSees || !NEEDS[k] || NEEDS[k].some(x => brokerSees.includes(x));
+  if(v === 'settings' ? !looksAs : seen(v)) return v;
+  return Object.keys(NEEDS).find(seen) || 'nothing';
 }
 function route(){
   const h = location.hash.slice(1), m = /^run\/([^/]+)(?:\/([\w-]{1,64}))?$/.exec(h);
@@ -2287,9 +2309,10 @@ function route(){
     try{ key = decodeURIComponent(m[1]); }catch(e){}
     if(key){ select(key, m[2] || null); return; }
   }
-  const parts = h.split('/'), v = VIEWS[parts[0]] && parts[0] !== 'run' ? parts[0] : 'now';
+  const parts = h.split('/'), v = opens(VIEWS[parts[0]] && !['run', 'nothing'].includes(parts[0]) ? parts[0] : 'now');
   showTab(v);
-  if(SUBTABS[v]) showSubtab(v, SUBTABS[v].includes(parts[1]) ? parts[1] : SUBTABS[v][0]);
+  if(SUBTABS[v]) showSubtab(v, SUBTABS[v].includes(parts[1]) && !$('tab-' + v + '-' + parts[1]).hidden ? parts[1] : SUBTABS[v][0]);
+  if(v === 'settings') showAccess();
   if(v === 'runs') runsFilter = ['all', 'running', 'waiting', 'finished'].includes(parts[1]) ? parts[1] : 'all';
   if(v === 'fleet') fleetFilter = ['all', 'standing', 'tfa'].includes(parts[1]) ? parts[1] : 'all';
   if(lastState){ paintRuns(lastState, lastDerived); paintFleet(lastState.fleet); }
@@ -2391,10 +2414,38 @@ async function explainClose(key, past){
 let can = false, settings = null;
 const rerunModel = {};       // subject key -> model picked for "Run again" (survives the 5-second repaint)
 const rerunOptions = new Map(); // current ticket row, not the row/model of a historical session
+function paintTabs(){
+  document.querySelectorAll('.nav a[data-view],#tabbar a[data-view]').forEach(a => { a.hidden = opens(a.dataset.view) !== a.dataset.view; });
+  $('tab-settings-access').hidden = !(brokerMay ? brokerMay.some(p => p === 'broker.roles' || p === 'broker.log') : can && accessOn);
+}
 async function loadCan(){
   try{ const r = await fetch('/actions', {cache:'no-store'}); const j = r.ok ? await r.json() : {};
-    can = j.allowed === true; brokerMay = Array.isArray(j.may) ? j.may : null; }catch(e){ can = false; }
+    can = j.allowed === true; brokerMay = Array.isArray(j.may) ? j.may : null; brokerSees = Array.isArray(j.sees) ? j.sees : null;
+    accessOn = j.access !== false; }catch(e){ can = false; }
+  paintTabs();
   if(allowedHere('broker.settings')) await loadSettings(); else paintSettings();
+}
+// Settings > Access. Its code comes from web/ when somebody opens it, and again after a failed try.
+let accessPage = null;
+async function showAccess(){
+  const host = $('settings-access');
+  if(host.hidden) return;
+  try{
+    accessPage = accessPage || pageCode('access.js', ['frame.css', 'access.css']).then(js => js.mount(host, {
+      rights: again => again ? loadCan() : brokerMay || []}));
+    (await accessPage).show();
+  }catch(e){
+    accessPage = null;
+    const card = el('div', 'card'); card.appendChild(el('p', 'empty', 'This page did not load. Try again in a moment.'));
+    host.replaceChildren(card);
+  }
+}
+let pageTry = 0;
+async function pageCode(name, styles){
+  await Promise.all(styles.map(s => document.querySelector('link[href="/web/' + s + '"]') || new Promise((done, fail) => {
+    const l = el('link'); l.rel = 'stylesheet'; l.href = '/web/' + s; l.onload = done; l.onerror = () => { l.remove(); fail(new Error(s)); };
+    document.head.appendChild(l); })));
+  return import('/web/' + name + (pageTry++ ? '?try=' + pageTry : ''));    // browsers remember a failed import by its address
 }
 async function loadSettings(){
   try{ const r = await fetch('/actions/settings', {cache:'no-store'}); settings = r.ok ? await r.json() : null; }catch(e){ settings = null; }
@@ -2767,6 +2818,71 @@ FILL_CSS = (
 
 
 SIGN_OUT = '\n  <a class="lnk signout" href="/auth/logout">Sign out</a>'
+
+
+def look_page(page, target, name, note, nothing):
+    """The page as somebody else sees it, for an admin. `target`: the value of `as`. `name`: how the bar calls them. `note`:
+    more about them. `nothing`: they see nothing at all, so the page doesn't even ask."""
+    text = lambda value: html.escape(value, quote=True)
+    kind, _, short = target.partition(":")
+    bar = ('<div class="asb fr" id="asb"><div><span class="st ask" aria-hidden="true"></span><span class="ast"><b>Viewing as %s.</b> '
+           '<span class="d-only">These are the pages they get. Buttons do nothing here.%s</span></span>'
+           '<button type="button" class="dd" aria-haspopup="listbox" aria-label="View as: %s" data-a="asmenu" data-v="%s">'
+           '<span>%s</span></button><button type="button" class="btn" data-a="asstop" data-v="">Stop</button></div></div>\n'
+           % (text(name), text(" " + note if note else ""), text(name), text(target), text(short or "Anyone signed in")))
+    config = json.dumps({"as": target}).replace("<", "\\u003c").replace("&", "\\u0026")
+    for old, new in (
+            ("</style>", LOOK_CSS + '</style>\n<link rel="stylesheet" href="/web/frame.css"><link rel="stylesheet" href="/web/access.css">'),
+            ("</header>", bar + "</header>"),
+            ("<script>\n", "<script>" + LOOK_JS.replace("__LOOK_CONFIG__", config) + "</script>\n<script>\n")):
+        page = page.replace(old, new, 1)
+    if kind == "person":
+        page = page.replace("You are signed in. Ask", "You are signed in as %s. Ask" % text(short), 1)
+    if nothing:
+        page = page.replace("loadCan().then(tick);\nsetInterval(tick, 5000);", "brokerSees = []; paintTabs(); route();", 1)
+    return page
+
+
+LOOK_CSS = """
+#settings-gear{display:none !important}
+#r-side{top:calc(80px + var(--asb,0px))}
+@media (max-width:720px){.subtabs{top:calc(48px + env(safe-area-inset-top) + var(--asb,0px))}}
+"""
+
+# Runs before everything else on the page. Each question to the broker carries `as`, so the answers are the ones for that
+# person. What would change something never leaves the browser, also not to another address like a pane server's, which
+# knows nothing of `as`. The broker refuses a POST with `as` too (access_gate.VIEWING).
+LOOK_JS = r"""
+{
+  const looks = window.brokerLooksAs = __LOOK_CONFIG__, say = 'Buttons do nothing while you view as somebody else.';
+  const ours = u => { const x = new URL(u, location.href); return x.origin === location.origin ? x : null; };
+  const as = u => {
+    const x = ours(u);
+    if(!x || x.pathname === '/access' || x.pathname.startsWith('/web/')) return u;
+    x.searchParams.set('as', looks.as); return x.pathname + x.search;
+  };
+  const ask = window.fetch.bind(window), refuse = () => Promise.resolve(new Response(JSON.stringify({ok: false, error: say}),
+    {status: 403, headers: {'Content-Type': 'application/json'}}));
+  window.fetch = (to, init) => {
+    const r = to instanceof Request ? to : null, method = String((init && init.method) || (r && r.method) || 'GET').toUpperCase();
+    const url = r ? r.url : String(to);
+    return method !== 'GET' || !ours(url) ? refuse() : ask(as(url), r ? {headers: r.headers, signal: r.signal, ...init} : init);
+  };
+  const Events = window.EventSource;
+  window.EventSource = class extends Events { constructor(u, o){ super(as(u), o); } };
+  window.WebSocket = class { constructor(){ throw new Error(say); } };
+  window.XMLHttpRequest = class { constructor(){ throw new Error(say); } };
+  navigator.sendBeacon = () => false;
+  document.addEventListener('submit', e => { if(e.target.method !== 'dialog') e.preventDefault(); }, true);
+  const src = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src');
+  Object.defineProperty(HTMLImageElement.prototype, 'src', {...src, set(u){ src.set.call(this, /^(data|blob):/.test(u) ? u : as(u)); }});
+  addEventListener('DOMContentLoaded', () => {
+    const bar = document.getElementById('asb');
+    new ResizeObserver(() => document.documentElement.style.setProperty('--asb', bar.offsetHeight + 'px')).observe(bar);
+    import('/web/view-as.js');
+  });
+}
+"""
 
 
 def module_page(modules, sign_out=False):

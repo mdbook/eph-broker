@@ -8,6 +8,8 @@
 !trackers/**
 !fleetctl/
 !fleetctl/**
+!web/
+!web/**
 !config/
 !config/demo/
 !config/demo/broker.example.json

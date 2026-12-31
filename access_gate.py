@@ -9,11 +9,16 @@ settings are not used, except a module's group, which stays in force on top.
 
 What a caller may not see answers exactly like a name that does not exist (_made_up), before any work is done for it.
 What they may see but not do is a 403. A caller without a name or without a rule gets a 401, and a page says why.
+
+VIEW AS. `?as=group:friends` on a GET answers with the rights of that caller instead (docs/access-design.md, "View as"). Only
+for somebody with broker.roles; for everybody else the parameter does not exist. It is always read from the request itself,
+so each Request that is made for it later, for a stream for one, has it too.
 """
 import collections, json, logging, math, os, re, threading, time, urllib.parse
 
 import access
 import access_file
+import access_people
 import access_view
 import identity
 import oidc
@@ -28,16 +33,21 @@ NOT_SIGNED_IN = {"ok": False, "error": "not signed in"}
 NO_ACCESS = {"ok": False, "error": "you have no access yet, ask an admin"}
 NOT_HERE = {"ok": False, "error": "you may not do this here"}
 NO_ACTION = {"ok": False, "error": "action not authorised"}
+VIEWING = {"ok": False, "error": "you are viewing as somebody else, so nothing is changed"}
+BAD_AS = {"ok": False, "error": "as must be one of group:NAME, person:NAME, token:NAME and anyone"}
 NO_POST = {"error": "POST /event, /webhooks/gitlab, /webhooks/github, /rerun, /message, /reconcile, "
                     "/drain or /catalog/refresh only"}
 # Rows whose work has no repo, so it goes by its kind. For any other row an unknown repo stays unknown.
 WITHOUT_REPO = ("inbox", "inbox-chat")
 IGNORED_SETTINGS = ("BROKER_STREAM_GROUP", "BROKER_ACTIONS_GROUP")
 NAMELESS_KEPT = 100             # user agents logged per day
+VIEW_AS_EVERY_S = 600           # one line in the access log per admin and whom they look as, in this time
 
 _announced = [False]
 _nameless_lock = threading.Lock()
 _nameless = {"day": None, "seen": set()}
+_viewed = {}                    # (admin, whom they looked as) -> when the access log got it
+_unproven = {}                  # person -> whether their last page came without the proxy secret, while there are no rules
 
 
 def _refusal(code, body, note=None, read_body=False):
@@ -89,6 +99,50 @@ def _note_nameless(route, headers):
                 "(BROKER_ACCESS_TOKENS)", path, agent)
 
 
+def nameless():
+    """[(path, user agent)] of today's readers without a name: the scripts that need a token."""
+    with _nameless_lock:
+        return sorted(_nameless["seen"])
+
+
+def _note_proof(name, headers):
+    """Without rules a user header is enough to read. Remember whether the proxy secret came with it: with rules it must."""
+    with _nameless_lock:
+        if len(_unproven) >= 1000:
+            _unproven.clear()
+        _unproven[name] = not identity.from_proxy(headers)
+
+
+def unproven(name):
+    """Whether the last page of this person came without the proxy secret, so that rules would lock them out."""
+    return identity.mode() == "headers" and _unproven.get(name, False)
+
+
+def _note_view(admin, target):
+    """A line in the access log when an admin starts to look as somebody."""
+    now = time.monotonic()
+    with _nameless_lock:
+        for key in [k for k, at in _viewed.items() if now - at >= VIEW_AS_EVERY_S]:
+            del _viewed[key]
+        if (admin, target) in _viewed:
+            return
+        _viewed[(admin, target)] = now
+    access_file.LOG.write("person:" + admin, "view as", target=target)
+
+
+def _split_as(path):
+    """(the values of `as` in the query, the path without them)."""
+    base, mark, query = path.partition("?")
+    values, rest = [], []
+    for part in query.split("&"):
+        name, _, value = part.partition("=")
+        if urllib.parse.unquote_plus(name) == "as":
+            values.append(urllib.parse.unquote_plus(value))
+        else:
+            rest.append(part)
+    return values, base + (mark + "&".join(rest) if any(rest) else "") if values else path
+
+
 def place_of(broker, key, waits=None):
     """The access.Place of a subject: of the run that is live now, else of its last one (places.py). What is not known for
     sure stays None. That is so for a run that waits, because its ticket may name another repo than last time. `waits` says
@@ -123,7 +177,8 @@ def place_of(broker, key, waits=None):
 def look_up(handler, broker, method, path):
     """The Request that app.Handler made for this, or a new one when a handler is called on its own."""
     made = vars(handler).get("_access")
-    return made if isinstance(made, Request) and made.key == (method, path) else Request(handler, broker, method, path)
+    return made if isinstance(made, Request) and (method, path) in (made.key, (made.method, made.path)) \
+        else Request(handler, broker, method, path)
 
 
 class Request:
@@ -131,10 +186,14 @@ class Request:
         self.handler, self.broker = handler, broker
         self.method, self.path = self.key = (method, path)
         self.headers = getattr(handler, "headers", None) or {}
-        self.route, self.rest = access.find(method, path)
         self.rules = access_file.RULES.current()
         self.user = ""                          # the name for logs and modules, set by the check
         self._caller = None
+        self.sent = getattr(handler, "path", None) or path      # the path with its query, without `as` when that counts
+        self.looks_as = None                    # the value of `as`, when it counts
+        self.admin = None                       # the caller behind it
+        refusal = self._view_as() if self.rules is not None else None
+        self.route, self.rest = access.find(method, self.path)
         self._view = None
         self._module_access = ()                # what module_access() gives, () until it is needed
         self._looked, self._valid = float("-inf"), True         # still_valid(): when it last looked, and what it found
@@ -147,9 +206,31 @@ class Request:
         self.subject = self._subject(on)
         if self.rules is not None:
             _announce()
-        self.refusal = self._today() if self.rules is None else self._by_rules()
+        self.refusal = refusal or (self._today() if self.rules is None else self._by_rules())
         if self.refusal is None and self.route.name in ("state", "run") and self.caller.kind in ("local", "nobody"):
             _note_nameless(self.route, self.headers)
+        if self.rules is None and self.refusal is None and self.route.name in ("state", "page") and self.caller.kind == "person":
+            _note_proof(self.caller.name, self.headers)
+
+    def _view_as(self):
+        """Take over `as` from the query when the caller may use it. A refusal when it can't be used, else None."""
+        values, sent = _split_as(self.sent)
+        if not values:
+            return None
+        path = _split_as(self.path)[1].rstrip("/")
+        route = access.find(self.method, path)[0]
+        if route is None or route.needs == access.OWN or route.today == "login" or not self.can("broker.roles"):
+            return None
+        self.path, self.sent, self.admin = path, sent, self.caller
+        self.looks_as, self.user = ",".join(values)[:300], self.admin.name
+        looked = access_people.viewer_as(values[0]) if len(values) == 1 else None
+        if looked is None:                      # never the admin's own page in its place
+            return _refusal(400, BAD_AS)
+        if self.method != "GET":
+            return _refusal(403, VIEWING)
+        self._caller = looked
+        _note_view(self.admin.name, self.looks_as)
+        return None
 
     @property
     def caller(self):
@@ -196,7 +277,8 @@ class Request:
         if self.route is None or label == "login" and identity.mode() != "oidc":
             return self._not_found()
         ask = {"stream": self._today_stream, "module": self._today_module, "view": self._today_view,
-               "action": self._today_action, "setup": self._today_setup, "pane": self._today_pane}.get(label)
+               "action": self._today_action, "setup": self._today_setup, "pane": self._today_pane,
+               "start": self._today_start, "none": self._not_found}.get(label)
         return ask() if ask else None
 
     def _today_stream(self):
@@ -234,6 +316,19 @@ class Request:
             return None
         return _refusal(*((401, NOT_SIGNED_IN) if why == "no-session" else (403, NO_ACTION)),
                         lambda: self._reject(self.user, self._verb(), why), read_body=True)
+
+    def _today_start(self):
+        """Whoever passes the actions check, to press Start. Nothing with BROKER_ACCESS_FILE=off."""
+        import actions
+        if access_file.rules_path() is None or not actions.enabled():
+            return self._not_found()
+        allowed, self.user, why = actions.check(self.headers) if self.method == "POST" else \
+            (actions.may_act(self.headers), self.caller.name, "identity")
+        if allowed:
+            return None
+        return _refusal(*((401, NOT_SIGNED_IN) if why == "no-session" else (403, NO_ACTION)),
+                        None if self.method == "GET" else lambda: self._reject(self.user, self._verb(), why),
+                        read_body=self.method == "POST")
 
     def _today_setup(self):
         """Without rules nobody has broker.setup but the emergency admins: the actions group never could do that much. The
@@ -283,6 +378,12 @@ class Request:
         if route.needs in (access.NOTHING, access.OWN):
             return None
         self.user = self.caller.name
+        if self.looks_as:                       # it goes into a header for modules, which can't be empty
+            self.user = re.sub(r"[^ -~]", "?", self.user or self.looks_as)
+            if route.name == "page":            # the page itself says that there is nothing to see for them
+                return None
+        else:
+            access_people.SEEN.note(self.caller)
         if not access.rules_for(self.caller, self.rules):
             return self._denied(401, NO_ACCESS if self.caller.kind == "person" else NOT_SIGNED_IN, "no-rule")
         if route.switch and not {"stream": stream, "actions": actions, "panes": pane_pass}[route.switch].enabled():
@@ -366,10 +467,13 @@ class Request:
         who = self.caller.kind + (":" + self.caller.name if self.caller.name else "")
 
         def note():
+            if self.looks_as:                   # nobody tried anything
+                return
             access_file.LOG.refused(who, permission, self.method + " " + self.route.path, thing or self.subject or self.rest)
             if self.method == "POST":
                 self._reject(self.user, self._verb(), why)
-        return _refusal(code, body, note, read_body=self.route.name in ("action", "setup_change", "pane_pass"))
+        return _refusal(code, body, note, read_body=self.route.name in (
+            "action", "setup_change", "pane_pass", "access_start", "access_save"))
 
     # ------------------------------------------------------------ for the handlers
 
@@ -406,7 +510,7 @@ class Request:
         return self._module_access
 
     def _has_session(self):
-        return self.rules is None or self.caller.kind == "person"
+        return self.rules is None or (self.admin or self.caller).kind == "person"
 
     def still_valid(self):
         """Whether a long answer may go on. It may not once the session is over, or once the rules, as they are now, would
@@ -420,7 +524,8 @@ class Request:
             self._looked = now
             if self.rules is not None or access_file.RULES.current() is not None:
                 again = Request(self.handler, self.broker, self.method, self.path)
-                self._valid = again.refusal is None and again.module_access() == self.module_access()
+                self._valid = again.refusal is None and again.looks_as == self.looks_as \
+                    and again.module_access() == self.module_access()
         return self._valid
 
     def time_left(self):
@@ -428,7 +533,8 @@ class Request:
 
     def _verb(self):
         """What the log of refused actions calls this POST."""
-        return {"module": "module_post", "agent": "pane_pass"}.get(self.route.on) or self.rest_of_action()
+        return {"module": "module_post", "agent": "pane_pass"}.get(self.route.on) or \
+            (self.route.name if self.route.name.startswith("access_") else self.rest_of_action())
 
     def rest_of_action(self):
         return self.path[len("/actions/"):]
@@ -450,7 +556,7 @@ class Request:
             refusal.note()
         if refusal.code == 401 and self.method == "GET" and (
                 self.path.split("?", 1)[0] == "/dash.html" or "text/html" in (self.headers.get("Accept") or "")):
-            if identity.mode() == "oidc" and self.caller.kind != "person":
+            if identity.mode() == "oidc" and (self.admin or self.caller).kind != "person":
                 return oidc.redirect(self.handler, oidc.login_url(self.handler.path))
             return oidc._answer(self.handler, 401, "You have no access yet. Ask an admin of this broker.")
         return self.handler._reply(refusal.code, refusal.body)

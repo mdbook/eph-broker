@@ -1,6 +1,6 @@
 # Access design: who sees and does what
 
-Status: partly built, see [What is built](#what-is-built). It covers roles, the rules file, the check on every route and what
+Status: built, see [What is built](#what-is-built). It covers roles, the rules file, the check on every route and what
 a person without access can find out. Signing in is a separate piece: this design starts where the broker knows who is asking.
 
 ## What is built
@@ -9,11 +9,13 @@ The check (`access.py`), the rules file with its last good copy and the log (`ac
 (`identity.caller`), the lookup in `access.ROUTES` before every broker route that exists today (`access_gate.py`), the
 filter for lists, counts, errors and free text in the broker's own answers (`access_view.py`), the kind and repo of every
 run (`places.py`, and `stream.py` for the history), the header for modules with the filter in the Agents module
-(`access.for_module`, `viewer/access.py`), open streams that end with the right to them (`Request.still_valid`), and passes
-for the terminal (`pane_pass.py`, checked in `viewer/panes.py`). Not yet: the other `/access` routes and the page, and
-"View as".
+(`access.for_module`, `viewer/access.py`), open streams that end with the right to them (`Request.still_valid`), passes
+for the terminal (`pane_pass.py`, checked in `viewer/panes.py`), the Access page with Start and the log (`access_page.py`,
+`web/access.js`, the file editor in `web/access-file.js`), and "View as" (`access_gate.py`, `access_people.py`,
+`dash.look_page`). `web/frame.js` and `web/frame.css` are the parts that a settings page is made of. They know nothing
+about access.
 
-Until then, with a rules file:
+What to know about it:
 
 - **A run that waits has no known repo**, because its ticket may name another one than last time. Neither has one that
   ended before the broker recorded it. Only a plain `"all"` covers those. The repo is the name of the checkout's folder.
@@ -240,7 +242,7 @@ a new route that somebody forgot can't leak. Tests walk the same table.
 | `GET /viewer-status` | any rule | Only modules the caller may open. `last_error` needs `broker.modules` |
 | `GET /viewer/<module>/...` | see [Modules](#modules) | |
 | `POST /viewer/<module>/...` | see [Modules](#modules) | Browser protections as today |
-| `GET /actions` | any rule | Keeps `enabled` and `allowed`, adds `may` for the broker-wide permissions |
+| `GET /actions` | any rule | Keeps `enabled` and `allowed`, adds `may` for the broker-wide permissions and `sees` for whether there are agents or work to see. The page leaves out tabs that would always be empty. With `BROKER_ACCESS_FILE=off` it says `access: false`, and there is no Access tab |
 | `GET /actions/settings` | `broker.settings` | |
 | `GET /actions/setup`, `/actions/setup-import` | `broker.setup` | The Settings page. Names of secrets, never a value |
 | `GET /actions/rerun/<id>` | `work.rerun` on it | The model is left out without `work.model` |
@@ -256,6 +258,7 @@ a new route that somebody forgot can't leak. Tests walk the same table.
 | `GET /access`, `/access/file` | `broker.roles` | New: the data of the page, and the file as it is |
 | `GET /access/log` | `broker.log` | New |
 | `POST /access/start`, `/access/save` | `broker.roles` | New. `start` see [Upgrade](#upgrade) |
+| `GET /web/<file>` | any rule | The scripts and styles of the page, only the names listed in `web_files.py`. Without a file whoever is signed in |
 | `POST /access/pane-pass` | `agents.pane` or `agents.message` on it | New, see [The pane server](#the-pane-server) |
 | `POST /event`, `/webhooks/gitlab`, `/webhooks/github`, `/forge/gitlab` | own signature or token | Unchanged |
 | `POST /rerun`, `/message`, `/reconcile`, `/drain`, `/move-to-front`, `/canary`, `GET /canary` | rerun token | Unchanged |
@@ -404,8 +407,12 @@ An admin can look at the site as a group, a person or a token: `?as=group:friend
 - The server answers with the rights of that caller, not a filtered view of the admin's page. What it shows is true.
 - Read only: a `POST` with `as` gets 403, and `may` is what *they* could press.
 - For a person the broker uses the groups from their last visit, and says when that was. It keeps name, groups and last
-  visit beside its state file.
-- The log names the admin and whom they looked as.
+  visit beside its state file (`access/access-seen.json`).
+- The pages send `as` with every question. A `POST`, a request to another address and a terminal are stopped in the page
+  already. A pane server doesn't know `as`, so there is no terminal while it is on.
+- The page of somebody else has no Settings, and its scripts load with the admin's own rights: they are the same for
+  everybody.
+- The log names the admin and whom they looked as, once in ten minutes for each.
 
 ## The log
 

@@ -253,17 +253,20 @@ def serve(handler, broker, verb):
 def whoami(handler):
     """GET /actions: should the dash draw controls for this viewer? Same proxy + identity checks as a POST
     (the CSRF half doesn't apply to a GET). Never says WHY a viewer is refused. With a rules file `allowed` means any
-    action on anything, and `may` lists the broker-wide permissions."""
+    action on anything, `may` lists the broker-wide permissions, and `sees` says whether there are agents or work to see.
+    With BROKER_ACCESS_FILE=off there is no Access page, and `access` is false."""
     asked = access_gate.look_up(handler, None, "GET", "/actions")
     if asked.refusal:
         return asked.refuse()
     if asked.rules is None:
-        return handler._reply(200, {"enabled": enabled(), "allowed": enabled() and may_act(handler.headers)})
+        return handler._reply(200, {"enabled": enabled(), "allowed": enabled() and may_act(handler.headers),
+                                    **({} if access_file.rules_path() else {"access": False})})
     acting = {p for r in access.ROUTES if r.name == "action" for p in r.needs}
     return handler._reply(200, {
         "enabled": enabled(),
         "allowed": enabled() and any(access.somewhere(asked.caller, p, asked.rules) for p in acting),
-        "may": sorted(p for p in access.BROKER_PERMISSIONS if asked.can(p))})
+        "may": sorted(p for p in access.BROKER_PERMISSIONS if asked.can(p)),
+        "sees": [area for area in ("agents", "work") if access.somewhere(asked.caller, area + ".see", asked.rules)]})
 
 
 def _view_refusal(handler):

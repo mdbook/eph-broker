@@ -13,7 +13,7 @@ single file is gone for a running worker as soon as the file is replaced.
 The access log is a file of JSON lines in that folder, written only while rules are in force. It names agents and
 people on purpose, and never holds a message text or a token.
 """
-import json, logging, os, tempfile, threading, time
+import hashlib, json, logging, os, tempfile, threading, time
 
 import access
 import config_paths
@@ -24,6 +24,10 @@ CHECK_S = 1.0                   # look at the file at most this often
 LOG_MAX_BYTES = 5 * 1024 * 1024     # then it becomes <name>.1, which replaces the older one
 REFUSED_EVERY_S = 60            # one line per caller and permission in this time
 REFUSED_KEPT = 1000             # callers and permissions remembered for that
+
+
+class Changed(ValueError):
+    """The rules file is not the one that the page has opened."""
 
 
 def rules_path():
@@ -92,14 +96,68 @@ def _write(path, text):
         raise
 
 
+def _bytes(path):
+    """What is in a file, as far as a rules file can be long. Raises OSError."""
+    with open(path, "rb") as f:
+        return f.read(4 * access.MAX_CHARS + 1)
+
+
 def _read(path):
     """The text of a file. Raises OSError, or access.Broken when it is not UTF-8 or far too big."""
-    with open(path, "rb") as f:
-        raw = f.read(4 * access.MAX_CHARS + 1)
+    raw = _bytes(path)
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError as e:
         raise access.Broken("not UTF-8", raw.count(b"\n", 0, e.start) + 1) from None
+
+
+def revision_of(raw):
+    """What a save names to say which version it was made for, "" for no file."""
+    return "" if raw is None else hashlib.sha256(raw).hexdigest()
+
+
+def on_disk(path):
+    """(bytes or None, when it was changed or None) of the rules file as it is now. Raises OSError."""
+    try:
+        return _bytes(path), os.stat(path).st_mtime
+    except (FileNotFoundError, NotADirectoryError):
+        return None, None
+
+
+def _replace(path, raw, still=None):
+    """Put `raw` in the place of a file outside folder(), in one step. It keeps its mode, a new one gets 0600, and a link
+    stays a link. `still` is asked right before and may raise. -> the stamp of the new file. Raises OSError."""
+    path = os.path.realpath(path)
+    where, name = os.path.split(path)
+    try:
+        mode = os.stat(path).st_mode & 0o777
+    except FileNotFoundError:
+        mode = 0o600
+    fd, tmp = tempfile.mkstemp(prefix=".%s." % name, dir=where)     # with the file's name in it: _has_own_folder()
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+            f.flush()
+            os.fchmod(f.fileno(), mode)
+            os.fsync(f.fileno())
+            stamp = _stamp(os.fstat(f.fileno()))
+        if still:
+            still()
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+    folder_fd = os.open(where, os.O_RDONLY)
+    try:
+        os.fsync(folder_fd)
+    finally:
+        os.close(folder_fd)
+    return stamp
+
+
+def _stamp(st):
+    return st.st_mtime_ns, st.st_size, st.st_ino
 
 
 # ---------------------------------------------------------------- the log
@@ -127,6 +185,29 @@ class Log:
                 if not self._failed:
                     log.error("access log: %s not written (%s)", path, type(e).__name__)
                 self._failed = True
+
+    def last(self, keep, before=None, most=100):
+        """The newest lines that `keep` says yes to, newest first, only those older than `before`."""
+        out = []
+        with self._lock:                        # not while write() moves a full log away
+            texts = []
+            for path in (log_path(), log_path() + ".1"):
+                try:
+                    with open(path, encoding="utf-8", errors="replace") as f:
+                        texts.append(f.read())
+                except OSError:
+                    continue
+        for text in texts:
+            for line in reversed(text.splitlines()):
+                try:
+                    entry = json.loads(line)
+                    if (before is None or entry["ts"] < before) and keep(entry):
+                        out.append(entry)
+                except (ValueError, TypeError, KeyError, RecursionError):      # a line that was cut off
+                    continue
+                if len(out) >= most:
+                    return out
+        return out
 
     def refused(self, who, permission, route, thing):
         """A refused try, at most one a minute per caller and permission."""
@@ -216,8 +297,9 @@ class RulesFile:
         self._key, self._checked, self._stamp = key, float("-inf"), None
         self._good = None                       # the last good Rules
         self._in_force = False                  # False: no rules, the group settings decide
-        self.problem = ""                       # why the file is broken, "" when it is not
+        self.problem, self.line = "", None      # why the file is broken, "" when it is not, and in which line
         self._unsaved = None                    # the text of good rules whose copy is not written yet
+        self._taken = None                      # when that text came into force
         self._save_failed = False
         self._answer = None
         self._ended = set()                     # ended rules that the log has already
@@ -244,8 +326,7 @@ class RulesFile:
 
     def _look(self, path, copy):
         try:
-            st = os.stat(path)
-            stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+            stamp = _stamp(os.stat(path))
         except (FileNotFoundError, NotADirectoryError):
             stamp = ("missing",)
         except OSError as e:
@@ -257,7 +338,7 @@ class RulesFile:
         try:
             copied = self._good is None and self._load_copy(copy)
             if stamp == ("missing",) and self._good is None and not copied:
-                self._in_force, self.problem = False, ""
+                self._in_force, self.problem, self.line = False, "", None
                 return
             try:
                 if stamp == ("missing",):
@@ -280,22 +361,64 @@ class RulesFile:
         return True
 
     def _broken(self, path, error):
-        self.problem = _why(error)
+        self.problem, self.line = _why(error), getattr(error, "line", None)
         log.error("access rules: %s is broken, %s: %s", path, self.problem,
                   "the last good rules stay in force" if self._good else
                   "there are no last good rules, so only BROKER_ACCESS_ADMIN gets in")
         LOG.write("file", "rules broken", problem=self.problem)
 
-    def _take(self, path, text, rules):
+    def good(self):
+        """The last good access.Rules without the emergency admins, None when there are none."""
+        with self._lock:
+            return self._good
+
+    def good_at(self):
+        """When the last good rules came into force, None when there are none."""
+        with self._lock:
+            if self._good is None:
+                return None
+            if self._unsaved is not None:       # the copy is older, or not there
+                return self._taken
+            try:
+                return os.stat(copy_path()).st_mtime
+            except OSError:
+                return None
+
+    def save(self, text, revision, who, start=False, restore=False):
+        """Put `text`, or with `restore` the last good version, in the place of the rules file and use it from now on. The caller
+        has checked it. Changed when the file is another than `revision` by now. A broken file that is replaced by `restore`
+        is kept as <name>.broken. `start`: these are the first rules. Raises access.Broken and OSError."""
+        path = rules_path()
+        with self._lock:
+            def still():
+                if revision_of(on_disk(path)[0]) != revision or start and (revision or self._good or self._in_force):
+                    raise Changed("the rules file was changed in the meantime")
+
+            still()
+            if restore:
+                # A copy that could not be written is older than the rules in force, and may allow more
+                text = _read(copy_path()) if self._unsaved is None else self._unsaved
+                was = on_disk(path)[0]
+            rules = access.parse(text)
+            if restore and was is not None:
+                _replace(path + ".broken", was)
+            self._stamp = _replace(path, text.encode("utf-8"), still)
+            self._in_force = True
+            self._take(path, text, rules, who, "back to the last good rules" if restore else "first rules" if start else None)
+            self._set_answer()
+            self._save_copy(copy_path())
+
+    def _take(self, path, text, rules, who="file", how=None):
         before = (self._good or access.NO_RULES).source
         changed = {side: {part: [x for x in one.get(part, []) if x not in other.get(part, [])]
                           for part in ("roles", "rules")}
                    for side, one, other in (("before", before, rules.source), ("after", rules.source, before))}
         if self.problem or self._good is None or before != rules.source:
             log.info("access rules: %s read, %d rules in force", path, len(rules.rules))
-            LOG.write("file", "rules changed", **changed)
+            LOG.write(who, "rules changed", **changed, **({"how": how} if how else {}))
         self._ended = {i for i, r in enumerate(rules.rules) if r.until is not None and r.until <= time.time()}
-        self._good, self.problem, self._unsaved = rules, "", text
+        self._good, self.problem, self.line = rules, "", None
+        self._unsaved, self._taken = text, time.time()
         _warn_unknown(rules)
 
     def _save_copy(self, copy):

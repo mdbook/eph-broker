@@ -379,6 +379,8 @@ UNKNOWN = "unknown"             # there is no such thing: 404
 #   stream, module, view, action   their group settings (access_gate.py)
 #   pane       somebody signed in, from the page; the pane server then asks its own group
 #   setup      only the people in BROKER_ACCESS_ADMIN
+#   start      whoever passes the actions check, to look at what Start would write and to press it
+#   none       nobody: without rules there is no such thing
 # `query`: a query string is allowed. `switch`: the feature that has to be on.
 Route = collections.namedtuple("Route", "method path name needs on today query switch")
 
@@ -425,6 +427,12 @@ ROUTES = (
     _route("POST", "/actions/setup-import", "setup_change", ("broker.setup",), today="setup", switch="actions"),
     _route("POST", "/actions/{rest}", "unknown_action", UNKNOWN, today="action", switch="actions"),
     _route("POST", "/access/pane-pass", "pane_pass", ("agents.pane", "agents.message"), "agent", "pane", switch="panes"),
+    _route("GET", "/access", "access", ("broker.roles",), today="start", switch="actions"),
+    _route("GET", "/access/file", "access_file", ("broker.roles",), today="none", switch="actions"),
+    _route("GET", "/access/log", "access_log", ("broker.log",), today="none", query=True, switch="actions"),
+    _route("POST", "/access/start", "access_start", ("broker.roles",), today="start", switch="actions"),
+    _route("POST", "/access/save", "access_save", ("broker.roles",), today="none", switch="actions"),
+    _route("GET", "/web/{rest}", "web", ANY, today="session", query=True),      # ?try=2 after a load that failed
     _route("POST", "/event", "event", OWN),
     _route("POST", "/webhooks/gitlab", "webhook_gitlab", OWN),
     _route("POST", "/webhooks/github", "webhook_github", OWN),

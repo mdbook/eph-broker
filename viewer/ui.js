@@ -1248,9 +1248,11 @@ const wantsPass = new Set();
 async function panePass(name, signal) {
   const r = await fetch('/access/pane-pass', {method: 'POST', credentials: 'same-origin', redirect: 'manual', cache: 'no-store', signal,
     headers: JSON_POST, body: JSON.stringify({agent: name})});
-  if (r.type === 'opaqueredirect' || r.status === 401) throw Object.assign(new Error('your sign-in ran out, reload the page'), {signin: true});
   if (r.status >= 500) throw new Error('HTTP ' + r.status);
   const data = await r.json().catch(() => ({}));
+  // A 401 is also what somebody gets who is signed in and has no rule any more. The broker says which of the two it is.
+  if (r.status === 401 && data.error && data.error !== 'not signed in') throw Object.assign(new Error(data.error), {denied: true});
+  if (r.type === 'opaqueredirect' || r.status === 401) throw Object.assign(new Error('your sign-in ran out, reload the page'), {signin: true});
   return r.ok && data.pass || '';
 }
 // A request to an agent's pane server, as [response, the pass it went with]. A refusal for want of a pass did nothing yet,

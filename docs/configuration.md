@@ -1106,8 +1106,35 @@ your proxy: in header mode the dashboard is open to everyone who can reach it, u
 
 By default three kinds of settings each open one thing to one group: transcripts, actions and modules. Everything else is
 open to whoever reaches the broker. A rules file replaces that: a **rule** gives a person, a group or a script a **role**,
-on some agents and work, until some date. [access-design.md](access-design.md) has all roles and permissions and says what
-is not built yet.
+on some agents and work, until some date. [access-design.md](access-design.md) has all roles and permissions.
+
+### The Access page
+
+**Settings > Access** on the dashboard makes and changes the rules. Without a rules file it is there for whoever may press the
+action buttons, and it lists what your group settings do today and which first rules they become. **Start with these rules**
+writes the file, with you as the first admin. Nothing changes for anybody until then. Do steps 1 to 3
+[below](#the-rules-file-by-hand) first: the page refuses to start when the proxy secret doesn't come with every request, and
+it names the scripts that would stop working. With `BROKER_ACCESS_FILE=off` there is no Access tab.
+
+With rules it is there for people with `broker.roles`:
+
+- **Who:** each group, person and script with its roles, where they count and when they end. The panel says in plain words
+  what somebody can do in all. People show up once they came by, and you can add a name before that.
+- **Agents:** who sees which agent.
+- **Roles:** your own roles, made as a copy of another one.
+- **Log:** every change with who made it, refused tries, and actions. It has its own permission, `broker.log`.
+- **View as:** the site as a group, a person or a script gets it. The broker answers with their rights, and nothing can be
+  changed or sent while it is on. For a person it uses the groups from their last visit.
+- **Edit the file:** the same file as text, with mistakes marked at the line. Comments (keys that start with `_`) stay.
+
+A save is refused when the file changed in the meantime, when it has a mistake, or when you would lose `broker.roles`
+yourself. Undo puts the version from before back. The broker has to be able to write in the folder of the file. If it
+can't, the page only shows the rules.
+
+For this the broker keeps a small file, `access/access-seen.json` beside its journal: name, groups and last visit of the
+people who came by, when each token was last used, and when an agent was first seen. Delete it any time, it fills up again.
+
+### The rules file by hand
 
 Before you write the file:
 

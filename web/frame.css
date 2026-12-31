@@ -1,0 +1,100 @@
+/* frame.css: the parts of frame.js, on top of the dashboard's own styles and tokens (dash.py). Everything is inside .fr, so
+   that no other page changes. :where() adds no weight: a rule here counts as much as the same one in dash.py. */
+:where(.fr) .vh{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+:where(.fr) .bar.at{gap:12px;margin-bottom:16px}
+:where(.fr) .atr{margin-left:auto;display:flex;gap:8px}
+:where(.fr) .seg button{min-height:30px}
+:where(.fr) .dd{display:flex;align-items:center;width:100%;height:var(--ctl);padding:0 12px;text-align:left;border-radius:8px;border:1px solid var(--line);background:var(--s1);font-size:14px;min-width:0}
+:where(.fr) .dd span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+:where(.fr) .dd::after{content:"";flex:none;width:7px;height:7px;margin:-4px 2px 0 10px;border:solid var(--t2);border-width:0 1.5px 1.5px 0;rotate:45deg}
+:where(.fr) .dd:hover{border-color:color-mix(in srgb,var(--t1) 28%,var(--line));background:var(--s1)}
+:where(.fr) .dd.late{color:var(--wait)}
+:where(.fr).pop{position:fixed;z-index:60;width:max-content;max-width:min(340px,calc(100vw - 16px));max-height:min(420px,70vh);overflow-y:auto;overscroll-behavior:contain;padding:4px;border:1px solid var(--line);border-radius:10px;background:var(--s1);color:var(--t1);box-shadow:0 8px 24px rgba(0,0,0,.22)}
+:where(.fr).pop .search{width:100%;margin:0 0 4px}
+:where(.fr).pop [role=option]{display:flex;align-items:center;width:100%;min-height:36px;padding:6px 10px;border:0;border-radius:6px;background:none;text-align:left}
+:where(.fr).pop [role=option]>span{flex:1;min-width:0}
+:where(.fr).pop [role=option] b{display:block;font-weight:500}
+:where(.fr).pop small{display:block;font-size:12.5px;color:var(--t2);line-height:1.35}
+:where(.fr).pop [role=option]:hover, :where(.fr).pop [role=option]:focus-visible{background:var(--s3)}
+:where(.fr).pop [role=option]:focus-visible{outline-offset:-2px}
+:where(.fr).pop [aria-selected=true] b{color:var(--brand);font-weight:650}
+:where(.fr).pop [aria-selected=true]::after{content:"\2713";color:var(--brand);font-weight:700;margin-left:12px}
+:where(.fr).pop .ph2{padding:10px 10px 4px;font-size:12px;font-weight:600;color:var(--t2)}
+:where(.fr) .ck{flex:none;width:20px;height:20px;padding:0;border:1.5px solid var(--t3);border-radius:6px;background:var(--s1);position:relative;vertical-align:middle}
+:where(.fr) .ck::before{content:"";position:absolute;inset:-9px}
+:where(.fr) .ck:hover{border-color:var(--brand);background:var(--s1)}
+:where(.fr) .ck[aria-checked=true]{background:var(--brand);border-color:var(--brand)}
+:where(.fr) .ck[aria-checked=true]::after{content:"";position:absolute;left:5.5px;top:1.5px;width:4px;height:9px;border:solid var(--onbrand);border-width:0 2px 2px 0;rotate:42deg}
+:where(.fr) .ckl{display:flex;gap:10px;align-items:flex-start;cursor:pointer}
+:where(.fr) .ckl .sub{display:block}
+:where(.fr) .tbl .nm{display:block;padding:0;border:0;background:none;font-weight:600;text-align:left;overflow-wrap:anywhere}
+:where(.fr) .tbl .s2{display:block}
+:where(.fr) .tbl .rl{display:block}
+:where(.fr) .tbl .rl b{font-weight:500}
+:where(.fr) .rl.dim{color:var(--t3)}
+:where(.fr) .tbl tr.grp-h td{padding-top:18px;padding-bottom:8px;font-size:12px;font-weight:600;color:var(--t2);background:none}
+@media (min-width:721px){
+  :where(.fr) .tbl tr.grp-h + tr td{border-top:1px solid var(--line)}
+}
+:where(.fr) .tbl tbody tr.grp-h:first-child td{padding-top:14px}
+:where(.fr) .tfoot code{font-size:12.5px}
+:where(.fr) .f{min-width:0}
+:where(.fr) .f + .f{margin-top:16px}
+:where(.fr) .two{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);gap:12px;margin-bottom:16px}
+:where(.fr) .two .f{margin:0}
+:where(.fr) .f .seg{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr)}
+:where(.fr) .rm{margin-top:12px}
+:where(.fr) .lnk.bad{color:var(--block)}
+:where(.fr) .lnk:hover{background:none}
+:where(.fr) .words{list-style:none;margin:0;padding:0;display:grid;gap:8px;font-size:14px}
+:where(.fr) .words li{display:flex;gap:10px}
+:where(.fr) .words .st{margin-top:2.5px}
+:where(.fr) .words span{min-width:0}
+:where(.fr) .lead{margin:0 0 12px}
+:where(.fr) .scx{overflow-x:auto}
+:where(.fr) .rline{display:flex;align-items:center;gap:16px;justify-content:space-between;min-height:48px;padding:6px 16px}
+:where(.fr) .rline+.rline{border-top:1px solid var(--line)}
+:where(.fr) .note{display:flex;align-items:center;gap:12px;margin-bottom:16px;padding:14px 20px;border-radius:12px;border:1px solid color-mix(in srgb,var(--block) 50%,var(--line));background:color-mix(in srgb,var(--block) 8%,var(--s1))}
+:where(.fr) .note>div:first-of-type{flex:1;min-width:0}
+:where(.fr) .note b{display:block;font-weight:600;overflow-wrap:anywhere}
+:where(.fr) .note span:not(.st){font-size:13px;color:var(--t2)}
+:where(.fr) .note>.st{align-self:flex-start;margin-top:3px}
+:where(.fr) .na{display:flex;gap:8px}
+:where(.fr).toast{display:flex;align-items:center;gap:16px;width:max-content;max-width:min(520px,calc(100vw - 24px))}
+:where(.fr).toast button{padding:2px 4px;border:0;background:none;color:inherit;text-decoration:underline;font-weight:700}
+@media (max-width:720px){
+  :where(.fr) .seg button{padding:5px 6px}
+  :where(.fr) .bar.at .seg, :where(.fr) .f .seg{width:100%}
+  :where(.fr) .atr{width:100%;margin:0}
+  :where(.fr) .atr .btn{flex:1}
+  :where(.fr) .dd{height:44px;font-size:16px}
+  :where(.fr).pop [role=option]{min-height:44px}
+  :where(.fr).pop .search{height:44px}
+  :where(.fr) .tbl tr.grp-h td{padding:0 !important}
+  :where(.fr) .note{flex-wrap:wrap;padding:14px 16px}
+  :where(.fr) .na{width:100%}
+  :where(.fr) .na{flex-wrap:wrap}
+  :where(.fr) .na .btn{flex:1 1 auto}
+}
+:where(.fr) .tbl tr.sel td:first-child{box-shadow:none}
+:where(.fr).detail-sheet .ac h3{display:none}
+@media (max-width:360px){
+  :where(.fr) .seg button{font-size:12px;padding:5px 2px}
+  :where(.fr) .atr .btn{min-width:0;padding:0 8px}
+}
+:where(.fr) .btn[aria-haspopup=listbox]:not(.sq)::after, :where(.fr) .lnk[aria-haspopup=listbox]::after{content:"";flex:none;display:inline-block;width:6px;height:6px;margin:-4px 0 0 4px;border:solid currentColor;border-width:0 1.5px 1.5px 0;rotate:45deg}
+:where(.fr) .lnk[aria-haspopup=listbox]::after{margin:0 0 3px 9px}
+:where(.fr) .atr .dd{width:180px;height:var(--ctl);font-weight:600}
+:where(.fr).tip{position:fixed;z-index:70;width:max-content;max-width:min(280px,calc(100vw - 16px));padding:8px 12px;border-radius:8px;background:var(--t1);color:var(--s1);font-size:13px;line-height:1.4;box-shadow:0 8px 24px rgba(0,0,0,.22)}
+:where(.fr) .ticon{align-self:start;line-height:0;cursor:help}
+:where(.fr).detail-sheet.filed{width:min(1560px,calc(100vw - 48px));max-width:none;height:calc(100dvh - 48px);max-height:none;overflow:hidden}
+:where(.fr).detail-sheet.filed[open]{display:flex;flex-direction:column}
+:where(.fr).filed .detail-head{position:static;gap:8px;padding:14px 20px}
+:where(.fr).filed .detail-head h2{flex:none}
+@media (max-width:720px){
+  :where(.fr) .atr .dd{flex:1;width:auto;height:44px}
+  :where(.fr).detail-sheet.filed{width:100vw;height:100dvh;margin:0;border:0;border-radius:0}
+  :where(.fr).filed .detail-head{padding:8px 12px;padding-top:calc(8px + env(safe-area-inset-top))}
+  :where(.fr).filed .detail-head .btn{min-width:72px;padding:0 12px}
+}
+:where(.fr) .tfoot .lnk{white-space:nowrap}

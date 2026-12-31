@@ -86,6 +86,8 @@ run 2 python3 tests/test_events.py
 run 2 python3 tests/test_oidc.py
 run 2 python3 tests/test_access.py
 run 2 python3 tests/test_access_lists.py
+run 2 python3 tests/test_access_page.py
+run 2 python3 tests/test_access_browser.py
 run 2 python3 tests/test_config.py
 run 2 python3 tests/test_settings.py
 run 2 python3 tests/test_quickstart.py

@@ -59,6 +59,7 @@ cp -a workers %{buildroot}/opt/eph-broker/
 cp -a tools %{buildroot}/opt/eph-broker/
 cp -a hooks %{buildroot}/opt/eph-broker/
 cp -a viewer %{buildroot}/opt/eph-broker/
+cp -a web %{buildroot}/opt/eph-broker/
 cp -a approved-prompts.json %{buildroot}/opt/eph-broker/
 
 install -d -m 0755 %{buildroot}%{_unitdir}

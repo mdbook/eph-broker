@@ -347,7 +347,7 @@ def serve(handler, host):
     if asked.refusal:
         return asked.refuse()
     module, user = asked.module, asked.user
-    name, _, rest = handler.path[len("/viewer/"):].partition("/")
+    name, _, rest = asked.sent[len("/viewer/"):].partition("/")
     body = None
     if not module.slots.acquire(blocking=False):
         return handler._reply(503, {"error": "module request limit"})

@@ -68,6 +68,11 @@ class View:
         self._where = {**retired, **where}
         return self._where
 
+    def everybody(self):
+        """{agent: the boxes it could be on}, whether the caller sees it or not. For the Access page only."""
+        hosts = self._hosts()
+        return {name: sorted(filter(None, self._on(name, hosts.get(name, ())))) for name in {*self._agents(), *hosts}}
+
     def _names(self):
         """{word: the agents that go by it}, each word as _stem() gives it. The one place that says which agent a handle or
         a word in a text can mean."""

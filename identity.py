@@ -101,6 +101,11 @@ def _proxy_ok(headers):
                     headers.get(os.getenv("BROKER_ACTIONS_PROXY_HEADER") or "X-Broker-Proxy-Secret"))
 
 
+def from_proxy(headers):
+    """Whether this request has the proxy's secret, in either mode."""
+    return _proxy_ok(headers)
+
+
 def duplicated(headers):
     """A trusted header sent twice. Lookups take the first copy, so a proxy that appends instead of replacing
     would let a client's own copy win. Refuse instead of guessing. In oidc mode no header is trusted."""

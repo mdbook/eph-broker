@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Settings > Access**: a page for the access rules. It has the rules of every group, person and script, your own roles, who
+  sees which agent, the access log, and an editor for the file itself. **Start** writes the first rules from today's group
+  settings, and until somebody presses it nothing changes. **View as** shows the site as somebody else gets it, without
+  being able to do anything. A save is refused when the file changed in the meantime or when nobody would be admin any more.
+  The broker now keeps who came by, with their groups, in `access/access-seen.json`. See
+  [docs/configuration.md](docs/configuration.md#the-access-page).
+- With access rules the dashboard leaves out tabs in which somebody can never see anything.
+- A live pane that the broker gives no pass for says the broker's reason, not that the sign-in ran out.
 - Agents page: the message box has one button, Send or Queue. **Interrupt** is on the message that waits, also on one that
   is queued in the page.
 - One file for settings, `settings.json` in the config folder, and an API that reads and saves it: `/actions/setup`. It checks

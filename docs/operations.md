@@ -87,6 +87,7 @@ comment is made.
 | `oidc-sessions.json` (`BROKER_OIDC_SESSIONS_PATH`) | Who is signed in, only with `BROKER_AUTH_MODE=oidc`. Mode 0600. Without it everybody has to sign in again. While it can't be read, the broker leaves it alone and tries again. A broken one is renamed to `oidc-sessions.json.unreadable`. |
 | `access/access-last-good.json` beside the journal | The last good [access rules](configuration.md#access-rules), only when there is a rules file. Mode 0600. They stay in force while the file is broken or gone, so don't delete it to fix a mistake in the file. |
 | `access/access-log.jsonl` beside the journal | Who changed or used access, one JSON object per line, only when there is a rules file. Mode 0600; at 5 MB it becomes `access-log.jsonl.1`, replacing the previous one. The folder `access` has mode 0700, is made at startup also without a rules file, and is hidden from sandboxed workers. |
+| `access/access-seen.json` beside the journal | Who came by, for the Access page and "View as": name, groups and last visit, when each token was last used, when an agent was first seen. Only with a rules file. Mode 0600. Delete it any time, it fills up again. |
 | `completed.json`, `pending.json` | What older versions kept instead. The first start with a journal imports them, and after that they are neither read nor written. |
 
 The journal lives next to `EVENTS_LOG` when you set `EVENTS_LOG` explicitly, which you should (the shipped

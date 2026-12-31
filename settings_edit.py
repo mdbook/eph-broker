@@ -235,8 +235,8 @@ def _globs(value):
     return isinstance(value, list) and all(isinstance(v, str) and v for v in value)
 
 
-def _part_problem(broker, name, value):
-    """What is wrong with a setting that is part of a JSON file."""
+def _part_problem(broker, name, value, values):
+    """What is wrong with a setting that is part of a JSON file. `values`: everything that is saved with it."""
     from routing_overrides import SAVED_KEYS, RoutingOverrides
     import connections
     import runtime_settings
@@ -251,8 +251,10 @@ def _part_problem(broker, name, value):
     elif name == "trackers":
         return connections.problem(value)
     elif name in SAVED_KEYS:
+        routes = values.get("routes")
         try:
-            RoutingOverrides._validate({name: value})
+            RoutingOverrides._validate({name: value}, None if routes is None else
+                                       [r.get("id") for r in routes if isinstance(r, dict)])
         except (ValueError, TypeError) as e:
             return str(e)
     elif name == "cd-tier":
@@ -273,7 +275,7 @@ def problems(broker, values, doc):
     """{setting: why} for settings that the running broker would refuse, with `doc` as the broker config below them."""
     if getattr(broker, "runtime_settings", None) is None:
         return {}
-    out = {name: why for name, why in ((n, _part_problem(broker, n, v)) for n, v in values.items()
+    out = {name: why for name, why in ((n, _part_problem(broker, n, v, values)) for n, v in values.items()
                                        if not table.in_environment(n)) if why}
     out.update(broker.runtime_settings.problems(site_env.with_saved(doc, values)))
     return out

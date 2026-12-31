@@ -55,7 +55,7 @@ def test_opened_issue_uses_actor_and_existing_routing_and_brief():
         assert routing.Router().classify(evt["ref"], evt) is None
     with patch.object(routing, "ISSUE_AUTHOR_ALLOWLIST", {"maintainer"}):
         route = routing.Router().classify(evt["ref"], evt)
-        assert route == "code"
+        assert route == "code/issue"
     with patch.object(routing, "ISSUE_REPO_MAP", {}):
         try:
             routing.resolve_issue_repo("github", evt["repo"])

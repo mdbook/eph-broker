@@ -4,6 +4,16 @@
       "backend": "claude",
       "adapter": "cc",
       "model_pin": "opus"
+    },
+    "code/issue": {
+      "model": "sonnet",
+      "max_turns": 40,
+      "wall_clock_s": 1800
+    },
+    "general": {
+      "name": "Everything else",
+      "about": "What is not a code change",
+      "paused": true
     }
   },
   "trusted_creators": [],

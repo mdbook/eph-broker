@@ -121,6 +121,8 @@ status color for chips and pills, 8% `--block` for the error banner, 16% for sta
   A selected row gets the 7% brand tint, no bar at its edge. On phones each row becomes
   a title line plus one muted detail line.
 - **Quick view button** (Fleet): at the right edge of the Agent column, level with the name; on phones at the right edge of the row, under the status. Every row keeps its place free, so it never changes a row's height.
+- **Menu that takes a new value** (`frame.js`, `menu(..., make)`): the search field on top also makes what you type, as the last
+  option (`New label “docs”`). Used where a list can't be complete, such as labels and people.
 - **Side panel** (`.side`): ref, 18px title, key/value list (`.kv`, label left `--t2`, value right 600), then
   actions. Desktop run and agent previews stick below the header and scroll within the viewport.
 - **Detail sheet** (`.detail-sheet`): native modal dialog for Fleet quick views and explicit run previews,

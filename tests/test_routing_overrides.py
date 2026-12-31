@@ -168,6 +168,171 @@ def test_wall_clock_per_row_override_and_inheritance():
     ok("per-row wall-clock overrides inherit constraints, preserve running caps and reject invalid values")
 
 
+def refuses(data, needle):
+    try:
+        routing_overrides.RoutingOverrides._validate(data)
+    except ValueError as e:
+        assert needle in str(e), (needle, str(e))
+        return
+    raise AssertionError(f"accepted: {data}")
+
+
+def test_issue_row_of_its_own_keeps_what_code_gave_it():
+    with _Overrides() as (path, _loader):
+        issue, code = routing._ISSUE_CODE_ROW, routing._CODE_ROW
+        assert (issue.row_key, issue.domain, code.row_key) == ("code/issue", "code", "code")
+        save(path, {"rows": {"code": {"model_pin": "opus", "wall_clock_s": 5400, "max_turns": 70}}})
+        got = issue.with_model()
+        assert (got.model, got.backend_pinned, got.wall_clock_s, got.max_turns) == ("opus", True, 5400, 70)   # as before it had a row
+        ui = routing._CODE_UI_ROW.with_model()
+        assert (ui.wall_clock_s, ui.max_turns) == (None, None)                                # that one never took them
+        save(path, {"rows": {"code": {"model_pin": "opus", "wall_clock_s": 5400, "max_turns": 70},
+                             "code/issue": {"model": "haiku", "wall_clock_s": 600, "max_turns": 9}}})
+        got = issue.with_model()
+        assert (got.model, got.backend_pinned, got.wall_clock_s, got.max_turns) == ("haiku", False, 600, 9)
+        assert code.with_model().model == "opus"
+        with _Env(CODE_GIT_NAME="Code Person", CODE_GIT_EMAIL="code@example.com"):
+            assert routing.worker_git_identity(issue) == routing.worker_git_identity(code)
+            with _Env(CODE_ISSUE_GIT_NAME="Issue Person"):
+                who = routing.worker_git_identity(issue)
+                assert (who["GIT_AUTHOR_NAME"], who["GIT_AUTHOR_EMAIL"]) == ("Issue Person", "code@example.com")
+        with _Env(CODE_GIT_NAME="x", CODE_GIT_EMAIL="x@example.com"):
+            os.environ.pop("CODE_GIT_NAME"); os.environ.pop("CODE_GIT_EMAIL")
+            assert routing.worker_git_identity(issue)["GIT_AUTHOR_NAME"] == "eph-code"
+        # An issue that waited over the update has the stamp of the time before.
+        rows = routing._profiles_to_rows([("gitlab", "gitlab", issue, routing._source_signal_predicates)])
+        assert routing.Router(rows=rows, stamps={"gitlab:g/r#1": "code"}).route("gitlab:g/r#1", {}).row_key == "code/issue"
+    ok("Issue fixes is a row of its own and keeps the model, minutes, turns, commit name and waiting work it had as code")
+
+
+def test_a_number_for_a_row_below_never_lets_more_run():
+    caps = {"code/issue": 5, "code": 2, "code/ui": 1}
+    assert coalescer._cap_groups("code/issue", caps) == ["code", "code/issue"]
+    assert coalescer._cap_groups("code", caps) == ["code"] and coalescer._cap_groups("general", caps) == []
+    stamps = {"a": "code/issue", "b": "code", "c": "code/issue", "d": "code/ui", "e": "general"}
+    with _Overrides() as (path, _loader):
+        def capped(key, live, given):
+            save(path, {"row_concurrency": given})
+            c = coalescer.Coalescer(row_of=stamps.get, completed_path="")
+            c.live = dict.fromkeys(live, {})
+            return c._row_capped(key)
+        for given in ({"code": 2}, caps):
+            assert capped("c", ["a", "b"], given) and not capped("c", ["a"], given)     # issues still count in code
+        assert not capped("d", ["b"], caps) and capped("d", ["d2", "b"], {"code": 1})
+        assert capped("c", ["a"], {"code": 9, "code/issue": 1}) and not capped("b", ["a"], {"code": 9, "code/issue": 1})
+        assert not capped("e", ["a", "b", "c", "d"], caps)
+    ok("Issue fixes counts in the number of code as before, and a number of its own can only lower that")
+
+
+def test_paused_row_waits_and_the_others_go_on():
+    class Adapter:
+        def __init__(self): self.spawns = []
+        def spawn(self, key, brief): self.spawns.append(key)
+
+    stamps = {"vikunja:task:9001": "code", "vikunja:task:9002": "code/ui", "vikunja:task:9003": "general"}
+    windows = dict(coalescer.INITIAL_WINDOWS)
+    with _Overrides() as (path, _loader), patch.object(coalescer, "_append_raw"):
+        coalescer.INITIAL_WINDOWS["vikunja:task"] = 0
+        try:
+            save(path, {"rows": {"code": {"paused": True, "name": "Changes"}}, "row_concurrency": {"code": 3}})
+            adapter = Adapter()
+            c = coalescer.Coalescer(adapter=adapter, row_of=stamps.get, completed_path="")
+            for n in (9001, 9002, 9003):
+                c.on_event({"source": "vikunja", "task_id": n, "event_name": "task.updated"})
+            for entry in c.pending.values():
+                entry["spawn_at"] = 0
+            c.tick()
+            assert sorted(adapter.spawns) == ["vikunja:task:9002", "vikunja:task:9003"] and list(c.pending) == ["vikunja:task:9001"]
+            save(path, {"rows": {"code": {"paused": False}}, "row_concurrency": {"code": 3}})     # the number stayed
+            c.tick()
+            assert adapter.spawns[-1] == "vikunja:task:9001" and not c.pending
+        finally:
+            coalescer.INITIAL_WINDOWS.clear(); coalescer.INITIAL_WINDOWS.update(windows)
+    ok("a paused row keeps its work in the queue and its number, the other rows go on")
+
+
+def test_default_model_turns_name_and_text_of_a_row():
+    with _Overrides() as (path, loader):
+        save(path, {"rows": {"code": {"model": "test-backend", "max_turns": 7, "name": "Changes", "about": "Small fixes"},
+                             "general": {"model": "claude-test-9"}}})
+        got = routing._CODE_ROW.with_model()
+        assert (got.backend, got.backend_pinned, got.max_turns) == ("test-backend", False, 7)
+        asked = routing.apply_model_label(got, ["model:haiku"], "anyone", lambda name: True)
+        assert (asked.backend, asked.model, asked.max_turns) == ("claude", "haiku", 7)        # a ticket may change it
+        assert routing._GENERAL_ROW.with_model().model == "claude-test-9"
+        assert loader.extra("code") == {"name": "Changes", "about": "Small fixes"} and loader.extra(None) == {}
+        a = cc.CCAdapter(router=None, worktree_mgr=None, prompt_loader=None, envelope_parser=None,
+                         max_turns=15, max_turns_by_capability={"code": 60})
+        assert a.route_max_turns(got, "code") == 7 and a.route_max_turns(routing._CODE_UI_ROW, "code") == 60
+        argv = a.build_argv("p", "opus", "s", capability="code", max_turns=7)
+        assert argv[argv.index("--max-turns") + 1] == "7"
+        argv = a.build_argv("p", "opus", "s", capability="code")
+        assert argv[argv.index("--max-turns") + 1] == "60"
+    for fields, needle in (({"model": "opus", "model_pin": "opus"}, "not both"), ({"model": "nothing-like-it"}, "model"),
+                           ({"max_turns": 0}, "max_turns"), ({"max_turns": True}, "max_turns"), ({"max_turns": 2.5}, "max_turns"),
+                           ({"paused": "yes"}, "paused"), ({"name": " "}, "name"), ({"name": "a\nb"}, "one line"),
+                           ({"about": "x" * 201}, "200"), ({"repos": ["app"]}, "absolute"), ({"nonsense": 1}, "accept")):
+        refuses({"rows": {"code": fields}}, needle)
+    refuses({"rows": {"code": {"name": "Same"}, "general": {"name": "same"}}}, "same name")
+    refuses({"rows": {"mr-review": {"repos": []}}}, "built-in rows that change code")
+    ok("a row can have a default model that a ticket may change, turns, a name and a text; wrong ones are refused")
+
+
+def test_a_row_that_waits_for_the_restart_may_have_its_limits():
+    values = {"routes": [{"id": "docs"}]}
+    check = routing_overrides.RoutingOverrides._validate
+    refuses({"rows": {"docs": {"max_turns": 3}}}, "unknown row")
+    with patch.object(routing_overrides.settings_file.FILE, "values", values):
+        check({"rows": {"docs": {"max_turns": 3, "model": "opus"}}})
+        refuses({"rows": {"docs": {"repos": ["/srv/a"]}}}, "in routes")
+    check({"rows": {"docs": {"max_turns": 3}}}, ["docs"])
+    own = replace(routing._READ_ROW, row_id="docs", from_config=True)
+    with patch.object(routing_overrides, "templates", lambda: {"docs": own, "code": routing._CODE_ROW}):
+        check({"rows": {"docs": {"max_turns": 3}, "code": {"max_turns": 3}}})
+        try:
+            check({"rows": {"docs": {"max_turns": 3}}}, [])
+            assert False, "a removed row kept its overrides"
+        except ValueError as e:
+            assert "unknown row" in str(e)
+    ok("a new row may have limits before it is loaded, and a removed one has to take them with it")
+
+
+def test_built_in_rows_narrow_the_shared_list_of_repos():
+    from envelope import EnvelopeParser
+
+    class Stop(Exception):
+        pass
+
+    class Trees:
+        def __init__(self): self.made = []
+        def make(self, key, **kw): self.made.append(kw["base_repo"]); raise Stop()
+        def remove(self, key): pass
+
+    one, two = "/srv/git/one-app", "/srv/git/two-app"
+
+    def run(route, repo):
+        trees, notes = Trees(), []
+        a = cc.CCAdapter(router=SimpleNamespace(route=lambda key, brief: route.with_model()), worktree_mgr=trees,
+                         prompt_loader=None, envelope_parser=EnvelopeParser(),
+                         ticket_fetcher=lambda tid: f"**id:** 7\n**done:** false\n**description:** x\nrepo:{repo}\n",
+                         alert_ops=lambda *a, **k: None, comment_poster=lambda *a, **k: notes.append(str(a)))
+        a._run_worker("vikunja:task:7", {"task_id": 7, "n_events": 1}, "run-7")
+        return trees.made, notes
+
+    with _Overrides() as (path, _loader), patch.object(routing, "CODE_REPO_ALLOWLIST", {one, two}), \
+            patch.object(routing, "GENERAL_REPO_ALLOWLIST", {one, two}):
+        for route in (routing._CODE_ROW, routing._GENERAL_ROW):
+            save(path, {})
+            assert run(route, two)[0] == [two]                                       # no list of its own: as before
+            save(path, {"rows": {route.row_key: {"repos": [one]}}})
+            assert run(route, one)[0] == [one]
+            made, notes = run(route, two)
+            assert made == [] and one in notes[0] and "not a repo of this kind" in notes[0], notes
+            save(path, {"rows": {route.row_key: {"repos": [one, "/srv/git/three-app"]}}})
+            assert run(route, "/srv/git/three-app")[0] == []                          # it can't widen the shared list
+    ok("a built-in row's own list of repos narrows the shared one and never widens it")
+
+
 def test_shipped_example_is_valid():
     with _Overrides() as (_, loader):
         example = os.path.join(ROOT, "config", "routing-overrides.example.json")

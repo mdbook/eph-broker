@@ -106,6 +106,12 @@ def _open_tmp_root():
     return root
 
 
+def empty_dir():
+    """A new, empty folder for a run that has no repo to work in. The caller removes it with remove_tmpdir(); the startup
+    sweep takes one that a killed broker left."""
+    return tempfile.mkdtemp(prefix=_TMP_PREFIX, dir=_open_tmp_root())
+
+
 def remove_tmpdir(path):
     """Remove one run's temp folder. Refuses anything not directly below a root this process opened.
 

@@ -118,7 +118,7 @@ def test_one_list_that_fails_does_not_take_the_others():
             assert "is not set on the host" in ask("account")["account"]["error"]
         with patch.object(repo_catalog, "GITLAB_API", ""):
             assert "not connected" in ask("groups")["groups"]["error"]
-    assert lists.answer("/actions/setup-lists?lists=people")[0] == 400
+    assert lists.answer("/actions/setup-lists?lists=nobody")[0] == 400
     assert lists.answer("/actions/setup-lists") == (200, {"ok": True, "lists": {}})
 
 
@@ -149,6 +149,47 @@ def test_secrets_are_names_that_are_set():
         names = {s["name"] for s in got}
         assert {"DEN_LOCAL_TOKEN", "GITLAB_MERGE_TOKEN"} <= names and "ATTIC_API_KEY" not in names
         assert all(set(s) == {"name"} for s in got) and "nobody" not in json.dumps(got) and "abcdefghij" not in json.dumps(got)
+
+
+def test_people_and_labels_from_the_tracker():
+    far = {"labels": [{"id": 1, "title": "eph:docs"}, {"id": 2, "title": "Blocked"}],
+           "projects": [{"id": -1, "title": "Favorites"}, {"id": 3, "title": "Home"}, {"id": 4, "title": "Lab"}],
+           "projects/3/projectusers": [{"id": 1, "username": "kim", "name": "Kim"}, {"id": 2, "username": "eph-docs"}],
+           "projects/4/projectusers": 403}
+    tracker = {"VIKUNJA_URL": "https://tickets.example.com/", "VIKUNJA_TOKEN": "tk_made-up-token"}
+    with world(far) as (_, server), patch.dict(os.environ, tracker):
+        got = ask("labels,people")
+        assert got["labels"]["items"] == [{"name": "Blocked"}, {"name": "eph:docs"}]
+        assert got["people"]["items"] == [{"name": "eph-docs", "about": ""}, {"name": "kim", "about": "Kim"}]
+        assert "projects/-1/projectusers" not in server.asked and "made-up" not in json.dumps(got)
+        server.answers["projects/3/projectusers"] = 403
+        assert ask("people")["people"] == {"error": "Vikunja answered with HTTP 403"}
+        os.environ["VIKUNJA_TOKEN"] = ""
+        assert "VIKUNJA_TOKEN" in ask("labels")["labels"]["error"]
+        os.environ["VIKUNJA_URL"] = ""
+        assert "not connected" in ask("people")["people"]["error"]
+
+
+def test_kinds_and_their_signed_instructions():
+    own = routing.replace(routing._READ_ROW, row_id="weekly-report", from_config=True)
+    more = [("vikunja:task", ("eph-docs", "eph:docs"), own, routing._assignee_or_label_signal_predicates)]
+    with world(), patch.object(routing, "PROFILES", routing._with_config_routes(routing.PROFILES, more)):
+        found = {k["id"]: k for k in ask("kinds")["kinds"]["items"]}
+        assert found["weekly-report"]["own"] and found["weekly-report"]["starts"] == [
+            {"who": "eph-docs", "label": "eph:docs", "any": True}]
+        assert found["code"]["starts"] == [{"label": routing.CODE_ROW_LABEL}, {"who": routing.DEV_ASSIGNEE}]
+        assert (found["code"]["may"], found["code"]["prompt"], found["code"]["own"]) == ("code", "code/change-proposer", False)
+        assert found["code/issue"]["starts"] == [{"event": routing.GITHUB_ISSUE_SOURCE}, {"event": routing.GITLAB_ISSUE_SOURCE}]
+        assert all(k["model"] for k in found.values() if not k.get("off"))
+        assert found["mr-review"]["always"]["care"] and found["mr-review"]["always"]["skip"]
+        texts = {p["name"]: p for p in ask("prompts")["prompts"]["items"]}
+        assert texts["code/change-proposer"] == {"name": "code/change-proposer", "may": "code", "own": True}
+        text, = ask("prompt", prompt="code/change-proposer")["prompt"]["items"]
+        assert text["text"] == (REPO / "prompts/code/change-proposer.md").read_text(encoding="utf-8")
+        for name in ("../approved-prompts", "code/none", ""):
+            assert "no signed instructions" in ask("prompt", prompt=name)["prompt"]["error"]
+        with patch.object(lists, "_signed", return_value={}):
+            assert ask("prompts")["prompts"]["items"] == []
 
 
 if __name__ == "__main__":

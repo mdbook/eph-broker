@@ -11859,10 +11859,10 @@ def test_devspindown_issue_classify_and_route_to_issue_code():
           "title": "t", "body": "b", "doer": "owner"}
     gk = C.normalize(gh)
     assert gk == "github:owner/name#5"
-    assert r.classify(gk, gh) == "code", "github issue must classify (admit) to the code lane"
+    assert r.classify(gk, gh) == "code/issue", "github issue must classify (admit) to the code lane"
     gl = {"source": "gitlab", "event_name": "issue.open", "project": "grp/proj", "issue_iid": 12, "doer": "owner"}
     lk = C.normalize(gl)
-    assert r.classify(lk, gl) == "code", "gitlab issue must classify (admit) to the code lane"
+    assert r.classify(lk, gl) == "code/issue", "gitlab issue must classify (admit) to the code lane"
     # a stamped Router (as app.ingest stamps) routes the github key to the ISSUE-CODE row specifically
     rs = Router(stamps={gk: "code", lk: "code"})
     from coalescer import collapse
@@ -11963,11 +11963,11 @@ def test_forge_allowlist_admits_issue_open_rejects_other_forge_events():
     gh_open = {"source": "github", "event_name": "issues.opened", "repo": "owner/name", "issue": 5,
                "title": "t", "body": "b", "doer": "owner"}
     gk = C.normalize(gh_open)
-    assert r.classify(gk, gh_open) == "code", "github issues.opened must be admitted to the code lane"
+    assert r.classify(gk, gh_open) == "code/issue", "github issues.opened must be admitted to the code lane"
     gl_open = {"source": "gitlab", "event_name": "issue.open", "project": "grp/proj", "issue_iid": 12,
                "doer": "owner"}
     lk = C.normalize(gl_open)
-    assert r.classify(lk, gl_open) == "code", "gitlab issue.open must be admitted to the code lane"
+    assert r.classify(lk, gl_open) == "code/issue", "gitlab issue.open must be admitted to the code lane"
     # REJECTED: non-open forge events with a valid repo+issue must NOT classify (no bogus WRITE spawn)
     for ev_name in ("issue_comment.created", "issues.closed", "issues.labeled", "issues.edited",
                     "pull_request.opened", "pull_request.synchronize"):
@@ -12100,13 +12100,13 @@ def test_issue_author_gate_fail_closed():
         routing.ISSUE_AUTHOR_ALLOWLIST = set()
         assert r.classify(C.normalize(gh), gh) is None and r.classify(C.normalize(gl), gl) is None
         routing.ISSUE_AUTHOR_ALLOWLIST = {"owner"}
-        assert r.classify(C.normalize(gh), gh) == "code" and r.classify(C.normalize(gl), gl) == "code"
+        assert r.classify(C.normalize(gh), gh) == "code/issue" and r.classify(C.normalize(gl), gl) == "code/issue"
         for doer in ("rando", "", None, "owner ", ["owner"], {"owner": 1}, 5):
             for ev in (gh, gl):
                 e = {**ev, "doer": doer}
                 assert r.classify(C.normalize(e), e) is None, (doer, e["source"])
         e = {**gh, "doer": "OWNER"}                    # forge usernames are case-insensitive
-        assert r.classify(C.normalize(e), e) == "code"
+        assert r.classify(C.normalize(e), e) == "code/issue"
         # a forge-shaped COMMENT never forwards into a live forge worker, whoever the doer is: the forge gate
         # runs before the comment-forward branch (the subject is stamped and live here)
         rs = Router(stamps={C.normalize(gh): "code", C.normalize(gl): "code"}, live=lambda k: True)
@@ -12138,7 +12138,7 @@ def test_only_issue_open_admits_and_repo_map_resolves():
     import forge, routing
     r = Router()
     opened = forge.normalize_gitlab_issue(_gl_issue_hook())
-    assert r.classify(C.normalize(opened), opened) == "code"
+    assert r.classify(C.normalize(opened), opened) == "code/issue"
     for act in ("update", "close", "reopen"):
         ev = forge.normalize_gitlab_issue(_gl_issue_hook(action=act))
         assert r.classify(C.normalize(ev), ev) is None, f"issue.{act} must be rejected at classify"
@@ -28537,7 +28537,7 @@ def test_row_concurrency_queues_not_drops():
             assert C.row_concurrency() == {}
         with _Env(ROW_CONCURRENCY="lane-a=1, bad, x=y,Code=2"):
             assert C.row_concurrency() == {"lane-a": 1, "code": 2}
-        assert C._cap_group("lane-a/chat", {"lane-a": 1}) == "lane-a" and C._cap_group("lane-ax", {"lane-a": 1}) is None
+        assert C._cap_groups("lane-a/chat", {"lane-a": 1}) == ["lane-a"] and C._cap_groups("lane-ax", {"lane-a": 1}) == []
     finally:
         C.INITIAL_WINDOWS["vikunja:task"] = saved
     ok("ROW_CONCURRENCY=lane-a=1 holds a 2nd lane-a spawn (either row) in pending until the live one "
@@ -30236,8 +30236,8 @@ def test_builtin_rows_are_neutral_without_a_site():
         ["vikunja:task", "eph", "general", "agent"],
         ["mr:note:", "mr", "code", "change-proposer"],
         ["mr", "mr", "mr-review", "agent"],
-        ["github", "github", "code", "change-proposer"],
-        ["gitlab", "gitlab", "code", "change-proposer"],
+        ["github", "github", "code/issue", "change-proposer"],
+        ["gitlab", "gitlab", "code/issue", "change-proposer"],
         ["vikunja:task", "eph:general", "general", "agent"],
     ], out.stdout
     import routing as R
@@ -30267,7 +30267,7 @@ def test_off_knobs_match_nothing_and_blind_fallback_only_reads():
     out = subprocess.run([sys.executable, "-c", probe], cwd=ROOT, capture_output=True, text=True, timeout=60, env=base)
     assert out.returncode == 0, out.stderr[-2000:]
     assert json.loads(out.stdout.strip().splitlines()[-1]) == [
-        ["github", "gitlab", "mr", "mr:note:", "vikunja:task"], "NoRoute", "code", "code"], out.stdout
+        ["github", "gitlab", "mr", "mr:note:", "vikunja:task"], "NoRoute", "code", "code/issue"], out.stdout
     assert R.Router().route("vikunja:task:9001", {}).row_key == "ansible"   # the overlay keeps today's fallback
     rp, cp = R._exact_label_signal_predicates("site:x")   # routes.json label rows are tagged too
     assert rp.namespace_fallback and rp({}) is True

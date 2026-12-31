@@ -28,6 +28,7 @@ import coalescer
 import connections
 import routing
 import settings_links
+import settings_lists
 import test_routes
 import tickets
 from test_drain import DrainTests
@@ -213,9 +214,9 @@ def test_an_adapter_can_not_speak_for_another_source():
 
 def test_whose_tickets_start_work_is_set_on_each_connection():
     with connected(BUGS, SECOND), patch.object(routing, "ISSUE_AUTHOR_ALLOWLIST", {"everywhere"}):
-        assert classify("bugs", event="issue.opened") == classify("bugs", event="issue.opened", who="MAINTAINER") == "code"
+        assert classify("bugs", event="issue.opened") == classify("bugs", event="issue.opened", who="MAINTAINER") == "code/issue"
         assert classify("bugs-two", event="issue.opened") is None
-        assert classify("bugs-two", event="issue.opened", who="other") == "code"
+        assert classify("bugs-two", event="issue.opened", who="other") == "code/issue"
         for who in ("everywhere", "", None):
             assert classify("bugs", event="issue.opened", who=who) is None, who
         assert connections.authors("github") == {"everywhere"}, "the ones from before keep their list"
@@ -273,12 +274,50 @@ def test_match_tracker_is_checked():
             test_routes.refused([test_routes.row(match={"label": "docs", "tracker": name})], "match.tracker")
         test_routes.refused([test_routes.row(match={"tracker": "bugs"})], "match must be")
         test_routes.refused([test_routes.row(match={"assignee": "me", "tracker": "bugs"})], "can't start work by assignee")
+        test_routes.refused([test_routes.row(match={"label": "x", "assignee": "me", "any": True, "tracker": "bugs"})], "can't start work by assignee")
         test_routes.refused([test_routes.row(match={"label": "x", "tracker": "bugs"}),
                              test_routes.row(id="more", match={"label": "x", "tracker": "bugs"})], "already taken")
         with rows(test_routes.row(match={"label": "docs", "tracker": "vikunja"})):
             assert classify("vikunja", ["docs"], event="task.updated", task_id=9001) == "docs"
     with connected({"name": "vikunja", "kind": "vikunja", "off": True}):
         test_routes.refused([test_routes.row()], "match.tracker")
+
+
+def test_label_or_person_in_the_tracker_it_belongs_to():
+    class People(made_up_tracker.BugsTracker):
+        name = kind = "people"
+        about = {**made_up_tracker.BugsTracker.about, "starts": ["label", "person"]}
+    entry = {**BUGS, "name": "people", "kind": "people"}
+    match = {"label": "docs", "assignee": "docs-bot", "any": True}
+    with patch.dict(connections.KINDS, {"people": People}), connected(entry, BUGS), \
+            rows(test_routes.row(match={**match, "tracker": "people"}), test_routes.row(id="other", match=match)):
+        for labels, who in ((["docs"], []), ([], ["docs-bot"]), (["docs"], ["docs-bot"])):
+            assert classify("people", labels, assignees=who) == "docs", (labels, who)
+            assert classify("bugs", labels, assignees=who) is None, (labels, who)
+            assert classify("vikunja", labels, event="task.updated", task_id=9001, assignees=who) == "other", (labels, who)
+        assert classify("people", ["else"], assignees=["kim"]) is None
+        assert classify("people", ["docs"], who="stranger") is None
+        # what the page says about it
+        says = [settings_lists._starts(e) for e in routing.PROFILES if e[2].row_key in ("docs", "other")]
+        want = {"label": "docs", "who": "docs-bot", "any": True}
+        assert {**want, "tracker": "people"} in says and want in says, says
+
+
+def test_a_ticket_there_names_its_repo_in_its_own_text():
+    one, two = "/srv/git/one-app", "/srv/git/two-app"
+    brief = lambda text: {"n_events": 1, "issue": {"source": "bugs", "repo_ident": "team/app", "issue_n": 9101, "title": "T", "body": text}}
+    with connected(BUGS), patch.object(routing, "CODE_REPO_ALLOWLIST", {one, two}), patch.object(routing, "ISSUE_REPO_MAP", {"bugs:team/app": one}):
+        row = test_routes.row(prompt="svc/p", capability="code", repo=None, repos=[one, two], match={"label": "docs", "tracker": "bugs"})
+        site = test_routes.Site([row], prompts={"svc/p": "Do it.\n"})
+        try:
+            route = site.load()[0][2].with_model()
+        finally:
+            site.close()
+        spawn = lambda text: test_routes._spawn_repo(route, None, "bugs:team/app#9101", brief(text))
+        assert spawn("Broken\nrepo:%s\n" % two) == ([two], [])
+        for text, needle in (("Broken", "doesn't say which repo"), ("repo:/srv/git/off\n", "not a repo of this kind")):
+            made, alerts = spawn(text)
+            assert made == [] and alerts and needle in alerts[0], (text, made, alerts)
 
 
 def test_a_reload_keeps_the_rows_of_the_connections():

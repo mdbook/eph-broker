@@ -23,6 +23,20 @@
       "capability": "read",
       "workdir": "/srv/agents/design",
       "model": "opus"
+    },
+    {
+      "id": "handbook",
+      "match": {"label": "eph:handbook", "assignee": "handbook-bot", "any": true},
+      "prompt": "code/change-proposer",
+      "capability": "code",
+      "repos": ["/srv/git/docs-site", "/srv/git/app"]
+    },
+    {
+      "id": "research",
+      "match": {"label": "eph:research"},
+      "prompt": "research/read-only",
+      "capability": "read",
+      "repos": []
     }
   ]
 }

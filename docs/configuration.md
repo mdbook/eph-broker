@@ -201,7 +201,7 @@ The gear on the dashboard opens it. It has these tabs:
 - **Repos:** which kinds of work may use a repo, its other names, its issues, its test runner, how it merges, and one model for
   work and one for reviews. Below the list: how a ticket finds its repo, and what stays out. **Add a repo** lists the repos
   that the broker can see and says what is still missing for one.
-- **Work:** **Kinds** is the table of workers with their models and limits. **Limits for all** has the number of runs at the
+- **Work:** **Kinds** has every [kind of work](#kinds-of-work), with what starts it, its repos, model and limits. **Limits for all** has the number of runs at the
   same time, time and turns of a run, the labels that hold a ticket back, and what happens after a failed run.
 - **Connections:** what the broker talks to: where tickets come from, the code, mailboxes, messages and run events. Each shows
   its state, when something last came or went out, and which secrets are set. **Test it** makes one real call. **Add a connection**
@@ -212,8 +212,8 @@ The gear on the dashboard opens it. It has these tabs:
 - **All settings:** every setting, with a search and a filter. What has a place on another tab links there. What is only for
   the host is listed with the reason.
 
-Kinds needs the right to change worker settings. The other tabs except Access need `broker.setup`, see
-[below](#the-settings-api).
+All of them except Access need `broker.setup`, see [below](#the-settings-api). Somebody who may only change worker settings gets
+a table of backends, models and numbers under Kinds instead.
 
 A clock beside a field means that it counts after a restart. After such a save a bar shows the command for it. Nothing
 restarts by itself.
@@ -235,7 +235,7 @@ SIGHUP:
   `deploy-paths`. `settings_table.py` lists them all with type, range, default, and whether a restart is needed.
 - What the service's own environment sets wins over the file. With `ROUTES_PATH` set, the routes come from there.
 - A setting in the file replaces the one of the older file as a whole, so `rows` there means that the `rows` of
-  `routing-overrides.json` don't count. The table under Settings > Work > Kinds then saves in `settings.json` too.
+  `routing-overrides.json` don't count. Settings > Work > Kinds saves in `settings.json` too.
 - Secrets, paths on the host, commands, ports, the sandbox, the command gate, signatures, sign-in and proxy trust
   can't be in it. They stay in the older files or the service.
 - A key that starts with `_` is a comment. A save keeps it.
@@ -247,6 +247,48 @@ is enough. The settings in force stay, the log says why, and the API shows it. A
 
 The broker needs to write in `CONFIG_DIR` to save. It puts `settings.json.last-good` and `settings.json.history` (the last 20
 saves, for undo) beside the file. Keep that folder away from workers; the sandbox hides it.
+
+### Kinds of work
+
+**Settings > Work > Kinds** lists what the broker can do: the built-in kinds that have a trigger, and your own. A kind says what
+starts it, which repos it may use, with which instructions, model and limits, and what is on its commits. Everybody gets the
+same fields; what is part of the broker, such as the instructions of a built-in kind, is only shown.
+
+- **New kind of work** makes one of your own. It starts on a label, on a person, or on whichever of the two comes first, and
+  while that run waits or works the other one starts no second run. Once it has ended, a later edit of the ticket by a person
+  starts the ticket again, as with every kind. A new kind gets an id from its name that no other kind has, and one run at a time
+  until you change that.
+- **May do** is one of three: only read, change code, or general work. What each may do in detail is fixed, see
+  [routes.md](routes.md#capabilities).
+- **Instructions** are the signed ones that exist. The page signs nothing, see [Signing a prompt](#signing-a-prompt).
+- **Works in** is set on each repo, under Settings > Repos. The broker checks it against the ticket at every start, and
+  `CODE_REPO_ALLOWLIST` and `GENERAL_REPO_ALLOWLIST` stay the outer limit. A kind that only reads can do without a repo: it
+  works in an empty folder and only knows its ticket.
+- **Comments on merge requests** always run as Code changes, whichever kind opened the merge request. In a repo that Code changes
+  may not use, such a comment starts no run: the broker logs it and tells `OPS_HANDLE`, and the merge request itself gets no
+  answer. The page warns about it where you tick a repo for another kind only.
+- **Model** is where its runs start. With **A ticket may ask for another model** a `model:` label can change it, without it
+  nobody can, except the [model of a repo](#repository-model-pins).
+- **Start new runs** pauses a kind and keeps its numbers. Its tickets wait, and what runs goes on.
+- **Issue fixes** has its own limits, model and commit name. Whatever it has none of comes from Code changes, and its runs count
+  in the number of Code changes too, as they always did. Whose issues count is set on each connection, under
+  Settings > Connections, and the page lists them here with a link.
+- A kind whose row has `match.tracker` in `routes` only starts on tickets of that connection. The page shows it and keeps it, and
+  it is changed in `settings.json` ([routes.md](routes.md#fields)).
+
+What starts a kind, what it may do and the names on commits count after a restart. The page says so beside each field.
+In `settings.json` your own kinds are in `routes`, with the fields of [routes.md](routes.md#fields), and everything that can
+change while the broker runs is in `rows` and `row_concurrency`, see [routing-overrides.md](routing-overrides.md):
+
+```json
+{"version": 1, "settings": {
+  "CODE_REPO_ALLOWLIST": "/srv/git/app:/srv/git/handbook",
+  "routes": [{"id": "docs", "match": {"label": "eph:docs", "assignee": "docs-bot", "any": true},
+              "prompt": "code/change-proposer", "capability": "code", "repos": ["/srv/git/handbook"]}],
+  "rows": {"docs": {"name": "Docs writer", "about": "Keeps the handbook up to date", "model": "sonnet"},
+           "code": {"repos": ["/srv/git/app"]}},
+  "row_concurrency": {"docs": 1}}}
+```
 
 ### The settings API
 
@@ -263,7 +305,7 @@ gets in, such as `BROKER_ACTIONS_GROUP`, need `broker.roles` too.
 | `POST /actions/setup-undo` | `{"revision": "..."}`. Back to what was there before the last save, up to 20 times. With a broken file, back to the last good one |
 | `GET /actions/setup-import` | What the older files have, where they differ (`conflict`), and what can't be taken over and why |
 | `POST /actions/setup-import` | `{"revision": "...", "hash": "...", "choices": {"CONCURRENCY": "site.conf", "TICK": null}}`. Without a choice the value that counts today is taken, `null` leaves it out |
-| `GET /actions/setup-lists?lists=repos,account` | What the page offers to pick from: `repos`, `folder` (one, `&folder=/srv/repos/x`), `branches` (`&repo=owner/name`), `groups`, `account` (whose token the broker uses), `hosts`, `secrets` (names of the ones that are set) and `files` (`&pattern=deploy/*`: how many files of each repo it hits). Each list has `items` or an `error` with the reason, so one that fails takes nothing else with it. A repo has `used`, the time of the last run in it, as long as `BROKER_STREAM_ENABLED` is on: only then the broker keeps that |
+| `GET /actions/setup-lists?lists=repos,account` | What the page offers to pick from: `repos`, `folder` (one, `&folder=/srv/repos/x`), `branches` (`&repo=owner/name`), `groups`, `account` (whose token the broker uses), `hosts`, `secrets` (names of the ones that are set), `labels` and `people` (from Vikunja, with `VIKUNJA_URL` and `VIKUNJA_TOKEN`), `kinds` (every kind of work and what counts for it now), `prompts` (which instructions are there and signed), `prompt` (the text of one, `&prompt=code/change-proposer`) and `files` (`&pattern=deploy/*`: how many files of each repo it hits). Each list has `items` or an `error` with the reason, so one that fails takes nothing else with it. A repo has `used`, the time of the last run in it, as long as `BROKER_STREAM_ENABLED` is on: only then the broker keeps that |
 | `POST /actions/setup-test` | `{"name": "github-work"}`: one real call of that connection with the token on the host, or one test message or event for `messages` and `events`. 200 has `says`, 502 an `error` in plain words, never an address, a secret or what the other side sent. It follows no redirect and gives up after some seconds. One test at a time. Only what the broker runs with now is tested: a connection that waits for a restart gets a 409 |
 
 A `POST` checks everything first and then saves all of it or nothing. A 400 has `errors` with a reason for each setting. The
@@ -1407,7 +1449,8 @@ What each action does:
   `/reconcile`. The model menu next to **Run again** runs that one run on the model or backend you pick, ahead
   of any `model:` label on the ticket. A row that pins its model (`pin:true`, `<ROW>_PIN` or `model_pin`) refuses
   the pick; change the row instead.
-- **Settings > Work > Kinds** (header gear, on desktop and phone) edits the [routing overrides file](routing-overrides.md): each row's
+- The table under **Settings > Work > Kinds**, for somebody without `broker.setup` or before the settings of the older files
+  moved, edits the [routing overrides file](routing-overrides.md): each row's
   default `backend`, `model_pin` and explicit `pin` policy. It distinguishes **Overridable default** from **Pinned**.
   Below the table is the `row_concurrency` cap per group. **Default** removes your change and puts
   back the environment value. New runs pick the change up; running ones keep what they started with. The

@@ -125,12 +125,18 @@ def row_concurrency():
     return caps
 
 
-def _cap_group(row, caps):
+def _cap_groups(row, caps):
+    """Every cap that covers this row, the widest first: a row needs a free place under each of them, so a number for
+    code/issue can only lower what code allows, whatever the order in the settings."""
     row = str(row or "").lower()
-    for g in caps:
-        if row == g or row.startswith(g + "/"):
-            return g
-    return None
+    return sorted((g for g in caps if row == g or row.startswith(g + "/")), key=len)
+
+
+def row_paused(row):
+    """True when the operator paused this row (`paused` in the routing overrides): new work waits in the queue. The rows
+    below it go on, and so does what already runs."""
+    from routing_overrides import OVERRIDES
+    return OVERRIDES.extra(row).get("paused") is True
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 log = logging.getLogger("eph-broker.coalescer")
@@ -713,8 +719,9 @@ class Coalescer:
                     if self._row_capped(key):      # row at its ROW_CONCURRENCY cap: stay queued
                         if self.slots:
                             self.slots.defer(key)
-                        if self.state_store and not priority:
-                            break
+                        if self.state_store and not priority and not row_paused(
+                                self.row_of(key) or self.pending[key].get("row")):
+                            break       # a full row holds the line, a paused one steps out of it
                         continue
                     self._row_queued.discard(key)
                     pending = self.pending.pop(key)
@@ -839,7 +846,7 @@ class Coalescer:
 
         def row(key):
             name = (self.row_of(key) if self.row_of else None) or self.pending[key].get("row")
-            return _cap_group(name, caps) or str(name or "").lower()
+            return next(iter(_cap_groups(name, caps)), str(name or "").lower())
 
         clock = time.monotonic()
         resolving_rows = {row(k) for k, started in self._dispatch_resolving.items()
@@ -910,18 +917,22 @@ class Coalescer:
         A `live` entry counts until finish_close/force_pop pops it (closing workers still hold their slot)."""
         if self.row_of is None:
             return False
-        caps = row_concurrency()
         row = self.row_of(key) or self.pending.get(key, {}).get("row")
-        group = _cap_group(row, caps) if caps else None
-        if group is None:
-            return False
-        n = sum(1 for k in self.live if k != key and _cap_group(self.row_of(k), caps) == group)
-        if n < caps[group]:
-            return False
-        if log_hold and key not in self._row_queued:
-            self._row_queued.add(key)
-            log.info("ROW-CAP key=%s: row group %r has %d/%d live worker(s) -> queued", key, group, n, caps[group])
-        return True
+        if row_paused(row):
+            if log_hold and key not in self._row_queued:
+                self._row_queued.add(key)
+                log.info("ROW-PAUSED key=%s: row %r is paused -> queued", key, row)
+            return True
+        caps = row_concurrency()
+        for group in _cap_groups(row, caps):
+            n = sum(1 for k in self.live if k != key and group in _cap_groups(self.row_of(k), caps))
+            if n < caps[group]:
+                continue
+            if log_hold and key not in self._row_queued:
+                self._row_queued.add(key)
+                log.info("ROW-CAP key=%s: row group %r has %d/%d live worker(s) -> queued", key, group, n, caps[group])
+            return True
+        return False
 
     def _would_spawn(self, key, events, now):
         self.spawn_times = [t for t in self.spawn_times if t > now - 3600] + [now]

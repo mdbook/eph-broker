@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Settings > Work > Kinds** shows every kind of work with what starts it, its repos, model and limits, and all of it can be
+  changed there. **New kind of work** makes one of your own from the signed instructions that exist. See
+  [docs/configuration.md](docs/configuration.md#kinds-of-work).
+- A kind of work of your own can have several repos, or none when it only reads (`repos` in `routes.json`), and can start on
+  its label or its person, whichever comes first (`"any": true` in `match`). The repo of a ticket is checked at every start.
+- Each row can have a list of repos that narrows the shared one, a default model that a ticket may change, a number of turns, a
+  pause that keeps its other numbers, a name and a line of text: `repos`, `model`, `max_turns`, `paused`, `name` and `about`
+  under `rows`. See [docs/routing-overrides.md](docs/routing-overrides.md).
+- Work on issues is a row of its own, `code/issue`, with its own limits, model and commit name (`CODE_ISSUE_GIT_NAME`). Without
+  them it takes the ones of `code` and still counts in its number, so nothing runs more often than before. `/state`, logs and
+  events now call it `code/issue` where they said `code`.
+- With a cap for a row and one for the group above it, a run now needs a place under both. Before, only the one that came first
+  counted, so with `ROW_CONCURRENCY=code/ui=1,code=3` a run of `code/ui` did not count for `code`.
+- `GET /actions/setup-lists` also has labels and people from Vikunja, the kinds of work, and the signed instructions.
 - **Settings > Connections**: what the broker talks to, with the state of each connection, when something last came or went out,
   which secrets are set, and **Test it**, which makes one real call. **Add a connection** takes tickets from more places, also from
   a second GitHub account beside the first, each with its own secrets, address (`POST /tracker/<name>`) and people. It is

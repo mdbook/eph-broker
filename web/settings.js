@@ -1,30 +1,34 @@
-// settings.js: the Settings page, built from its mockup (docs/screenshots). Repos, the limits under Work,
-// Modules, Display and All settings. Kinds and Access are drawn by others, this page has the tabs above them. What a form
-// means in settings.json is in settings-data.js, what a setting is about in settings-names.js.
+// settings.js: the Settings page, built from its mockup (docs/screenshots). Repos, the kinds of work and their limits,
+// Connections, Modules, Display and All settings. Access is drawn by others, this page has the tabs above it. What a form means in
+// settings.json is in settings-data.js and settings-work.js, what a setting is about in settings-names.js.
 //
 // Every form has a draft (S.ds), so nothing is saved before Save, and a reload of the data keeps what is typed. A field
 // knows its form and its name (data-fk): the draft, the mistakes and the links from All settings find it by that.
 import {esc, clone, andList, plural, wide, st, btn, lnk, seg, drop, check, ask as post, frame} from './frame.js';
 import {GROUPS, about} from './settings-names.js';
-import {FIELDS, KIND, JOBS, PROVIDERS, WAYS, TAKEN, provOf, jobOf, infoOf, fieldsOf, fieldOf, newLink, mapped, dropLink, envOf, settingsOf, placeOf, read, write, drop as without, globs, show, same, base, words, number, windowOf} from './settings-data.js';
+import {FIELDS, ISSUE, REVIEW, NEWWORK, tickOf, freeId, slug, dropWork, JOBS, PROVIDERS, WAYS, TAKEN, provOf, jobOf, infoOf, fieldsOf, fieldOf, newLink, mapped, dropLink, envOf, settingsOf, placeOf, read, write, drop as without, globs, show, same, base, words, number, windowOf} from './settings-data.js';
 
-const TABS = [['repos', 'Repos'], ['work', 'Work'], ['links', 'Connections'],['modules', 'Modules'], ['display', 'Display'], ['access', 'Access'], ['all', 'All settings']];
+const TABS = [['repos', 'Repos'], ['work', 'Work'], ['links', 'Connections'], ['modules', 'Modules'], ['display', 'Display'], ['access', 'Access'], ['all', 'All settings']];
 const MERGE = [['person', 'A person merges', 'The worker opens the merge request and stops there.'], ['review', 'After a passed review', 'Merges by itself when the review and the GitLab pipeline pass. Big changes and sensitive files still wait for a person.'],
   ['tests', 'When the GitLab pipeline passes', 'Doesn’t wait for the review. Without a pipeline nothing merges.']];
 const TESTS = [['pytest', 'pytest', 'Python'], ['venv', 'pytest in .venv', 'Python, with the repo’s own .venv'], ['npm', 'npm test', 'JavaScript'], ['go', 'go test', 'Go'], ['repo-test', './run-tests.sh', 'The repo’s own script'], ['bash-n', 'Shell syntax check', 'bash -n on every script'],
   ['bash-n+unittest', 'Shell check and unittest', 'Scripts, plus Python unittest'], ['ansible-syntax', 'Ansible syntax check', 'Every playbook'], ['none', 'Nothing', 'Workers can’t check their work']];
+const MAY = [['read', 'Read only', 'Answers in a comment and changes nothing'], ['code', 'Change code', 'Commits to a branch and opens a merge request'], ['general', 'General work', 'Commands, web and files, behind the command check']];
+const TEXTS = {'code/change-proposer': 'Code changes', 'general/agent': 'General', 'mr-review/agent': 'Reviews', 'mr-review/quick': 'Small reviews'};      // names of the instructions the broker comes with
 const RESTART_COMMAND = 'sudo systemctl restart eph-broker', SECRETS_COMMAND = 'sudoedit /etc/eph-broker/eph-broker.env';     // the usual names, docs/configuration.md
 const WHY = {secret: 'A secret', path: 'A file or folder on the host', run: 'A program the broker starts', net: 'How the broker itself is started', guard: 'Limits what a worker or a caller can do', sign: 'Who may sign in and do what', auto: 'Not a setting of the broker itself'};
-const PLACE = {repos: 'Repos', any: 'Repos', limits: 'Work, limits', kinds: 'Work, kinds', links: 'Connections', modules: 'Modules', display: 'Display'};
+const PLACE = {repos: 'Repos', any: 'Repos', limits: 'Work, limits', kinds: 'Work, kinds', work: 'Work, kinds', links: 'Connections', modules: 'Modules', display: 'Display'};
 const LABEL = {all: 'most runs at the same time', order: 'reviews first', time: 'minutes per run', turns: 'turns per run', ctime: 'minutes per code run', cturns: 'turns per code run', first: 'collecting changes', warm: 'keeping a worker ready', hold: 'labels that hold a ticket', tries: 'failed runs', r1: 'first new try', r2: 'second new try', r3: 'third new try',
   save: 'saving commits', again: 'continuing a run', kinds: 'who may work here', aka: 'other names', test: 'how work is checked', merge: 'merging', pin: 'model for the work', rpin: 'model for reviews', find: 'finding the repo', home: 'repo for general work', deny: 'never touch',
-  named: 'only when named', name: 'name', replies: 'quick replies', think: 'thinking', on: 'on', streams: 'open connections'};
+  named: 'only when named', name: 'name', replies: 'quick replies', think: 'thinking', on: 'on', streams: 'open connections',
+  about: 'what it does', go: 'start new runs', label: 'label it starts on', who: 'user it starts on', both: 'both at once', may: 'what it may do', prompt: 'instructions', model: 'model', ask: 'tickets may ask for a model', cap: 'runs at once', git: 'name on its commits', mail: 'email on its commits', fixers: 'who may ask for changes', fixes: 'changes per merge request',
+  small: 'model for small changes', normal: 'model for everything else', big: 'model for big changes', smallMax: 'small changes', bigMin: 'big changes', care: 'files that count as big', skip: 'files without review'};
 const SLOW = {limits: ['hold'], modules: ['on', 'name', 'streams'], display: ['replies'], any: ['home']};      // counts after a restart
-const RANGE = {all: [1, 1000], time: [0.01, 100000], turns: [1, 100000], ctime: [0.01, 100000], cturns: [1, 100000], first: [0, 3600], warm: [0, 3600], tries: [0, 1000], r1: [0, 1440], r2: [0, 1440], r3: [0, 1440], streams: [1, 100000], port: [1, 65535]};
+const RANGE = {all: [1, 1000], time: [0.01, 100000], turns: [1, 100000], ctime: [0.01, 100000], cturns: [1, 100000], first: [0, 3600], warm: [0, 3600], tries: [0, 1000], r1: [0, 1440], r2: [0, 1440], r3: [0, 1440], streams: [1, 100000], cap: [1, 1000], fixes: [0, 1000], smallMax: [1, 1000000], bigMin: [1, 1000000], port: [1, 65535]};
 const FILTERS = [['here', 'Change here'], ['changed', 'Not the default'], ['tab', 'On another tab'], ['host', 'Only on the host'], ['all', 'All of them']];
 const sub1 = (list, v) => (list.find((x) => x[0] === v) || [])[2] || '', words1 = (list, v) => (list.find((x) => x[0] === v) || [v, v])[1];
 const SEEDS = 'CODE_REPO_RUNNER_SEEDS';        // it only counts for the repos that are in it
-const parts = (v) => (v || '').split(/,\s*/).filter(Boolean), clock = '<span class="rst" role="img" tabindex="0" data-tip="Counts after a restart" aria-label="Counts after a restart"></span>';
+const orList = (a) => andList(a).replace(/ and (?=[^ ]+$)/, ' or '), parts = (v) => (v || '').split(/,\s*/).filter(Boolean), clock = '<span class="rst" role="img" tabindex="0" data-tip="Counts after a restart" aria-label="Counts after a restart"></span>';
 const tag = (t) => '<span class="tg">' + esc(t) + '</span>', dim = (t) => '<span class="s2">' + t + '</span>', okWord = (k, t) => '<span class="stw">' + st(k) + t + '</span>';
 const cmd = (t) => '<span class="cmd"><code>' + esc(t) + '</code>' + btn('copy', 'Copy', '', t, 'aria-label="Copy ' + esc(t) + '"') + '</span>';
 const loading = '<div class="card"><p class="empty">Loading the settings…</p></div>';
@@ -32,26 +36,29 @@ const loading = '<div class="card"><p class="empty">Loading the settings…</p><
 /* hooks: may(permission), access() whether the Access tab is there, modules() [{name, label, child, state}], models(),
    kinds() whether Work > Kinds can be drawn, reload(name) a module, theme(value) and mark(value) read or set */
 export function mount(host, hooks){
-  const S = {tab: 'repos', part: 'kinds', full: null, fault: '', all: new Map(), file: {}, revision: '', undo: [], lists: {}, noList: {}, pick: {}, ds: {}, bases: {}, errs: [], open: '', add: null, seen: {}, q: '', rq: '', at: 'here', sec: 'Repos', openVar: '', evv: undefined, evErr: '', hit: '', busy: '', old: null, first: false, links: null, res: null};
+  const S = {tab: 'repos', part: 'kinds', full: null, fault: '', all: new Map(), file: {}, revision: '', undo: [], lists: {}, noList: {}, pick: {}, ds: {}, bases: {}, errs: [], open: '', add: null, seen: {}, q: '', rq: '', at: 'here', sec: 'Repos', openVar: '', evv: undefined, evErr: '', hit: '', busy: '', old: null, first: false, below: false, links: null, res: null};
   let C = read(S.all, [], []), started = false;
   const $ = (id) => document.getElementById(id), seen = () => !!host.offsetParent;       // nothing is drawn while another view is open
 
   /* ---- state: what is saved, and one draft per form */
-  const listOf = {repos: 'repos', links: 'links', modules: 'modules'}, adding = (t) => S.add?.t === t, maps = () => mapped(S.all).map(([id, name, p]) => ({f: 'from_' + id, id, name, p}));
-  const NEW = () => adding('conn') ? {id: '', p: '', job: S.add.job, name: ''} : {id: '', forge: '', name: '', fact: {}, other: [], aka: '', kinds: ['code'], ...Object.fromEntries(maps().map((m) => [m.f, ''])), test: '', merge: 'person', pin: '', rpin: ''};
-  const stored = (k) => k === 'add' ? NEW() : listOf[k] ? C[k].find((x) => x.id === S.pick[k]) || C[k][0] : C[k], typeOf = (k) => k === 'add' ? adding('conn') ? 'links' : 'repos' : k;
+  const listOf = {repos: 'repos', work: 'work', links: 'links', modules: 'modules'}, adding = (t) => S.add?.t === t, maps = () => mapped(S.all).map(([id, name, p]) => ({f: 'from_' + id, id, name, p}));
+  const NEW = () => adding('kind') ? {...NEWWORK, prompt: textFor(NEWWORK.may)} : adding('conn') ? {id: '', p: '', job: S.add.job, name: ''} : {id: '', forge: '', name: '', fact: {}, other: [], aka: '', kinds: ['code'], ...Object.fromEntries(maps().map((m) => [m.f, ''])), test: '', merge: 'person', pin: '', rpin: ''};
+  const stored = (k) => k === 'add' ? NEW() : listOf[k] ? C[k].find((x) => x.id === S.pick[k]) || C[k][0] : C[k], typeOf = (k) => k !== 'add' ? k : adding('kind') ? 'work' : adding('conn') ? 'links' : 'repos';
+  // The general instructions for what a kind may do. Reading has none, so those are always picked by hand.
+  const textFor = (may) => items('prompts').find((p) => p.own && p.may === may && TEXTS[p.name])?.name || '';
   const mine = (k) => !!S.ds[k] && !same(S.ds[k], S.bases[k]), dirty = () => Object.keys(S.ds).filter(mine), val = (k) => S.ds[k] || stored(k);
   const put = (k, fn) => { if(!S.ds[k]){ S.bases[k] = clone(stored(k)); S.ds[k] = clone(stored(k)); } fn(S.ds[k]); };
   const forget = (k) => { delete S.ds[k]; delete S.bases[k]; S.errs = S.errs.filter((e) => e[0] !== k); };
-  const formName = (k) => k === 'add' ? adding('conn') ? 'the new connection' : 'the new repo' : {limits: 'the limits', any: 'the rules for all repos', display: 'the display'}[k] || stored(k).name;
-  const keysOf = (k, f) => settingsOf(typeOf(k), f, val(k)), held = (k, f) => keysOf(k, f).filter((n) => S.all.get(n)?.service && (n !== SEEDS || val(k).seed)), slow = (k, f) => typeOf(k) === 'links' ? keysOf(k, f).some((n) => S.all.get(n)?.live === false) : (SLOW[typeOf(k)] || []).includes(f);
+  const formName = (k) => k === 'add' ? 'the new ' + {work: 'kind of work', links: 'connection', repos: 'repo'}[typeOf(k)] : {limits: 'the limits', any: 'the rules for all repos', display: 'the display'}[k] || stored(k).name;
+  const keysOf = (k, f) => settingsOf(typeOf(k), f, val(k)), held = (k, f) => keysOf(k, f).filter((n) => S.all.get(n)?.service && (n !== SEEDS || val(k).seed)), slow = (k, f) => typeOf(k) === 'work' ? k === 'add' ? ['label', 'who', 'may', 'prompt'].includes(f) : f !== 'repos' && keysOf(k, f).some((n) => !(S.all.get(n) || S.all.get(n.replace(/^.*(?=_GIT_)/, '<ROW>')) || {live: true}).live)
+    : typeOf(k) === 'links' ? keysOf(k, f).some((n) => S.all.get(n)?.live === false) : (SLOW[typeOf(k)] || []).includes(f);
   const items = (n) => S.lists[n] || [], usable = () => S.full && S.file.writable && S.file.state !== 'broken';
   // The forms from what is saved now. A draft keeps the fields that were changed in it and takes the others along.
   function take(){
     const was = {}; for(const k of Object.keys(S.ds)) was[k] = S.bases[k];
-    C = read(S.all, items('repos'), hooks.modules(), S.links);
+    C = read(S.all, items('repos'), hooks.modules(), S.links, items('kinds'));
     for(const k of Object.keys(was)){
-      const now = k === 'add' ? was[k] : listOf[k] ? C[k].find((x) => x.id === was[k].id) : C[k]; if(!now){ forget(k); continue; }
+      const now = k === 'add' ? adding('kind') ? stored(k) : was[k] : listOf[k] ? C[k].find((x) => x.id === was[k].id) : C[k]; if(!now){ forget(k); continue; }
       for(const f of Object.keys(now)) if(same(S.ds[k][f], was[k][f])) S.ds[k][f] = clone(now[f]);
       S.bases[k] = clone(now); if(!mine(k)) forget(k);
     }
@@ -71,7 +78,7 @@ export function mount(host, hooks){
     for(const n of names.split(',')){ const l = code === 200 ? data.lists[n] : {error: data.error}; S.lists[n] = l.items; S.noList[n] = l.error || ''; }
     take(); render();
   }
-  async function start(){ await load(); if(S.full) for(const l of ['repos', 'groups,account', 'hosts']) lists(l); }
+  async function start(){ await load(); if(S.full) for(const l of ['kinds,prompts', 'repos', 'groups,account', 'hosts', 'labels,people']) lists(l); }
 
   /* ---- saving. Checking takes some seconds, so the button says so. */
   async function send(path, body, busy, then){
@@ -85,22 +92,25 @@ export function mount(host, hooks){
   const sentence = (why) => (/^(must|has|is|can|needs|decides)/.test(why) ? 'This ' + why : why.replace(/^./, (c) => c.toUpperCase())).replace(/\.?$/, '.');
   // The broker names settings, the page shows the mistake at the field that changes it.
   function refused(errors, k){
+    const t = typeOf(k), names1 = t === 'links' ? ['p', ...fieldsOf(val(k)).map((d) => d.f)] : FIELDS[t] && [...Object.keys(FIELDS[t]), ...(t === 'repos' ? maps().map((m) => m.f) : [])];
     const left = []; for(const [n, why] of Object.entries(errors)){
-      const names1 = typeOf(k) === 'links' ? ['p', ...fieldsOf(val(k)).map((d) => d.f)] : FIELDS[typeOf(k)] && [...Object.keys(FIELDS[typeOf(k)]), ...(typeOf(k) === 'repos' ? maps().map((m) => m.f) : [])], f = n !== 'trackers' && names1 && names1.find((x) => keysOf(k, x).includes(n));
+      const f = n !== 'trackers' && names1 && (t === 'work' && workField(n, String(why)) || names1.find((x) => keysOf(k, x).includes(n)));
       if(f && fieldEl(k, f)) S.errs = S.errs.filter((e) => e[0] !== k || e[1] !== f).concat([[k, f, sentence(why)]]); else if(n === S.openVar) S.evErr = sentence(why); else left.push((n === 'settings' ? '' : n + ' ') + why); }
     if(left.length) S.fault = 'Nothing was saved: ' + left.join('; ') + '.';
     render(); if(left.length) $('set-fault')?.scrollIntoView({block: 'center'}); else toErr();
   }
+  // `routes` and `rows` hold many fields each, so the words of the reason tell which one it is about.
+  const workField = (n, why) => (n === 'routes' ? [['label', /match|label|assignee/], ['prompt', /prompt/], ['repos', /repo|ALLOWLIST/], ['may', /capability/], ['model', /model/], ['name', /\bid\b/]] : n === 'rows' ? [['name', /name/], ['about', /about/], ['turns', /max_turns/], ['time', /wall_clock/], ['model', /model|backend|harness/]] : []).find((x) => x[1].test(why))?.[0];
   const waits = (names) => names.length ? '. It counts after a restart.' : '.';
   const saveAll = (l, then) => l.length ? saveForm(l[0], () => saveAll(l.slice(1), then)) : then();
   function saveForm(k, then = () => {}){
-    const v = val(k), bad = problems(k, v); S.errs = S.errs.filter((e) => e[0] !== k).concat(bad); if(bad.length){ render(); toErr(); return; }
-    if(k === 'add' && adding('conn')) v.id = idFor(v);
-    const {set, reset} = write(typeOf(k), v, k === 'add' ? null : S.bases[k], S.all), what = formName(k), t = typeOf(k);
+    const t = typeOf(k), v = k === 'add' && t === 'work' ? {...val(k), id: freeId(val(k).name, C.work, items('kinds'))} : val(k), bad = problems(k, v); S.errs = S.errs.filter((e) => e[0] !== k).concat(bad); if(bad.length){ render(); toErr(); return; }
+    if(k === 'add' && t === 'links') v.id = idFor(v);
+    const {set, reset} = write(t, v, k === 'add' ? null : S.bases[k], S.all, C), what = formName(k);
     if(!Object.keys(set).length && !reset.length && k !== 'add'){ forget(k); render(); return then(); }
     send('/actions/setup', {set, reset}, k, (d) => { forget(k); S.res = null; if(k === 'add'){ S.pick[t] = v.id; S.add = null; S.open = ''; F.close(); scrollTo(0, 0); if(t === 'links' && !wide.matches) S.open = 'set'; }
-      if(k === 'add' && t === 'repos' || t === 'links' && jobOf(v).id === 'code') for(const l of t === 'repos' ? ['repos'] : ['repos', 'groups,account', 'hosts']) lists(l);
-      F.toast('Saved: ' + (k !== 'add' ? 'changed ' + what : (t === 'links' ? 'added the connection ' : 'added the repo ') + v.name) + waits(d.restart || []), true); hooks.saved(); then(); });
+      for(const l of t === 'work' ? ['kinds'] : t === 'repos' && k === 'add' ? ['repos'] : t === 'links' && jobOf(v).id === 'code' ? ['repos', 'groups,account', 'hosts'] : []) lists(l);
+      F.toast('Saved: ' + (k !== 'add' ? 'changed ' + what : {work: 'made the kind of work ', links: 'added the connection ', repos: 'added the repo '}[t] + v.name.trim()) + waits(d.restart || []), true); hooks.saved(); then(); });
   }
 
   /* ---- the page's own question */
@@ -124,19 +134,17 @@ export function mount(host, hooks){
   const serviceNote = (k, f) => { const h = held(k, f); if(h.length === 1 && h[0] === SEEDS) return 'The service on the host has an entry for this repo. Take it out of <code>' + SEEDS + '</code> there to change it here.'; return h.length ? 'The service on the host sets this, and it wins. Take ' + andList(h.map((n) => '<code>' + n + '</code>')) + ' out there to change it here.' : ''; };
   const field = (label, inner, o = {}) => { const no = o.fk && serviceNote(...o.fk); return '<div class="f"' + (o.fk ? fk(...o.fk) : '') + '>' + (o.id ? '<label class="control-label" for="' + o.id + '">' : '<span class="control-label">') + label + (o.id ? '</label>' : '</span>') + (o.fk && slow(...o.fk) ? clock : '') + inner + (no || o.hint ? '<p class="sub hint">' + (no || o.hint) + '</p>' : '') + '</div>'; };
   const box = (k, f, o = {}) => '<input class="inp" id="' + fid(k, f) + '" data-k="' + k + '" data-f="' + f + '" value="' + esc(val(k)[f]) + '" placeholder="' + esc(o.ph || '') + '"' + (o.label ? ' aria-label="' + esc(o.label) + '"' : '') + ' autocomplete="off" spellcheck="false"' + (o.num ? ' inputmode="decimal"' : '') + off(k, f) + '>';
-  const text = (k, f, label, o = {}) => field(label, '<span class="unit">' + box(k, f, o) + '</span>', {hint: o.hint, id: fid(k, f), fk: [k, f]});
+  const text = (k, f, label, o = {}) => field(label, o.area ? '<textarea class="inp" placeholder="' + esc(o.ph || '') + '" rows="' + o.area + '" id="' + fid(k, f) + '" data-k="' + k + '" data-f="' + f + '" spellcheck="false"' + off(k, f) + '>' + esc(val(k)[f]) + '</textarea>' : '<span class="unit">' + box(k, f, o) + (o.unit ? '<span>' + o.unit + '</span>' : '') + '</span>', {hint: o.hint, id: fid(k, f), fk: [k, f]});
   const lock = (html, k, f) => off(k, f) ? html.replace('<button', '<button disabled') : html;
-  const pickOne = (k, f, label, o = {}) => field(label, lock(drop('setpick', words1(optionsOf(k, f), val(k)[f]), k + '|' + f, label), k, f), {hint: o.hint, fk: [k, f]});
+  const pickOne = (k, f, label, o = {}) => field(label, lock(drop('setpick', o.shown || words1(optionsOf(k, f), val(k)[f]), k + '|' + f, label), k, f), {hint: o.hint, fk: [k, f]});
   const flip = (k, f, label, sub = '') => { sub = serviceNote(k, f) || sub; return '<label class="ckl"' + fk(k, f) + '>' + check('setflip', k + '|' + f, val(k)[f], label, !!off(k, f)) + '<span>' + label + (slow(k, f) ? clock : '') + (sub ? ' <span class="sub">' + sub + '</span>' : '') + '</span></label>'; };
-  // One name out of a list, or typed
-  const combo = (k, f, label, o = {}) => { const v = val(k)[f]; return field(label, lock(drop('combo', v || o.none || 'Pick one', k + '|' + f, label, v ? '' : 'un'), k, f), {hint: o.hint, fk: [k, f]}); };
   const line = (label, sub, ctl, key, cls = '') => { sub = key && serviceNote(...key) || sub; return '<div class="ln ' + cls + '"' + (key ? fk(...key) : '') + '><div><b>' + label + (key && slow(...key) ? clock : '') + '</b>' + (sub ? '<span class="sub">' + sub + '</span>' : '') + '</div>' + ctl + '</div>'; };
   const num = (k, f, label, unit, ph = '') => '<span class="unit">' + box(k, f, {label, num: 1, ph}) + '<span>' + unit + '</span></span>';
   const onoff = (k, f, label) => '<button type="button" class="sw go" role="switch" aria-label="' + esc(label) + '" aria-checked="' + !!val(k)[f] + '" data-a="setflip" data-v="' + k + '|' + f + '"' + off(k, f) + '></button>';
   const group = (body, head) => body ? '<div class="rule">' + (head ? '<h5>' + head + '</h5>' : '') + body + '</div>' : '';
   const side = (kind, name, sub, body) => '<div class="side ac"><span class="ref">' + kind + '</span><h3>' + esc(name) + '</h3>' + (sub ? '<p class="sub">' + sub + '</p>' : '') + body + '</div>';
   const formCard = (secs, foot) => '<div class="card fc">' + secs.map(([h, about1, ls]) => '<section><div class="sh"><h3>' + h + '</h3>' + (about1 ? '<p class="sub">' + about1 + '</p>' : '') + '</div><div class="sl">' + ls.join('') + '</div></section>').join('') + (foot ? '<div class="side">' + foot + '</div>' : '') + '</div>';
-  const actsX = {}, late = (k) => k !== 'add' && mine(k) && (k === 'repos' && !!val(k).seed && !val(k).test || Object.keys(val(k)).some((f) => slow(k, f) && !same(val(k)[f], S.bases[k][f])));
+  const actsX = {}, late = (k) => k !== 'add' && mine(k) && (k === 'repos' && (!!val(k).seed && !val(k).test || C.work.some((w) => !w.built && val(k).kinds.includes(w.id) !== S.bases[k].kinds.includes(w.id))) || Object.keys(val(k)).some((f) => slow(k, f) && !same(val(k)[f], S.bases[k][f])));
   const acts = (k, x = '') => { actsX[k] = x; return '<div class="acts" data-acts="' + k + '">' + actsIn(k) + '</div>'; };
   const saver = (k, label, on) => btn('setsave', S.busy === k ? '<span class="spin"></span>Checking…' : label, 'pri', k, on && !S.busy && usable() ? '' : 'disabled');
   const actsIn = (k) => (late(k) ? '<p class="sub lt">' + clock + 'This counts after a restart.</p>' : '') + saver(k, 'Save', mine(k)) + actsX[k] + (mine(k) && S.busy !== k ? btn('setback', 'Undo changes', '', k) : '');
@@ -144,21 +152,31 @@ export function mount(host, hooks){
   const badNote = () => S.fault ? '<div id="set-fault" role="alert">' + note('fail', S.full === null ? 'The settings did not load' : 'That did not work', esc(S.fault), S.full === null ? btn('again', 'Try again') : '') + '</div>' : '';
 
   /* ---- what the dropdowns offer. A list that isn't there leaves what can be typed. */
-  const models = (first) => { const l = hooks.models(), have = [...new Set([...l, ...C.repos.flatMap((r) => [r.pin, r.rpin]).filter(Boolean)])]; return [first, ...have.map((m) => [m, m, l.includes(m) ? '' : 'Not in the list of models'])]; };
+  const models = (first) => { const l = hooks.models(), have = [...new Set([...l, ...C.repos.flatMap((r) => [r.pin, r.rpin]), ...C.work.flatMap((w) => [w.model, w.small, w.normal, w.big])].filter(Boolean))]; return [first, ...have.map((m) => [m, m, l.includes(m) ? '' : 'Not in the list of models'])]; };
   const usual = () => { const d = String(S.all.get('CODE_TEST_RUNNER')?.value || 'pytest'); return ['', 'The usual one', 'npm test with a package.json, else ' + words1(TESTS, d)]; };
-  const optionsOf = (k, f) => ({merge: MERGE, test: [usual(), ...TESTS], home: [['', 'No repo', ''], ...C.repos.filter((r) => r.kinds.includes('general') || r.id === val('any').home).map((r) => [r.id, r.name, r.forge]), ...(val('any').home && !C.repos.some((r) => r.id === val('any').home) ? [[val('any').home, base(val('any').home), val('any').home]] : [])],
+  const mayOf = (w) => MAY.some((m) => m[0] === w.may) ? MAY : [...MAY, [w.may, w.may, 'From this site']];
+  // Instructions, under what they were written for. Only the signed ones, and of the built-in ones only what a kind of your own may use.
+  const promptName = (id) => TEXTS[id] || id, promptsFor = () => { const l = items('prompts').filter((p) => p.own), head = (t, some) => some.length ? [{head: t}, ...some.map((p) => [p.name, promptName(p.name), TEXTS[p.name] ? p.name : ''])] : []; return [...MAY.flatMap(([m, t]) => head('Written for ' + t, l.filter((p) => p.may === m))), ...head('Others', l.filter((p) => !MAY.some((m) => m[0] === p.may)))]; };
+  const dflt = (now) => ['', 'The default model', now ? now + ' today' : ''];
+  const optionsOf = (k, f) => ({may: mayOf(val(k)), prompt: promptsFor(), model: val(k)?.id === REVIEW ? models(['', 'Depends on the change', 'Small, normal and big changes have their own']) : models(dflt(val(k)?.usual)), small: models(dflt()), normal: models(dflt()), big: models(dflt()), merge: MERGE, test: [usual(), ...TESTS], home: [['', 'No repo', ''], ...C.repos.filter((r) => r.kinds.includes('general') || r.id === val('any').home).map((r) => [r.id, r.name, r.forge]), ...(val('any').home && !C.repos.some((r) => r.id === val('any').home) ? [[val('any').home, base(val('any').home), val('any').home]] : [])],
     pin: models(['', 'Same as the kind of work', '']), rpin: models(['', 'Depends on the change', 'Small, normal and big changes have their own']),
     p: typeOf(k) === 'links' ? PROVIDERS().filter((p) => p.job === jobOf(val(k)).id).map((p) => [p.id, p.name, p.about || '', p.off]) : []}[f]);
   const allRepos = () => items('repos').filter((r) => r.path);
-  const LIST = {aka: {none: 'None', add: 'Add a name', src: () => []}, hold: {none: 'None', add: 'Add a label', src: () => []}, deny: {none: 'None', add: 'Add repos', src: () => groupsOf()}, named: {none: 'None', add: 'Add repos', src: () => groupsOf()}};
+  const names = (n) => items(n).map((x) => [x.name, x.name, x.about || '']), gitName = (k, f) => { const w = val(k), n = f === 'git' ? 'NAME' : 'EMAIL', from = w.id === ISSUE && S.all.get('CODE_GIT_' + n); return from?.value || 'eph-' + (w.id === ISSUE ? 'code' : w.id.replace(/[^a-z0-9]+/g, '-')) + (f === 'git' ? '' : '@noreply.invalid'); };
+  const PICK = {label: {none: () => 'No label', make: 'New label', list: 'labels'}, who: {none: () => 'Nobody', make: 'Use', list: 'people'}, git: {none: gitName, make: 'Use'}, mail: {none: gitName, make: 'Use'}};
+  // One name out of a list, or typed. A provider says for its own fields what is offered (settings_links.py).
+  const pickOf = (k, f) => { const d = typeOf(k) === 'links' && fieldOf(val(k), f); return d ? {none: () => d.none || 'Pick one', make: 'Use', list: d.offer, own: 1} : PICK[f]; };
+  const combo = (k, f, label, o = {}) => { const v = val(k), guessed = adding('kind') && k === 'add' && f === 'label' && !v.own; return field(label, lock(drop('combo', v[f] || pickOf(k, f).none(k, f), k + '|' + f, label, v[f] && !guessed ? '' : 'un'), k, f), {hint: o.hint, fk: [k, f]}); };
+  const patterns = {none: 'None of your own', add: 'Add files', src: () => []};
+  const LIST = {repos: {none: 'No repo', add: 'Add a repo', src: () => C.repos.map((r) => [r.id, r.name, r.forge])}, fixers: {none: 'Nobody, so it is off', add: 'Add a person', src: () => []}, care: patterns, skip: patterns, aka: {none: 'None', add: 'Add a name', src: () => []}, hold: {none: 'None', add: 'Add a label', src: () => names('labels')}, deny: {none: 'None', add: 'Add repos', src: () => groupsOf()}, named: {none: 'None', add: 'Add repos', src: () => groupsOf()}};
   // What a list offers. `only`: nothing else can be in it. A provider says it for its own fields.
   const listFor = (k, f) => { const m = f.startsWith('from_') && maps().find((x) => x.f === f)?.p.maps, d = m || typeOf(k) === 'links' && fieldOf(val(k), f); return !d ? LIST[f] : {none: d.none || 'None', add: d.add, order: d.order, only: !!d.opts, src: () => d.opts || (d.offer === 'repos' ? allRepos().map((r) => [r.path]) : d.offer ? items(d.offer).map((x) => [x.name]) : [])}; };
-  const nameIn = (k, f, x) => { const c = listFor(k, f); return c.only ? words1(c.src(), x) : x; };
+  const nameIn = (k, f, x) => (listFor(k, f).src().find((o) => o[0] === x) || [])[1] || x;
   const groupsOf = () => [...[...new Set(allRepos().map((r) => r.path.split('/')[0]))].map((g) => [g + '/*', g + '/*', plural(allRepos().filter((r) => globs(g + '/*', r.path)).length, 'repo')]), ...allRepos().map((r) => [r.path, r.path, r.about || ''])];
 
   /* ---- one box for a list: every entry a chip */
   const chips = (k, f, label) => { const id = k + '|' + f, c = listFor(k, f), have = parts(val(k)[f]), no = off(k, f);
-    return '<div class="tks" data-tk="' + id + '">' + have.map((x, i) => '<span class="tk"' + (c.order && !no ? ' draggable="true" data-n="' + i + '"' : '') + '>' + (c.order && have.length > 1 ? '<i>' + (i + 1) + '</i>' : '') + '<span>' + esc(nameIn(k, f, x)) + '</span><button type="button" data-a="tkx" data-v="' + esc(id + '|' + x) + '" aria-label="Remove ' + esc(nameIn(k, f, x)) + '"' + no + '></button></span>').join('')
+    return '<div class="tks" data-tk="' + id + '">' + have.map((x, i) => { const t = nameIn(k, f, x); return '<span class="tk"' + (c.order && !no ? ' draggable="true" data-n="' + i + '"' : '') + '>' + (c.order && have.length > 1 ? '<i>' + (i + 1) + '</i>' : '') + '<span>' + esc(t) + '</span><button type="button" data-a="tkx" data-v="' + esc(id + '|' + x) + '" aria-label="Remove ' + esc(t) + '"' + no + '></button></span>'; }).join('')
       + '<input id="' + fid(k, f) + '" role="combobox" aria-expanded="false" aria-autocomplete="list" aria-controls="sug" aria-label="' + esc(label) + '" placeholder="' + (have.length ? c.add : c.none + '. ' + c.add) + '" autocomplete="off" autocapitalize="off" spellcheck="false"' + no + '></div>'; };
   const tokens = (k, f, label, o = {}) => field(label, chips(k, f, label), {hint: o.hint, id: fid(k, f), fk: [k, f]});
   const sug = document.createElement('div'); sug.id = 'sug'; sug.className = 'pop fr'; sug.hidden = true; sug.setAttribute('role', 'listbox'); sug.setAttribute('aria-label', 'Suggestions'); document.body.append(sug);
@@ -203,7 +221,7 @@ export function mount(host, hooks){
   const used = (r) => r.fact.used ? ago(r.fact.used) : r.fact.unsure ? 'Not known' : !S.lists.repos ? '' : S.all.get('BROKER_STREAM_ENABLED')?.value ? 'Not yet' : 'Not kept';
   const forgeOf = (r) => esc(r.forge || (S.lists.repos ? r.id : '…')), hosted = (r) => { const h = (/^(?:https?:\/\/|[^/@]+@)([^/:]+)/.exec(r.fact.url || '') || [])[1], g = String(S.all.get('GITLAB_WEB_URL')?.value || ''); return !h ? '' : g.includes('//' + h) || h.includes('gitlab') ? ' on GitLab' : ' on ' + esc(h); };
   const mergeOn = () => { const a = S.all.get('CD_MR_AUTHOR'); return !!a?.value; };
-  const reposTable = () => '<div class="stack">' + table('t-repos', ['Repo', 'Merging', 'Used for', 'Last used'], C.repos.map((r) => row(r.id, [esc(r.name), forgeOf(r), words1(MERGE, r.merge), esc(r.kinds.length ? andList(r.kinds.map((x) => KIND[x])) : 'Nothing yet'), dim(used(r))], 'Last used')), '<span>' + (C.any.find ? 'Workers can also touch every other repo that they find from a ticket, unless you keep it out below.' : 'Workers can only touch the repos in this list.') + '</span>',
+  const reposTable = () => '<div class="stack">' + table('t-repos', ['Repo', 'Merging', 'Used for', 'Last used'], C.repos.map((r) => row(r.id, [esc(r.name), forgeOf(r), words1(MERGE, r.merge), esc(r.kinds.length ? andList(r.kinds.map((x) => kindName(x))) : 'Nothing yet'), dim(used(r))], 'Last used')), '<span>' + (C.any.find ? 'Workers can also touch every other repo that they find from a ticket, unless you keep it out below.' : 'Workers can only touch the repos in this list.') + (C.work.some((w) => w.narrowed || !w.built) ? ' A kind that isn’t ticked on every repo works only where it is ticked.' : '') + '</span>',
     ['No repos yet', 'Workers can’t change any code until you add one.']) + (C.repos.length ? anyForm() : '') + '</div>';
   function anyForm(){
     const k = 'any', v = val(k), l = (f, a, b, c) => line(a, b, c, [k, f]), home = 'General work without a repo goes to';
@@ -211,9 +229,14 @@ export function mount(host, hooks){
       l('home', home, 'When a ticket names none', lock(drop('setpick', words1(optionsOf(k, 'home'), v.home), k + '|home', home, v.home ? '' : 'un'), k, 'home'))]],
       ['Keep out', 'Counts for every worker', [l('deny', 'Never touch', 'Not even when a ticket names it. A * stands for anything.', chips(k, 'deny', 'Never touch')), l('named', 'Only when a ticket names it', 'Never found from the words in a ticket', chips(k, 'named', 'Only when a ticket names it'))]]], acts(k));
   }
-  const kindName = {code: 'CODE_REPO_ALLOWLIST', general: 'GENERAL_REPO_ALLOWLIST', issues: 'ISSUE_REPO_MAP'};
-  const whoWorks = (k) => { const r = val(k); return field('Who may work here', '<div class="ticks"><div class="tkg">' + Object.entries(KIND).map(([x, t]) => '<label class="ckl">' + check('repokind', k + '|' + x, r.kinds.includes(x), t, !usable() || !!S.all.get(kindName[x])?.service) + '<span>' + t + '</span></label>').join('') + '</div></div>',
-    {fk: [k, 'kinds'], hint: r.kinds.length ? 'Reviews also read it, whenever a worker opens a merge request.' : '<span class="warn">Nothing is ticked, so no worker will touch it.</span>'}); };
+  // Whoever can be ticked on a repo. Reviews go wherever a merge request is, and a kind with a folder of its own stays there.
+  const able = () => C.work.filter((w) => w.id !== REVIEW && !w.folder && !w.site), kindName = (tick) => C.work.find((w) => tickOf(w.id) === tick)?.name || tick, placeSetting = (w) => w.id === ISSUE ? 'ISSUE_REPO_MAP' : !w.built ? 'routes' : w.base === 'code' ? 'CODE_REPO_ALLOWLIST' : 'GENERAL_REPO_ALLOWLIST';
+  const tick = (d, x) => { d.kinds = able().map((w) => tickOf(w.id)).filter((y) => y === x ? !d.kinds.includes(y) : d.kinds.includes(y)); const f = homeMap(); if(x === 'issues' && f && d.kinds.includes(x) && !maps().some((m) => d[m.f])) d[f] = d.forge; };
+  // Comments on merge requests all run as Code changes (routing.py), so a repo that only another kind may use refuses them.
+  const opensMr = (w) => w.id !== 'code' && w.id !== REVIEW && ['code', 'general'].includes(w.base), codeName = () => esc(kindName('code'));
+  const noComments = (r) => able().some((w) => opensMr(w) && r.kinds.includes(tickOf(w.id))) && !r.kinds.includes('code') ? ' <span class="warn">Comments on a merge request always go to ' + codeName() + ', also when another kind opened it. It is not ticked, so such a comment starts no run here.</span>' : '';
+  const whoWorks = (k) => { const r = val(k); return field('Who may work here', '<div class="ticks"><div class="tkg">' + able().map((w) => '<label class="ckl' + (w.name.length > 18 ? ' wd' : '') + '">' + check('repokind', k + '|' + tickOf(w.id), r.kinds.includes(tickOf(w.id)), w.name, !usable() || !!S.all.get(placeSetting(w))?.service) + '<span>' + esc(w.name) + '</span></label>').join('') + '</div></div>',
+    {fk: [k, 'kinds'], hint: r.kinds.length ? 'Reviews also read it, whenever a worker opens a merge request.' + noComments(r) : '<span class="warn">Nothing is ticked, so no worker will touch it.</span>'}); };
   const merging = (k) => { const r = val(k), auto = r.merge !== 'person'; return !r.forge && S.lists.repos ? field('Merging', '<p class="ro">A person merges</p>', {fk: [k, 'merge'], hint: 'The broker can’t tell which project this is on GitLab. The folder needs a remote called origin.'})
     : pickOne(k, 'merge', 'Merging', {hint: sub1(MERGE, r.merge) + (auto && r.fact.here && !r.fact.pipeline ? ' <span class="warn">This repo has no pipeline yet, so everything waits.</span>' : '') + (auto && !mergeOn() ? ' <span class="warn">Nothing merges by itself until you pick the account that opens merge requests. ' + lnk('jump', 'Pick it', placeOf('CD_MR_AUTHOR')) + '</span>' : '')}); };
   const issues = (k) => maps().map((m, i, all) => { const l = linkBy(m.id), more = i === all.length - 1 ? ' ' + lnk('add', 'Connect another one', 'conn tickets') : '';
@@ -228,7 +251,67 @@ export function mount(host, hooks){
       + '<div class="rm">' + lnk('repodrop', 'Remove this repo', r.id, 'bad', usable() ? '' : 'disabled') + '</div>' + acts(k));
   }
 
-  /* ---- Work: the limits for all kinds. Kinds are today's tables, below this page's part. */
+  /* ---- Work: the kinds, and the limits for all of them */
+  const reposOf = (id) => C.repos.filter((r) => r.kinds.includes(tickOf(id))), valueIn = (n) => { const e = S.all.get(n); return e ? e.value || e.set || '' : ''; };
+  // Where new tickets start Issue fixes, and whose. A kind of your own may name one connection for its label and person (`at`).
+  const issueLinks = () => linksFor('tickets').filter((l) => provOf(l).starts.includes('new') && asksWho(l)), askers = () => [...new Set(issueLinks().flatMap((l) => parts(l.authors)))], atName = (w) => linkBy(w.at)?.name || w.at;
+  const startsOn = (w) => w.event ? esc(w.event) + (w.id === ISSUE && askers().length ? ' by ' + esc(orList(askers())) : '') : [w.label && 'Label ' + tag(w.label), w.who && (w.label ? w.both ? 'and a' : 'or a' : 'A') + 'ssigned to ' + tag(w.who), w.at && 'in ' + esc(atName(w))].filter(Boolean).join(' ');
+  // One model for every review wins over the three by size
+  const allReviews = () => ['MR_REVIEWER_MODEL', 'MR_REVIEWER_BACKEND'].find((n) => valueIn(n));
+  const modelText = (w) => w.model ? esc(w.model) : w.id === REVIEW ? allReviews() ? esc(valueIn(allReviews())) : 'Depends on the change' : (w.usual ? esc(w.usual) : '') + dim(S.lists.kinds || w.usual ? 'The default' : '…');
+  // Why a kind can't start right now, in one line
+  function stopped(w){
+    if(!w.go) return ['wait', 'Paused'];
+    if(!w.event && !w.label && !w.who) return ['off', 'Nothing starts it, so it is off'];
+    if(w.id === 'code/ui' && !valueIn('CODE_BROWSER_MCP_CONFIG')) return ['ask', 'No browser is set up on the host'];
+    if(w.id === ISSUE && !askers().length) return ['off', 'Nobody may start it, so it is off'];
+    if(S.lists.prompts && w.prompt && !items('prompts').some((p) => p.name === w.prompt)) return ['ask', 'Its instructions are not signed'];
+    if(['code', 'general'].includes(w.base) && !w.site && !reposOf(w.id).length && (!w.built || w.narrowed || w.id === ISSUE || !C.any.find && !(w.base === 'general' && C.any.home))) return ['ask', 'No repo yet, so it can’t start'];
+  }
+  const within = (w) => (w.id === 'code/ui' || w.id === ISSUE) && C.work.find((x) => x.id === 'code').cap;       // these two count in the limit of Code changes as well
+  function workTable(){
+    const rows = (l) => l.map((w) => { const no = stopped(w); return row(w.id, [esc(w.name), esc(w.about), modelText(w), no ? okWord(no[0], esc(no[1])) + (no[0] === 'wait' ? '<span class="s2 cond">' + startsOn(w) + '</span>' : '') : '<span class="cond">' + startsOn(w) + '</span>', w.cap || dim(within(w) ? 'With Code changes' : 'No limit')], 'At once:'); });
+    const head = (t) => '<tr class="grp-h"><td colspan="4">' + t + '</td></tr>', own = C.work.filter((w) => !w.built);
+    return table('t-work', ['Kind of work', 'Model', 'Starts on', 'Runs at once'], [head('Built in'), ...rows(C.work.filter((w) => w.built)), ...(own.length ? [head('Yours'), ...rows(own)] : [])]);
+  }
+  function limitOf(w, f){       // the grey number: what counts while the field is empty
+    const e = S.all.get('constraints.' + (f === 'time' ? 'wall_clock' : 'max_turns') + '_by_capability'), by = {...e?.default, ...e?.value}, own = by[w.id === REVIEW ? REVIEW : w.base], code = w.id === ISSUE && C.work.find((x) => x.id === 'code')[f];
+    return code || (own ? f === 'time' ? String(+(own / 60).toFixed(3)) : String(own) : C.limits[f]);
+  }
+  function startFields(k){
+    const w = val(k), no = S.noList.labels || S.noList.people;
+    return '<div class="two even start">' + combo(k, 'label', 'Label') + combo(k, 'who', w.both ? 'And assigned to' : 'Or assigned to') + '</div>' + (w.both ? flip(k, 'both', 'Only when a ticket has both') : '') + (w.at ? '<p class="sub hint">Only tickets in ' + esc(atName(w)) + ' count. Change that in <code>routes</code> in settings.json.</p>' : no ? '<p class="sub hint">No names to pick from: ' + esc(no) + '. You can still type them.</p>' : '');
+  }
+  const builtList = (f) => { const l = val('work').always[f] || []; return l.length ? '<div class="blt">' + lnk('blt', S.seen[f] ? 'Hide the built-in ones' : 'Always in the list: ' + l.length + ' more', f, '', 'aria-expanded="' + !!S.seen[f] + '"') + (S.seen[f] ? '<ul>' + l.map((x) => '<li>' + esc(x) + '</li>').join('') + '</ul>' : '') + '</div>' : ''; };
+  function promptField(k){
+    const w = val(k), p = items('prompts').find((x) => x.name === w.prompt), wrong = p && !w.built && p.may !== w.base && MAY.some((m) => m[0] === p.may);
+    const hint = p ? '<span class="pst">' + okWord('ok', 'Signed') + lnk('read', 'Read them', p.name) + '</span>' + (wrong ? '<span class="warn">These were written for ' + words1(MAY, p.may) + '.</span>' : '') : w.prompt && S.lists.prompts ? '<span class="pst">' + okWord('ask', 'Not signed, or changed since') + '</span>' : S.noList.prompts ? 'The list could not be loaded: ' + esc(S.noList.prompts) + '.' : '';
+    return w.built ? w.prompt ? field('Instructions', '<p class="ro">' + esc(promptName(w.prompt)) + '</p>', {hint}) : '' : pickOne(k, 'prompt', 'Instructions', {hint, shown: w.prompt ? promptName(w.prompt) : 'Pick one'});
+  }
+  const CODEX = 'Codex doesn’t count turns, only minutes stop it there.';
+  function workPanel(){
+    const k = 'work', w = val(k); if(!w) return ''; const rev = w.id === REVIEW, issue = w.id === ISSUE, repos = reposOf(w.id), pf = rev ? 'rpin' : 'pin', up = (rev ? C.repos : repos).filter((r) => r[pf]), rest = C.repos.filter((r) => !r.kinds.includes(tickOf(w.id))), no = stopped(w), sum = within(w);
+    const start = w.event ? field('Starts on', '<p class="ro">' + (rev ? 'A merge request that a worker opened, and again after a worker changes it' : esc(w.event)) + '</p>', {hint: rev ? 'Not after your own pushes.' : ''})
+        + (issue ? field('Issues from', '<div class="via">' + (issueLinks().map((l) => '<div><span>' + esc(l.name) + dim(l.authors ? 'Only by ' + esc(orList(parts(l.authors))) : 'Nobody may start work yet') + '</span><span></span>' + lnk('jump', 'Open', 'links|' + l.id + '|authors', '', 'aria-label="Open ' + esc(l.name) + '"') + '</div>').join('') || '<div><span class="sub">Nothing connected yet</span></div>') + '</div>',
+          {hint: 'Whose issues count is set on each connection, because a name can be somebody else on another site. ' + (usable() ? lnk('goadd', 'Add a connection', 'conn tickets') : '')}) : '')
+      : w.site ? field('Starts on', '<p class="ro">' + (startsOn(w) || 'Nothing') + '</p>', {hint: 'This site adds this kind itself, so its start is set on the host.'}) : startFields(k);
+    const always = up.length ? '<p class="sub hint">' + esc(andList(up.map((r) => r.name + ' always uses ' + r[pf]))) + '. ' + lnk('jump', 'Change', 'repos|' + up[0].id + '|' + pf) + '</p>' : '', one = rev && (w.model || allReviews());
+    const model = rev ? (one ? w.model ? pickOne(k, 'model', 'Model', {hint: 'One model for every review. The other choice gives small, normal and big changes their own.'}) : field('Model', '<p class="ro">' + esc(valueIn(allReviews())) + '</p>', {hint: '<code>' + allReviews() + '</code> sets one model for every review. Without it, small, normal and big changes have their own.'})
+        : '<div class="two even">' + pickOne(k, 'small', 'Small text changes') + text(k, 'smallMax', 'Up to', {num: 1, unit: 'changed lines'}) + '</div><p class="sub hint">Only README, changelog, license and docs files. Code never counts as small.</p>'
+          + '<div class="two even gap">' + pickOne(k, 'big', 'Big changes') + text(k, 'bigMin', 'More than', {num: 1, unit: 'changed lines'}) + '</div><p class="sub hint">Lines added and lines removed, together.</p>' + pickOne(k, 'normal', 'Everything else')) + always
+      : pickOne(k, 'model', 'Model') + always + (w.event ? '' : flip(k, 'ask', 'A ticket may ask for another model', 'With a label like <code>model:name</code>'));
+    const files = rev ? group(tokens(k, 'care', 'These files also count as big', {hint: 'A * stands for anything, like deploy/*.'}) + builtList('care') + tokens(k, 'skip', 'Also no review when only these change', {hint: 'A person merges those, unless the repo merges when its pipeline passes.'}) + builtList('skip'), 'Files') : '';
+    const where = rev || w.site ? '' : w.folder ? field('Works in', '<p class="ro"><code>' + esc(w.folder) + '</code></p>', {hint: 'A folder of its own instead of a repo. Change it in <code>routes</code> in settings.json.'}) : field('Works in', '<div class="via">' + (repos.map((r) => '<div><span>' + esc(r.name) + '</span><span></span>' + lnk('jump', 'Open', 'repos|' + r.id + '|kinds', '', 'aria-label="Open ' + esc(r.name) + '"') + '</div>').join('') || '<div><span class="sub">' + (w.base === 'read' ? 'No repo, it only sees the ticket' : no?.[1].startsWith('No repo') ? 'No repo yet, so it can’t start' : 'No repo is ticked. A ticket can still name one.') + '</span></div>') + '</div>',
+      {fk: [k, 'repos'], hint: 'Set on each repo, under Who may work here. ' + (!usable() ? '' : rest.length ? lnk('kindrepo', 'Add a repo', w.id, '', 'aria-haspopup="listbox"') : C.repos.length ? '' : lnk('goadd', 'Add a repo'))});
+    const may = !w.built ? pickOne(k, 'may', 'May do', {hint: (sub1(MAY, w.may) || 'A permission of this site') + '.'}) : MAY.some((m) => m[0] === w.may) ? field('May do', '<p class="ro">' + words1(MAY, w.may) + '</p>', {hint: sub1(MAY, w.may) + '. Part of the broker, so it stays as it is.'}) : '';
+    return side(w.built ? 'Built in' : 'Yours', stored(k).name, '', (w.id === 'code/ui' && no?.[0] === 'ask' ? note('ask', 'No browser is set up on the host', 'Tickets for it can’t start. Give the broker the file that starts one, <code>CODE_BROWSER_MCP_CONFIG</code>, then restart.') : '')
+      + group(text(k, 'name', 'Name') + text(k, 'about', 'What it does', {area: 1, ph: 'One line for the table'}) + (w.queued ? flip(k, 'go', 'Start new runs', w.go ? '' : 'Paused. New ones wait in the queue.') : '')) + group(start) + group(model) + files
+      + (w.queued ? group('<div class="three">' + text(k, 'cap', 'Runs at once', {num: 1, ph: 'No limit'}) + text(k, 'time', 'Minutes per run', {num: 1, ph: limitOf(w, 'time')}) + text(k, 'turns', 'Turns per run', {num: 1, ph: limitOf(w, 'turns')}) + '</div><p class="sub hint">Empty: the grey number counts, from ' + lnk('jump', 'Limits for all', 'limits||time') + '. Without a limit of its own, only the most runs for all kinds counts. ' + CODEX
+        + (w.id === 'code' ? ' Issue fixes and Code changes with a browser count in these runs too.' : sum ? ' Together with Code changes it is ' + esc(sum) + ' at most.' : '') + '</p>') : '')
+      + (w.fixes !== undefined ? group(tokens(k, 'fixers', 'Who may ask for changes in a comment', {hint: 'Their names on GitLab. A worker then changes the merge request, also one that another kind opened, if this kind may work in its repo.'}) + text(k, 'fixes', 'At most', {num: 1, unit: 'times per merge request', ph: '3'}), 'Comments on its merge requests') : '')
+      + group(where + may + promptField(k)) + (w.git !== undefined ? group(combo(k, 'git', 'Name on its commits') + combo(k, 'mail', 'Email on its commits', {hint: 'It doesn’t have to be a real mailbox.'})) : '')
+      + (w.built ? '' : '<div class="rm">' + lnk('kinddrop', 'Delete this kind of work', w.id, 'bad', usable() ? '' : 'disabled') + '</div>') + acts(k));
+  }
   function limitsForm(){
     const k = 'limits', v = val(k), d = (n, by = 1) => { const x = S.all.get(n)?.default; return x === undefined || x === null ? '' : +(x / by).toFixed(2); };
     const DEF = {all: d('CONCURRENCY'), time: d('constraints.wall_clock_s', 60), turns: d('constraints.max_turns'), first: windowOf(S.all, 'INITIAL_WINDOWS', d('INITIAL_DEFAULT')), warm: windowOf(S.all, 'RECEIVE_WINDOWS', d('RECEIVE_DEFAULT')), tries: d('WORKER_TRY_LIMIT')};
@@ -361,10 +444,11 @@ export function mount(host, hooks){
   }
   const asText = (e) => e.value === undefined || e.value === null ? '' : e.type === 'names' || e.type === 'labels' ? e.value.join(', ') : typeof e.value === 'object' ? JSON.stringify(e.value, null, 1) : String(e.value);
   function editor(e){
-    const u = about(e.name).unit, no = usable() && !S.busy ? '' : ' disabled', v = S.evv ?? (e.type === 'flag' ? !!e.value : asText(e)), ph = e.type === 'object' ? '{"name": "value"}' : e.type === 'list' ? '["value"]' : show({note: e.note}, e.default, '') === 'empty' ? 'Empty' : show({note: e.note}, e.default, '');
-    if(e.type === 'flag') return '<button type="button" class="sw go" role="switch" id="evi" aria-label="' + esc(about(e.name).says || e.name) + '" aria-checked="' + !!v + '" data-a="varflip" data-v="' + esc(e.name) + '"' + no + '></button><span class="sub">' + (v ? 'On' : 'Off') + '</span>';
+    const u = about(e.name).unit, no = usable() && !S.busy ? '' : ' disabled', v = S.evv ?? (e.type === 'flag' ? !!(e.value ?? e.default) : asText(e)), ph = e.type === 'object' ? '{"name": "value"}' : e.type === 'list' ? '["value"]' : show({note: e.note}, e.default, '') === 'empty' ? 'Empty' : show({note: e.note}, e.default, '');
+    const key = e.name.includes('<ROW>') ? '<label class="vh" for="evk">Kind of work</label><span class="unit"><input class="inp" id="evk" placeholder="The kind of work, like docs" autocomplete="off" spellcheck="false"></span>' : '';
+    if(e.type === 'flag') return key + '<button type="button" class="sw go" role="switch" id="evi" aria-label="' + esc(about(e.name).says || e.name) + '" aria-checked="' + !!v + '" data-a="varflip" data-v="' + esc(e.name) + '"' + no + '></button><span class="sub">' + (v ? 'On' : 'Off') + '</span>';
     if(e.type === 'choice') return '<div class="evp">' + drop('varpick', v || 'nothing', e.name, e.name) + '</div>';
-    const id = '<label class="vh" for="evi">New value of ' + esc(e.name) + '</label>', key = e.name.includes('<ROW>') ? '<label class="vh" for="evk">Kind of work</label><span class="unit"><input class="inp" id="evk" placeholder="The kind of work, like docs" autocomplete="off" spellcheck="false"></span>' : '';
+    const id = '<label class="vh" for="evi">New value of ' + esc(e.name) + '</label>';
     if(e.type === 'object' || e.type === 'list') return id + '<span class="unit big"><textarea class="inp" id="evi" rows="4" placeholder="' + esc(ph) + '" spellcheck="false"' + no + '>' + esc(v) + '</textarea></span>';
     return key + id + '<span class="unit"><input class="inp' + (e.type === 'int' || e.type === 'num' ? ' nr' : '') + '" id="evi" value="' + esc(v) + '" placeholder="' + esc(ph) + '"' + (e.type === 'int' || e.type === 'num' ? ' inputmode="decimal"' : '') + ' autocomplete="off" spellcheck="false"' + no + '>' + (u ? '<span>' + u + '</span>' : '') + '</span>';
   }
@@ -382,7 +466,7 @@ export function mount(host, hooks){
   /* ---- the bars above everything */
   const waiting = () => { const out = []; for(const e of S.all.values()) if(e.restart){ const [k, id, f] = tabOf(e).split('|');
     if(k === 'links'){ const l = linkBy(id), wait1 = C.links.filter((x) => infoOf(x).waits).map((x) => x.name); if(!f) out.push(...(wait1.length ? wait1 : ['Connections'])); else { const d = l && fieldOf(l, f); out.push((l?.name || 'Connections') + ': ' + (d ? d.label.toLowerCase() : about(e.name).says.replace(/\.$/, ''))); } continue; }
-    out.push(!k || k === 'kinds' ? e.name : ({limits: 'Limits', any: 'Repos', display: 'Display'}[k] || C.modules.find((m) => m.id === id)?.name || PLACE[k]) + ': ' + LABEL[f]); } return [...new Set(out)]; };
+    out.push(e.name === 'routes' ? 'Kinds of work: what starts them' : !k || k === 'kinds' ? e.name : ({limits: 'Limits', any: 'Repos', display: 'Display'}[k] || C[k === 'work' ? k : 'modules'].find((m) => m.id === id)?.name || PLACE[k]) + ': ' + LABEL[f]); } return [...new Set(out)]; };
   function restartBar(){
     const l = waiting(); if(!l.length) return '';
     return '<div class="note wait slim"><span class="rst"></span><div><b>' + (l.length === 1 ? '1 change waits' : l.length + ' changes wait') + ' for a restart</b><span>' + esc(l.join('; ')) + '. A restart stops the runs that are working, so look at Now first. Then run this on the host:</span></div><div class="na rcmd">' + cmd(RESTART_COMMAND) + '</div></div>';
@@ -412,15 +496,17 @@ export function mount(host, hooks){
   }
 
   /* ---- the page around it */
-  const VIEW = {repos: [reposTable, reposPanel], links: [linksTable, linksPanel], modules: [modulesTable, modulesPanel]}, tabs = () => TABS.filter(([t]) => t === 'access' ? hooks.access() : S.full !== false || ['work', 'modules', 'display'].includes(t));
+  const VIEW = {repos: [reposTable, reposPanel], work: [workTable, workPanel], links: [linksTable, linksPanel], modules: [modulesTable, modulesPanel]}, tabs = () => TABS.filter(([t]) => t === 'access' ? hooks.access() : S.full !== false || ['work', 'modules', 'display'].includes(t));
   const topRow = () => S.tab === 'repos' ? '<div class="bar at one"><p class="sub">Where workers may work, and what happens with what they make.</p><div class="atr">' + btn('add', 'Add a repo', 'pri', 'repo', usable() ? '' : 'disabled') + '</div></div>' : S.tab === 'links' ? '<div class="bar at one"><p class="sub">What the broker talks to.</p><div class="atr">' + btn('add', 'Add a connection', 'pri', 'conn', usable() ? '' : 'disabled') + '</div></div>' : S.tab === 'modules' ? '<div class="bar at one"><p class="sub">Programs that add a page to this dashboard.</p></div>'
-    : S.tab === 'work' && S.full ? '<div class="bar at">' + seg('worktab', [['kinds', 'Kinds'], ['limits', 'Limits for all']], S.part, 'Work sections') + '</div>' : '';
+    : S.tab === 'work' && S.full ? '<div class="bar at">' + seg('worktab', [['kinds', 'Kinds' + (S.old ? '' : ' <b>' + C.work.length + '</b>')], ['limits', 'Limits for all']], S.part, 'Work sections') + (S.part === 'kinds' && !S.old ? '<div class="atr">' + btn('add', 'New kind of work', 'pri', 'kind', usable() ? '' : 'disabled') + '</div>' : '') + '</div>' : '';
+  // Without the right for this page, or without a settings.json, the kinds are the tables below this page's part.
+  const below = () => S.tab === 'work' && S.part === 'kinds' && (S.full === false || !!S.old);
   function body(){
     if(S.tab === 'access') return ''; if(S.full === null) return S.fault ? '' : loading;
     if(S.full === false) return S.tab === 'work' ? hooks.kinds() ? '' : '<div class="card"><p class="empty">Your role does not include changing the settings of workers.</p></div>' : S.tab === 'display' ? browserCard() : split(VIEW.modules);
-    const kinds = S.tab === 'work' && S.part === 'kinds'; if(kinds) return hooks.kinds() ? '' : '<div class="card"><p class="empty">The kinds of work could not be loaded.</p></div>';
+    if(below()) return hooks.kinds() ? '' : '<div class="card"><p class="empty">The kinds of work could not be loaded.</p></div>';
     if(S.old) return S.tab === 'display' ? browserCard() : oldFiles();
-    return S.tab === 'work' ? limitsForm() : S.tab === 'display' ? '<div class="stack">' + displayForm() + browserCard() + '</div>' : S.tab === 'all' ? allView() : split(VIEW[S.tab]);
+    return S.tab === 'work' && S.part === 'limits' ? limitsForm() : S.tab === 'display' ? '<div class="stack">' + displayForm() + browserCard() + '</div>' : S.tab === 'all' ? allView() : split(VIEW[S.tab]);
   }
   const split = (v) => { const p = wide.matches ? v[1]() : ''; return '<div class="cols' + (p || !wide.matches ? '' : ' one') + '">' + v[0]() + (p ? '<div class="card grow" id="set-side">' + p + '</div>' : '') + '</div>'; };
   function draw(){
@@ -430,6 +516,13 @@ export function mount(host, hooks){
   }
 
   /* ---- adding a repo: the same fields as in the panel, and only what can't be found out */
+  function addKind(){
+    const k = 'add', a = val(k), out = a.may === 'read' ? [] : parts(a.repos).map((id) => C.repos.find((r) => r.id === id)).filter((r) => r && !r.kinds.includes('code'));
+    const lost = out.length ? ' <span class="warn">Comments on a merge request always go to ' + codeName() + ', also when another kind opened it. That kind may not work in ' + esc(andList(out.map((r) => r.name))) + ', so such a comment starts no run there.</span>' : '';
+    return '<div class="side ac">' + group(text(k, 'name', 'Name', {ph: 'Weekly report'}) + text(k, 'about', 'What it does', {area: 1, ph: 'Writes down what changed this week'})) + group(startFields(k)) + group(pickOne(k, 'may', 'May do', {hint: sub1(MAY, a.may) + '.'}) + promptField(k))
+      + group(pickOne(k, 'model', 'Model') + tokens(k, 'repos', 'Works in', {hint: a.may === 'read' ? 'Without a repo it only sees the ticket.' : 'To change code it needs at least one repo.' + lost}))
+      + '<div class="acts"><p class="sub lt">' + clock + 'It starts counting after a restart.</p>' + saver(k, 'Make this kind', true) + '</div></div>';
+  }
   function addBody(){
     if(adding('conn')) return connAdd(); const k = 'add', a = val(k), q = S.rq.trim(), all = items('repos').filter((r) => !r.named), hits = all.filter((r) => (r.path + ' ' + r.folder).toLowerCase().includes(q.toLowerCase())).slice(0, 60), r = a.forge || a.id ? a.fact : null, here = r && r.here, name = r ? base(a.forge || a.id) : '', wait = !S.lists.repos && !S.noList.repos;
     const dir = q.startsWith('/') && !C.repos.some((x) => x.id === q.replace(/\/+$/, ''));
@@ -454,12 +547,25 @@ export function mount(host, hooks){
   /* ---- the checks before the broker's own. Every problem names its field, and shows there. */
   function problems(k, v){
     const out = [], L = (f) => String(v[f] ?? '').trim(), no = (f, s) => { if(!out.some((x) => x[1] === f)) out.push([k, f, s]); }, part = ['time', 'ctime', 'r1', 'r2', 'r3'];
-    for(const f of Object.keys(RANGE)) if(f in v && L(f) && (typeOf(k) !== 'links' || fieldOf(v, f)?.as === 'num')){ const [lo, hi] = RANGE[f], w = number(L(f)); if(w === null || !part.includes(f) && !Number.isInteger(w)) no(f[0] === 'r' ? 'r1' : f, 'This has to be a ' + (part.includes(f) ? '' : 'whole ') + 'number.'); else if(w < lo || w > hi) no(f[0] === 'r' ? 'r1' : f, w < lo && lo < 1 ? 'This has to be more than 0.' : 'This has to be ' + lo + ' to ' + hi.toLocaleString('en-US') + '.'); }
+    for(const f of Object.keys(RANGE)) if(f in v && L(f) && (typeOf(k) === 'links' ? fieldOf(v, f)?.as === 'num' : typeOf(k) !== 'work' || !same(v[f], stored(k)[f]))){ const [lo, hi] = RANGE[f], w = number(L(f)); if(w === null || !part.includes(f) && !Number.isInteger(w)) no(f[0] === 'r' ? 'r1' : f, 'This has to be a ' + (part.includes(f) ? '' : 'whole ') + 'number.'); else if(w < lo || w > hi) no(f[0] === 'r' ? 'r1' : f, w < lo && lo < 1 ? 'This has to be more than 0.' : 'This has to be ' + lo + ' to ' + hi.toLocaleString('en-US') + '.'); }
     if(typeOf(k) === 'repos'){
       const o = C.repos.find((r) => r.id !== v.id && parts(L('aka')).some((n) => parts(r.aka).includes(n) || r.name === n)); if(o) no('aka', o.name + ' already has that name.');
       if(v.kinds.includes('issues')){ for(const m of maps()){ const like = new RegExp(m.p.maps.like), g = parts(L(m.f)).find((x) => !like.test(x)); if(g) no(m.f, '“' + g + '” ' + m.p.maps.bad); } if(!maps().some((m) => L(m.f))) no(maps()[0]?.f || 'kinds', 'Pick whose issues come here, or untick Issue fixes.'); }
     }
+    if(typeOf(k) === 'work'){
+      const ch = (...fs) => k === 'add' || fs.some((f) => !same(v[f], stored(k)[f])), n = L('name').toLowerCase(), others = C.work.filter((x) => k === 'add' || x.id !== v.id);
+      if(!n) no('name', 'It needs a name.'); else if(!/[a-z0-9]/i.test(n)) no('name', 'The name needs a letter or a number.'); else if(ch('name') && L('name').length > 60) no('name', 'A name has room for 60 characters.'); else if(ch('name') && others.some((x) => x.name.toLowerCase() === n)) no('name', 'There is already a kind with that name.');
+      if(ch('about') && L('about').length > 200) no('about', 'This line has room for 200 characters.');
+      if(!v.event && !v.site && ch('label', 'who', 'both')){
+        for(const f of ['label', 'who']){ const o = L(f) && !v.both && others.find((x) => x[f] === L(f) && !x.both && (x.at || 'vikunja') === (v.at || 'vikunja')); if(o) no(f, o.name + ' already starts on that.'); }
+        if(!L('label') && !L('who')) no('label', 'Pick a label or a person.' + (k === 'add' ? '' : ' To stop it for a while, turn off Start new runs.')); if(L('label') && parts(C.limits.hold).includes(L('label'))) no('label', L('label') + ' holds tickets back, so this would never start.');
+      }
+      if(v.id === REVIEW && ch('smallMax', 'bigMin') && (number(L('smallMax')) || 20) >= (number(L('bigMin')) || 400)) no('smallMax', 'Small has to stay under big.');
+      if(ch('mail') && L('mail') && !/^[^@\s]+@[^@\s]+$/.test(L('mail'))) no('mail', 'An email address has an @.'); if(!v.built && !v.prompt) no('prompt', 'Pick the instructions.');
+      if(k === 'add'){ const x = parts(v.repos).find((r) => !C.repos.some((y) => y.id === r)); if(x) no('repos', '“' + x + '” is not under Repos yet. Add it there first.'); else if(v.may !== 'read' && !L('repos')) no('repos', 'To change code it needs a repo.'); }
+    }
     if(typeOf(k) === 'links') connProblems(v, L, no);
+    if(k === 'limits' && !same(v.hold, stored(k).hold)){ const o = C.work.find((x) => x.label && parts(v.hold).includes(x.label)); if(o) no('hold', o.label + ' starts ' + o.name + ', so it can’t hold tickets back.'); }
     if(k === 'modules' && !L('name')) no('name', 'It needs a name.');
     if(k === 'display') v.replies.forEach((r, i) => { const s = !r.b.trim() || !r.t.trim() ? 'A reply needs both, the button and what it sends.' : r.b.trim().length > 40 ? 'A button has room for 40 characters, this one has ' + r.b.trim().length + '.' : ''; if(s) no('replies.' + i, s); });
     return out;
@@ -478,23 +584,32 @@ export function mount(host, hooks){
   /* ---- what the buttons do */
   const setIn = (d, path, v) => { const p = path.split('.'), l = p.pop(); p.reduce((o, x) => o[x], d)[l] = v; }, where = (t, p) => '#settings/' + t + (p ? '/' + p : ''), to = (hash) => { if(location.hash === hash) show1(); else location.hash = hash; };
   const openVar = (n) => { Object.assign(S, {openVar: n, evv: undefined, evErr: ''}); };
-  const jump = (v) => { const [k, id, f] = v.split('|'), tab = {limits: 'work', kinds: 'work', any: 'repos'}[k] || k; if(k === 'links' && id && !linkBy(id)) return actions.goadd('conn ' + (PROVIDERS().find((p) => p.id === id)?.job || ''), null, id);
-    leave(() => { F.hush(); S.add = null; S.res = null; if(id) S.pick[k] = id; S.hit = f ? k + '|' + f : '';
+  const jump = (v, then) => { const [k, id, f] = v.split('|'), tab = {limits: 'work', kinds: 'work', any: 'repos'}[k] || k; if(k === 'links' && id && !linkBy(id)) return actions.goadd('conn ' + (PROVIDERS().find((p) => p.id === id)?.job || ''), null, id);
+    leave(() => { F.hush(); S.add = null; S.res = null; if(id || k === 'work') S.pick[k] = id || 'code'; S.hit = f ? k + '|' + f : '';
       // Messages have one way to be sent. A link to a field of another way picks that one, and nothing is saved by it.
-      if(k === 'links' && f && f !== 'p' && !fieldOf(stored(k), f)){ const l = stored(k), p = jobOf(l).pick && PROVIDERS().find((x) => x.job === provOf(l).job && (x.fields || []).some((d) => d.f === f)); if(p) put(k, (d) => { d.p = p.id; }); } S.open = listOf[k] && (id || f) && C[k].length && !wide.matches ? 'set' : ''; if(!S.open) F.close(); to(where(tab, tab === 'work' ? k : '')); }); };
+      if(k === 'links' && f && f !== 'p' && !fieldOf(stored(k), f)){ const l = stored(k), p = jobOf(l).pick && PROVIDERS().find((x) => x.job === provOf(l).job && (x.fields || []).some((d) => d.f === f)); if(p) put(k, (d) => { d.p = p.id; }); } S.open = listOf[k] && (id || f) && C[k].length && !wide.matches ? 'set' : ''; if(!S.open) F.close(); if(typeof then === 'function') then(); to(where(tab, tab !== 'work' ? '' : k === 'limits' ? k : 'kinds')); }); };
   const actions = {
     copy(t){ navigator.clipboard?.writeText(t).catch(() => {}); F.toast('Copied.'); }, again(){ start(); },
     settabs(v, b){ F.menu(b, tabs().map(([k, t]) => ({v: k, t})), S.tab, (k) => { location.hash = where(k); }); }, worktab(v){ location.hash = where('work', v); },
     setsel(v){ const k = S.tab; if(stored(k).id === v && (S.open || wide.matches)) return; leave(() => { F.hush(); S.res = null; S.pick[k] = v; S.open = 'set'; S.hit = ''; render(); if(!wide.matches) F.dialog.scrollTop = 0; }, [k]); },
     jump, setsave(k){ saveForm(k); }, setback(k){ forget(k); render(); }, setflip(v){ const [k, f] = v.split('|'); put(k, (d) => { d[f] = !d[f]; }); recheck(k); render(); },
-    setpick(v, b){ const [k, f] = v.split('|'), l = optionsOf(k, f).map((o) => ({v: o[0], t: o[1], s: o[2] || '', off: !!o[3]})); F.menu(b, f === 'pin' || f === 'rpin' ? [l[0], {head: 'Always this one, a ticket can’t change it'}, ...l.slice(1)] : l, val(k)[f], (x) => { put(k, (d) => { d[f] = x; }); recheck(k); render(); }, l.length > 9); },
-    repokind(v){ const [k, id] = v.split('|'); put(k, (d) => { d.kinds = Object.keys(KIND).filter((x) => x === id ? !d.kinds.includes(x) : d.kinds.includes(x)); const f = homeMap(); if(id === 'issues' && f && d.kinds.includes(id) && !maps().some((m) => d[m.f])) d[f] = d.forge; }); recheck(k); render(); },
-    repodrop(v){ const r = C.repos.find((x) => x.id === v); question('Remove ' + r.name + '?', 'Runs that work in it now finish. Tickets that wait for it don’t start any more. The repo itself stays as it is.', [['Keep it', ''], ['Remove ' + esc(r.name), 'bad', () => { S.open = ''; F.close(); forget('repos'); send('/actions/setup', {...without(r, S.all), reset: []}, 'repos', (d) => { F.toast('Saved: removed the repo ' + r.name + waits(d.restart || []), true); hooks.saved(); }); }]]); },
-    // v: repo or conn, and for a connection what it is for. `pick`: the provider that is picked already.
+    setpick(v, b){ const [k, f] = v.split('|'), l = optionsOf(k, f).map((o) => o.head ? o : {v: o[0], t: o[1], s: o[2] || '', off: !!o[3]}); F.menu(b, f === 'pin' || f === 'rpin' ? [l[0], {head: 'Always this one, a ticket can’t change it'}, ...l.slice(1)] : l, val(k)[f], (x) => { put(k, (d) => { d[f] = x; if(f === 'may' && !d.built){ d.base = MAY.some((m) => m[0] === x) ? x : d.base; const p = items('prompts').find((y) => y.name === d.prompt); if(p?.may !== x) d.prompt = textFor(x); } }); recheck(k); render(); }, l.length > 9); },
+    // A pick from what the broker already knows, that also takes a new value typed into the search
+    combo(v, b){
+      const [k, f] = v.split('|'), c = pickOf(k, f), cur = val(k)[f], src = !c.list || val(k).at ? [] : c.own ? items(c.list).map((x) => [x.name, x.name]) : names(c.list), own = cur && !src.some((o) => o[0] === cur) ? [[cur, cur]] : [];
+      F.menu(b, [{v: '', t: c.none(k, f), s: c.list || c.own ? '' : 'The default'}, ...[...src, ...own].map((o) => ({v: o[0], t: o[1], s: o[2] || ''}))], cur, (x) => { put(k, (d) => { d[f] = x; if(f === 'label' && !c.own) d.own = true; }); recheck(k, f); render(); }, true, c.make);
+    },
+    blt(f){ S.seen[f] = !S.seen[f]; render(); },
+    kindrepo(v, b){ const x = tickOf(v); F.menu(b, C.repos.filter((r) => !r.kinds.includes(x)).map((r) => ({v: r.id, t: r.name, s: r.forge})), null, (id) => jump('repos|' + id + '|kinds', () => { put('repos', (d) => tick(d, x)); })); },
+    kinddrop(v){ const w = C.work.find((x) => x.id === v); question('Delete ' + w.name + '?', 'Its running work finishes. Tickets that wait for it don’t start any more. Old runs stay in the list.', [['Keep it', ''], ['Delete it', 'bad', () => { S.open = ''; F.close(); forget('work'); send('/actions/setup', dropWork(w, C, S.all), 'work', (d) => { S.pick.work = 'code'; F.toast('Saved: deleted the kind of work ' + w.name + waits(d.restart || []), true); hooks.saved(); lists('kinds'); render(); }); }]]); },
+    async read(v){ await lists('prompt', '&prompt=' + encodeURIComponent(v)); const p = items('prompt')[0]; if(!p) return F.toast('That did not work: ' + (S.noList.prompt || 'the broker does not answer') + '.');
+      question(promptName(v), '', [['Close', 'pri']], '<p class="sub">' + okWord('ok', 'Signed') + ' <code>prompts/' + esc(v) + '.md</code></p><pre tabindex="0">' + esc(p.text) + '</pre>'); },
+    repokind(v){ const [k, id] = v.split('|'); put(k, (d) => tick(d, id)); recheck(k); render(); },
+    repodrop(v){ const r = C.repos.find((x) => x.id === v); question('Remove ' + r.name + '?', 'Runs that work in it now finish. Tickets that wait for it don’t start any more. The repo itself stays as it is.', [['Keep it', ''], ['Remove ' + esc(r.name), 'bad', () => { S.open = ''; F.close(); forget('repos'); send('/actions/setup', without(r, S.all, C), 'repos', (d) => { F.toast('Saved: removed the repo ' + r.name + waits(d.restart || []), true); hooks.saved(); }); }]]); },
+    // v: repo, kind or conn, and for a connection what it is for. `pick`: the provider that is picked already.
     add(v, b, pick){ const [t, job = ''] = (v || 'repo').split(' '); leave(() => { F.hush(); S.rq = ''; S.hit = ''; S.res = null; S.add = {t, job}; S.open = 'add'; put('add', () => {}); render(); if(pick) actions.addprov(pick); }); },
-    goadd(v, b, pick){ const tab = v?.startsWith('conn') ? 'links' : 'repos', go = () => actions.add(v, b, pick); if(S.tab === tab) return go(); leave(() => { location.hash = where(tab); setTimeout(go, 0); }); },
+    goadd(v, b, pick){ const tab = v?.startsWith('conn') ? 'links' : 'repos', go = () => actions.add(v, b, pick); if(S.tab === tab) return go(); leave(() => { F.hush(); S.open = ''; F.close(); location.hash = where(tab); setTimeout(go, 0); }); },
     addprov(v){ const p = PROVIDERS().find((x) => x.id === v), {job} = val('add'); S.errs = []; put('add', (d) => { for(const f of Object.keys(d)) delete d[f]; Object.assign(d, p ? {...newLink(p, p.starts ? freeName(p.name) : p.name, S.all), job} : {id: '', p: '', job, name: ''}); }); render(); F.dialog.scrollTop = 0; F.dialog.querySelector(p ? '.inp' : '.pickl button:not(:disabled)')?.focus(); },
-    combo(v, b){ const [k, f] = v.split('|'), d = fieldOf(val(k), f), cur = val(k)[f], l = [...new Set([...items(d.offer || '-').map((x) => x.name), cur].filter(Boolean))]; F.menu(b, [{v: '', t: d.none}, ...l.map((x) => ({v: x, t: x}))], cur, (x) => { put(k, (y) => { y[f] = x; }); recheck(k); render(); }, true, 'Use'); },
     focus(id){ const e = $(id); e?.scrollIntoView({block: 'center'}); e?.focus({preventScroll: true}); },
     async test(id){
       const l = val('links'), say = (st1, t) => { S.res = {id, st: st1, text: t}; render(); }, miss = missing(l); if(mine('links')) return say('ask', 'Save your changes first, then test.'); if(miss.length) return say('fail', 'Not yet: ' + andList(miss) + (miss.length > 1 ? ' are' : ' is') + ' missing on the host.');
@@ -510,10 +625,10 @@ export function mount(host, hooks){
     sec(v){ S.sec = S.sec === v ? '' : v; openVar(''); paintAll(); again1('sec', v); }, var(v){ openVar(S.openVar === v ? '' : v); paintAll(); (S.openVar && ($('evk') || $('evi')) || find1(S.openVar ? 'varpick' : 'var', v))?.focus({preventScroll: true}); },
     // A link from another tab opens the setting in the full list
     var1(v){ leave(() => { F.hush(); Object.assign(S, {add: null, open: '', q: '', at: isHost(S.all.get(v)) ? 'host' : 'here', sec: about(v).group, hit: 'var:' + v}); F.close(); if(!isHost(S.all.get(v))) openVar(v); to(where('all')); }); },
-    varflip(v){ S.evv = !(S.evv ?? S.all.get(v).value); paintAll(); $('evi').focus({preventScroll: true}); },
+    varflip(v){ const row1 = $('evk')?.value, e = S.all.get(v); S.evv = !(S.evv ?? e.value ?? e.default); paintAll(); if(row1) $('evk').value = row1; $('evi').focus({preventScroll: true}); },
     varpick(v, b){ const e = S.all.get(v); F.menu(b, e.choices.map((x) => ({v: x, t: x || 'nothing'})), S.evv ?? e.value ?? '', (x) => { S.evv = x; paintAll(); again1('varpick', v); }); },
     varsave(n){
-      const e = S.all.get(n); let v = e.type === 'flag' ? S.evv ?? !!e.value : e.type === 'choice' ? S.evv ?? e.value ?? '' : $('evi').value.trim(), bad = '', name = n;
+      const e = S.all.get(n); let v = e.type === 'flag' ? S.evv ?? !!(e.value ?? e.default) : e.type === 'choice' ? S.evv ?? e.value ?? '' : $('evi').value.trim(), bad = '', name = n;
       if(e.type === 'int' || e.type === 'num'){ if(v === '') return actions.varback(n); const read1 = number(v); if(read1 === null) bad = 'This has to be a number' + (about(n).unit ? ' of ' + (about(n).unit === '%' ? 'percent' : about(n).unit) : '') + '.'; else v = read1; }
       if(e.type === 'object' || e.type === 'list'){ S.evv = v; if(v === '') return actions.varback(n); try { v = JSON.parse(v); } catch(x){ bad = 'This isn’t valid JSON yet.'; } }
       if(e.type === 'names' || e.type === 'labels'){ S.evv = v; v = parts(v); }
@@ -526,36 +641,39 @@ export function mount(host, hooks){
     stays(){ const by = new Map(); for(const s of S.old.skipped){ const e = S.all.get(s.name), w = e ? e.service ? 'The service on the host sets them' : WHY[e.where] || s.why : s.why; by.set(w, [...(by.get(w) || []), s.name]); }
       question(plural(S.old.skipped.length, 'setting') + (S.old.skipped.length > 1 ? ' stay' : ' stays') + ' on the host', '', [['Close', 'pri']], '<ul class="words">' + [...by].map(([w, l]) => '<li>' + st('off') + '<span><b>' + esc(w) + '.</b> ' + l.map((n) => '<code>' + esc(n) + '</code>').join(', ') + '</span></li>').join('') + '</ul><p class="sub">They keep working from there. All of them are listed under All settings, Only on the host.</p>'); },
     undo(){ send('/actions/setup-undo', {}, 'undo', () => { F.toast('Undone.'); hooks.saved(); lists('repos'); }); },
-    close(){ const shut = () => { S.open = ''; S.add = null; S.hit = ''; F.close(); render(); }; leave(shut, [S.add ? 'add' : S.tab]); }
+    close(){ const shut = () => { S.open = ''; S.hit = ''; F.close(); S.add = null; render(); }; leave(shut, [S.add ? 'add' : S.tab]); }
   };
   const find1 = (a, v) => [...host.querySelectorAll('[data-a="' + a + '"]')].find((e) => e.dataset.v === v), again1 = (a, v) => find1(a, v)?.focus({preventScroll: true});
 
   /* ---- drawing. The panel is beside the list on a wide screen, and a sheet on every other one. */
   function drawn(){
     const add = S.open === 'add', set = S.open === 'set' && !wide.matches && VIEW[S.tab] && stored(S.tab);
-    if(add) F.sheet(F.head(adding('conn') ? 'Add a connection' : 'Add a repo') + addBody()); else if(set) F.sheet(F.head(stored(S.tab).name) + VIEW[S.tab][1]()); else { S.open = ''; F.close(); }
+    if(add) F.sheet(adding('kind') ? F.head('New kind of work') + addKind() : F.head(adding('conn') ? 'Add a connection' : 'Add a repo') + addBody()); else if(set) F.sheet(F.head(stored(S.tab).name) + VIEW[S.tab][1]()); else { S.open = ''; F.close(); }
     paintErrs();
   }
   const F = frame(host, {draw, acts: actions, drawn}), paint = F.render;
   // frame.js keeps the focus on a button. What is typed in keeps it too, with the cursor where it was.
   function render(){
     if(!seen()) return; const f = document.activeElement, id = f?.id && (host.contains(f) || F.dialog.contains(f)) ? f.id : '', at = id && 'selectionStart' in f ? [f.selectionStart, f.selectionEnd] : null, typed = id === 'evi' || id === 'evk' || f?.matches?.('.tks input') ? f.value : null, scroll = F.dialog.scrollTop, was = F.dialog.open;
+    if(started && below() !== S.below) hooks.shown(S.tab, S.below = below());
     tkBusy = true; paint(); tkBusy = false; if(was) F.dialog.scrollTop = scroll; const e = id && $(id); if(!e) return; if(typed !== null && 'value' in e) e.value = typed; e.focus({preventScroll: true}); if(at && at[0] !== null) try { e.setSelectionRange(...at); } catch(x){ /* not a text box */ }
   }
   F.render = render;
 
   const typing = (e) => { const t = e.target;
     if(t.id === 'evq'){ S.q = t.value; paintAll(); return; } if(t.id === 'evi'){ if(S.evErr){ S.evErr = ''; t.closest('.eve').querySelector('.err')?.remove(); } S.evv = t.value; return; } if(t.id === 'rq'){ S.rq = t.value; render(); return; } if(isTk(e)) return tkOpen(t);
-    if(!t.dataset.k) return; const {k, f} = t.dataset, was = val(k)[f]; put(k, (d) => setIn(d, f, t.value)); if(f === 'url' && typeOf(k) === 'links') follow(k, was); if(S.errs.some((x) => x[0] === k)){ recheck(k); paintErrs(); } const b = t.closest('dialog') || host, a = b.querySelector('[data-acts="' + k + '"]'); if(a) a.innerHTML = actsIn(k); };
+    if(!t.dataset.k) return; const {k, f} = t.dataset, was = val(k)[f]; if(t.matches('[rows="1"]') && /\n/.test(t.value)) t.value = t.value.replace(/\s*\n\s*/g, ' '); put(k, (d) => setIn(d, f, t.value)); if(f === 'url' && typeOf(k) === 'links') follow(k, was);
+    // The label follows the name until somebody picks one.
+    if(k === 'add' && adding('kind') && f === 'name' && !val(k).own){ put(k, (d) => { d.label = slug(d.name) ? 'eph:' + slug(d.name) : ''; }); recheck(k); return render(); } if(S.errs.some((x) => x[0] === k)){ recheck(k); paintErrs(); } const b = t.closest('dialog') || host, a = b.querySelector('[data-acts="' + k + '"]'); if(a) a.innerHTML = actsIn(k); };
   const left = (e) => { const t = e.target; if(!t.dataset?.k || !t.isConnected || !val(t.dataset.k)) return; const f = t.dataset.f; if(f.startsWith('replies')) return; recheck(t.dataset.k, f); paintErrs(); };
-  const enter = (e) => { if(e.key !== 'Enter' || e.isComposing || !e.target.matches('input.inp')) return; if(['evi', 'evk'].includes(e.target.id)) return actions.varsave(S.openVar); const k = e.target.dataset.k; if(k && mine(k)) saveForm(k); };
+  const enter = (e) => { if(e.key !== 'Enter' || e.isComposing || !e.target.matches('input.inp,textarea[rows="1"]')) return; if(e.target.matches('textarea')) e.preventDefault(); if(['evi', 'evk'].includes(e.target.id)) return actions.varsave(S.openVar); const k = e.target.dataset.k; if(k && (mine(k) || k === 'add')) saveForm(k); };
   for(const p of [host, F.dialog]){ p.addEventListener('input', typing); p.addEventListener('focusout', left); p.addEventListener('keydown', enter); }
 
   /* ---- the address says which tab. Old addresses still work. */
   const OLD = {workers: 'work', groups: 'work', kinds: 'work', limits: 'work'};
   const wanted = () => { const [, a = '', b = ''] = location.hash.split('/'); const t = OLD[a] || a; return [tabs().some(([x]) => x === t) ? t : S.full === false ? 'work' : 'repos', a === 'limits' || b === 'limits' ? 'limits' : 'kinds']; };
   function show1(){
-    if(!seen()) return; const [t, p] = wanted(), move = () => { const other = t !== S.tab || p !== S.part; if(other && !S.hit) S.open = S.add ? S.open : ''; S.tab = t; S.part = S.full === false ? 'kinds' : p; hooks.shown(S.tab, S.tab === 'work' && S.part === 'kinds' && S.full !== null); const link = host.querySelector('.fst')?.contains(document.activeElement); render(); hit(); if(link) [...host.querySelectorAll('[role=tab][aria-selected=true],.setm .dd')].find((e) => e.offsetParent)?.focus(); };
+    if(!seen()) return; const [t, p] = wanted(), move = () => { const other = t !== S.tab || p !== S.part; if(other && !S.hit) S.open = S.add ? S.open : ''; S.tab = t; S.part = S.full === false ? 'kinds' : p; hooks.shown(S.tab, S.below = below()); const link = host.querySelector('.fst')?.contains(document.activeElement); render(); hit(); if(link) [...host.querySelectorAll('[role=tab][aria-selected=true],.setm .dd')].find((e) => e.offsetParent)?.focus(); };
     if((t !== S.tab || p !== S.part) && dirty().length && !S.hit){ const goal = location.hash; history.replaceState(history.state, '', where(S.tab, S.tab === 'work' ? S.part : '')); return leave(() => { location.hash = goal; }); }
     move();
   }

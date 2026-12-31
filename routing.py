@@ -300,7 +300,7 @@ def comment_respawn_domains():
         if tmpl.domain == "tfa":
             continue
         if factory in (_assignee_signal_predicates, _assignee_label_signal_predicates,
-                       _exact_label_signal_predicates) or (
+                       _assignee_or_label_signal_predicates, _exact_label_signal_predicates) or (
                 factory is _label_signal_predicates and str(signal).strip().lower().startswith("eph:")):
             domains.add(tmpl.row_key)
     return domains
@@ -1031,6 +1031,9 @@ def _is_registry_backend(name):
         return False
 
 
+ISSUE_ROW = "code/issue"               # GitHub and GitLab issues, see _ISSUE_CODE_ROW
+
+
 def worker_git_identity(route):
     """Per-row commit metadata, independent of the host config and push credentials.
 
@@ -1040,13 +1043,19 @@ def worker_git_identity(route):
     row = getattr(route, "row_key", None) or route.domain
     slug = re.sub(r"[^a-z0-9]+", "-", row.lower()).strip("-")
     prefix = slug.replace("-", "_").upper()
-    enabled = os.getenv(f"{prefix}_GIT_IDENTITY_ENABLED", "1").strip().lower()
+    if row == ISSUE_ROW:
+        slug = "code"                   # what it was before it had a row of its own: the name of Code changes
+    base = slug.replace("-", "_").upper()
+
+    def knob(what, default):
+        return os.getenv(f"{prefix}_{what}", os.getenv(f"{base}_{what}", default)).strip()
+
+    enabled = knob("GIT_IDENTITY_ENABLED", "1").lower()
     if enabled in ("0", "false", "no", "off"):
         return {}                       # explicit compatibility opt-out for restrictive push rules
     if enabled not in ("1", "true", "yes", "on"):
         raise ValueError(f"{prefix}_GIT_IDENTITY_ENABLED must be a boolean")
-    name = os.getenv(f"{prefix}_GIT_NAME", f"eph-{slug}").strip()
-    email = os.getenv(f"{prefix}_GIT_EMAIL", f"eph-{slug}@noreply.invalid").strip()
+    name, email = knob("GIT_NAME", f"eph-{slug}"), knob("GIT_EMAIL", f"eph-{slug}@noreply.invalid")
     if (not name or not email or any(c in name + email for c in "\r\n\0<>")
             or "@" not in email or any(c.isspace() for c in email)):
         raise ValueError(f"{prefix}_GIT_NAME and {prefix}_GIT_EMAIL must be a nonempty Git identity")
@@ -1187,12 +1196,27 @@ class Route:
     # only `curl -q <these> <http(s) URL>` once Bash(curl:*) is reachable on a probe/ssh-floored row. None = the
     # generic DEFAULT_CURL_PROBE_OPTIONS; ignored by rows with neither network_probes nor ssh_floored.
     curl_probe_options: Optional[tuple] = None
+    # The repos this kind of work may use, checked against the ticket at every start. The shared allowlists stay the
+    # outer limit, this can only narrow them. None = no list of its own. An empty one is only for a "read" row of
+    # routes.json: it works without a repo, in an empty folder.
+    repos: Optional[tuple] = None
+    # The model a run starts with unless its ticket asks for another one. model_pin is the one nobody can change.
+    default_model: str = ""
+    # Operator-owned per-row turn limit; None inherits constraints.max_turns_by_capability/global.
+    max_turns: Optional[int] = None
 
     @property
     def row_key(self):
         return self.row_id or self.domain
 
     def __post_init__(self):
+        if self.max_turns is not None and (type(self.max_turns) is not int or self.max_turns < 1):
+            raise ValueError(f"Route {self.row_key!r}: max_turns must be a whole number from 1 or null")
+        if self.repos is not None:
+            if not isinstance(self.repos, (list, tuple)) or not all(
+                    isinstance(r, str) and os.path.isabs(r) for r in self.repos):
+                raise ValueError(f"Route {self.row_key!r}: repos must be a list of absolute paths")
+            self.repos = tuple(self.repos)
         if self.wall_clock_s is not None and (type(self.wall_clock_s) not in (int, float)
                 or not math.isfinite(self.wall_clock_s) or self.wall_clock_s <= 0):
             raise ValueError(f"Route {self.row_key!r}: wall_clock_s must be positive and finite or null")
@@ -1255,7 +1279,7 @@ class Route:
             # (cc._one_turn), and an explicit native override (GENERAL_BACKEND=claude, or the fallback's
             # native rung) needs a real claude id, so use the same fail-safe cheap default resolve_model uses.
             model = _NATIVE_FALLBACK_MODEL
-        return Route(self.domain, self.repo, self.prompt_class, self.agent,
+        route = Route(self.domain, self.repo, self.prompt_class, self.agent,
                      self.read_only, dict(self.env), model, self.capability,
                      dict(self.publish), self.mcp_config_dir, self.test_runner, self.setting_sources,
                      self.mcp_config_path, backend, self.backend_from_mode, self.adapter,
@@ -1264,7 +1288,9 @@ class Route:
                      self.cc_disable_thinking_local, self.cc_fail_fast, self.inbox_input_token_limit,
                      self.repo_model_pin, self.mail_event_only, self.workdir, self.wall_clock_s,
                      tuple(self.network_probes), self.ssh_floored,
-                     None if self.curl_probe_options is None else tuple(self.curl_probe_options))
+                     None if self.curl_probe_options is None else tuple(self.curl_probe_options),
+                     self.repos, self.default_model, self.max_turns)
+        return route if self.model_pin or not self.default_model else on_model(route, self.default_model)
 
 
 # Per-ticket model selection via a `model:<name>` label. The name is either a native
@@ -1427,16 +1453,20 @@ def apply_repo_model_pin(route, repo=None, project=None):
     """Apply the operator's model for this repo AFTER target resolution, BEFORE ticket or one-run choices. It is an
     exact choice, one for reviews and one for all other work, never a minimum.
     Config is trusted, but registry resolution and capability/harness restrictions still fail closed."""
-    from routing_overrides import OVERRIDES, backend_ok
+    from routing_overrides import OVERRIDES
     hit = OVERRIDES.repo_pin(repo, project, "review" if getattr(route, "capability", "") == "mr-review" else "work")
     if not hit:
         return route
     pattern, name = hit
+    return replace(on_model(route, name), model_pin=name, backend_pinned=True, repo_model_pin=pattern)
+
+
+def on_model(route, name):
+    """`route` on the operator's model `name`: a native name, a claude-* id or a registry backend."""
+    from routing_overrides import backend_ok
     if name.startswith("claude-") and not backend_ok(name):
-        picked = replace(route, backend="claude", model=name, adapter=_model_adapter("claude"))
-    else:
-        picked = apply_model_choice(route, name, True, backend_ok)
-    return replace(picked, model_pin=name, backend_pinned=True, repo_model_pin=pattern)
+        return replace(route, backend="claude", model=name, adapter=_model_adapter("claude"))
+    return apply_model_choice(route, name, True, backend_ok)
 
 
 def _check_site_capability_adapter(route, adapter, source):
@@ -1673,6 +1703,22 @@ def _assignee_label_signal_predicates(signal):
     return route_pred, classify_pred
 
 
+def _assignee_or_label_signal_predicates(signal):
+    """Matcher FACTORY: `signal` = (username, label), for a routes.json row that starts on EITHER of them, whichever
+    comes first. It is one entry in PROFILES, so a ticket with both is one subject with one stamp: never two runs."""
+    by_name = _assignee_signal_predicates(signal[0])[1]
+    by_label = _exact_label_signal_predicates(signal[1])[1]
+
+    def classify_pred(evt):
+        return by_name(evt) or by_label(evt)
+
+    def route_pred(evt):
+        return classify_pred(evt) if _routing_fields(evt) else True
+
+    route_pred.namespace_fallback = True   # no signal = True; Router.route only lets that pick a read row
+    return route_pred, classify_pred
+
+
 # A PROFILES entry is (namespace_prefix, signal, Route-template[, predicate_factory]); the first match wins. `signal`
 # is the label, assignee or event source that DEFINES the row (a config knob), and the optional 4th element is the
 # matcher FACTORY for it, `_label_signal_predicates` by default.
@@ -1766,6 +1812,9 @@ _ISSUE_CODE_ROW = Route(
     pin=_row_pin("ISSUE_CODE_PIN"),
     backend_from_mode=True,             # every row follows FLEET_MODE; a pin wins
     adapter=_row_adapter("ISSUE_CODE_ADAPTER"),
+    # A row of its own, below code: a limit for code still counts its runs too (coalescer.py), and what the overrides
+    # file sets for code counts here until this row has its own (routing_overrides.apply).
+    row_id=ISSUE_ROW,
 )
 
 
@@ -2457,8 +2506,37 @@ CONFIG_ROUTE_CAPABILITIES = {"read": _READ_ROW, "code": _CODE_ROW, "general": _G
 # prompt domains cc.py/app.py branch on by name (tfa launch, inbox account gate, infra grants): a config row
 # reusing one would inherit that special handling, so they are refused.
 CONFIG_ROUTE_RESERVED_DOMAINS = frozenset({"tfa", "inbox", "infra"})
-_CONFIG_ROUTE_KEYS = {"id", "match", "prompt", "capability", "repo", "workdir", "agent", "model", "repo_lock_scope",
-                      "wall_clock_s"}
+_CONFIG_ROUTE_KEYS = {"id", "match", "prompt", "capability", "repo", "repos", "workdir", "agent", "model",
+                      "repo_lock_scope", "wall_clock_s"}
+
+
+def route_repo_allowed(capability, repo):
+    """True iff the shared allowlists let a routes.json row of this capability use `repo`."""
+    if capability == "code":
+        return code_repo_allowed(repo)
+    if capability == "general":
+        return general_repo_allowed(repo)
+    return code_repo_allowed(repo) or general_repo_allowed(repo)
+
+
+def pick_route_repo(repos, text):
+    """The repo of `repos` that a ticket names with a `repo:` line, by its folder or its name: (repo, None), or
+    (None, why not). A row with a single repo needs no line. A line that names something else is never ignored."""
+    if not repos:
+        return None, "this kind of work has no repo yet"
+    ref = parse_repo_token(text) or parse_repo_ref(text)
+    if not ref:
+        if declared_line(text, "repo:"):
+            return None, "its repo: line names no repo"
+        if len(repos) == 1:
+            return repos[0], None
+        return None, "the ticket doesn't say which repo"
+    if ref in repos:
+        return ref, None
+    path, several = resolve_repo_name(text, repos)
+    if several:
+        return None, f"more than one repo is called {ref!r}"
+    return (path, None) if path else (None, f"{ref!r} is not a repo of this kind of work")
 
 # Every capability name cc.capability_tool_grant knows. A site capability may not reuse one.
 BUILTIN_CAPABILITIES = frozenset({"read", "write", "code", "general", "inbox", "inbox-chat", "mr-review",
@@ -2623,7 +2701,8 @@ def load_config_routes(path=None, prompts_dir=None, approved_path=None, site_cap
         if extra:
             raise RoutesConfigError(f"{where}: unknown key(s) {sorted(extra)}")
         missing = [k for k in ("id", "match", "prompt", "capability") if k not in row]
-        if "repo" not in row and "workdir" not in row:
+        places = [k for k in ("repo", "repos", "workdir") if k in row]
+        if not places:
             missing.append("repo")
         if missing:
             raise RoutesConfigError(f"{where}: missing {missing}")
@@ -2635,10 +2714,13 @@ def load_config_routes(path=None, prompts_dir=None, approved_path=None, site_cap
             raise RoutesConfigError(f"{where}: duplicate id")
         seen.add(rid)
         match = row["match"]
-        if not isinstance(match, dict) or not set(match) & {"label", "assignee"} \
-                or set(match) - {"label", "assignee", "tracker"} or not all(
-                    isinstance(v, str) and v.strip() for v in match.values()):
+        words = {k: v for k, v in match.items() if k != "any"} if isinstance(match, dict) else {}
+        halves = set(words) & {"label", "assignee"}
+        if not halves or set(words) - {"label", "assignee", "tracker"} or not all(
+                isinstance(v, str) and v.strip() for v in words.values()):
             raise RoutesConfigError(f'{where}: match must be {{"label": "..."}}, {{"assignee": "..."}} or both')
+        if type(match.get("any", False)) is not bool or match.get("any") and len(halves) < 2:
+            raise RoutesConfigError(f'{where}: match any must be true or false, and it needs a label and an assignee')
         tracker = match.get("tracker", "vikunja")
         if not connections.by_label(tracker):
             raise RoutesConfigError(f"{where}: match.tracker {tracker!r} is not a connection where a label or an assigned "
@@ -2666,11 +2748,11 @@ def load_config_routes(path=None, prompts_dir=None, approved_path=None, site_cap
             raise RoutesConfigError(f"{where}: prompt not signed: {e}")
         except (OSError, UnicodeDecodeError) as e:
             raise RoutesConfigError(f"{where}: prompt file missing or unreadable ({e})")
-        workdir = row.get("workdir")
+        workdir, repos = row.get("workdir"), row.get("repos")
+        if len(places) > 1:
+            raise RoutesConfigError(f"{where}: set {places[0]} or {places[1]}, not both")
         if workdir is not None:
             # A persistent cwd that loads its own charter (Route.workdir): read-only rows only, allowlisted.
-            if "repo" in row:
-                raise RoutesConfigError(f"{where}: set repo or workdir, not both")
             if not isinstance(workdir, str) or not os.path.isabs(workdir) or os.path.normpath(workdir) != workdir:
                 raise RoutesConfigError(f"{where}: workdir must be a normalized absolute path")
             if cap != "read" or site_cap:
@@ -2678,6 +2760,17 @@ def load_config_routes(path=None, prompts_dir=None, approved_path=None, site_cap
             if not route_workdir_allowed(workdir):
                 raise RoutesConfigError(f"{where}: workdir {workdir!r} is not in ROUTE_WORKDIR_ALLOWLIST")
             repo = workdir                 # shown as the row's location; no worktree is cut from it
+        elif "repos" in row:
+            if not isinstance(repos, list) or not all(isinstance(r, str) and os.path.isabs(r) for r in repos):
+                raise RoutesConfigError(f"{where}: repos must be a list of absolute paths")
+            if len(set(repos)) < len(repos):
+                raise RoutesConfigError(f"{where}: repos names one of them twice")
+            bad = [r for r in repos if not route_repo_allowed(cap, r)]
+            if bad:
+                raise RoutesConfigError(f"{where}: repos {bad} are not in " + {
+                    "code": "CODE_REPO_ALLOWLIST", "general": "GENERAL_REPO_ALLOWLIST"}.get(
+                        cap, "CODE_REPO_ALLOWLIST or GENERAL_REPO_ALLOWLIST"))
+            repo = repos[0] if len(repos) == 1 else ""       # with several the ticket says which one
         else:
             repo = row["repo"]
             if not isinstance(repo, str) or not os.path.isabs(repo):
@@ -2693,14 +2786,16 @@ def load_config_routes(path=None, prompts_dir=None, approved_path=None, site_cap
             if k in row and not (isinstance(row[k], str) and _CONFIG_ROUTE_NAME_RE.fullmatch(row[k])):
                 raise RoutesConfigError(f"{where}: {k} must be a plain name")
         label, assignee = match.get("label", "").strip(), match.get("assignee", "").strip()
-        probe = {"source": tracker, "labels": [label] if label else [], "assignees": [assignee] if assignee else []}
+        either = match.get("any") is True
+        probes = [{"source": tracker, "labels": [lb] if lb else [], "assignees": [who] if who else []}
+                  for lb, who in ([(label, ""), ("", assignee)] if either else [(label, assignee)])]
         for _ns, _rp, classify_pred, other in builtin_rows:
-            if not own and classify_pred(probe):
+            if not own and any(map(classify_pred, probes)):
                 raise RoutesConfigError(f"{where}: match {match} is also matched by built-in row "
                                         f"{other.row_key!r}; pick a label/assignee no built-in row matches")
         ns = f"{tracker}:" if own else "vikunja:task"
         for taken, signal, other, factory in entries:
-            if taken == ns and factory(signal)[1](probe):
+            if taken == ns and any(map(factory(signal)[1], probes)):
                 raise RoutesConfigError(f"{where}: match {match} is already taken by route {other.row_key!r} "
                                         "(earlier in the file; this row would never run)")
         tmpl = CONFIG_ROUTE_CAPABILITIES[cap]
@@ -2712,7 +2807,7 @@ def load_config_routes(path=None, prompts_dir=None, approved_path=None, site_cap
                       capability=cap, row_id=rid, model_pin=row.get("model", ""), backend=tmpl.backend, pin=tmpl.pin,
                       backend_from_mode=True, from_config=True, site_capability=site_cap,
                       repo_lock_scope=row.get("repo_lock_scope", tmpl.repo_lock_scope),
-                      wall_clock_s=row.get("wall_clock_s"))
+                      wall_clock_s=row.get("wall_clock_s"), repos=repos)
         if cap != "read":
             fields.update(read_only=False, env=dict(tmpl.env), test_runner=tmpl.test_runner,
                           setting_sources=tmpl.setting_sources, mcp_config_path=tmpl.mcp_config_path,
@@ -2723,7 +2818,8 @@ def load_config_routes(path=None, prompts_dir=None, approved_path=None, site_cap
             route = Route(**fields)
         except ValueError as e:
             raise RoutesConfigError(f"{where}: {e}") from e
-        signal, factory = ((assignee, label), _assignee_label_signal_predicates) if label and assignee else \
+        both = _assignee_or_label_signal_predicates if either else _assignee_label_signal_predicates
+        signal, factory = ((assignee, label), both) if label and assignee else \
             (assignee, _assignee_signal_predicates) if assignee else (label, _exact_label_signal_predicates)
         entries.append((ns, signal, route, _only_from(tracker, factory) if own else factory))
     return entries
@@ -2738,6 +2834,7 @@ def _only_from(name, factory):
         def pred(evt):
             return evt.get("source") == name and strict(evt)
         return pred, pred
+    made.within = factory                # settings_lists.py asks what the signal means
     return made
 
 
@@ -2775,20 +2872,27 @@ def assignee_dispatch_domains(evt):
         factory = e[3] if len(e) > 3 else None
         if factory is _assignee_signal_predicates and str(e[1]).strip().lower() in members:
             out.add(e[2].row_key)
-        elif factory is _assignee_label_signal_predicates and str(e[1][0]).strip().lower() in members:
-            out.add(e[2].row_key)          # the assignee half names it; classify() still needs the label
+        elif (factory in (_assignee_label_signal_predicates, _assignee_or_label_signal_predicates)
+              and str(e[1][0]).strip().lower() in members):
+            out.add(e[2].row_key)          # the assignee half names it; classify() still needs the label of an "and" row
     if _CODE_ROW.row_key in out:
         out.add(_CODE_UI_ROW.row_key)     # UI is a code specialization; classify() still needs its exact label
     return out
 
 
 def label_dispatch_domains(evt):
-    """The row keys of the label-only config routes (routes.json) whose label the event carries: the label half of
+    """The row keys of the config routes (routes.json) that the event's label alone starts: the label half of
     assignee_dispatch_domains, for echo_guard's agent handoff. Built-in label rows and config rows that also
     need an assignee are left out. Derived from PROFILES with each row's own matcher, so there is no label list
     to keep in sync."""
-    return {e[2].row_key for e in PROFILES
-            if e[2].from_config and len(e) > 3 and e[3] is _exact_label_signal_predicates and e[3](e[1])[1](evt)}
+    out = set()
+    for e in PROFILES:
+        factory = e[3] if len(e) > 3 and e[2].from_config else None
+        label = (e[1] if factory is _exact_label_signal_predicates else
+                 e[1][1] if factory is _assignee_or_label_signal_predicates else None)
+        if label and _exact_label_signal_predicates(label)[1](evt):
+            out.add(e[2].row_key)
+    return out
 
 
 def _routing_fields(evt):
@@ -2982,7 +3086,8 @@ class Router:
             # is the code row, and a blind fallback must not hand out write tools. The TFA launcher row is "read" by
             # default but starts a full agent, so it doesn't count. No read row means NoRoute
             # (dead in practice: ingest always stamps). Source rows match on their source, not a fallback.
-            if (stamp is not None and tmpl.row_key == stamp) or (
+            # An issue that waited while the broker was updated still has the stamp of the time before ISSUE_ROW.
+            if (stamp is not None and (tmpl.row_key == stamp or tmpl.row_key == ISSUE_ROW and stamp == "code")) or (
                     stamp is None and route_pred(evt) and (not getattr(route_pred, "namespace_fallback", False)
                                                            or _routing_fields(evt)
                                                            or (tmpl.capability == "read" and tmpl.domain != "tfa"))):

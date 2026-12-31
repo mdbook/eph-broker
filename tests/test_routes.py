@@ -4,7 +4,8 @@
 stdlib assert only, same runner shape as test_hermes.py. Every case builds its own temp prompts dir, signed
 digest file and routes.json, so nothing here reads the deployment's config/ or prompts/.
 """
-import contextlib, hashlib, json, os, subprocess, sys, tempfile
+import contextlib, hashlib, json, os, subprocess, sys, tempfile, types
+from dataclasses import replace
 from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -899,6 +900,148 @@ def test_label_handoff_runs_once():
         c.on_event(g.filter(_handoff_evt(doer="alice")))
         assert key in c.pending
     ok("after a completed run, agent updates of a labelled ticket are dedup-dropped; a person re-arms it")
+
+
+EITHER = {"label": "eph:docs", "assignee": "docs-bot", "any": True}
+
+
+def test_label_or_person_starts_a_row_and_never_twice():
+    key = "vikunja:task:9366"
+    label, person = _handoff_evt(doer="alice"), _handoff_evt(doer="alice", labels=[], assignees=["Docs-Bot"])
+    both = _handoff_evt(doer="alice", assignees=["docs-bot"])
+    with _handoff_guard([row(match=EITHER)]) as (g, _reg, router), patch.object(coalescer, "_append_raw"):
+        for evt in (label, person, both):
+            assert router.signal_row(key, evt) == "docs", evt
+        for evt in ({"labels": ["docs-bot"]}, {"assignees": ["eph:docs"]}, {"labels": ["eph:docs-x"], "assignees": ["x"]}):
+            assert router.signal_row(key, evt) is None, evt         # each name counts in its own place only
+        # The label comes first and the person later, or the other way round: one entry in the queue, then one worker.
+        for first, second in ((label, both), (person, both), (both, both)):
+            c = coalescer.Coalescer(completed_path="")
+            c.on_event(dict(first)); c.on_event(dict(second))
+            assert list(c.pending) == [key] and len(c.pending[key]["events"]) == 2, (first, second)
+            c.pending.clear(); c._mark_completed(key)
+            c.on_event(_handoff_evt(assignees=["docs-bot"]))            # an agent's later update of the finished ticket
+            assert key not in c.pending
+        ticket = lambda **kw: types.SimpleNamespace(**{"labels": [], "assignees": [], **kw})
+        assert not router.left_row(key, "docs", ticket(labels=["eph:docs"]))        # one of the two is enough to stay
+        assert not router.left_row(key, "docs", ticket(assignees=["docs-bot"]))
+        assert router.left_row(key, "docs", ticket())
+        assert "docs" in routing.label_dispatch_domains(label) and "docs" not in routing.label_dispatch_domains(person)
+        assert "docs" in routing.assignee_dispatch_domains(person)
+        assert routing.comment_respawn_domain(["docs-bot"], []) == routing.comment_respawn_domain([], ["eph:docs"]) == "docs"
+    with _handoff_guard([row(match={"label": "eph:docs", "assignee": "docs-bot"})]) as (_g, _reg, router):
+        assert router.signal_row(key, label) is None and router.signal_row(key, person) is None
+        assert router.signal_row(key, both) == "docs"                   # without "any" it still takes both, as before
+    ok("a row with any starts on the label, on the person or on both, once per ticket; without it both are needed")
+
+
+def test_label_or_person_clashes():
+    for match, needle in (({"label": "eph:x", "any": True}, "needs a label and an assignee"),
+                          ({**EITHER, "any": "yes"}, "true or false"), ({"any": True}, "match must be"),
+                          ({**EITHER, "assignee": "eph"}, "built-in row"), ({**EITHER, "label": "eph:code-change"}, "built-in row")):
+        refused([row(match=match)], needle)
+    for taken in ({"label": "eph:docs"}, {"assignee": "docs-bot"}):       # either half is enough to clash
+        refused([row(match=taken), row(id="docs2", match=EITHER)], "already taken")
+        refused([row(match=EITHER), row(id="docs2", match=taken)], "already taken")
+    ok("a row with any is refused when a built-in or an earlier row has its label or its person")
+
+
+def test_rows_with_a_list_of_repos():
+    one, two, off = "/srv/git/one-app", "/srv/git/two-app", "/srv/git/off-app"
+    saved = (set(routing.CODE_REPO_ALLOWLIST), set(routing.GENERAL_REPO_ALLOWLIST))
+    for allow in (routing.CODE_REPO_ALLOWLIST, routing.GENERAL_REPO_ALLOWLIST):
+        allow.update((one, two, off))
+    base = "**id:** 7\n**done:** false\n**description:** fix the docs\n"
+    try:
+        for cap in ("read", "code", "general"):
+            kind = dict(capability=cap, prompt="svc/p", match={"label": "eph:svc"}, repo=None)
+            s = Site([row(id="svc", repos=[one, two], **kind)], prompts={"svc/p": "Do it.\n"})
+            try:
+                route = s.load()[0][2].with_model()
+            finally:
+                s.close()
+            assert route.repos == (one, two)
+            assert _spawn_repo(route, base + f"repo:{two}\n") == ([two], []), cap       # by folder
+            assert _spawn_repo(route, base + "repo: one-app\n") == ([one], []), cap     # by name
+            for text, needle in ((base, "doesn't say which repo"), (base + f"repo:{off}\n", "not a repo of this kind"),
+                                 (base + "repo: off-app\n", "not a repo of this kind"),
+                                 (base + "repo: group/one-app\n", "not a repo of this kind"), (base + "repo:\n", "names no repo")):
+                made, alerts = _spawn_repo(route, text)
+                assert made == [] and alerts and needle in alerts[0], (cap, text, made, alerts)
+            single = replace(route, repos=(one,), repo=one)
+            assert _spawn_repo(single, base) == ([one], []), cap                        # the only one needs no line
+            for allow in (routing.CODE_REPO_ALLOWLIST, routing.GENERAL_REPO_ALLOWLIST):
+                allow.discard(two)
+            made, alerts = _spawn_repo(route, base + f"repo:{two}\n")                   # the shared lists count at every start
+            assert made == [] and alerts and "allowlist" in alerts[0], (cap, made, alerts)
+            for allow in (routing.CODE_REPO_ALLOWLIST, routing.GENERAL_REPO_ALLOWLIST):
+                allow.add(two)
+        refused([row(repo=None, repos=["/srv/git/nowhere"])], "ALLOWLIST")
+        refused([row(repo=None, repos=[one, one])], "twice")
+        refused([row(repo=None, repos=["one-app"])], "absolute")
+        refused([row(repos=[one])], "not both")
+        for cap in ("code", "general"):                 # no repo yet: it loads, and starts nothing
+            made, alerts = _spawn_repo(replace(route, capability=cap, repos=(), repo=""), base + f"repo:{one}\n")
+            assert made == [] and alerts and "no repo yet" in alerts[0], (cap, made, alerts)
+    finally:
+        routing.CODE_REPO_ALLOWLIST.clear(); routing.CODE_REPO_ALLOWLIST.update(saved[0])
+        routing.GENERAL_REPO_ALLOWLIST.clear(); routing.GENERAL_REPO_ALLOWLIST.update(saved[1])
+    ok("a row with several repos takes the one the ticket names, refuses any other and re-checks the shared lists")
+
+
+def test_the_ticket_hears_which_repos_there_are():
+    route = routing.Route(domain="docs", repo="", prompt_class="agent", agent="a", row_id="docs", from_config=True,
+                          repos=("/srv/git/one-app", "/srv/git/two-app"))
+    notes = []
+    a = CCAdapter(router=types.SimpleNamespace(route=lambda key, brief: route), worktree_mgr=None, prompt_loader=None,
+                  envelope_parser=EnvelopeParser(), ticket_fetcher=lambda tid: "**id:** 7\n**done:** false\n",
+                  alert_ops=lambda *a, **k: None, comment_poster=lambda *a, **k: notes.append(str(a)))
+    a._run_worker("vikunja:task:7", {"task_id": 7, "n_events": 1}, "run-7")
+    assert notes and all(r in notes[0] for r in route.repos) and "WAITING ON YOU" in notes[0], notes
+    ok("a ticket that names no repo of a row with several gets a comment with their names")
+
+
+def test_read_row_without_a_repo_runs_in_an_empty_folder():
+    seen = []
+
+    class _WT:
+        base_repo = "/srv/git/ops"
+        def make(self, *a, **kw): raise AssertionError("no worktree is cut")
+        def remove(self, key): raise AssertionError("no worktree to remove")
+
+    s = Site([row(repo=None, repos=[])])
+    try:
+        route = s.load()[0][2].with_model()
+        loader = routing_prompts(s)
+    finally:
+        pass
+    a = CCAdapter(router=types.SimpleNamespace(route=lambda key, brief: route), worktree_mgr=_WT(), prompt_loader=loader,
+                  envelope_parser=EnvelopeParser(), ticket_fetcher=lambda tid: "**id:** 7\n**done:** false\n",
+                  alert_ops=lambda *a, **k: None, comment_poster=lambda *a, **k: None)
+
+    def turn(worker, *args, **kw):
+        seen.append((worker.worktree, os.listdir(worker.worktree), worker.git_worktree, worker.place.repo))
+        with open(os.path.join(worker.worktree, "note"), "w") as f:
+            f.write("x")
+        worker.done = True
+        return {"status": "done", "summary": "ok", "wake": []}
+    a._turn = turn
+    try:
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"WORKTREES_ROOT": root}):
+            for run in ("run-7", "run-8"):
+                a._run_worker("vikunja:task:7", {"task_id": 7, "n_events": 1}, run)
+            assert len(seen) == 2 and seen[0][0] != seen[1][0], seen            # a folder of its own each time
+            for folder, inside, git, repo in seen:
+                assert folder.startswith(os.path.realpath(root)) and inside == [] and git is None and not repo, seen
+                assert not os.path.exists(folder), "it goes with the run"
+    finally:
+        s.close()
+    ok("a read row without a repo runs in a new empty folder, with no git and no worktree, and the folder goes with it")
+
+
+def routing_prompts(site):
+    from prompts import PromptLoader
+    return PromptLoader(site.prompts_dir, site.approved)
 
 
 def test_bad_capabilities_section_stops_import():

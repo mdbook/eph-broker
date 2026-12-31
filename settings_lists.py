@@ -11,6 +11,10 @@ its reason and the others still come. The page never needs a list to save a valu
   hosts     the Git servers that the repos live on
   secrets   the names of the secrets that are set, never a value
   files     how many files a pattern hits in each repo (&pattern=deploy/*)
+  labels    the labels of the ticket tracker
+  people    who is in its projects
+  kinds     the kinds of work that this broker has loaded: what starts them, the model they get, their instructions
+  prompts   the signed instructions, by name, and prompt has the text of one (&prompt=code/change-proposer)
 
 A new list is one more function with @offer.
 """
@@ -23,6 +27,7 @@ log = logging.getLogger("eph-broker.settings")
 
 GIT_S = 10                              # seconds for one question to git
 MOST = 500                              # entries of a list from GitLab
+MOST_PROJECTS = 20                      # whose people are asked for, one question each
 _SCP = re.compile(r"^[^/:@]+@([^/:]+):")         # git@host:group/app.git
 OFFERS = {}
 
@@ -242,3 +247,134 @@ def files(query):
 @offer
 def secrets(query):
     return [{"name": n} for n in sorted(settings_edit.secret_names()) if os.environ.get(n)]
+
+
+# ---------------------------------------------------------------- tickets
+
+def _tracker(path):
+    """A list from Vikunja, page by page until one brings nothing new."""
+    url, token = os.getenv("VIKUNJA_URL", "").strip().rstrip("/"), os.getenv("VIKUNJA_TOKEN", "")
+    if not url:
+        raise NoList("Vikunja is not connected, VIKUNJA_URL is not set")
+    if not token:
+        raise NoList("the token for Vikunja, VIKUNJA_TOKEN, is not set on the host")
+    found, page = {}, 0
+    while len(found) < MOST:
+        page += 1
+        asked = urllib.request.Request("%s/api/v1/%s?per_page=50&page=%d" % (url, path, page),
+                                       headers={"Authorization": "Bearer " + token})
+        try:
+            with urllib.request.urlopen(asked, timeout=repo_catalog.HTTP_TIMEOUT_S) as r:
+                batch = json.loads(r.read() or b"null")
+        except urllib.error.HTTPError as e:
+            raise NoList("Vikunja answered with HTTP %d" % e.code) from None
+        except (OSError, ValueError) as e:      # never the address or the token
+            raise NoList("Vikunja does not answer (%s)" % type(e).__name__) from None
+        new = {x["id"]: x for x in batch or [] if isinstance(x, dict) and "id" in x and x["id"] not in found}
+        if not new:
+            break
+        found.update(new)
+    return list(found.values())
+
+
+@offer
+def labels(query):
+    return [{"name": n} for n in sorted({x["title"] for x in _tracker("labels") if x.get("title")}, key=str.casefold)]
+
+
+@offer
+def people(query):
+    """Whoever is in a project that the token sees. A project that says no doesn't take the others with it."""
+    found, why = {}, None
+    for project in [p for p in _tracker("projects") if p["id"] > 0][:MOST_PROJECTS]:
+        try:
+            found.update({u["username"]: u.get("name") or "" for u in _tracker("projects/%d/projectusers" % project["id"])
+                          if u.get("username")})
+        except NoList as e:
+            why = e
+    if why and not found:
+        raise why
+    return [{"name": n, "about": found[n]} for n in sorted(found, key=str.casefold)]
+
+
+# ---------------------------------------------------------------- kinds of work
+
+def _entries(text):
+    return [x.strip() for x in text.split(",") if x.strip()]
+
+
+def _starts(entry):
+    """What starts a row: {"label", "who", "any"} for a ticket, with "tracker" when only the ones of an added connection
+    count, {"event"} for the rest."""
+    import routing
+    signal, how = entry[1], entry[3] if len(entry) > 3 else routing._label_signal_predicates
+    if hasattr(how, "within"):
+        return {**_starts(("vikunja:task", signal, entry[2], how.within)), "tracker": entry[0].rstrip(":")}
+    if isinstance(signal, tuple):
+        return {"who": signal[0], "label": signal[1], "any": how is routing._assignee_or_label_signal_predicates}
+    if how is routing._assignee_signal_predicates:
+        return {"who": signal}
+    return {"label": signal} if entry[0] == "vikunja:task" else {"event": signal}
+
+
+@offer
+def kinds(query):
+    """The rows that this broker has loaded, with what the settings alone don't say. `model`: what a run gets while nobody
+    picks one on the page, `pinned`: whether a ticket may then not ask for another. `off`: a name that is taken, no more."""
+    import routing
+    out, models = {}, {}
+    for entry in routing.PROFILES:
+        row = entry[2]
+        if entry[0] == "mr:note:":              # comments on merge requests always go to the code row, whichever row opened it
+            continue
+        if row.row_key not in out:
+            now = routing.replace(row, **routing._RUNTIME_ROWS.get(id(row), {}))
+            model = now.model_pin or now.backend
+            if not model:
+                model = models[now.agent] = models.get(now.agent) or routing.resolve_model(now.agent)
+            out[row.row_key] = {"id": row.row_key, "own": row.from_config, "may": row.capability, "starts": [], "model": model,
+                                "pinned": now.pin or bool(now.model_pin), "prompt": "%s/%s" % (row.domain, row.prompt_class),
+                                "queued": row.domain != "tfa", "browser": bool(row.browser_mcp_config)}
+        if _starts(entry) not in out[row.row_key]["starts"]:
+            out[row.row_key]["starts"].append(_starts(entry))
+    rev = out.get(routing._MR_REVIEW_ROW.row_key)
+    if rev:                                     # the patterns that count whatever the owner adds
+        rev["always"] = {"care": [] if routing.MR_REVIEW_FULL_PATHS_REPLACE else _entries(routing._MR_REVIEW_FULL_PATHS_BUILTIN),
+                         "skip": _entries(routing._MR_REVIEW_SKIP_PATHS_BUILTIN)}
+    return list(out.values()) + [{"id": n, "off": True} for n in sorted(routing._builtin_row_keys() - set(out))]
+
+
+def _signed():
+    """{name: text} of the instructions that are signed and not changed since."""
+    import config_paths
+    from prompts import PromptLoader, PromptNotApproved
+    loader, out = PromptLoader(config_paths.prompts_dir(), config_paths.approved_path()), {}
+    for name in sorted(loader._read_approved()):
+        domain, slash, prompt_class = name.partition("/")
+        if slash and not name.startswith("_"):
+            try:
+                out[name] = loader.load(prompt_class, domain)
+            except (PromptNotApproved, OSError, UnicodeDecodeError):
+                pass                            # no run could start with it either
+    return out
+
+
+@offer
+def prompts(query):
+    """The signed instructions, with what the rows that use them may do. `own`: whether a kind of the owner's may have them."""
+    import routing
+    from routing_overrides import templates
+    used = {}
+    for row in templates().values():
+        used.setdefault("%s/%s" % (row.domain, row.prompt_class), row.capability)
+    return [{"name": n, "may": used.get(n, ""), "own": n.partition("/")[0] not in routing.CONFIG_ROUTE_RESERVED_DOMAINS
+             and bool(routing._CONFIG_ROUTE_PROMPT_RE.fullmatch(n))} for n in _signed()]
+
+
+@offer
+def prompt(query):
+    """The text of one of them (&prompt=code/change-proposer)."""
+    found = _signed()
+    if query.get("prompt") not in found:
+        raise NoList("there are no signed instructions with that name")
+    return [{"name": query["prompt"], "text": found[query["prompt"]]}]

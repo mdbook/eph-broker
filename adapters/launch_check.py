@@ -139,7 +139,8 @@ def log_startup(rows, binary):
         routes = [r.effective_template() for r in templates if r.domain != "tfa"]   # that row starts no worker here
         lines = [line for route in routes for line in problems(route, binary(route.adapter), listings=listings)]
         try:
-            unknown = set(sandbox.mcp_server_rows()) - {r.row_key for r in routes}
+            known = {r.row_key for r in routes}
+            unknown = set(sandbox.mcp_server_rows()) - known - ({"code"} if "code/issue" in known else set())
             lines += [f"row {name}: {sandbox.MCP_SERVER_PATHS}: no enabled row has this name" for name in unknown]
         except sandbox.SandboxError as e:
             lines.append(str(e))

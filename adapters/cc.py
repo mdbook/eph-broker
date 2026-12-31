@@ -3198,7 +3198,7 @@ class CCAdapter(Adapter):
         followup = bool(branch and not routing.continue_mr_refusal(branch, routing.parse_base_branch(text)))
         pub = route.publish or {}
         if getattr(route, "from_config", False):
-            repo = route.repo
+            repo = route.repo if getattr(route, "repos", None) is None else routing.pick_route_repo(route.repos, text)[0]
         elif issue:
             repo = routing.resolve_issue_repo(issue.get("source"), issue.get("repo_ident"))
         else:
@@ -4087,7 +4087,7 @@ class CCAdapter(Adapter):
                    site_capability="", thread_dir=None, judged_bash=False, worktree_root=None, network_probes=(),
                    ssh_floored=False, curl_probe_options=None,
                    browser_config=None, steer_hook=None, companions=False, bus_enabled=None, mail_event_only=False,
-                   mail_account=None, workdir_row=False, require_portcullis=False, portcullis_agent=None):
+                   mail_account=None, workdir_row=False, require_portcullis=False, portcullis_agent=None, max_turns=None):
         if not system_prompt:
             raise ValueError("refusing to spawn without a system prompt (constraint #1: never --bare)")
         # Constraint 4, charter-strip: setting-sources defaults to self.setting_sources ("") so every existing worker
@@ -4102,7 +4102,7 @@ class CCAdapter(Adapter):
         argv = [self.claude_bin, "-p",
                 "--model", model,                         # constraint 3: explicit model, never implicit
                 "--system-prompt", system_prompt,         # constraint 4: charter REPLACE
-                "--max-turns", str(self.max_turns_by_capability.get(capability, self.max_turns)),  # constraint 6: turn cap
+                "--max-turns", str(max_turns or self.max_turns_by_capability.get(capability, self.max_turns)),  # constraint 6: turn cap
                 "--output-format", "json",                # envelope.py parses this
                 "--setting-sources", eff_setting_sources]  # per-route (default "" = charter-blind)
         if effort:                                    # non-default backend (deepseek/glm) sets its thinking level
@@ -4423,6 +4423,28 @@ class CCAdapter(Adapter):
             "<p>Fix the bare <code>repo:</code> line so its first word is an allowed repo, then "
             "re-trigger.</p>"), run_id)
         self._alert_ops(alert, subject=f"reject:{key}")
+
+    def _refuse_kind_repo(self, key, run_id, route, reason, repos, ticket_text):
+        """The ticket's repo is none of this kind's -> no worker, and the ticket says which ones there are. Never raises."""
+        log.warning("%s spawn REJECTED key=%s: %s (no worker cut)", route.row_key, key, reason)
+        self._post_ticket_note(key, (
+            f"<p><b>⏳ WAITING ON YOU:</b> no {html.escape(route.row_key)} worker was spawned: {html.escape(reason)}.</p>"
+            f"{self._read_line_html(routing.declared_line(ticket_text, 'repo:'), routing.declared_repo_token(ticket_text))}"
+            + (self._full_names_html(sorted(repos)) + "<p>Then re-trigger.</p>" if repos else
+               "<p>This kind of work has no repo yet.</p>")), run_id, parked=True)
+        self._alert_ops(f"{route.row_key} worker {key} rejected: {reason}", subject=notify.tag("answer", f"reject:{key}"))
+
+    def _route_repo(self, key, run_id, route, ticket_text, brief):
+        """The repo for this run of a routes.json row with a list of them, or None after saying why there is none. The
+        shared allowlists are asked again at every start. The text of a ticket on another connection came with its event."""
+        if ticket_text is None:
+            ticket_text = (brief.get("issue") or {}).get("body")
+        repo, reason = routing.pick_route_repo(route.repos, ticket_text)
+        if repo and not routing.route_repo_allowed(route.capability, repo):
+            repo, reason = None, f"{repo!r} is not in the allowlist"
+        if repo is None:
+            self._refuse_kind_repo(key, run_id, route, reason, route.repos, ticket_text)
+        return repo
 
     def _code_repo_park(self, key, run_id, headline, detail_html, alert, quiet=False):
         """No worker: tell the author on the ticket (WAITING ON YOU + the operator-wait label) and send one alert DM. `quiet`
@@ -4883,6 +4905,7 @@ class CCAdapter(Adapter):
         # command until torn down. The concurrency cap is acquired PER TURN (see _turn), not held across
         # the idle warm gap, so the cap bounds simultaneous active CC turns, not dormant sessions.
         worktree = None
+        empty_dir = None                                 # the folder of a run without a repo
         infer_note = None                                # "inferred repo X (reason)" note, posted at worker start
         worker = None
         route = None                                     # set below; pre-init so the flush in `finally` is safe
@@ -5260,6 +5283,11 @@ class CCAdapter(Adapter):
                     # routes.json row: the worktree target IS the row's repo. No repo-infer ladder, no row
                     # default fallback; a ticket `repo:` line naming any other repo is refused (fail-closed), and
                     # the row repo is re-checked against its capability's allowlist at spawn.
+                    if getattr(route, "repos", None) is not None:   # a list of repos: the ticket says which one
+                        target_repo = self._route_repo(key, run_id, route, ticket_text, brief)
+                        if target_repo is None:
+                            return
+                        route = routing.replace(route, repo=target_repo)
                     declared = routing.parse_repo_token(ticket_text)
                     allowed = (routing.code_repo_allowed if route.capability == "code"
                                else routing.general_repo_allowed)
@@ -5422,6 +5450,13 @@ class CCAdapter(Adapter):
                             self._alert_ops(f"code worker {key} rejected: repo {target_repo!r} "
                                             f"not in the allowlist (fail-closed)", subject=f"reject:{key}")
                             return
+                # A built-in row's own list (routing overrides, `repos`) narrows the shared one, whichever way the repo
+                # was found: a repo: line, inference, an issue or a merge request.
+                if (not getattr(route, "from_config", False) and getattr(route, "repos", None) is not None
+                        and target_repo not in route.repos):
+                    self._refuse_kind_repo(key, run_id, route, f"{target_repo!r} is not a repo of this kind of work",
+                                           route.repos, ticket_text)
+                    return
                 # Thread the RESOLVED repo through the whole cut/push/MR chain: worktree.make/publish_mr/
                 # mr_diff read the repo from _made[key] (so they follow it automatically), but open_mr derives
                 # the GitLab project from publish["code_repo_path"], so override that key to the resolved repo.
@@ -5702,7 +5737,19 @@ class CCAdapter(Adapter):
                 attempted = True
                 worker_cwd = wd                           # worktree stays None: nothing to remove
                 place = self._note_place(key, route, "")
+            elif getattr(route, "repos", None) == ():
+                # A "read" row without a repo sees the ticket only. Its folder is new and empty, and goes with the run.
+                if route.capability != "read":
+                    raise ValueError("a row without a repo must be capability read")
+                attempted = True
+                worker_cwd = empty_dir = test_environment.empty_dir()       # worktree stays None: no git here
+                place = self._note_place(key, route, "")
             else:
+                if getattr(route, "repos", None) is not None:
+                    target_repo = self._route_repo(key, run_id, route, ticket_text, brief)
+                    if target_repo is None:
+                        return
+                    route = routing.replace(route, repo=target_repo)
                 attempted = True                          # ansible-default row has no spawn-time reject gate
                 place = self._note_place(key, route, (route.repo if getattr(route, "from_config", False)
                                                       else getattr(self.worktree_mgr, "base_repo", None)) or None)
@@ -6162,6 +6209,7 @@ class CCAdapter(Adapter):
                 shutil.rmtree(worker.thread_dir, ignore_errors=True)   # per-worker dir goes with the worker too:
                                                           # runs on every exit path (clean, raised, teardown)
             test_environment.remove_tmpdir(getattr(worker, "test_tmpdir", None))
+            test_environment.remove_tmpdir(empty_dir)
             if getattr(worker, "ssh_tmpdir", None):
                 shutil.rmtree(worker.ssh_tmpdir, ignore_errors=True)
             if getattr(worker, "ssh_control_dir", None):
@@ -6780,6 +6828,8 @@ class CCAdapter(Adapter):
             stream_kw["curl_probe_options"] = tuple(route.curl_probe_options)
         if getattr(route, "workdir", "") or getattr(worker, "readonly_cwd", False):
             stream_kw["workdir_row"] = True              # contain the agent home's project settings (build_argv)
+        if getattr(route, "max_turns", None):            # this row's own limit; the others keep the capability's
+            stream_kw["max_turns"] = route.max_turns
         if getattr(route, "mail_event_only", False):
             stream_kw["mail_event_only"] = True
             stream_kw["mail_account"] = (getattr(worker, "inbox_account", None)
@@ -7011,7 +7061,7 @@ class CCAdapter(Adapter):
         if _detect_turn_cap(out):         # sticky: _run_worker saves a WIP branch at teardown (no MR)
             worker.turn_capped = True
             log.warning("TURN-CAP key=%s: --max-turns %s exhausted", worker.key,
-                        self.max_turns_by_capability.get(capability, self.max_turns))
+                        self.route_max_turns(route, capability))
         # Parse WITHOUT escalating here; escalation is owned by _turn_with_envelope
         # (after the warm re-prompt). A parsed envelope IS the turn-completion signal; pid-exit is a crash.
         parse = getattr(self.envelope_parser, "try_parse", self.envelope_parser)
@@ -7053,6 +7103,11 @@ class CCAdapter(Adapter):
             except Exception:
                 pass                                     # malformed output -> leave session_id unchanged
         return self._inbox_failure(worker, route, worker.run_id) or result
+
+    def route_max_turns(self, route, capability):
+        """Per-route turns win over the capability or global default, in the harnesses that count them."""
+        value = getattr(route, "max_turns", None)
+        return value if value is not None else self.max_turns_by_capability.get(capability, self.max_turns)
 
     def route_wall_clock(self, route, capability):
         """Per-route policy wins over the capability/global default, for every harness."""

@@ -66,7 +66,8 @@ Removing an entry restores its startup value. Bootstrap paths, ports and identit
 ## Batching and limits
 
 Turn caps and time limits per capability are in `config/constraints.json`, not here.
-Per-route `wall_clock_s` overrides are also available in `routes.json` and routing overrides.
+Per-route `wall_clock_s` overrides are also available in `routes.json` and routing overrides, and `max_turns`, a default
+`model`, `repos` and `paused` per row in [routing overrides](routing-overrides.md) or under Settings > Work > Kinds.
 See [wall-clock recovery](wall-clock-recovery.md) for cap precedence and recovery settings.
 
 | Variable | Default | Meaning |
@@ -200,7 +201,7 @@ run escalations or suppression-tail DMs for duplicate calls.
 | `RECEIVE_DEFAULT` | `45` | Seconds a warm worker waits for a follow-up, when `windows.json` has no entry. |
 | `INITIAL_WINDOWS`, `RECEIVE_WINDOWS` | `{}` | JSON maps of subject type to seconds (for example `{"vikunja:task": 5}`), on top of the defaults. |
 | `TICK` | `1` | Seconds between scheduler passes. |
-| `ROW_CONCURRENCY` | unset | Per-row caps, `<row>=<n>,...`. A worker over its row's cap waits in the queue. |
+| `ROW_CONCURRENCY` | unset | Per-row caps, `<row>=<n>,...`. A worker over its row's cap waits in the queue. A cap for `code` also counts `code/ui` and `code/issue`, and with a cap of its own such a row needs a place under both. |
 | `DISPATCH_PRIORITY` | `reviews-first` | Pending MR reviews (including reruns) and valid `continue-mr:` fix rounds precede new tickets on the same repo. Repos are served fairly; a capped/debouncing repo does not hold unrelated repos. `fifo` restores strict durable FIFO and FIFO checkout-lock admission. Other values refuse startup. See [configuration.md](configuration.md#dispatch-priority). |
 | `DISPATCH_METADATA_WAIT` | `5` | Seconds of grace from lookup start before ordinary admission falls back to unknown-target ordering while eligible same-row metadata is still resolving. Shared row-cap groups share the grace; known follow-ups and other rows can dispatch. `0` disables the grace. Only applies to `reviews-first`. |
 | `MAX_SPAWNS_PER_HOUR` | `60` | Warning only: past it, each start logs `BREAKER-WOULD-TRIP`. Nothing is stopped. |
@@ -216,8 +217,8 @@ run escalations or suppression-tail DMs for duplicate calls.
 |---|---|---|
 | `BROKER_MCP_SH` | unset | The tracker script ([tracker-script.md](tracker-script.md)). Unset: no tracker ticket can start a worker. |
 | `MAX_TICKET_TEXT` | `20000` | Positive integer character cap for rendered ticket text, read at startup. Invalid values log an error and use 20000. Related-task embeds are summarized first. Long descriptions that reach this cap disable label/creator trust, even if their metadata fits before the cut. Labelled tickets with untrusted metadata park with a ticket comment and ops alert instead of using the row default. A matching operator-owned repo model pin still runs on its pin without trusting labels. Ownership checks remain fail-closed for comment respawn and `/rerun`; `/rerun` returns 409 with the cause. Shorten the description or increase the cap and restart, then re-trigger. Duplicate fields and fallback renderings also fail closed; raising the cap does not make those trusted. |
-| `VIKUNJA_URL` | unset | API root used by the optional `tools/vikunja_bridge.py` tracker bridge. Required when using that bridge. |
-| `VIKUNJA_TOKEN` | unset | Token used by that bridge. Required, secret: provision only through the environment. |
+| `VIKUNJA_URL` | unset | API root used by the optional `tools/vikunja_bridge.py` tracker bridge. Required when using that bridge. The Settings page also reads labels and people from it. |
+| `VIKUNJA_TOKEN` | unset | Token used by that bridge and for those two lists. Required, secret: provision only through the environment. |
 | `TICKET_URL_TEMPLATE` | unset | Ticket link, `{}` is the id. Unset: plain `#<id>`. |
 | `DASH_INSTANCE_NAME` | unset | Label shown next to the logo on the dashboard. |
 | `PARKED_LABEL_ID` | unset | Tracker label id added when a worker returns `blocked`. Its title also belongs in `handoff_parked_labels`. |
@@ -286,6 +287,9 @@ Replace `<ROW>` below with the routing row key, uppercased with punctuation repl
 | `CODE_GIT_NAME` | `eph-code` | Code row's Git author and committer name. |
 | `CODE_GIT_EMAIL` | `eph-code@noreply.invalid` | Code row's Git author and committer email. |
 | `CODE_GIT_IDENTITY_ENABLED` | on | Code row's identity override; same validation and opt-out rules as above. |
+| `CODE_ISSUE_GIT_NAME` | that of `code` | Git author and committer name for work on issues. |
+| `CODE_ISSUE_GIT_EMAIL` | that of `code` | Git author and committer email for work on issues. |
+| `CODE_ISSUE_GIT_IDENTITY_ENABLED` | that of `code` | Identity override for work on issues. |
 
 These settings are operator configuration, not ticket fields. They override ambient, route and backend
 identity environment variables. They are read at worker launch; restart after changing a settings file.

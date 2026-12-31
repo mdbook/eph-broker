@@ -3,7 +3,9 @@
 The broker ships with a fixed set of rows in `routing.py`. You can add your own (an infrastructure proposer, a docs
 writer, a read-only report) in `config/routes.json` without touching code. Each row says which tickets it picks up, which signed prompt the worker runs, and
 which of the built-in capabilities it gets. Start from `config/routes.example.json`. The same rows can go in the
-`routes:` list of `config/broker.yaml` instead ([configuration.md](configuration.md#the-config-file)).
+`routes:` list of `config/broker.yaml` instead ([configuration.md](configuration.md#the-config-file)). The easiest way is
+**Settings > Work > New kind of work** on the dashboard, which writes the same rows to `settings.json`
+([configuration.md](configuration.md#kinds-of-work)).
 
 ```json
 {
@@ -24,13 +26,14 @@ which of the built-in capabilities it gets. Start from `config/routes.example.js
 | Field | Required | Meaning |
 |---|---|---|
 | `id` | yes | Row name. Lowercase letters, digits and dashes, up to 40 characters. Can't reuse a built-in row's name. |
-| `match` | yes | `{"label": "..."}`, `{"assignee": "..."}` or both. Matching is exact and case-insensitive. With both, the ticket needs the assignee and the label. `"tracker": "<connection>"` beside them names the [connection](trackers.md) they count in, Vikunja without it. A label never starts work from another connection. |
+| `match` | yes | `{"label": "..."}`, `{"assignee": "..."}` or both. Matching is exact and case-insensitive. With both, the ticket needs the assignee and the label. With `"any": true` beside them, one of the two is enough: the row starts on whichever comes first, and while that run waits or works the other one starts no second run. Once it has ended, a later edit of the ticket by a person starts the ticket again, as with every row, also when that edit adds the other one. `"tracker": "<connection>"` beside them names the [connection](trackers.md) they count in, Vikunja without it. A label never starts work from another connection. |
 | `prompt` | yes | `<domain>/<class>`, which means `prompts/<domain>/<class>.md`. It has to be signed in `approved-prompts.json` already. |
 | `capability` | yes | `read`, `code` or `general` (below), or one of your own [site capabilities](#site-capabilities). |
-| `repo` | yes, unless `workdir` is set | Absolute path to the repo the worker gets a throwaway worktree of. It has to be in `CODE_REPO_ALLOWLIST` or `GENERAL_REPO_ALLOWLIST` (see below). |
-| `workdir` | no | Run a `read` row in this fixed directory instead of a worktree, loading its own `CLAUDE.md` and `.claude/` ([below](#running-in-an-agents-home-directory)). Replaces `repo`; set one or the other. |
+| `repo` | yes, or one of the next two | Absolute path to the repo the worker gets a throwaway worktree of. It has to be in `CODE_REPO_ALLOWLIST` or `GENERAL_REPO_ALLOWLIST` (see below). |
+| `repos` | instead of `repo` | A list of absolute paths, when a row may work in more than one repo, or in none ([below](#where-a-row-works)). Each one has to be in the same allowlists. |
+| `workdir` | instead of `repo` | Run a `read` row in this fixed directory instead of a worktree, loading its own `CLAUDE.md` and `.claude/` ([below](#running-in-an-agents-home-directory)). Set only one of `repo`, `repos` and `workdir`. |
 | `agent` | no | Name passed to `FLEET_MODEL_SH` to pick a model. Defaults to the built-in worker of the same capability (`CODE_AGENT`, `GENERAL_AGENT`, or the built-in read-only row's agent name for `read`). |
-| `model` | no | Pin a model for this row (for example `opus`), skipping `FLEET_MODEL_SH`. |
+| `model` | no | Pin a model for this row (for example `opus`), skipping `FLEET_MODEL_SH`. For a default that a ticket may change, set `model` of the row in the [routing overrides](routing-overrides.md) or on the page. |
 | `repo_lock_scope` | no | `phases` (default): same-repo workers edit/test in parallel, while cut, publish and removal are mutually exclusive. `run`: serialize the whole worker run for that repo. Applies to publishing routes. |
 | `wall_clock_s` | no | Positive, finite seconds for this row; absent or `null` inherits the capability/global constraint. Applies to all harnesses. |
 
@@ -98,13 +101,28 @@ no allow and deny lists to add the rules to. The section is read once at startup
 
 ## Where a row works
 
-A config row always works in its own `repo` (or its `workdir`, see the previous section). A `repo:` line in the ticket that names a different repo makes
+A config row always works in its own `repo` (or its `workdir`, see the next section). A `repo:` line in the ticket that names a different repo makes
 the broker refuse the ticket, and the repo inference used by the built-in code worker is skipped. The
 allowlist is checked again at every spawn.
 
+With `repos` the row may work in each repo of the list:
+
+```json
+{"id": "docs", "match": {"label": "eph:docs", "assignee": "docs-bot", "any": true}, "prompt": "code/change-proposer",
+ "capability": "code", "repos": ["/srv/git/docs-site", "/srv/git/handbook"]}
+```
+
+- The ticket says which one, with `repo:/srv/git/handbook` or `repo:handbook`. With a single repo in the list it needs no
+  line. A ticket that names none, or one that isn't in the list, is refused and gets a comment that says so.
+- `CODE_REPO_ALLOWLIST` and `GENERAL_REPO_ALLOWLIST` stay the outer limit. The list can only narrow them, and the broker looks at
+  both again at every start.
+- An empty list (`"repos": []`) lets a `read` row work without a repo, in an empty folder of its own that goes away after the run. It
+  only knows the ticket. A row that changes code can have an empty list too, but every ticket is refused until it has a repo.
+
 That is the same with `match.tracker`: a ticket that starts the row from another [connection](trackers.md) is worked on in the
-row's `repo`, whatever project it is in over there. `ISSUE_REPO_MAP` picks the repo only for the built-in worker for issues, the
-one that a new ticket by one of the connection's `authors` starts.
+row's `repo`, whatever project it is in over there. With several `repos` the `repo:` line in the text of that ticket says which
+one. `ISSUE_REPO_MAP` picks the repo only for the built-in worker for issues, the one that a new ticket by one of the
+connection's `authors` starts.
 
 A row also inherits the built-in worker's backend pin (`CODE_CHANGE_BACKEND`, `GENERAL_BACKEND`, or
 `ANSIBLE_BACKEND` for `read`), so a site-wide pin applies to your rows too.
@@ -185,7 +203,7 @@ needs no assignee. It applies to every loaded label-only row, so there is nothin
 The event is still dropped when the ticket is done, carries a label from `handoff_parked_labels`, already has a
 worker running, or routes to a different row (a built-in label that wins first, for example). Once a worker has
 completed a run on the ticket, later agent updates don't start it again, even with the label still on; a person's
-edit or a `/rerun` does. A row with an `assignee` in its `match` is not started this way.
+edit or a `/rerun` does. A row with an `assignee` in its `match` is not started this way, unless it has `"any": true`: then its label is enough.
 [agent-refire.md](agent-refire.md) has the exact conditions.
 
 ## Loading and signing

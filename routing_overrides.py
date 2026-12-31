@@ -21,6 +21,50 @@ def templates():
     return rows
 
 
+def waiting_routes():
+    """The ids of the routes in settings.json that this broker has not loaded: a kind of work that was added on the page has
+    its limits, name and model from the same save, and the row itself after a restart."""
+    routes = (settings_file.FILE.values or {}).get("routes")
+    return {r["id"] for r in routes if isinstance(r, dict) and isinstance(r.get("id"), str)} \
+        if isinstance(routes, list) else set()
+
+
+def _text_problem(value, most):
+    return not isinstance(value, str) or not value.strip() or len(value) > most or not value.isprintable()
+
+
+def check_row(name, fields, route):
+    """`route` with these overrides, or ValueError. `route` is None for a row that only counts after a restart."""
+    import routing
+    for field, most in EXTRA_TEXT.items():
+        if field in fields and _text_problem(fields[field], most):
+            raise ValueError(f"{field} must be one line of text, {most} characters at most")
+    if type(fields.get("paused", False)) is not bool:
+        raise ValueError("paused must be true or false")
+    if fields.get("model") and fields.get("model_pin"):
+        raise ValueError("set model, which a ticket may change, or model_pin, not both")
+    if "repos" in fields:
+        repos = fields["repos"]
+        if route is None or route.from_config or route.capability not in ("code", "general"):
+            raise ValueError("repos in rows is for built-in rows that change code; a row of your own has its list in routes")
+        if not isinstance(repos, list) or not all(isinstance(r, str) and os.path.isabs(r) for r in repos):
+            raise ValueError("repos must be a list of absolute paths")
+    route = with_fields(route or replace(routing._READ_ROW, row_id=name, from_config=True), fields)
+    if route.default_model:
+        RoutingOverrides._pin_name(route.default_model)
+        routing.on_model(route, route.default_model)          # a harness this row can't have is refused here
+    return route
+
+
+def with_fields(route, fields):
+    """The template `route` with the overrides of its row. `model` is a default, so it takes the place of a pin."""
+    fields = {k: v for k, v in fields.items() if k not in EXTRA_FIELDS}
+    if "model" in fields:
+        model = fields.pop("model")
+        fields = {"model_pin": "", "pin": False, **fields, "default_model": model} if model else fields
+    return replace(route, **fields)
+
+
 def backend_ok(name):
     """True when `name` is a usable spawn-registry backend. Registry metadata only: never opens a backend's
     credential file, so it is safe on a reload or a request thread."""
@@ -82,6 +126,12 @@ def write_grant_codex_fallback(route):
 SAVED_KEYS = ("rows", "trusted_creators", "row_concurrency", "repo_model_pins")      # settings.json may have them too
 PIN_JOBS = ("work", "review")           # a repo pin may name a model for each; a plain model name counts for both
 EDITABLE_ROW_FIELDS = ("backend", "model_pin", "pin")
+EXTRA_TEXT = {"name": 60, "about": 200}          # what the page calls the row and says about it, with the most characters
+EXTRA_FIELDS = ("paused", *EXTRA_TEXT)           # about the row, not about how its worker runs: never on the Route
+# What an issue row without its own value takes from the code row, which it was part of.
+INHERITED = ("backend", "adapter", "model_pin", "pin", "repo_lock_scope", "cc_disable_thinking_local", "cc_fail_fast",
+             "inbox_input_token_limit", "wall_clock_s", "max_turns")
+_MODEL_FIELDS = ("backend", "adapter", "model_pin", "pin", "model")
 CHANGE_AUDIT_MAX = 240                 # actions.audit's target width; a bigger change list is refused, not truncated
 _CLAUDE_ID = re.compile(r"claude-[a-z0-9][a-z0-9.\-\[\]]*")
 
@@ -128,7 +178,9 @@ class RoutingOverrides:
                         name, harness)
 
     @staticmethod
-    def _validate(data):
+    def _validate(data, routes=None):
+        """The overrides themselves, or ValueError. `routes`: the ids of all rows of the owner's after a save, when that
+        save has `routes` too. A row that goes must take its overrides with it."""
         if not isinstance(data, dict) or set(data) - {"rows", "trusted_creators", "row_concurrency", "repo_model_pins"}:
             raise ValueError("expected rows, trusted_creators, row_concurrency and/or repo_model_pins")
         pins = data.get("repo_model_pins", {})
@@ -149,21 +201,30 @@ class RoutingOverrides:
         rows = data.get("rows", {})
         if not isinstance(rows, dict):
             raise ValueError("rows must be an object")
-        rows_by_key = templates()
+        rows_by_key, waiting = templates() if rows else {}, waiting_routes() if routes is None else set(routes)
+        if routes is not None:
+            rows_by_key = {k: r for k, r in rows_by_key.items() if not r.from_config or k in waiting}
+        named = [f["name"].strip().casefold() for f in rows.values() if isinstance(f, dict) and isinstance(f.get("name"), str)]
+        if len(set(named)) < len(named):
+            raise ValueError("two rows have the same name")
         for name, fields in rows.items():
-            if name not in rows_by_key:
+            if name not in rows_by_key and name not in waiting:
                 raise ValueError("unknown row")
             if (not isinstance(fields, dict) or set(fields) - {"backend", "adapter", "model_pin", "repo_lock_scope", "pin",
                                                               "cc_disable_thinking_local", "cc_fail_fast",
-                                                              "inbox_input_token_limit", "wall_clock_s"}
-                    or any((v is not None and type(v) not in (int, float)) if k == "wall_clock_s" else
+                                                              "inbox_input_token_limit", "wall_clock_s", "max_turns",
+                                                              "model", "repos", *EXTRA_FIELDS}
+                    or any(False if k in ("repos", *EXTRA_FIELDS) else
+                           (v is not None and type(v) is not int) if k == "max_turns" else
+                           (v is not None and type(v) not in (int, float)) if k == "wall_clock_s" else
                            (v is not None and type(v) is not bool) if k == "inbox_input_token_limit" else
                            type(v) is not bool if k in ("pin", "cc_disable_thinking_local", "cc_fail_fast") else not isinstance(v, str)
                            for k, v in fields.items())):
-                raise ValueError("row overrides accept backend, adapter, model_pin, repo_lock_scope strings "
-                                 "and pin, cc_disable_thinking_local, cc_fail_fast booleans; "
-                                 "inbox_input_token_limit accepts a boolean or null; wall_clock_s a number or null")
-            route = replace(rows_by_key[name], **fields)  # Route validates the harness.
+                raise ValueError("row overrides accept backend, adapter, model, model_pin, repo_lock_scope strings "
+                                 "and pin, cc_disable_thinking_local, cc_fail_fast, paused booleans; "
+                                 "inbox_input_token_limit accepts a boolean or null; wall_clock_s and max_turns a number "
+                                 "or null; repos a list; name and about a text")
+            route = check_row(name, fields, rows_by_key.get(name))  # Route validates the harness.
             if route.backend and route.backend != "claude" and not backend_ok(route.backend):
                 raise ValueError("unresolvable backend")
         creators = data.get("trusted_creators", [])
@@ -408,8 +469,24 @@ class RoutingOverrides:
                 "rejected": self._bad_stamp is not None}
 
     def apply(self, route):
-        fields = self.reload().get("rows", {}).get(route.row_key, {})
-        return replace(route, **fields) if fields else route
+        fields = self.fields(route.row_key)
+        return with_fields(route, fields) if fields else route
+
+    def fields(self, row):
+        """The overrides that count for a row. An issue row takes what it has none of its own for from the code row."""
+        rows = self.reload().get("rows", {})
+        own = rows.get(row, {})
+        if row != "code/issue" or not rows.get("code"):
+            return own
+        given = {k: v for k, v in rows["code"].items() if k in INHERITED or k == "model"}
+        if any(k in own for k in ("model", "model_pin", "backend")):          # its own model stands on its own
+            given = {k: v for k, v in given.items() if k not in _MODEL_FIELDS}
+        return {**given, **own}
+
+    def extra(self, row):
+        """{"name", "about", "paused"}, what of these the row has."""
+        fields = self.reload().get("rows", {}).get(row or "", {})
+        return {k: fields[k] for k in EXTRA_FIELDS if k in fields}
 
     def repo_pin(self, repo=None, project=None, job="work"):
         """(pattern, model) matching a resolved checkout path or forge namespace/project, for one of PIN_JOBS. Conflicting

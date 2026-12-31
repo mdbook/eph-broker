@@ -18,9 +18,28 @@ import web_files
 ROOT = HERE.parent
 WIDE, NARROW = access_page.WIDE, access_page.NARROW
 ADMIN = {"BROKER_ACCESS_ADMIN": "person:kim"}
-TOKEN, PUSH = "synthetic-gitlab-token", "synthetic-push-token"
+TOKEN, PUSH, TRACKER = "synthetic-gitlab-token", "synthetic-push-token", "synthetic-tracker-token"
+# Made-up instructions for the pictures. They are signed in the folder of the test only.
+PROMPTS = {"code/change-proposer": "You make one code change for one ticket.", "docs/writer": "You keep the handbook up to date.",
+           "general/agent": "You do one task for one ticket.", "mr-review/agent": "You read one merge request and give one answer.",
+           "research/read-only": "You look things up and answer in a comment.\n\nChange nothing. Name the source of every fact. Say it when you are not sure."}
+TICKETS = {"VIKUNJA_URL": "http://tickets.example.com", "VIKUNJA_TOKEN": TRACKER}
 AWAY = [("home/photo-wall", "Pictures on the wall"), ("lab/sensor-box", ""), ("lab/map-tiles", "Maps to look at offline"),
         ("home/recipes", ""), ("lab/weather-log", ""), ("home/budget", "")]
+# What a run of each kind gets, asked of the broker's own code with the settings of a site
+ASK_THE_BROKER = """
+import json, app, coalescer, routing
+from routing_overrides import templates
+broker, out = app.Broker(), {}
+for name, row in templates().items():
+    run, who = row.with_model(), routing.worker_git_identity(row) if row.capability != 'read' else {}
+    out[name] = {'cap': str(coalescer.row_concurrency().get(name.lower(), 'No limit')), 'fixes': str(routing.mr_iteration_max()),
+                 'time': '%g' % round(broker.adapter.route_wall_clock(run, run.capability) / 60, 3), 'turns': str(broker.adapter.route_max_turns(run, run.capability)),
+                 'model': run.backend if run.backend not in ('', 'claude') else run.model,
+                 'git': who.get('GIT_AUTHOR_NAME'), 'mail': who.get('GIT_AUTHOR_EMAIL')}
+print(json.dumps(out), flush=True)
+import os; os._exit(0)
+"""
 # A small program for the module Agents: it only says that it is there.
 MODULE = """
 import http.server, os, socketserver
@@ -43,8 +62,13 @@ class GitLab(http.server.BaseHTTPRequestHandler):
                  "projects": [{"path_with_namespace": p, "description": d, "default_branch": "main",
                                "http_url_to_repo": "https://gitlab.example.com/%s.git" % p} for p, d in
                               [("home/garden-site", "Plants and beds"), ("home/house-docs", "The handbook"), ("lab/tool-shed", ""), *AWAY]]}
+        # the ticket tracker answers here too, at its own address
+        found.update({"/api/v1/labels": [{"id": n, "title": t} for n, t in enumerate(("blocked", "eph:code-change", "eph:docs", "someday"), 1)],
+                      "/api/v1/projects": [{"id": 1, "title": "Home"}],
+                      "/api/v1/projects/1/projectusers": [{"id": n, "username": u, "name": ""} for n, u in enumerate(("eph", "eph-docs", "kim"), 1)]})
         body = json.dumps(found.get(path, [])).encode()
-        self.send_response(200 if TOKEN in (self.headers.get("PRIVATE-TOKEN"), (self.headers.get("Authorization") or "")[7:]) else 401)
+        given = {self.headers.get("PRIVATE-TOKEN"), (self.headers.get("Authorization") or "")[7:]}
+        self.send_response(200 if given & {TOKEN, TRACKER} else 401)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -139,6 +163,7 @@ class Site:
                "BROKER_STREAM_GROUPS_HEADER": "X-Auth-Groups", "BROKER_MODULE_AGENTS_GROUP": "broker-admins",
                "BROKER_MODULE_AGENTS_CMD": "%s %s" % (sys.executable, self.root / "module.py"),
                "BROKER_MODULE_USAGE_UPSTREAM": "http://127.0.0.1:9", "BROKER_MODULE_USAGE_GROUP": "broker-admins", **ADMIN, **self.env}
+        self.env_now = env
         with open(self.root / "broker.log", "a") as log:
             self.process = subprocess.Popen([sys.executable, str(ROOT / "app.py")], env=env, cwd=str(self.root), stdout=log, stderr=log)
         for _ in range(150):
@@ -154,6 +179,16 @@ class Site:
         if self.process and self.process.poll() is None:
             self.process.terminate()
             self.process.wait(timeout=20)
+
+    def prompts(self, texts):
+        """Other instructions than the ones of this repo, from the next restart on."""
+        for name, text in texts.items():
+            path = self.root / "prompts" / (name + ".md")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        signed = self.root / "approved-prompts.json"
+        signed.write_text(json.dumps({n: hashlib.sha256(t.encode()).hexdigest() for n, t in texts.items()}))
+        self.env.update(PROMPTS_DIR=str(self.root / "prompts"), APPROVED_PROMPTS=str(signed))
 
     def restart(self):
         self.stop()
@@ -541,16 +576,17 @@ class SettingsPage(BrowserTest):
             find("deploy-paths"); p.page.locator("#evi").fill('{"a/b": '); p.do("varsave", "deploy-paths")
             p.page.get_by_text("This isn’t valid JSON yet.").wait_for()
             p.page.locator("#evi").fill('{"a/b": {"no_deploy_paths": ["docs/*"]}}'); p.do("varsave", "deploy-paths"); p.done("deploy-paths")
-            find("<ROW>_GIT_NAME"); p.page.locator("#evk").fill("general"); p.page.locator("#evi").fill("eph-helper")
-            p.do("varsave", "<ROW>_GIT_NAME"); p.done("GENERAL_GIT_NAME")
+            find("<ROW>_GIT_IDENTITY_ENABLED"); p.page.locator("#evk").fill("general"); p.do("varflip", "<ROW>_GIT_IDENTITY_ENABLED")
+            self.assertEqual(p.page.locator("#evi").get_attribute("aria-checked"), "false", "it starts from its default, on")
+            p.do("varsave", "<ROW>_GIT_IDENTITY_ENABLED"); p.done("GENERAL_GIT_IDENTITY_ENABLED")
             find("TICK"); p.page.locator("#evi").fill("0"); p.do("varsave", "TICK"); p.page.locator(".eve .err").wait_for()
             self.assertIn("more than 0", p.page.locator(".eve .err").inner_text())
             site.restart(); p.again(); p.ready("sec")
             want = {"CD_RETRY_MAX": 30, "REPO_INFER_SHADOW": not settings_table.find("REPO_INFER_SHADOW").default, "USAGE_CAP_FALLBACK_CHAIN": "sonnet",
-                    "model_denylist": ["old-one", "older-one"], "deploy-paths": {"a/b": {"no_deploy_paths": ["docs/*"]}}, "GENERAL_GIT_NAME": "eph-helper"}
+                    "model_denylist": ["old-one", "older-one"], "deploy-paths": {"a/b": {"no_deploy_paths": ["docs/*"]}}, "GENERAL_GIT_IDENTITY_ENABLED": False}
             now = site.saved()
             self.assertEqual({k: now.get(k) for k in want}, want)
-            for name, shown in (("CD_RETRY_MAX", "30"), ("model_denylist", "old-one, older-one"), ("GENERAL_GIT_NAME", "eph-helper")):
+            for name, shown in (("CD_RETRY_MAX", "30"), ("model_denylist", "old-one, older-one"), ("GENERAL_GIT_IDENTITY_ENABLED", "off")):
                 p.page.locator("#evq").fill(name)
                 self.assertIn(shown, p.page.locator('[data-ev="%s"] .evv' % name).inner_text())
             find("CD_RETRY_MAX"); p.do("varback", "CD_RETRY_MAX"); p.done("back to its default")
@@ -750,13 +786,11 @@ class SettingsPage(BrowserTest):
             self.assertNotIn("beds", p.page.locator("#set-side").inner_text())
             p.do("setback", "repos"); p.do("add"); p.page.locator("#rq").wait_for(); key("Escape")
             p.page.wait_for_function("!document.querySelector('.askd').open && !document.querySelector('dialog.detail-sheet').open")
-            for tab in ("repos", "work", "links", "modules", "display", "all"):
+            for tab in ("repos", "work", "work/limits", "links", "modules", "display", "all"):
                 p.page.evaluate("t => { location.hash = '#settings/' + t; }", tab)
                 if p.page.locator(".askd .btn", has_text="Drop them").is_visible():
                     p.page.locator(".askd .btn", has_text="Drop them").click()
-                p.page.wait_for_function("t => document.querySelector('#tab-settings-' + t).getAttribute('aria-selected') === 'true'", arg=tab)
-                if tab == "work":
-                    p.do("worktab", "limits")
+                p.page.wait_for_function("t => document.querySelector('#tab-settings-' + t).getAttribute('aria-selected') === 'true'", arg=tab.partition("/")[0])
                 nameless = p.page.evaluate("""() => [...document.querySelectorAll('#settings-page :is(input,textarea,button,[role=switch],[role=checkbox])')]
                     .filter(e => !(e.getAttribute('aria-label') || e.labels?.length || e.innerText.trim())).map(e => e.outerHTML.slice(0, 90))""")
                 self.assertEqual(nameless, [], tab)
@@ -830,20 +864,229 @@ class SettingsPage(BrowserTest):
             p.tab("modules"); p.do("setsel", "agents"); p.at("reload", "agents").wait_for()
             p.close()
 
-    def test_the_kinds_of_work_stay_as_they_were(self):
-        with Site() as site:
-            for old in ("#settings/workers", "#settings/groups"):
-                p = Page(self, site, path=old)
-                p.page.locator("#s-rows tr").first.wait_for()
-                self.assertTrue(p.page.locator("#s-caps tr").first.is_visible())
-                self.assertEqual(p.page.locator("#tab-settings-work").get_attribute("aria-selected"), "true")
+    def test_looks_of_the_kinds(self):
+        for size, scheme in ((WIDE, "light"), (NARROW, "light"), (WIDE, "dark"), (NARROW, "dark")):
+            with self.subTest(size=size, scheme=scheme), Site(None, **TICKETS) as site:
+                garden, docs, shed = (str(site.git / n) for n in ("garden-site", "house-docs", "tool-shed"))
+                site.path.write_text(json.dumps({"version": 1, "settings": site.settings(
+                    CODE_REPO_ALLOWLIST=site.at("garden-site", "tool-shed", "house-docs"), ISSUE_AUTHOR_ALLOWLIST="kim,robin", MR_NOTE_AUTHOR_ALLOWLIST="kim",
+                    MR_REVIEW_FULL_PATHS=".github/*,deploy/*", MR_REVIEW_STANDARD_MODEL="sonnet",
+                    routes=[{"id": "docs", "match": {"label": "eph:docs"}, "prompt": "docs/writer", "capability": "code", "repos": [docs]},
+                            {"id": "research", "match": {"label": "eph:research"}, "prompt": "research/read-only", "capability": "read", "repos": []}],
+                    rows={"code": {"repos": [garden, shed], "model": "sonnet"}, "code/ui": {"repos": [garden]}, "code/issue": {"model": "opus"},
+                          "mr-review": {"wall_clock_s": 1200}, "docs": {"name": "Docs writer", "about": "Keeps the handbook up to date", "model": "sonnet"},
+                          "research": {"name": "Research", "about": "Looks things up and answers in a comment", "model": "opus", "wall_clock_s": 2700}},
+                    row_concurrency={"code": 3, "code/ui": 1, "general": 2, "mr-review": 2, "code/issue": 1, "docs": 1})}))
+                site.prompts(PROMPTS); site.restart()
+                p = Page(self, site, size, scheme=scheme, path="#settings/work").ready()
+                close = lambda: None if p.wide else p.do("close")
+                p.page.wait_for_function("!document.querySelector('#settings-page').innerText.includes('…')")
+                p.look("work", full=True)
+                p.do("setsel", "code"); p.look("work-code", full=True); p.do("kindrepo", "code"); p.look("work-add-repo"); p.escape(); close()
+                p.do("setsel", "mr-review"); p.look("work-review", full=True); close()
+                p.do("setsel", "code/issue"); p.look("work-issues", full=True); close()
+                p.do("setsel", "docs"); p.do("combo", "work|label"); p.page.locator(".pop input").fill("docs"); p.look("work-label"); p.escape()
+                p.do("setpick", "work|prompt"); p.look("work-instructions"); p.escape(); p.do("setpick", "work|model"); p.look("work-model"); p.escape(); close()
+                p.do("setsel", "research"); p.fill("work", "name", ""); p.page.locator("#f-work-about").last.click()
+                p.do("setsel", "code") if p.wide else p.do("close")
+                p.page.locator(".askd").wait_for(); p.look("work-ask"); p.page.locator(".askd .btn", has_text="Keep").click()
+                p.do("setsave", "work"); p.look("work-mistake"); p.do("setback", "work"); close()
+                p.do("add", "kind"); p.fill("add", "name", "Weekly report"); p.page.locator("#f-add-about").click(); p.look("work-new", full=True)
+                p.do("setpick", "add|may"); p.look("work-may"); p.escape()
+                p.choose("add", "prompt", "research/read-only"); p.do("setsave", "add"); p.done("made the kind of work Weekly report")
+                if not p.wide:
+                    p.page.evaluate("document.querySelector('.toast.fr').hidden = true; scrollTo(0, 9999)"); p.do("setsel", "weekly-report")
+                p.look("work-made"); p.do("read"); p.page.locator(".askd pre").wait_for(); p.look("work-read"); p.page.locator(".askd .btn").click(); close()
+                p.tab("repos"); p.do("setsel", garden); p.look("work-repo", full=True); close()
+                p.do("setsel", docs); p.look("work-repo-comments", full=True)
                 p.close()
-            p = Page(self, site, path="#settings/work")
-            p.page.locator('[data-set-row="general"][data-field="pin"]').select_option("true")
-            p.page.locator("#toast:not([hidden])").wait_for()
-            self.assertEqual(site.saved()["rows"], {"general": {"pin": True}})
-            p.do("worktab", "limits"); p.fill("limits", "all", "2"); p.save("limits")      # it has seen the other save
-            self.assertEqual((site.saved()["CONCURRENCY"], site.saved()["rows"]), (2, {"general": {"pin": True}}))
+
+    def test_the_kinds_of_work_survive(self):
+        with Site(**TICKETS) as site:
+            garden, docs, shed = (str(site.git / n) for n in ("garden-site", "house-docs", "tool-shed"))
+            for old in ("#settings/workers", "#settings/groups"):
+                p = Page(self, site, path=old).ready()
+                self.assertEqual(p.page.locator("#tab-settings-work").get_attribute("aria-selected"), "true")
+                self.assertFalse(p.page.locator("#s-rows").is_visible(), "one place for each setting")
+                p.close()
+            first = site.saved()
+            p = Page(self, site, path="#settings/work").ready()
+            for words in ("Code changes with a browser", "No browser is set up on the host", "Nobody may start it, so it is off", "Depends on the change"):
+                self.assertIn(words, p.text())
+            # a kind that comes with the broker
+            p.do("setsel", "general")
+            p.fill("work", "name", "Everything else"); p.fill("work", "about", "What is no code change"); p.do("setflip", "work|go")
+            p.choose("work", "model", "opus"); p.do("setflip", "work|ask")
+            for f, v in (("cap", "2"), ("time", "7.5"), ("turns", "60")):
+                p.fill("work", f, v)
+            p.do("combo", "work|git"); p.page.locator(".pop input").fill("eph-helper"); p.page.locator(".pop .mk").click()
+            p.save("work", "changed General. It counts after a restart")
+            now = site.saved()
+            self.assertEqual(now["rows"], {"general": {"name": "Everything else", "about": "What is no code change", "paused": True,
+                                                       "wall_clock_s": 450, "max_turns": 60, "model_pin": "opus"}})
+            self.assertEqual((now["row_concurrency"], now["GENERAL_GIT_NAME"]), ({"general": 2}, "eph-helper"))
+            self.assertEqual({k for k in now if now[k] != first.get(k)}, {"rows", "row_concurrency", "GENERAL_GIT_NAME"}, "nothing else is written")
+            self.assertIn("Paused", p.text())
+            # what starts it, and the reviews
+            p.do("setsel", "code"); p.do("combo", "work|label"); p.pick("eph:docs"); p.save("work", "It counts after a restart")
+            p.do("setsel", "mr-review"); p.fill("work", "smallMax", "500"); p.do("setsave", "work")
+            self.assertEqual(p.page.locator(".err1").first.inner_text(), "Small has to stay under big.")
+            p.fill("work", "smallMax", "30"); p.choose("work", "normal", "sonnet"); p.token("work", "care", "deploy/*"); p.save("work")
+            now = site.saved()
+            self.assertEqual([now[n] for n in ("CODE_ROW_LABEL", "MR_REVIEW_QUICK_MAX_DIFF_LINES", "MR_REVIEW_STANDARD_MODEL", "MR_REVIEW_FULL_PATHS")],
+                             ["eph:docs", 30, "sonnet", "deploy/*"])
+            for restarted in (False, True):
+                if restarted:
+                    site.restart()
+                p.again(); p.ready(); p.do("setsel", "general")
+                self.assertEqual([p.value("work", f) for f in ("name", "about", "cap", "time", "turns")],
+                                 ["Everything else", "What is no code change", "2", "7.5", "60"])
+                self.assertEqual((p.on("setflip", "work|go"), p.on("setflip", "work|ask")), (False, False))
+                self.assertIn("eph-helper", p.at("combo", "work|git").inner_text())
+                self.assertEqual("wait for a restart" in p.text(), not restarted)
+            # back to what the broker comes with
+            for f, v in (("name", "General"), ("about", ""), ("cap", ""), ("time", ""), ("turns", "")):
+                p.fill("work", f, v)
+            p.do("setflip", "work|go"); p.choose("work", "model", ""); p.do("setflip", "work|ask"); p.save("work")
+            self.assertEqual((site.saved()["rows"], site.saved()["row_concurrency"]), ({}, {}))
+            # a repo less for a kind that comes with the broker is a list of its own, the shared one stays
+            p.do("jump", "repos|%s|kinds" % docs); p.do("setsel", shed); p.do("repokind", "repos|code/ui"); p.save("repos")
+            now = site.saved()
+            self.assertEqual((now["rows"], now["CODE_REPO_ALLOWLIST"]), ({"code/ui": {"repos": [garden]}}, first["CODE_REPO_ALLOWLIST"]))
+            p.do("repokind", "repos|code/ui"); p.save("repos"); self.assertEqual(site.saved()["rows"], {})
+            p.close()
+
+    def test_the_grey_values_are_what_the_broker_takes(self):
+        """Every empty field of every kind shows in grey what a run gets. The broker itself says here what that is. A grey value
+        in a field that this test doesn't know fails it: add the field, and what the broker takes for it."""
+        examples = {"about", "label", "who", "fixers", "care", "skip"}         # an example, or a word for nothing
+        with Site(older={"constraints.json": json.dumps({"max_turns": 44, "wall_clock_s": 1500, "max_turns_by_capability": {"code": 90, "mr-review": 33},
+                                                         "wall_clock_by_capability": {"general": 2400, "mr-review": 660}})},
+                  INBOX_ROW_SOURCE="gmail", **TICKETS) as site:       # a kind with limits built in; the public tree has none and only warns
+            garden = str(site.git / "garden-site")
+            more = {"CODE_GIT_NAME": "Code Person", "CODE_GIT_EMAIL": "code@example.com", "routes": [
+                {"id": "research", "match": {"label": "eph:research"}, "prompt": "general/agent", "capability": "read", "repos": []},
+                {"id": "docs", "match": {"label": "eph:docs"}, "prompt": "code/change-proposer", "capability": "code", "repos": [garden]}]}
+            for code in ({}, {"wall_clock_s": 5400, "max_turns": 70, "model": "opus"}, {"max_turns": 71, "model_pin": "haiku"}):
+                with self.subTest(code=code):
+                    site.path.write_text(json.dumps({"version": 1, "settings": site.settings(**more, rows={"code": code} if code else {})}))
+                    site.restart()
+                    env = {**site.env_now, "XDG_STATE_HOME": str(site.root / "asked"), "PYTHONPATH": str(ROOT)}
+                    asked = subprocess.run([sys.executable, "-c", ASK_THE_BROKER], env=env, cwd=str(site.root), capture_output=True, text=True)
+                    self.assertEqual(asked.returncode, 0, asked.stderr[-3000:])
+                    broker = json.loads(asked.stdout.splitlines()[-1])
+                    p = Page(self, site, path="#settings/work").ready()
+                    p.page.wait_for_function("!document.querySelector('#settings-page').innerText.includes('…')")
+                    kinds = p.page.evaluate("[...document.querySelectorAll('#settings-page [data-a=setsel]')].map(e => e.dataset.v)")
+                    self.assertLessEqual({"code", "code/issue", "general", "mr-review", "research", "docs"}, set(kinds))
+                    for kind in kinds:
+                        p.do("setsel", kind)
+                        grey = p.page.evaluate("""() => Object.fromEntries([
+                          ...[...document.querySelectorAll('#set-side [data-f]')].filter(e => e.placeholder && !e.value).map(e => [e.dataset.f, e.placeholder]),
+                          ...[...document.querySelectorAll('#set-side .dd.un')].map(e => [e.dataset.v.split('|')[1], e.innerText.trim()])])""")
+                        if p.at("setpick", "work|model").count() and "The default model" in p.at("setpick", "work|model").inner_text():
+                            p.do("setpick", "work|model")
+                            grey["model"] = p.page.locator(".pop [role=option]").first.inner_text().split("\n")[-1].replace(" today", "").strip()
+                            p.escape()
+                        for field in set(grey) - examples:
+                            self.assertEqual(grey[field], broker[kind].get(field), (kind, field))
+                        if kind != "code":
+                            self.assertLessEqual({"cap", "time", "turns"}, set(grey), kind)
+                        if kind == "code/issue":
+                            self.assertLessEqual({"model", "git", "mail"}, set(grey))
+                    p.close()
+
+    def test_a_repo_says_where_comments_go(self):
+        with Site(**TICKETS) as site:
+            docs, says = str(site.git / "house-docs"), "Comments on a merge request always go to Code changes"
+            p = Page(self, site).ready(); p.do("setsel", docs)
+            side = p.page.locator("#set-side")
+            self.assertTrue(p.on("repokind", "repos|general")); self.assertIn(says, side.inner_text())
+            p.do("repokind", "repos|code"); self.assertNotIn(says, side.inner_text(), "the kind that answers them may work here")
+            p.do("repokind", "repos|code"); p.do("repokind", "repos|general"); self.assertNotIn(says, side.inner_text(), "nobody opens one")
+            p.do("setback", "repos"); p.tab("work"); p.do("add", "kind"); sheet = p.page.locator("dialog.detail-sheet")
+            p.choose("add", "may", "code"); p.token("add", "repos", "garden-site"); self.assertNotIn(says, sheet.inner_text())
+            p.token("add", "repos", "house-docs"); p.escape(); self.assertIn("That kind may not work in house-docs", sheet.inner_text())
+            p.close()
+
+    def test_a_kind_of_your_own(self):
+        with Site(**TICKETS) as site:
+            garden, docs, shed = (str(site.git / n) for n in ("garden-site", "house-docs", "tool-shed"))
+            first = site.saved()
+            p = Page(self, site, path="#settings/work").ready()
+            p.page.wait_for_function("document.querySelector('#settings-page').innerText.includes('eph:code-change')")
+            p.do("add", "kind"); p.do("setsave", "add")
+            self.assertIn("It needs a name.", p.page.locator("dialog.detail-sheet").inner_text())
+            self.assertIn("Pick a label or a person.", p.page.locator("dialog.detail-sheet").inner_text())
+            p.fill("add", "name", "Code UI"); self.assertIn("eph:code-ui", p.at("combo", "add|label").inner_text(), "the label follows the name")
+            p.do("setsave", "add"); self.assertIn("Code changes with a browser already starts on that.", p.page.locator("dialog.detail-sheet").inner_text())
+            p.do("combo", "add|label"); p.page.locator(".pop input").fill("weekly"); p.page.locator(".pop .mk").click()
+            p.do("combo", "add|who"); p.pick("eph-docs"); p.fill("add", "about", "Looks at both")
+            p.choose("add", "may", "code"); self.assertIn("Code changes", p.at("setpick", "add|prompt").inner_text(), "instructions that fit")
+            p.do("setsave", "add"); self.assertIn("To change code it needs a repo.", p.page.locator("dialog.detail-sheet").inner_text())
+            p.token("add", "repos", "tool-shed"); p.token("add", "repos", "house-docs"); p.escape()
+            p.do("setsave", "add"); p.done("made the kind of work Code UI. It counts after a restart.")
+            now = site.saved()
+            self.assertEqual(now["routes"], [{"id": "code-ui-2", "match": {"label": "weekly", "assignee": "eph-docs", "any": True},
+                                              "prompt": "code/change-proposer", "capability": "code", "repos": [shed, docs]}], "never an id that is taken")
+            self.assertEqual(now["CODE_REPO_ALLOWLIST"], ":".join((garden, shed, docs)))
+            self.assertEqual(now["rows"], {"code-ui-2": {"name": "Code UI", "about": "Looks at both"}, "code": {"repos": [garden, shed]},
+                                           "code/ui": {"repos": [garden, shed]}}, "the others get no repo more by it")
+            self.assertEqual(now["row_concurrency"], {"code-ui-2": 1})
+            for restarted in (False, True):
+                if restarted:
+                    site.restart()
+                p.again(); p.ready(); p.do("setsel", "code-ui-2")
+                side = p.page.locator("#set-side").inner_text()
+                for words in ("Yours", "weekly", "eph-docs", "house-docs", "tool-shed", "Signed", "Delete this kind of work"):
+                    self.assertIn(words, side)
+                self.assertNotIn("garden-site", side)
+            # the instructions to read, one repo more by the link, and a model a ticket may change
+            p.do("read", "code/change-proposer"); p.page.locator(".askd pre").wait_for()
+            self.assertGreater(len(p.page.locator(".askd pre").inner_text()), 200); p.page.locator(".askd .btn").click()
+            p.do("kindrepo", "code-ui-2"); p.pick(garden); p.page.wait_for_function("location.hash === '#settings/repos'")
+            self.assertTrue(p.on("repokind", "repos|code-ui-2")); p.save("repos", "It counts after a restart")
+            p.tab("work"); p.do("setsel", "code-ui-2"); p.choose("work", "model", "opus")
+            if not p.on("setflip", "work|ask"):
+                p.do("setflip", "work|ask")
+            p.save("work")
+            now = site.saved()
+            self.assertEqual((sorted(now["routes"][0]["repos"]), now["rows"]["code-ui-2"]["model"]), ([garden, docs, shed], "opus"))
+            # a second one that only reads and has no repo; then both go, and everything is as it was
+            p.do("add", "kind"); p.fill("add", "name", "Research"); p.do("setsave", "add")
+            self.assertIn("Pick the instructions.", p.page.locator("dialog.detail-sheet").inner_text(), "never picked for you when none is meant for it")
+            p.choose("add", "prompt", "general/agent"); p.do("setsave", "add"); p.done("made the kind of work Research")
+            self.assertEqual({k: site.saved()["routes"][1][k] for k in ("id", "match", "capability", "repos")},
+                             {"id": "research", "match": {"label": "eph:research"}, "capability": "read", "repos": []})
+            site.restart(); p.again(); p.ready()
+            for kind in ("research", "code-ui-2"):
+                p.do("setsel", kind); p.do("kinddrop", kind); p.page.locator(".askd .btn", has_text="Delete it").click(); p.done("deleted the kind of work")
+            now = site.saved()
+            self.assertEqual({k: v for k, v in now.items() if v}, {k: v for k, v in first.items() if v})
+            p.close()
+
+    def test_the_kinds_and_the_connections_together(self):
+        """Whose issues count is on each connection, and a kind that starts in one of them stays there when its label changes."""
+        with bugs_site(TRACKER_BUGS_TOKEN=TOKEN, TRACKER_BUGS_WEBHOOK_SECRET="synthetic-bugs-secret", **TICKETS) as site:
+            url = "http://127.0.0.1:%d" % site.gitlab.server_port
+            route = {"id": "crashes", "match": {"label": "crash", "tracker": "bugs"}, "prompt": "general/agent", "capability": "read", "repos": []}
+            site.path.write_text(json.dumps({"version": 1, "settings": site.settings(
+                ISSUE_AUTHOR_ALLOWLIST="kim", routes=[route],
+                trackers=[{"name": "bugs", "kind": "bugs", "title": "Bug tracker", "url": url, "authors": ["robin"], "bot": "bot"}])}))
+            site.restart()
+            p = Page(self, site, path="#settings/work").ready()
+            p.do("setsel", "code/issue"); side = p.page.locator("#set-side")
+            for words in ("GitLab issues", "Only by kim", "Bug tracker", "Only by robin"):
+                self.assertIn(words, side.inner_text())
+            p.do("setsel", "crashes"); self.assertIn("Only tickets in Bug tracker count", side.inner_text())
+            p.do("combo", "work|label"); p.page.locator(".pop input").fill("broken"); p.page.locator(".pop .mk").click()
+            p.save("work", "It counts after a restart")
+            self.assertEqual(site.saved()["routes"][0]["match"], {"label": "broken", "tracker": "bugs"})
+            site.restart(); p.again(); p.ready(); p.do("setsel", "crashes"); self.assertIn("Only tickets in Bug tracker count", side.inner_text())
+            # from the kind to the people of the connection
+            p.do("setsel", "code/issue"); p.do("jump", "links|bugs|authors")
+            p.page.wait_for_function("document.activeElement.id === 'f-links-authors'")
+            self.assertEqual(p.page.evaluate("location.hash"), "#settings/links")
             p.close()
 
     def test_a_page_that_does_not_load(self):
@@ -876,7 +1119,7 @@ class SettingsPage(BrowserTest):
             hosts = {n for n, s in settings_table.SETTINGS.items() if settings_table.on_host(s)}
             self.assertEqual([n for n, at in places if at and n in hosts], [], "no form for what only the host may change")
             p.close()
-        for name in ("settings.js", "settings.css", "settings-data.js", "settings-names.js"):
+        for name in ("settings.js", "settings.css", "settings-data.js", "settings-names.js", "settings-work.js"):
             self.assertIn(name, web_files.NAMES)
 
 

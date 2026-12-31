@@ -578,7 +578,8 @@ def mcp_server_paths(row, launch=()):
     the home directory or the broker's state would open far more than one server's login, so it is refused. So is
     anything under a hidden path: hides win over every bind, and the server would find nothing there.
     """
-    entry = mcp_server_rows().get(row, {})
+    rows = mcp_server_rows()
+    entry = rows.get(row, rows.get("code", {}) if row == "code/issue" else {})     # issues were part of code before
     hidden = hidden_paths()
     out = {"read": [], "write": []}
     for kind, exists in (("read", os.path.isfile), ("write", os.path.isdir)):

@@ -2,6 +2,7 @@
 /* text boxes, like the dropdown buttons */
 :where(.fr) .inp{display:block;width:100%;min-width:0;height:var(--ctl);padding:0 12px;border:1px solid var(--line);border-radius:8px;background:var(--s1);color:var(--t1);font:inherit;font-size:14px;appearance:none}
 :where(.fr) textarea.inp{height:auto;padding:8px 12px;line-height:1.45;resize:vertical;font-family:inherit}
+:where(.fr) textarea.inp[rows="1"]{min-height:var(--ctl);padding:7px 12px;field-sizing:content;resize:none;overflow:hidden}
 :where(.fr) .inp::placeholder, :where(.fr) .search::placeholder{color:var(--t2);opacity:1}
 :where(.fr) .inp:hover{border-color:color-mix(in srgb,var(--t1) 28%,var(--line))}
 :where(.fr) :is(.inp,.dd,.sw,.ck):disabled{opacity:.6}
@@ -9,7 +10,7 @@
 :where(.fr) .unit>span{flex:none;font-size:13px;color:var(--t2)}
 :where(.fr) .unit>span:empty{display:none}
 :where(.fr) .hint{margin:6px 0 0}
-:where(.fr) :is(.hint,.ln .sub,.words) .lnk{display:inline;min-height:0;font-size:inherit;text-align:left}
+:where(.fr) :is(.hint,.ln .sub,.words,.ofr,.blt) .lnk{display:inline;min-height:0;font-size:inherit;text-align:left}
 :where(.fr) .warn{color:var(--wait)}
 :where(.fr) .ro{margin:0;font-size:14px}
 :where(.fr) code{font-size:12.5px;overflow-wrap:anywhere}
@@ -25,6 +26,18 @@
 :where(.fr) .ac .via, :where(.fr) .ac .f .via{margin:0}
 :where(.fr).detail-sheet .ac>:is(.rule,.f):first-child, :where(.fr).detail-sheet .ac>h3 + .rule{margin-top:0;padding-top:0;border-top:0}
 
+/* a kind of work */
+:where(.fr) .two.even{grid-template-columns:repeat(2,minmax(0,1fr))}
+:where(.fr) .three{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+:where(.fr) .three .f{margin:0}
+:where(.fr) .side .two{align-items:start}
+:where(.fr) .rule h5{margin:0 0 12px;font-size:14px;font-weight:600}
+:where(.fr) .rule>h5 + *{margin-top:0}
+:where(.fr) .rule>.f + .blt{margin-top:6px}
+:where(.fr) .blt ul{margin:6px 0 0;padding:0 0 0 18px;font-size:13px;color:var(--t2)}
+:where(.fr) .ticks .wd{grid-column:1/-1}
+:where(.fr) .pst{display:flex;align-items:center;justify-content:space-between;gap:12px}
+
 /* top row and tables */
 :where(.fr) .cols.one{grid-template-columns:minmax(0,1fr)}
 :where(.fr) .via a.lnk{align-self:center;display:inline-flex;align-items:center}
@@ -33,6 +46,10 @@
 :where(.fr) .t-repos th:nth-child(1){width:24%}
 :where(.fr) .t-repos th:nth-child(2){width:27%}
 :where(.fr) .t-repos th:nth-child(4){width:14%}
+:where(.fr) .t-work th:nth-child(1){width:37%}
+:where(.fr) .t-work th:nth-child(2){width:19%}
+:where(.fr) .t-work th:nth-child(4){width:12%}
+:where(.fr) .cond{line-height:1.75}
 :where(.fr) .t-links th:nth-child(1){width:38%}
 :where(.fr) .t-links th:nth-child(2){width:26%}
 :where(.fr) .whot .stw{white-space:normal;align-items:flex-start}
@@ -148,6 +165,8 @@
 :where(.fr).askd::backdrop{background:color-mix(in srgb,black 45%,transparent)}
 :where(.fr).askd h2{margin:0 0 8px;font-size:18px;font-weight:650;overflow-wrap:anywhere;outline:0}
 :where(.fr).askd p{margin:0;color:var(--t2);font-size:14px}
+:where(.fr).askd pre{margin:12px 0 0;max-height:50vh;overflow:auto;padding:14px;border-radius:8px;background:var(--s2);font-size:13.5px;line-height:1.55;font-family:inherit;white-space:pre-wrap;overflow-wrap:anywhere}
+:where(.fr).askd p .stw{margin-right:8px;color:var(--t1)}
 :where(.fr).askd .words{margin:0 0 14px}
 :where(.fr).askd .words b{font-weight:600}
 :where(.fr).askd .acts{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:20px}
@@ -259,6 +278,10 @@
   :where(.fr) .setm{margin-top:4px}
   :where(.fr) .inp{height:44px;font-size:16px}
   :where(.fr) textarea.inp{height:auto}
+  :where(.fr) textarea.inp[rows="1"]{min-height:44px;padding:10px 12px}
+  :where(.fr) .two.start{grid-template-columns:minmax(0,1fr)}
+  :where(.fr) .three{gap:8px}
+  :where(.fr) .three .control-label{white-space:nowrap;font-size:11.5px}
   :where(.fr) .acc{margin-top:16px;padding-bottom:24px}
   :where(.fr) .bar.at.one{flex-wrap:nowrap}
   :where(.fr) .bar.at.one .atr{width:auto;flex:none}

@@ -87,6 +87,18 @@ settings:
 #     capability: read
 #     workdir: /srv/agents/design
 #     model: opus
+#   # starts on its label or its person, and the ticket says which of the repos (docs/routes.md#where-a-row-works)
+#   - id: handbook
+#     match: {label: "eph:handbook", assignee: handbook-bot, any: true}
+#     prompt: code/change-proposer
+#     capability: code
+#     repos: [/srv/git/docs-site, /srv/git/app]
+#   # only reads, and needs no repo
+#   - id: research
+#     match: {label: "eph:research"}
+#     prompt: research/read-only
+#     capability: read
+#     repos: []
 
 # Your own capabilities (docs/routes.md#site-capabilities): a built-in base (read, code or general) plus extra
 # rules appended to its allow and deny lists. The base's deny list always wins. Read at startup.

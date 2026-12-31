@@ -1,17 +1,134 @@
-# Tracker adapters (design)
+# Trackers and connections
 
-Status: steps 1 and 2 of the migration plan (ticket refs, the interface and the Vikunja adapter) are built. The
-rest is the plan for letting the broker talk to more ticket trackers without each user writing their own glue.
+The broker takes tickets from connections. Three are always there: `vikunja`, `gitlab` and `github`, with the settings,
+secrets and addresses from [configuration.md](configuration.md). You can add more, also a second one of the same provider,
+and a new provider is one file in `trackers/`. The first half of this page is how that works today. The second half,
+from [The design](#the-design) on, has the reasons and what is still to come.
 
-Incremental implementation note: GitLab issue write-back is now built, and the first
-[native GitHub Issues increment](github-issues.md) adds signed `issues.opened` intake and summary comments
-using the existing forge route/settings. That page lists the adapters and exact setup/limits. The
-configured registry, generic endpoint, GitHub PR workflow and Jira/direct Vikunja intake below remain a
-design, not shipped configuration. GitHub PR payloads are explicitly ignored until the safe review route exists.
+## Add a connection
+
+The easy way is **Settings > Connections > Add a connection**. It asks for what the provider needs, then lists the steps for
+the other side: the secrets to set on the host, the address to enter there, and a test. It is the setting `trackers`, which
+you can also write by hand, in `settings.json` or as `trackers:` in the [config file](configuration.md#the-config-file):
+
+```json
+{"version": 1, "settings": {
+  "trackers": [
+    {"name": "github-work", "kind": "github", "title": "GitHub at work", "authors": ["kim"], "bot": "kim-bot"}
+  ],
+  "ISSUE_REPO_MAP": "github-work:acme/app=/srv/git/app"
+}}
+```
+
+| Key | Meaning |
+|---|---|
+| `name` | Small letters, digits and dashes, up to 40. It is the first part of every ticket ref (`github-work:acme/app#7`), so it can't be changed later without losing track of open tickets |
+| `kind` | The provider: `github`, or the `kind` of an adapter you added. Vikunja and GitLab issues can be there only once |
+| `title` | What the Settings page calls it |
+| `authors` | Whose new tickets start work, in any letter case. **An added connection without it starts nothing** |
+| `off` | `true` switches one of the first three off. An added one you take out of the list |
+| the rest | The fields of that provider. For GitHub, `bot` is the account whose issues are ignored |
+
+It counts after a restart. A wrong list stops the broker from starting, with the reason, and the Settings page doesn't save one.
+
+**Secrets.** Each added connection has its own, and their names follow from its name: `TRACKER_GITHUB_WORK_TOKEN` and
+`TRACKER_GITHUB_WORK_WEBHOOK_SECRET` for the one above. They go in the broker's [environment file](configuration.md#secrets).
+The fixed start `TRACKER_` means that no connection can be named so that it reads another secret of the host. Workers don't get
+them.
+
+**Address.** The other side sends to `POST /tracker/<name>`. `/tracker/github` and `/tracker/gitlab` are the same as
+`/webhooks/github` and `/webhooks/gitlab`, which keep working.
+
+| Answer | When |
+|---|---|
+| 404 | No connection has this name, or it is off |
+| 401 | The signature is missing or wrong, or the secret is not set on the host |
+| 413, 400 | The body is too large, or no JSON |
+| 200 | Accepted. `subject_keys` has the tickets it was about; an empty list means that nothing in it counts |
+
+**The first three** keep their settings. An entry for one of them in `trackers` only adds to it: `{"name": "github", "kind":
+"github", "authors": ["kim"]}` gives GitHub its own list. Without `authors` there, `ISSUE_AUTHOR_ALLOWLIST` counts for GitHub and
+GitLab as before. That list never counts for a connection you added.
+
+**What starts work.** A new ticket by one of the `authors` starts the worker for issues, in the repo that `ISSUE_REPO_MAP`
+names for `<connection>:<project>`. A label or an assigned person starts a row of [routes.json](routes.md) that names the
+connection in `match.tracker`. Such a row works in its own `repo`, not in the one from `ISSUE_REPO_MAP`. Rows without it count in
+Vikunja only, so a label in one tracker never starts work that belongs to another. A provider without `authors` starts work only on
+a label or an assigned person: a new ticket that already carries the label starts nothing there.
+
+## Write an adapter
+
+One file in `trackers/`, for example `trackers/bugs.py`. The broker loads every file in that folder at the start, and the class
+says what the provider is. The Settings page draws its row, form, checks and steps from `about`, so there is no page code to
+write. `tests/made_up_tracker.py` is a complete small one that the tests run.
+
+```python
+import hashlib, hmac
+import trackers
+
+@trackers.provider
+class BugsTracker(trackers.Tracker):
+    name = kind = "bugs"
+    about = {
+        "name": "Bug tracker", "noun": "bug", "starts": ["label", "new"],
+        "can": {"comment": True, "label": "Not built yet", "assign": "It has no people"},
+        "fields": [{"f": "url", "as": "web", "label": "Address", "need": True}, trackers.AUTHORS,
+                   {"f": "bot", "as": "who", "label": "The broker's account there", "none": "Nobody"}],
+        "maps": {"label": "Projects in the bug tracker", "add": "Add a project", "like": r"^[a-z]+/[a-z]+$",
+                 "bad": "is not a project there. Write it as team/project."},
+        "secrets": [{"key": "token", "use": "Reads and writes bugs", "env": "TOKEN"},
+                    {"key": "webhook", "use": "Checks what the bug tracker sends", "env": "WEBHOOK_SECRET"}],
+        "where": "In the bug tracker under Hooks."}
+
+    def verify(self, headers, raw):
+        secret = self.secret("webhook")
+        want = hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+        return bool(secret) and hmac.compare_digest(want.encode(), (headers.get("X-Bugs-Signature") or "").encode())
+
+    def normalize(self, headers, payload): ...
+    def is_self(self, evt): ...
+    def comment(self, ref, html_body, run_id): ...
+    def test(self): ...
+```
+
+What `about` can have:
+
+| Key | Meaning |
+|---|---|
+| `name`, `noun` | What the provider is called, and what a ticket is called there |
+| `starts` | What can start work: `label`, `person` (an assigned person), `new` (a new ticket). `new` needs `trackers.AUTHORS` in `fields` |
+| `can` | `comment`, `label`, `assign`: `True`, or a sentence that says why not. The page shows both |
+| `fields` | The settings of one connection. `f` is the key in `trackers`. `as` is `web` (an address), `link` (one with `{}` in it), `text`, `list` or `who` (one account). `label`, `hint`, `none` (what empty means), `add`, `ph` (an example) and `need` are for the form |
+| `secrets` | `key` is what `self.secret(key)` finds it by, `env` the end of its name on the host, `use` what it is for |
+| `where` | Where the broker's address goes over there |
+| `maps` | Its tickets name a project, so each repo on the page says which one: `label`, `add`, and a pattern `like` with the sentence `bad` |
+| `site` | The address to show when there is no field for one |
+| `note` | One more sentence that somebody has to know |
+| `only` | There can be just one connection, and why |
+
+What the methods have to do is under [The Tracker interface](#the-tracker-interface). Three rules decide whether it is safe:
+
+- `verify` returns `True` only for a good signature. No secret, no header or an error is a no. It gets the raw bytes.
+- `is_self` returns `True` for whatever the broker may have written itself, **also when the adapter can't tell**. Without the
+  method everything is dropped.
+- Read secrets with `self.secret(key)` when you need them. Never log them, and never follow a redirect with a token
+  (`trackers.NoRedirect`). `trackers.ask` does both for `test()`.
+
+The broker takes only `event_name`, `repo`, `issue`, `title`, `body`, `web_url`, `doer`, `labels` and `assignees` from an event,
+and sets the source itself. So an adapter can't speak for another connection. An event without a `doer` is dropped.
+`event_name` is `issues.opened` for a new ticket, `issue.labeled` for a label and `issue.assigned` for a person.
+
+An adapter is code that runs inside the broker with all its secrets. Read one before you add it.
+
+## The design
+
+Built: ticket refs, the interface, the adapters for Vikunja, GitLab and GitHub issues, the list of connections and their
+address. Still a plan: GitHub pull requests, Jira, and Vikunja without a tap. GitHub PR payloads are ignored until there is a
+safe way to review them. [github-issues.md](github-issues.md) lists what each adapter covers.
 
 ## Why
 
-Today the broker knows two trackers. Vikunja tickets arrive through a tap at `POST /event` and every
+Before the refs the broker knew two trackers. Vikunja tickets arrive through a tap at `POST /event` and every
 write goes through one script (`BROKER_MCP_SH`) with Vikunja tool names and integer ids. GitLab issues
 arrive at `POST /webhooks/gitlab`, and the broker only comments on them (`trackers/gitlab.py`). GitHub opened issues arrive at
 `POST /webhooks/github` ([github-issues.md](github-issues.md)). Adding a tracker means touching a dozen files, because
@@ -122,37 +239,13 @@ Every write returns `bool` and never raises, matching `poster.py`.
 
 ## Registry and intake
 
-Enabled trackers are listed in `config/trackers.json`, loaded and checked at startup the same way as
-`routes.json`: any problem stops the broker from starting.
+Built, as the setting `trackers` and `POST /tracker/<name>`: see [Add a connection](#add-a-connection). An earlier version
+of this plan had a file `config/trackers.json` in which each entry named its environment variables. The names now follow from the
+connection instead, because a list that can be changed on a page must not be able to point at any secret of the host.
 
-```json
-{
-  "trackers": [
-    {"name": "vikunja", "kind": "vikunja", "mcp_sh_env": "BROKER_MCP_SH"},
-    {"name": "gitlab", "kind": "gitlab", "secret_env": "GITLAB_WEBHOOK_TOKEN",
-     "token_env": "GITLAB_ISSUE_TOKEN", "authors": ["owner"]},
-    {"name": "github", "kind": "github", "secret_env": "GITHUB_WEBHOOK_SECRET",
-     "token_env": "GITHUB_TOKEN", "bot_login": "my-eph-bot", "authors": ["owner"]}
-  ]
-}
-```
-
-With no file, the broker registers `vikunja` and `gitlab` from today's settings, so existing installs don't
-change. Names must be unique, lowercase and free of `:`. `*_env` fields name environment variables and never
-hold the secret. Two instances of one kind are fine (`github` and `github-work`), and the ref prefix keeps
-them apart.
-
-Intake gets one generic endpoint, `POST /tracker/<name>`:
-
-1. Unknown name: 404.
-2. `verify(headers, raw)` fails: 401.
-3. Body isn't JSON: 400.
-4. `normalize` returns events. Each one goes through `Broker.ingest`, the same path as today. The reply
-   lists the subject keys.
-
-`POST /webhooks/gitlab` becomes an alias for `POST /tracker/gitlab`, and its CD pipeline branch stays where it
-is. `POST /event` stays for taps that already send normalized events (the Vikunja tap). It keeps its HMAC
-check and gains an optional `ref` field.
+`POST /webhooks/gitlab` keeps its CD pipeline branch. `POST /event` stays for taps that already send normalized
+events (the Vikunja tap), with its HMAC check. An event there can't claim to come from an added connection. Still a plan: an
+optional `ref` field on it.
 
 `POST /rerun` accepts `{"ref": "github:owner/repo#45"}` and keeps `{"task_id": 42}` as an alias for
 `vikunja:task:42`.
@@ -259,7 +352,7 @@ proving Vikunja argv and GitLab behavior are unchanged.
      `envelope_parser.escalate`, which comments with `poster.post_comment` directly (wired in `app.py`).
      `site_env.ticket_url` is already behind `Tracker.url`, with `TICKET_URL_TEMPLATE` kept as the Vikunja
      adapter's setting.
-3. Registry and endpoint. `config/trackers.json`, the loader, `POST /tracker/<name>`, the `/webhooks/gitlab`
+3. (Built, as the setting `trackers`.) Registry and endpoint. The loader, `POST /tracker/<name>`, the `/webhooks/gitlab`
    alias, and `ref` on `/rerun`. Add `GitLabTracker` with intake moved from `forge.py` and new write-back
    (issue notes, labels), off unless `token_env` is set. Per-tracker window lookup in `coalescer._win`
    falls back to the tracker name.
@@ -282,7 +375,7 @@ grant file by the integer id and an external wrapper reads it), the launcher row
 - GitHub PR fixtures: a stranger's `pull_request.opened` and a stranger's comment start nothing, a listed
   commenter on a stranger's PR starts a review, `synchronize` only forwards, a fork PR never gets a change
   row, and a review's run marker survives `review` then `normalize`.
-- Parity tests: with no `trackers.json`, the Vikunja tool-call JSON and the GitLab intake results are
+- Parity tests: without the setting `trackers`, the Vikunja tool-call JSON and the GitLab intake results are
   identical to today's, on the existing fixtures.
 - Writes are tested against a stub HTTP server and a stub `BROKER_MCP_SH`. No test touches a real tracker.
 

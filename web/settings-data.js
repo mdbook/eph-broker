@@ -30,34 +30,72 @@ export const FIELDS = {
     first: ['windows'], warm: ['windows'], hold: ['hold_labels'], tries: ['WORKER_TRY_LIMIT'], r1: ['API_OVERLOAD_RETRY_DELAYS_S'], r2: ['API_OVERLOAD_RETRY_DELAYS_S'], r3: ['API_OVERLOAD_RETRY_DELAYS_S'],
     save: ['WORKER_SAVE_COMMITS_ON_FAILURE'], again: ['WORKER_AUTO_CONTINUE_ON_WALL_CLOCK', 'WORKER_AUTO_SALVAGE_ON_WALL_CLOCK']},
   any: {find: ['REPO_INFER_ENABLED'], home: ['GENERAL_REPO', 'GENERAL_REPO_PATH'], deny: ['REPO_DENY'], named: ['REPO_TIER_B']},
-  repos: {kinds: ['CODE_REPO_ALLOWLIST', 'GENERAL_REPO_ALLOWLIST', 'ISSUE_REPO_MAP'], from_gitlab: ['ISSUE_REPO_MAP'], from_github: ['ISSUE_REPO_MAP'], aka: ['repo-aliases'], test: ['CODE_REPO_RUNNERS', SEEDS],
+  repos: {kinds: ['CODE_REPO_ALLOWLIST', 'GENERAL_REPO_ALLOWLIST', 'ISSUE_REPO_MAP'], aka: ['repo-aliases'], test: ['CODE_REPO_RUNNERS', SEEDS],
     merge: ['CD_ENABLED', 'CD_REPO_ALLOWLIST', 'AUTO_MERGE_REPOS'], pin: ['repo_model_pins'], rpin: ['repo_model_pins']},
   display: {name: ['DASH_INSTANCE_NAME'], replies: ['AGENTDIR_QUICK_REPLIES'], think: ['CC_SHOW_THINKING_SUMMARIES']},
   modules: {on: ['BROKER_MODULES'], name: ['_LABEL'], streams: ['_MAX_STREAMS']}};
 export const KIND = {code: 'Code changes', general: 'General', issues: 'Issue fixes'};
 const MODULE = /^BROKER_MODULE_([A-Z][A-Z0-9_]*?)_(CMD|UPSTREAM|LABEL|MAX_STREAMS)$/;
 export const envOf = (id) => 'BROKER_MODULE_' + id.toUpperCase();
-export const settingsOf = (k, f, id) => (FIELDS[k]?.[f.replace(/\..*/, '')] || []).map((n) => n[0] === '_' ? envOf(id) + n : n);
+export const settingsOf = (k, f, v) => k === 'links' ? linkSettings(v, f) : f.startsWith('from_') ? ['ISSUE_REPO_MAP'] : (FIELDS[k]?.[f.replace(/\..*/, '')] || []).map((n) => n[0] === '_' ? envOf(v?.id) + n : n);
 // The form and the field a setting is changed in, as 'form|which one|field'; '' when that is All settings itself.
 export function placeOf(name){
-  if(['rows', 'row_concurrency'].includes(name)) return 'kinds||';
+  if(['rows', 'row_concurrency'].includes(name)) return 'kinds||'; if(name === LIST) return 'links||';
+  const at = linkPlace(name); if(at) return at;
   const m = MODULE.exec(name); if(m) return m[2] === 'LABEL' ? 'modules|' + m[1].toLowerCase() + '|name' : m[2] === 'MAX_STREAMS' ? 'modules|' + m[1].toLowerCase() + '|streams' : '';
   if(/^BROKER_MODULE_<NAME>_(LABEL|MAX_STREAMS)$/.test(name)) return 'modules||' + (name.endsWith('LABEL') ? 'name' : 'streams');
   for(const [k, fs] of Object.entries(FIELDS)) for(const [f, l] of Object.entries(fs)) if(l.includes(name)) return k + '||' + f;
   return '';
 }
 
+/* ---- connections. What a provider says about itself comes from the broker (settings_links.py), and nothing here knows one by
+   name. A field with a `setting` changes that setting. Every other one is a key of the connection's entry in the list `trackers`. */
+const LIST = 'trackers', PEOPLE = 'ISSUE_AUTHOR_ALLOWLIST', OPENED = 'MR_ROUTINE_OPS_DM', NOBODY = {jobs: [], providers: [], links: [], ways: {}, taken: []};
+let conn = NOBODY;
+export const JOBS = () => conn.jobs, PROVIDERS = () => conn.providers, WAYS = () => conn.ways, TAKEN = () => conn.taken;
+export const provOf = (l) => conn.providers.find((p) => p.id === l?.p), jobOf = (l) => conn.jobs.find((j) => j.id === (provOf(l)?.job || l?.job)) || {};
+export const infoOf = (l) => conn.links.find((x) => x.id === l.id) || {secrets: [], first: provOf(l)?.first ?? true};
+export const fieldsOf = (l) => { const p = provOf(l); return !p ? [] : [...(p.fields || []), ...(p.silent ? [] : jobOf(l).fields || [])]; }, fieldOf = (l, f) => fieldsOf(l).find((d) => d.f === f);
+// The first connection to a provider has the settings from before the list. A second one keeps everything in its entry.
+const isFirst = (l) => provOf(l)?.job !== 'tickets' || (conn.links.find((x) => x.id === l.id)?.first ?? (!!provOf(l).first && (l.id ? l.id === l.p : !conn.links.some((x) => x.id === l.p)))), settingFor = (l, d) => d?.setting && isFirst(l) ? d.setting : '';
+function linkSettings(l, f){ if(!l || f === 'id' || f === 'name') return []; if(f === 'p') return jobOf(l).pick ? [jobOf(l).pick] : []; const d = fieldOf(l, f); return !d || d.as === 'seen' ? [] : [settingFor(l, d) || LIST]; }
+function linkPlace(name){
+  const at = (p) => p.job === 'tickets' ? p.id : conn.links.find((l) => provOf(l)?.job === p.job)?.id || p.id;
+  for(const j of conn.jobs){ const l = conn.links.find((x) => provOf(x)?.job === j.id); if(l && j.pick === name) return 'links|' + l.id + '|p'; const d = l && (j.fields || []).find((x) => x.setting === name || name === OPENED && x.f === 'what'); if(d) return 'links|' + l.id + '|' + d.f; }
+  // A setting that two ways to send share is shown at the one that is in use
+  const inUse = (p) => conn.links.some((l) => l.p === p.id), all = [...conn.providers.filter(inUse), ...conn.providers.filter((p) => !inUse(p))];
+  for(const p of all){ const d = (p.fields || []).find((x) => x.setting ? x.setting === name : name === PEOPLE && p.first && x.f === 'authors'); if(d) return 'links|' + at(p) + '|' + d.f; }
+  return '';
+}
+// The form of one connection. `entry`: what the list says about it. A job with one connection has the fields of every way it could work.
+function formOf(p, id, name, entry, all, more = {}){
+  const job = conn.jobs.find((j) => j.id === p.job) || {}, out = {id, p: p.id, name}, first = isFirst({id, p: p.id});
+  for(const d of [...(job.many ? [p] : conn.providers.filter((x) => x.job === p.job)).flatMap((x) => x.fields || []), ...(job.fields || [])]){
+    const own = !d.setting || !first, v = d.f in more ? more[d.f] : own ? entry?.[d.f] ?? (first && d.f === 'authors' ? all.get(PEOPLE)?.value : undefined) : all.get(d.setting)?.value;
+    out[d.f] = d.as === 'flip' ? !!(v ?? !own) : d.as === 'list' ? (Array.isArray(v) ? v : words(v)).join(', ') : text(v);
+  }
+  return out;
+}
+const entriesOf = (all) => { const l = all.get(LIST)?.value; return Array.isArray(l) ? l : []; };
+export const newLink = (p, name, all) => formOf(p, '', name, null, all);
+// Which connections name another repo with their tickets, so that each repo here says which one: [id, name, what the provider says]
+export const mapped = (all) => [...conn.providers.filter((p) => p.first && p.maps && !entriesOf(all).some((e) => e.name === p.id && e.off)).map((p) => [p.id, conn.links.find((l) => l.id === p.id)?.name || p.name, p]),
+  ...conn.links.filter((l) => !l.first && provOf(l)?.maps).map((l) => [l.id, l.name, provOf(l)])];
+// What the tickets of a connection are called in the list of repos. Two of them had a setting for that before the list.
+const sourceOf = (id, get) => text(get({gitlab: 'GITLAB_ISSUE_SOURCE', github: 'GITHUB_ISSUE_SOURCE'}[id])) || id;
+
 /* ---- the forms */
-export function read(all, facts, modules){
-  const get = (n) => all.get(n)?.value, sources = {gitlab: text(get('GITLAB_ISSUE_SOURCE')) || 'gitlab', github: text(get('GITHUB_ISSUE_SOURCE')) || 'github'};
+export function read(all, facts, modules, connections){
+  conn = connections || NOBODY;
+  const get = (n) => all.get(n)?.value, from1 = mapped(all).map(([id]) => id);
   const code = paths(get('CODE_REPO_ALLOWLIST')).map(trim), general = paths(get('GENERAL_REPO_ALLOWLIST')).map(trim), issues = pairs(get('ISSUE_REPO_MAP')), runnersIn = (n) => pairs(get(n)).map(([a, b]) => [trim(a), b]), seeds = new Map(runnersIn(SEEDS)), runners = new Map([...seeds, ...runnersIn('CODE_REPO_RUNNERS')]);
   const reviewed = names(get('CD_REPO_ALLOWLIST')).map((x) => x.toLowerCase()), tested = names(get('AUTO_MERGE_REPOS')).map((x) => x.toLowerCase()), pins = obj(get('repo_model_pins')), aliases = obj(get('repo-aliases'));
   const folders = uniq([...code, ...general, ...issues.map((x) => x[1])]), twice = (f) => folders.filter((x) => base(x) === base(f)).length > 1;
   const repos = folders.map((id) => {
-    const fact = facts.find((x) => x.folder === id) || {}, forge = fact.path || '', low = forge.toLowerCase(), pin = pins[id] ?? pins[forge] ?? '', from = (s) => issues.filter(([k, f]) => f === id && k.startsWith(sources[s] + ':')).map(([k]) => k.slice(sources[s].length + 1)).join(', ');
+    const fact = facts.find((x) => x.folder === id) || {}, forge = fact.path || '', low = forge.toLowerCase(), pin = pins[id] ?? pins[forge] ?? '', from = (s) => { const mine = sourceOf(s, get) + ':'; return issues.filter(([k, f]) => f === id && k.startsWith(mine)).map(([k]) => k.slice(mine.length)).join(', '); };
     const other = Object.keys(pins).filter((p) => p !== id && p !== forge && p[0] !== '_' && (globs(p, id) || forge && globs(p, forge)));
     return {id, name: twice(id) ? id : base(id), forge, fact, other, aka: (aliasOf(aliases, id, forge)[1].aliases || []).join(', '),
-      kinds: [code.includes(id) && 'code', general.includes(id) && 'general', issues.some((x) => x[1] === id) && 'issues'].filter(Boolean), from_gitlab: from('gitlab'), from_github: from('github'),
+      kinds: [code.includes(id) && 'code', general.includes(id) && 'general', issues.some((x) => x[1] === id) && 'issues'].filter(Boolean), ...Object.fromEntries(from1.map((x) => ['from_' + x, from(x)])),
       test: runners.get(id) || '', seed: seeds.get(id) || '', merge: forge && tested.includes(low) ? 'tests' : forge && get('CD_ENABLED') && reviewed.includes(low) ? 'review' : 'person', pin: typeof pin === 'string' ? pin : pin.work || '', rpin: typeof pin === 'string' ? pin : pin.review || ''};
   }).sort((a, b) => a.name.localeCompare(b.name));
   const cap = (n) => obj(get(n)).code, win = obj(get('windows')), later = String(get('API_OVERLOAD_RETRY_DELAYS_S') ?? '').split(',').filter((x) => x.trim());
@@ -66,7 +104,8 @@ export function read(all, facts, modules){
     save: !!get('WORKER_SAVE_COMMITS_ON_FAILURE'), again: !!get('WORKER_AUTO_CONTINUE_ON_WALL_CLOCK')};
   const on = words(get('BROKER_MODULES')), found = [...all.keys()].map((n) => MODULE.exec(n)).filter((m) => m && (m[2] === 'CMD' || m[2] === 'UPSTREAM') && all.get(m[0]).set).map((m) => m[1].toLowerCase());
   const replies = get('AGENTDIR_QUICK_REPLIES');
-  return {repos, limits, any: {find: !!get('REPO_INFER_ENABLED'), home: trim(text(get('GENERAL_REPO'))), deny: words(get('REPO_DENY')).join(', '), named: words(get('REPO_TIER_B')).join(', ')},
+  const links = conn.links.filter((l) => provOf(l)).map((l) => formOf(provOf(l), l.id, l.name, entriesOf(all).find((e) => e.name === l.id), all, l.values));
+  return {repos, limits, links, any: {find: !!get('REPO_INFER_ENABLED'), home: trim(text(get('GENERAL_REPO'))), deny: words(get('REPO_DENY')).join(', '), named: words(get('REPO_TIER_B')).join(', ')},
     modules: uniq([...on, ...modules.map((m) => m.name), ...found]).map((id) => ({id, on: on.includes(id), name: text(get(envOf(id) + '_LABEL')) || modules.find((m) => m.name === id)?.label || id, streams: text(get(envOf(id) + '_MAX_STREAMS')) || '8', child: !!all.get(envOf(id) + '_CMD')?.set || !!modules.find((m) => m.name === id)?.child})),
     display: {name: text(get('DASH_INSTANCE_NAME')), think: !!get('CC_SHOW_THINKING_SUMMARIES'), replies: Array.isArray(replies) ? replies.map((r) => typeof r === 'string' ? {b: r, t: r} : {b: text(r.label), t: text(r.text)}) : REPLIES.map((r) => ({...r}))}};
 }
@@ -107,6 +146,20 @@ export function write(k, v, was, all){
     if(on('on')) set.BROKER_MODULES = (v.on ? [...list, v.id] : list.filter((x) => x !== v.id)).join(',');
     if(on('name')) plain(envOf(v.id) + '_LABEL', v.name.trim()); if(on('streams')) plain(envOf(v.id) + '_MAX_STREAMS', num(v.streams));
   }
+  if(k === 'links'){
+    const entry = {}, gone = [], first = isFirst(v), p = provOf(v);
+    if(jobOf(v).pick && on('p')) set[jobOf(v).pick] = v.p;
+    for(const d of fieldsOf(v)){
+      if(d.as === 'seen' || !on(d.f)) continue; const x = v[d.f], n = settingFor(v, d), l = d.as === 'list' && x.split(/,\s*/).filter(Boolean);
+      if(!n){ if(l) entry[d.f] = l; else if(x === '') gone.push(d.f); else entry[d.f] = d.as === 'web' ? trim(x.trim()) : x.trim(); }
+      else if(d.as === 'flip') set[n] = x; else if(l) l.length ? set[n] = l.join(',') : d.nothing ? set[n] = d.nothing : plain(n, ''); else plain(n, d.as === 'num' ? num(x) : d.as === 'web' ? trim(x.trim()) : x.trim());
+    }
+    if(p.job === 'tickets' && (!was || on('name') || gone.length || Object.keys(entry).length)){
+      const l = entriesOf(all), old = l.find((e) => e.name === v.id) || {name: v.id, kind: v.p}, {off: _, title: _2, ...kept} = old, name = v.name.trim(), now = {...kept, ...(!first || name !== p.name ? {title: name} : {}), ...entry};
+      for(const f of gone) delete now[f];
+      set[LIST] = l.includes(old) ? l.map((e) => e === old ? now : e) : [...l, now];
+    }
+  }
   if(k === 'repos') repo(v, was, get, set, !!all.get(SEEDS)?.service);
   // What says the same as today is not written down, except the two lists above.
   for(const n of Object.keys(set)) if(all.has(n) && (same(set[n], all.get(n).value) || set[n] === '' && (all.get(n).value ?? null) === null && !/^REPO_(DENY|TIER_B)$/.test(n))) delete set[n];
@@ -115,9 +168,10 @@ export function write(k, v, was, all){
 function repo(v, was, get, set, seedsHeld){
   const id = v.id, forge = v.forge, on = (f) => !was || !same(v[f], was[f]), had = (x) => !!was && was.kinds.includes(x), has = (x) => v.kinds.includes(x);
   for(const [kind, n] of [['code', 'CODE_REPO_ALLOWLIST'], ['general', 'GENERAL_REPO_ALLOWLIST']]) if(had(kind) !== has(kind)){ const l = paths(get(n)).filter((p) => trim(p) !== id); set[n] = (has(kind) ? [...l, id] : l).join(':'); }
-  if(had('issues') !== has('issues') || has('issues') && (on('from_gitlab') || on('from_github'))){
-    const s = {gitlab: text(get('GITLAB_ISSUE_SOURCE')) || 'gitlab', github: text(get('GITHUB_ISSUE_SOURCE')) || 'github'}, mine = (x) => x.startsWith(s.gitlab + ':') || x.startsWith(s.github + ':');
-    const rest = pairs(get('ISSUE_REPO_MAP')).filter(([a, f]) => f !== id || has('issues') && !mine(a)), now = has('issues') ? [...words(v.from_gitlab).map((x) => s.gitlab + ':' + x), ...words(v.from_github).map((x) => s.github + ':' + x)] : [];
+  const from = Object.keys(v).filter((f) => f.startsWith('from_'));
+  if(had('issues') !== has('issues') || has('issues') && from.some(on)){
+    const source = (f) => sourceOf(f.slice(5), get) + ':', mine = (x) => from.some((f) => x.startsWith(source(f)));
+    const rest = pairs(get('ISSUE_REPO_MAP')).filter(([a, f]) => f !== id || has('issues') && !mine(a)), now = has('issues') ? from.flatMap((f) => words(v[f]).map((x) => source(f) + x)) : [];
     set.ISSUE_REPO_MAP = [...rest.filter(([a]) => !now.includes(a)), ...now.map((a) => [a, id])].map((x) => x.join('=')).join(',');
   }
   if(was ? on('aka') : v.aka){ const all = {...obj(get('repo-aliases'))}, [key, found] = aliasOf(all, id, forge), l = v.aka.split(/,\s*/).filter(Boolean); delete all[key]; if(l.length || Object.keys(found).some((x) => x !== 'aliases')) all[key] = {...found, aliases: l}; set['repo-aliases'] = all; }
@@ -140,6 +194,13 @@ export function drop(r, all){
   const out = write('repos', {...r, kinds: [], aka: '', test: '', merge: 'person', pin: '', rpin: ''}, r, all);
   if(trim(text(all.get('GENERAL_REPO')?.value)) === r.id) out.set.GENERAL_REPO = out.set.GENERAL_REPO_PATH = '';
   return out;
+}
+
+// A connection to tickets, taken out. One from before the list is always there, so it is turned off instead.
+export function dropLink(l, all){
+  const entries = entriesOf(all), rest = entries.filter((e) => e.name !== l.id), old = entries.find((e) => e.name === l.id) || {name: l.id, kind: l.p}, get = (n) => all.get(n)?.value, mine = sourceOf(l.id, get) + ':';
+  const map = pairs(get('ISSUE_REPO_MAP')), left = map.filter(([a]) => !a.startsWith(mine));
+  return {set: {[LIST]: isFirst(l) ? [...rest, {...old, off: true}] : rest, ...(left.length < map.length && {ISSUE_REPO_MAP: left.map((x) => x.join('=')).join(',')})}, reset: []};
 }
 
 /* ---- a value in words, for All settings and for the message after a save */

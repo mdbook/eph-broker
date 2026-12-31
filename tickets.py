@@ -9,6 +9,7 @@ import re
 
 TRACKERS = ("vikunja", "gitlab", "github")
 REF_MAX = 200
+MORE = frozenset()      # the names of the connections somebody added (connections.py puts them here at start)
 _BAD = re.compile(r"[\s\x00-\x1f\x7f]")
 _VIKUNJA = "vikunja:task:"
 
@@ -46,11 +47,16 @@ def ref_from_key(key):
     tracker, _, native = key.partition(":")
     if tracker == "vikunja":
         return key if vikunja_id(key) is not None else None
-    if tracker in ("gitlab", "github") and native and native != "unknown" and "#" in native:
+    if (tracker in ("gitlab", "github") or tracker in MORE) and native and native != "unknown" and "#" in native:
         return key
     return None
 
 
 def tracker_of(ref):
-    """The registry name a ref belongs to ("vikunja", "gitlab", "github"), or None."""
+    """The registry name a ref belongs to ("vikunja", "gitlab", "github" or an added connection), or None."""
     return ref.partition(":")[0] if ref_from_key(ref) else None
+
+
+def is_issue(ref):
+    """Whether this is a ticket on another tracker than Vikunja, whose text came with the event."""
+    return tracker_of(ref) not in (None, "vikunja")

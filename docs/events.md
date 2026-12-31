@@ -38,6 +38,9 @@ the run is about, like `vikunja:task:42` or `github:owner/repo#45`). The rest de
 | `mr.opened` | A code worker's branch got its merge request | `run_id`, `web_url`, `iid`, `project`, `branch`, `target` |
 | `action.taken` | Someone used a [dashboard action](configuration.md#dashboard-actions) | `user`, `verb`, `result` (`ok`, `refused-<http code>`, `bad-json`, `error-<exception>`, or `rejected-<reason>` for a refused login, at most one a minute). `subject_key` is empty for pause, resume and settings; a settings change adds `change`, such as `code.model_pin:opus,cap.code:1` |
 
+**Test it** under Settings > Connections sends one more event, `test`, with an empty `subject_key` and nothing else.
+When it does not arrive, the page says which status code came back.
+
 `outcome` on `run.finished` is one of:
 
 - `closed`: the worker went idle and was shut down normally.

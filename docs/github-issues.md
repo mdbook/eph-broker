@@ -8,8 +8,8 @@ GitHub.com only; GitHub Enterprise is not supported yet.
 reopens are acknowledged and ignored. They cannot start or forward work, even if
 `ISSUE_TRIGGERING_EVENTS` is widened. There are no comment reruns, GitHub PR reviews, automatic labels,
 assignments or issue closes in this increment. The adapter inherits fail-closed defaults for those writes.
-The shared tracker registry/config endpoint in the design is still future work; this adapter uses the
-existing forge issue route and settings, not `config/trackers.json` or a new `routes.json` row.
+A second GitHub account or organization can have a connection of its own, with its own secrets, address and list of people:
+see [Add a connection](trackers.md#add-a-connection).
 
 ## Connect an already configured broker
 
@@ -31,7 +31,8 @@ CODE_REPO_RUNNER_SEEDS=/srv/git/mirror=pytest
 GITHUB_BOT_LOGIN=your-broker-login
 ```
 
-`ISSUE_AUTHOR_ALLOWLIST` is currently **shared with GitLab**, compared case-insensitively. When both
+`ISSUE_AUTHOR_ALLOWLIST` is **shared with GitLab**, compared case-insensitively, until GitHub has a list of its own (**Whose
+issues start work** under Settings > Connections, or `authors` in [`trackers`](trackers.md#add-a-connection)). When both
 trackers are enabled, listing a login trusts that spelling on both services: only enable both if those
 identities are trusted on both. An empty list starts nothing. `ISSUE_REPO_MAP` is also required; an unmapped
 repo cannot cut a worktree. Issue text never chooses a local path or an API host.
@@ -84,6 +85,6 @@ What each adapter covers today, not a claim of complete support:
 | GitHub | Opened-issue intake and comments; PR intake/review is deferred |
 | Jira/Atlassian (including Confluence) | Not implemented; needs its own payload/identity/echo-carrier contract |
 
-Next small MRs can add the configured registry and safe GitHub PR review routing, then Jira and direct
+Next small MRs can add safe GitHub PR review routing, then Jira and direct
 Vikunja intake. A PR must never fall into the existing issue **write** route; fork/draft/head-SHA review
 safety and plain `COMMENT` review write-back need their own tests before PR intake is enabled.

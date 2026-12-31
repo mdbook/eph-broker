@@ -17,6 +17,7 @@ import config_paths
 import inbox_accounts
 import runtime_settings
 import tickets
+import connections
 import cd   # reused by the tiered MR review below for cd._patterns(tier_cfg, repo) - its Full-path glob
             # CATEGORIES, keyed fresh per call to the MR's own repo/site-config (never its
             # classify_paths()/DEFAULT_FULL_REPOS logic, a stricter deploy-MERGE-gate axis); no circular
@@ -2634,9 +2635,19 @@ def load_config_routes(path=None, prompts_dir=None, approved_path=None, site_cap
             raise RoutesConfigError(f"{where}: duplicate id")
         seen.add(rid)
         match = row["match"]
-        if not isinstance(match, dict) or not match or set(match) - {"label", "assignee"} or not all(
-                isinstance(v, str) and v.strip() for v in match.values()):
+        if not isinstance(match, dict) or not set(match) & {"label", "assignee"} \
+                or set(match) - {"label", "assignee", "tracker"} or not all(
+                    isinstance(v, str) and v.strip() for v in match.values()):
             raise RoutesConfigError(f'{where}: match must be {{"label": "..."}}, {{"assignee": "..."}} or both')
+        tracker = match.get("tracker", "vikunja")
+        if not connections.by_label(tracker):
+            raise RoutesConfigError(f"{where}: match.tracker {tracker!r} is not a connection where a label or an assigned "
+                                    f"person can start work")
+        cannot = [k for k, s in (("label", "label"), ("assignee", "person"))
+                  if k in match and s not in connections.ALL[tracker].about["starts"]]
+        if cannot:
+            raise RoutesConfigError(f"{where}: {tracker} can't start work by {cannot[0]}")
+        own = tracker != "vikunja"         # then the built-in rows, which all count in Vikunja, can't be in its way
         cap, site_cap = row["capability"], ""
         if isinstance(cap, str) and cap in site_caps:
             cap, site_cap = site_caps[cap]["base"], cap
@@ -2682,13 +2693,14 @@ def load_config_routes(path=None, prompts_dir=None, approved_path=None, site_cap
             if k in row and not (isinstance(row[k], str) and _CONFIG_ROUTE_NAME_RE.fullmatch(row[k])):
                 raise RoutesConfigError(f"{where}: {k} must be a plain name")
         label, assignee = match.get("label", "").strip(), match.get("assignee", "").strip()
-        probe = {"labels": [label] if label else [], "assignees": [assignee] if assignee else []}
+        probe = {"source": tracker, "labels": [label] if label else [], "assignees": [assignee] if assignee else []}
         for _ns, _rp, classify_pred, other in builtin_rows:
-            if classify_pred(probe):
+            if not own and classify_pred(probe):
                 raise RoutesConfigError(f"{where}: match {match} is also matched by built-in row "
                                         f"{other.row_key!r}; pick a label/assignee no built-in row matches")
-        for _ns, signal, other, factory in entries:
-            if factory(signal)[1](probe):
+        ns = f"{tracker}:" if own else "vikunja:task"
+        for taken, signal, other, factory in entries:
+            if taken == ns and factory(signal)[1](probe):
                 raise RoutesConfigError(f"{where}: match {match} is already taken by route {other.row_key!r} "
                                         "(earlier in the file; this row would never run)")
         tmpl = CONFIG_ROUTE_CAPABILITIES[cap]
@@ -2711,13 +2723,34 @@ def load_config_routes(path=None, prompts_dir=None, approved_path=None, site_cap
             route = Route(**fields)
         except ValueError as e:
             raise RoutesConfigError(f"{where}: {e}") from e
-        if label and assignee:
-            entries.append(("vikunja:task", (assignee, label), route, _assignee_label_signal_predicates))
-        elif assignee:
-            entries.append(("vikunja:task", assignee, route, _assignee_signal_predicates))
-        else:
-            entries.append(("vikunja:task", label, route, _exact_label_signal_predicates))
+        signal, factory = ((assignee, label), _assignee_label_signal_predicates) if label and assignee else \
+            (assignee, _assignee_signal_predicates) if assignee else (label, _exact_label_signal_predicates)
+        entries.append((ns, signal, route, _only_from(tracker, factory) if own else factory))
     return entries
+
+
+def _only_from(name, factory):
+    """The matcher of `factory`, for events of one added connection. Without a source, or from another one, it never
+    matches: a label that means something in one tracker says nothing in the next."""
+    def made(signal):
+        _lenient, strict = factory(signal)
+
+        def pred(evt):
+            return evt.get("source") == name and strict(evt)
+        return pred, pred
+    return made
+
+
+def _new_ticket_predicates(name):
+    """A new ticket on an added connection. Who opened it is checked in Router.classify."""
+    def pred(evt):
+        return evt.get("source") == name and evt.get("event_name") in ISSUE_TRIGGERING_EVENTS
+    return pred, pred
+
+
+def connection_rows():
+    """The rows for the added connections where a new ticket starts work: the one for issues, like GitHub and GitLab."""
+    return [(f"{name}:", name, _ISSUE_CODE_ROW, _new_ticket_predicates) for name in connections.by_ticket()]
 
 
 def _with_config_routes(rows, extra):
@@ -2830,6 +2863,7 @@ def _profiles_to_rows(profiles):
 # routes.json: built here, below every matcher factory, because load_config_routes() runs them at import.
 SITE_CAPABILITIES = load_site_capabilities()
 PROFILES = _with_config_routes(_build_profiles(), load_config_routes())
+PROFILES = PROFILES + connection_rows()
 
 
 class Router:
@@ -2889,9 +2923,14 @@ class Router:
         if key.startswith("mr:note:") or (evt.get("source") == "mr" and evt.get("event_name") == "mr.note"):
             if not mr_note_allowed(evt):
                 return None
-        if str(evt.get("source", "")).lower() in _FORGE_SOURCES \
-                and (evt.get("event_name") not in ISSUE_TRIGGERING_EVENTS
-                     or not issue_author_allowed(evt.get("doer"))):
+        src = str(evt.get("source", "")).lower()
+        if src in _FORGE_SOURCES \
+                and (evt.get("event_name") not in ISSUE_TRIGGERING_EVENTS or not connections.author_allowed(
+                    "github" if src == GITHUB_ISSUE_SOURCE.lower() else "gitlab", evt.get("doer"))):
+            return None
+        added = connections.added(key) or connections.added(src)
+        if added is not None and (src != added.name or not key.startswith(added.name + ":")
+                                  or not connections.may_start(added, evt)):
             return None
         if evt.get("event_name") in NON_TRIGGERING_EVENTS:
             # comment.created never triggers; it is forward-only into a live worker, via its stamp.

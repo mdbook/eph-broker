@@ -82,6 +82,49 @@ NOTIFY_SMTP_PASSWORD_ENV = os.getenv("NOTIFY_SMTP_PASSWORD_ENV", "NOTIFY_SMTP_PA
 NOTIFY_EMAIL_FROM = os.getenv("NOTIFY_EMAIL_FROM", "")
 
 
+# Which messages go to the escalation handle (NOTIFY_WHAT, a comma list). Unset is what it always was: everything, except
+# that "opened" and "passed" follow MR_ROUTINE_OPS_DM. `none` sends nothing. A sender says what its message is with tag();
+# one that says nothing is "failed".
+WHAT = ("answer", "failed", "merge", "opened", "passed")
+
+
+def parse_what(value):
+    names = [n.strip().lower() for n in str(value or "").split(",") if n.strip()]
+    if not names:
+        return None
+    if set(names) - {*WHAT, "none"} or "none" in names and len(names) > 1:
+        raise ValueError(f"NOTIFY_WHAT: expected some of {', '.join(WHAT)}, or none")
+    return frozenset(names) - {"none"}
+
+
+NOTIFY_WHAT = parse_what(os.getenv("NOTIFY_WHAT", ""))
+
+
+class _Subject(str):
+    what = "failed"
+
+
+def tag(what, subject):
+    """`subject` for wake_ops, with what the message is about. It is the same text to everybody else."""
+    out = _Subject(subject)
+    out.what = what
+    return out
+
+
+def chosen(what, unset=True):
+    """Whether somebody wants these messages. `unset`: the answer while NOTIFY_WHAT is not set."""
+    return unset if NOTIFY_WHAT is None else what in NOTIFY_WHAT
+
+
+on_sent = None      # called with whether it went out, for every message that was tried ("Last sent" on the Settings page)
+
+
+def _sent(ok):
+    if on_sent is not None:
+        on_sent(ok)
+    return ok
+
+
 def _webhook_url_ok(url):
     u = urllib.parse.urlparse(url)
     if u.scheme == "https" and u.hostname:
@@ -94,7 +137,7 @@ def _webhook_url_ok(url):
         return False
 
 
-def _send_webhook(handle, text, kind):
+def _send_webhook(handle, text, kind, timeout=30):
     if not _webhook_url_ok(NOTIFY_WEBHOOK_URL):
         log.warning("notify: NOTIFY_WEBHOOK_URL unset or not https/loopback, %s to %s not sent", kind, handle)
         return False
@@ -105,7 +148,7 @@ def _send_webhook(handle, text, kind):
         headers["X-Eph-Signature"] = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
     try:
         with events._opener.open(urllib.request.Request(NOTIFY_WEBHOOK_URL, data=body, headers=headers,
-                                                        method="POST"), timeout=30) as r:
+                                                        method="POST"), timeout=timeout) as r:
             code = r.status
     except Exception as e:   # HTTPError (non-2xx, or a 3xx: redirects are not followed), URLError, timeout
         log.warning("notify: webhook %s to %s failed: %s", kind, handle, e)
@@ -114,7 +157,7 @@ def _send_webhook(handle, text, kind):
     return 200 <= code < 300
 
 
-def _send_email(handle, text, kind):
+def _send_email(handle, text, kind, timeout=30):
     if not (NOTIFY_SMTP_HOST and NOTIFY_EMAIL_FROM and "@" in str(handle)):
         log.warning("notify: NOTIFY_SMTP_HOST/NOTIFY_EMAIL_FROM unset or %r is not an address, %s not sent",
                     handle, kind)
@@ -130,7 +173,7 @@ def _send_email(handle, text, kind):
                   "not sent", kind, handle)
         return False
     try:
-        with smtplib.SMTP(NOTIFY_SMTP_HOST, NOTIFY_SMTP_PORT, timeout=30) as smtp:
+        with smtplib.SMTP(NOTIFY_SMTP_HOST, NOTIFY_SMTP_PORT, timeout=timeout) as smtp:
             if NOTIFY_SMTP_STARTTLS:
                 smtp.starttls(context=ssl.create_default_context())   # verifies the certificate and host name
             if NOTIFY_SMTP_USER and password:
@@ -153,7 +196,8 @@ def _send_log(handle, text, kind):
 def _send_other(handle, text, kind):
     """The non-zbus channels. Same contract as the zbus paths: True on apparent success, never raises."""
     send = {"log": _send_log, "webhook": _send_webhook, "email": _send_email}[NOTIFY_BACKEND]
-    return send(handle, text, kind)
+    ok = send(handle, text, kind)
+    return ok if send is _send_log else _sent(ok)
 
 # ------------------------------------------------------------------------------------------------
 # Hardening: rate-limit and dedupe wake_ops so a FLAPPING subject can't burst-DM the escalation handle.
@@ -179,6 +223,19 @@ _throttle_lock = threading.Lock()
 _subject_ts = {}          # subject -> [send timestamps still within the window]
 _subject_suppressed = {}  # subject -> count of DMs suppressed since its last admitted DM
 _global_ts = []           # send timestamps across ALL subjects still within the window
+_unwanted = []            # (time, subject) of the messages nobody wants: they must not use up the caps above
+
+
+def _skip(subject, text):
+    """A message that NOTIFY_WHAT leaves out. The run event still goes out, with the same caps."""
+    now = _now()
+    with _throttle_lock:
+        _unwanted[:] = [(t, s) for t, s in _unwanted if t >= now - _WINDOW_S]
+        if len(_unwanted) >= _GLOBAL_CAP or sum(s == subject for _t, s in _unwanted) >= _PER_SUBJECT_CAP:
+            return
+        _unwanted.append((now, subject))
+    log.info("notify: subject=%s not sent, NOTIFY_WHAT leaves it out", subject)
+    events.emit("run.escalated", subject, text=str(text)[:2000])
 
 
 def _now():
@@ -251,8 +308,13 @@ def wake_ops(text, subject=None, zbus=ZBUS):
     `subject` (optional) keys the rate limiter (see _admit): callers with a stable subject (the
     ticket/worker key) should pass it so a flapping subject dedupes cleanly; omitted -> a normalized hash
     of the text. An over-cap call is SUPPRESSED (logged, counted, summarised on the next admitted DM) and
-    returns SUPPRESSED (falsy, never a failure)."""
+    returns SUPPRESSED (falsy, never a failure).
+
+    A message that NOTIFY_WHAT leaves out returns True: nobody is waiting for it, so nothing may keep trying."""
     subj = subject if subject is not None else _subject_key(text)
+    if not chosen(getattr(subject, "what", _Subject.what)):
+        _skip(str(subj), text)
+        return True
     send, summary = _admit(subj)
     if not send:
         log.warning("notify: SUPPRESSED escalation (rate-limit) subject=%s: %s", subj, str(text)[:200])
@@ -277,7 +339,7 @@ def wake_ops(text, subject=None, zbus=ZBUS):
                     out.returncode, (out.stderr or "").strip()[:500])
         return False
     log.info("notify: woke the operator (len=%d)", len(body))
-    return True
+    return _sent(True)
 
 
 def flush_subject(subject=None, zbus=ZBUS):
@@ -350,3 +412,25 @@ def dm(handle, text, zbus=ZBUS, zbus_env=None):
         return False
     log.info("notify: dm %s (len=%d)", handle, len(text))
     return True
+
+
+def test():
+    """One real message on the channel in use, for "Send a test" on the Settings page. The sentence to show, or
+    trackers.Refused: never an address, a login or what the other side answered."""
+    from trackers import TEST_TIMEOUT_S, Refused
+    if NOTIFY_BACKEND == "log":
+        raise Refused("Messages only go to the broker’s log, so there is nothing to test.")
+    if not OPS_HANDLE:
+        raise Refused("Nobody is set to get the messages yet.")
+    text = MSG_PREFIX + "This is a test from the Settings page. Messages arrive."
+    if NOTIFY_BACKEND == "zbus":
+        try:
+            ok = subprocess.run(build_argv(), input=text, env=build_env(), capture_output=True, text=True,
+                                timeout=TEST_TIMEOUT_S).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            ok = False
+    else:
+        ok = {"webhook": _send_webhook, "email": _send_email}[NOTIFY_BACKEND](OPS_HANDLE, text, "test", TEST_TIMEOUT_S)
+    if not ok:
+        raise Refused("The test message did not go out. The broker’s log says why.")
+    return "A test message is on its way."

@@ -44,6 +44,7 @@ logged, echoed into a comment, or put in a DM.
 import base64, collections, fnmatch, html, logging, os, re, threading, time, urllib.error, urllib.parse, uuid
 
 import gitlab_mr
+import notify                       # notify.tag: these messages ask for a person to merge
 from envelope import normalize_prereq, prereq_text   # PASS-WITH-PREREQ hold (mr-review verdict field)
 from site_env import ticket_url, ticket_id_regex, gitlab_web_url   # site overlay, neutral defaults
 
@@ -397,7 +398,8 @@ def on_review_verdict(mr, env, run_id=None, *, comment, dm_ops, api=None, tier_c
         m = mr if isinstance(mr, dict) else {}
         try:
             dm_ops(f"[CD] auto-merge check crashed for {m.get('project')}!{m.get('mr_iid')} "
-                   f"({type(e).__name__}) - NOT merged, the operator should review it", subject="cd:error")
+                   f"({type(e).__name__}) - NOT merged, the operator should review it",
+                   subject=notify.tag("merge", "cd:error"))
         except Exception as e2:
             log.warning("cd: ops DM failed: %s", e2)
         return "error"
@@ -418,9 +420,9 @@ def _on_review_verdict(mr, env, run_id, comment, dm_ops, api, tier_cfg, redispat
             except Exception as e:
                 log.warning("cd: ticket comment failed task_id=%s: %s", tid, e)
 
-    def say(msg, html_body):
+    def say(msg, html_body, what="merge"):
         try:
-            dm_ops(f"[CD] {msg}", subject=f"cd:{project}!{iid}")
+            dm_ops(f"[CD] {msg}", subject=notify.tag(what, f"cd:{project}!{iid}"))
         except Exception as e:
             log.warning("cd: ops DM failed: %s", e)
         note(html_body)
@@ -576,7 +578,7 @@ def _on_review_verdict(mr, env, run_id, comment, dm_ops, api, tier_cfg, redispat
         body_html = (f"<p>🔁 <b>CD: auto-merge armed</b> on {link} ({tier}-tier, reviewer PASS{via}) - it "
                      f"merges when its pipeline succeeds. Ticket stays open until live-verify.</p>")
     if via:     # a hermes-driven merge is also DMed to the operator, so it never lands silently
-        say(f"{'merged' if merged else 'auto-merge armed on'} {ref} ({tier}-tier{via})", body_html)
+        say(f"{'merged' if merged else 'auto-merge armed on'} {ref} ({tier}-tier{via})", body_html, "passed")
     else:
         note(body_html)
     return "merged" if merged else "armed"
@@ -707,7 +709,8 @@ def _auto_merge_safe(*args):
         log.exception("cd: auto-merge crashed: %s", e)
         try:
             args[5](f"[CD] auto-merge check crashed for {args[0].get('project')}!{args[0].get('iid')} "
-                    f"({type(e).__name__}) - NOT merged, the operator should review it", subject="cd:error")
+                    f"({type(e).__name__}) - NOT merged, the operator should review it",
+                    subject=notify.tag("merge", "cd:error"))
         except Exception as e2:
             log.warning("cd: ops DM failed: %s", e2)
         return "error"
@@ -722,7 +725,7 @@ def _auto_merge(opened, branch, tid, run_id, comment, dm_ops, api, sleep):
 
     def say(msg, html_body):
         try:
-            dm_ops(f"[CD] {msg}", subject=f"cd:{project}!{iid}")
+            dm_ops(f"[CD] {msg}", subject=notify.tag("merge", f"cd:{project}!{iid}"))
         except Exception as e:
             log.warning("cd: ops DM failed: %s", e)
         if tid is not None:

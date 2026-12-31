@@ -40,10 +40,12 @@ export function frame(host, {draw, acts, drawn = () => {}}){
   const places = [host, dialog, note];
   const find = (k) => k && places.flatMap((p) => [...p.querySelectorAll('[data-a="' + k.a + '"]')]).find((e) => e.dataset.v === k.v);
   const options = (more = '') => [...pop.querySelectorAll('[data-opt]' + more)];
-  function menu(button, list, cur, then, search){
-    top().append(pop); done = then; from = {a: button.dataset.a, v: button.dataset.v};
-    pop.innerHTML = (search || list.length > 12 ? '<input class="search" type="search" placeholder="Find" aria-label="Find">' : '') + '<div role="listbox" tabindex="-1">' + list.map((o) => o.head ? '<div class="ph2">' + esc(o.head) + '</div>'
-      : '<button type="button" role="option" aria-selected="' + (o.v === cur) + '" data-opt="' + esc(o.v) + '"' + (o.off ? ' disabled' : '') + '><span><b>' + esc(o.t) + '</b>' + (o.s ? '<small>' + esc(o.s) + '</small>' : '') + '</span></button>').join('') + '</div>';
+  // `make`: a word like Use. Then what somebody types can be picked too, also when it isn't in the list.
+  function menu(button, list, cur, then, search, make){
+    top().append(pop); done = then; from = {a: button.dataset.a, v: button.dataset.v}; const find1 = make ? 'Find, or type a new one' : 'Find';
+    pop.innerHTML = (make || search || list.length > 12 ? '<input class="search" type="search" placeholder="' + find1 + '" aria-label="' + find1 + '" autocapitalize="off" spellcheck="false">' : '') + '<div role="listbox" tabindex="-1">' + list.map((o) => o.head ? '<div class="ph2">' + esc(o.head) + '</div>'
+      : '<button type="button" role="option" aria-selected="' + (o.v === cur) + '" data-opt="' + esc(o.v) + '"' + (o.off ? ' disabled' : '') + '><span><b>' + esc(o.t) + '</b>' + (o.s ? '<small>' + esc(o.s) + '</small>' : '') + '</span></button>').join('')
+      + (make ? '<button type="button" role="option" aria-selected="false" data-opt="" data-make="' + esc(make) + '" hidden><span><b></b></span></button>' : '') + '</div>';
     pop.hidden = false; pop.style.minWidth = Math.max(button.offsetWidth, 200) + 'px';
     const r = button.getBoundingClientRect(), h = pop.offsetHeight, w = pop.offsetWidth;
     pop.style.left = Math.max(8, Math.min(r.left, innerWidth - w - 8)) + 'px';
@@ -52,7 +54,10 @@ export function frame(host, {draw, acts, drawn = () => {}}){
   }
   function shut(back){ if(pop.hidden) return; pop.hidden = true; if(back) find(from)?.focus(); }
   pop.addEventListener('click', (e) => { const b = e.target.closest('[data-opt]'); if(!b) return; const then = done; shut(true); then(b.dataset.opt); });
-  pop.addEventListener('input', (e) => { const q = e.target.value.toLowerCase(); for(const b of options()) b.hidden = !b.textContent.toLowerCase().includes(q); });
+  pop.addEventListener('input', (e) => {
+    const typed = e.target.value.trim(), q = typed.toLowerCase(), own = pop.querySelector('[data-make]'), rest = options(':not([data-make])'); for(const b of rest) b.hidden = !b.textContent.toLowerCase().includes(q);
+    if(own){ own.hidden = !typed || rest.some((b) => b.dataset.opt === typed); own.dataset.opt = typed; own.querySelector('b').textContent = own.dataset.make + ' “' + typed + '”'; }
+  });
   pop.addEventListener('keydown', (e) => {
     const all = options(':not(:disabled):not([hidden])'), i = all.indexOf(document.activeElement);
     const go = {ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: all.length - 1}[e.key];
@@ -71,10 +76,10 @@ export function frame(host, {draw, acts, drawn = () => {}}){
   const hush = () => { note.hidden = true; };
 
   /* ---- the sheet, for the panel on a small screen and for whatever needs the whole one */
-  let opener = null;
+  let opener = null, kept = null;       // kept: the button that had the focus before the page was drawn again
   function sheet(html, o = {}){
     const at = dialog.scrollTop, was = dialog.open;
-    if(!was) opener = document.activeElement?.dataset?.a ? {a: document.activeElement.dataset.a, v: document.activeElement.dataset.v} : null;
+    if(!was) opener = document.activeElement?.dataset?.a ? {a: document.activeElement.dataset.a, v: document.activeElement.dataset.v} : kept;
     document.body.append(pop, note); dialog.classList.toggle('filed', !!o.full); dialog.innerHTML = html; onClose = o.closed || null;
     if(!was){ dialog.showModal(); dialog.scrollTop = 0; document.body.classList.add('detail-open'); } else dialog.scrollTop = at;
   }
@@ -107,7 +112,7 @@ export function frame(host, {draw, acts, drawn = () => {}}){
     hideTip();
     const f = document.activeElement, keep = f && f.dataset && f.dataset.a && places.some((p) => p.contains(f)) ? {a: f.dataset.a, v: f.dataset.v} : null;
     const at = [...host.querySelectorAll('[data-keep]')].map((e) => [e.dataset.keep, e.scrollTop, e.scrollLeft]);
-    host.innerHTML = draw();
+    kept = keep; host.innerHTML = draw();
     for(const [k, y, x] of at){ const e = host.querySelector('[data-keep="' + CSS.escape(k) + '"]'); if(e){ e.scrollTop = y; e.scrollLeft = x; } }
     drawn();
     if(keep) find(keep)?.focus({preventScroll: true});

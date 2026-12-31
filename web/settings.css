@@ -9,7 +9,7 @@
 :where(.fr) .unit>span{flex:none;font-size:13px;color:var(--t2)}
 :where(.fr) .unit>span:empty{display:none}
 :where(.fr) .hint{margin:6px 0 0}
-:where(.fr) :is(.hint,.ln .sub,.words,.ofr) .lnk{display:inline;min-height:0;font-size:inherit;text-align:left}
+:where(.fr) :is(.hint,.ln .sub,.words) .lnk{display:inline;min-height:0;font-size:inherit;text-align:left}
 :where(.fr) .warn{color:var(--wait)}
 :where(.fr) .ro{margin:0;font-size:14px}
 :where(.fr) code{font-size:12.5px;overflow-wrap:anywhere}
@@ -164,6 +164,33 @@
 :where(.fr) .pickl>button[aria-checked=true]{background:color-mix(in srgb,var(--brand) 12%,var(--s1))}
 :where(.fr) .pickl>[aria-checked=true] b{color:var(--brand)}
 
+/* connections: a title inside a panel, what each secret is for, the steps to finish one, what a test said */
+:where(.fr) .rule h5{margin:0 0 12px;font-size:14px;font-weight:600}
+:where(.fr) .rule>h5 + *{margin-top:0}
+:where(.fr) .rule>.f + .cmd, :where(.fr) .rule>.hint + .cmd{margin-top:8px}
+:where(.fr) .side .two{align-items:start}
+:where(.fr) .rule>.two{margin-bottom:0}
+:where(.fr) .via .s2{display:block;margin-top:2px;font-size:13px;color:var(--t2)}
+:where(.fr) .pickl>button:disabled{cursor:default;opacity:.55;background:none}
+:where(.fr) .sec1 b{display:block;font-weight:500;font-size:14px;color:var(--t1)}
+:where(.fr) .sec1 b + span{color:var(--t2);font-size:13px}
+:where(.fr) .sec1 code{color:var(--t1)}
+:where(.fr) .sec1 + .hint{margin-top:10px}
+:where(.fr) .steps{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:minmax(0,1fr);gap:18px}
+:where(.fr) .steps li{display:flex;gap:12px}
+:where(.fr) .steps>li>div{flex:1;min-width:0}
+:where(.fr) .steps b{font-weight:600;font-size:14px}
+:where(.fr) .sec1 .st{font-size:13px}
+:where(.fr) .steps>li>div>.sub{margin:2px 0 0}
+:where(.fr) .steps>li>div>.sub.hint{margin-top:6px}
+:where(.fr) .steps>li>div>.lnk{margin-top:6px}
+:where(.fr) .steps>li>.st, :where(.fr) .steps .sec1 .st{width:20px;height:20px}
+:where(.fr) .steps .sec1{margin:10px 0}
+:where(.fr) .res{display:flex;gap:10px;font-size:14px;min-width:0}
+:where(.fr) .ac>.res:not(:empty){margin-top:16px}
+:where(.fr) .res .st, :where(.fr) .res .spin{margin:2px 0 0}
+:where(.fr) .res span{min-width:0;overflow-wrap:anywhere}
+
 /* every setting */
 :where(.fr) .bar.at .search{margin:0;width:340px}
 :where(.fr) .cnt1{margin:0 0 8px}
@@ -190,7 +217,7 @@
 :where(.fr) .eve .unit:has(.nr){flex:none}
 :where(.fr) .eve .nr{width:120px}
 :where(.fr) .evp{width:240px}
-:where(.fr) .eve :is(.err,.ofr){flex-basis:100%;margin:0}
+:where(.fr) .eve .err{flex-basis:100%;margin:0}
 :where(.fr) .evr .btn{display:inline-flex !important}
 
 /* one box for a list: every entry a square chip */
@@ -198,7 +225,9 @@
 :where(.fr) .tks:hover{border-color:color-mix(in srgb,var(--t1) 28%,var(--line))}
 :where(.fr) .tks:focus-within{border-color:var(--brand);box-shadow:0 0 0 1px var(--brand)}
 :where(.fr) .tk{display:inline-flex;align-items:center;max-width:100%;height:28px;padding-left:8px;border-radius:4px;background:var(--s3);border:1px solid var(--line);font-size:14px;cursor:default}
+:where(.fr) .tk[draggable]{cursor:grab}
 :where(.fr) .tk>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+:where(.fr) .tk i{font-style:normal;font-size:12px;color:var(--t2);margin-right:6px}
 :where(.fr) .tk button{flex:none;width:26px;height:26px;margin-left:2px;padding:0;border:0;border-radius:3px;background:none;position:relative;cursor:pointer}
 :where(.fr) .tk button::before, :where(.fr) .tk button::after{content:"";position:absolute;left:8px;top:12px;width:10px;height:1.5px;background:var(--t2);rotate:45deg}
 :where(.fr) .tk button::after{rotate:-45deg}

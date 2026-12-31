@@ -203,6 +203,9 @@ The gear on the dashboard opens it. It has these tabs:
   that the broker can see and says what is still missing for one.
 - **Work:** **Kinds** is the table of workers with their models and limits. **Limits for all** has the number of runs at the
   same time, time and turns of a run, the labels that hold a ticket back, and what happens after a failed run.
+- **Connections:** what the broker talks to: where tickets come from, the code, mailboxes, messages and run events. Each shows
+  its state, when something last came or went out, and which secrets are set. **Test it** makes one real call. **Add a connection**
+  lists the steps for the other side ([trackers.md](trackers.md#add-a-connection)).
 - **Modules:** the state of each [module](modules.md), its name in the menu, and on or off.
 - **Display:** the name next to the logo, quick replies, and what only this browser remembers.
 - **Access:** the [access rules](#the-access-page).
@@ -228,7 +231,7 @@ SIGHUP:
 ```
 
 - The names are those of [settings.md](settings.md), and for the other files: `constraints.<key>`, `windows`, `model_denylist`,
-  `hold_labels`, `routes`, `rows`, `row_concurrency`, `repo_model_pins`, `trusted_creators`, `repo-aliases`, `cd-tier` and
+  `hold_labels`, `trackers`, `routes`, `rows`, `row_concurrency`, `repo_model_pins`, `trusted_creators`, `repo-aliases`, `cd-tier` and
   `deploy-paths`. `settings_table.py` lists them all with type, range, default, and whether a restart is needed.
 - What the service's own environment sets wins over the file. With `ROUTES_PATH` set, the routes come from there.
 - A setting in the file replaces the one of the older file as a whole, so `rows` there means that the `rows` of
@@ -261,6 +264,7 @@ gets in, such as `BROKER_ACTIONS_GROUP`, need `broker.roles` too.
 | `GET /actions/setup-import` | What the older files have, where they differ (`conflict`), and what can't be taken over and why |
 | `POST /actions/setup-import` | `{"revision": "...", "hash": "...", "choices": {"CONCURRENCY": "site.conf", "TICK": null}}`. Without a choice the value that counts today is taken, `null` leaves it out |
 | `GET /actions/setup-lists?lists=repos,account` | What the page offers to pick from: `repos`, `folder` (one, `&folder=/srv/repos/x`), `branches` (`&repo=owner/name`), `groups`, `account` (whose token the broker uses), `hosts`, `secrets` (names of the ones that are set) and `files` (`&pattern=deploy/*`: how many files of each repo it hits). Each list has `items` or an `error` with the reason, so one that fails takes nothing else with it. A repo has `used`, the time of the last run in it, as long as `BROKER_STREAM_ENABLED` is on: only then the broker keeps that |
+| `POST /actions/setup-test` | `{"name": "github-work"}`: one real call of that connection with the token on the host, or one test message or event for `messages` and `events`. 200 has `says`, 502 an `error` in plain words, never an address, a secret or what the other side sent. It follows no redirect and gives up after some seconds. One test at a time. Only what the broker runs with now is tested: a connection that waits for a restart gets a 409 |
 
 A `POST` checks everything first and then saves all of it or nothing. A 400 has `errors` with a reason for each setting. The
 last check starts a broker with the new settings in a separate process, up to where it would take work, so a save takes some
@@ -286,7 +290,7 @@ before and after. That line is written without access rules too.
 | `CODE_REPO_RUNNER_SEEDS` | Test runner per repo, `<path>=<runner>,...` (`pytest`, `npm`, `go`, `venv`, `bash-n`, `bash-n+unittest`, `ansible-syntax`, `repo-test`, `none`; `repo-test` runs the repo's own `./run-tests.sh` from the worktree; `bash-n+unittest` is `bash -n` plus `python3 -m unittest`). | Detected from the repo |
 | `CODE_TEST_DEPS_CONFIG` | Path to an operator-owned JSON object mapping absolute repo paths to package requirement lists. Mapped repos use `venv`, with broker-side setup, never worker-side installs. | Unset; no installs |
 | `ISSUE_REPO_MAP` | Which local checkout each GitLab or GitHub project's issues work in, `gitlab:group/app=/srv/git/app,...` ([GitHub issues](#github-issues) need a tap). | Every issue is refused |
-| `ISSUE_AUTHOR_ALLOWLIST` | Comma list of usernames whose new issues may start a worker, compared case-insensitively. Anyone else's issue is ignored. | Nobody, so issue intake is off |
+| `ISSUE_AUTHOR_ALLOWLIST` | Comma list of usernames whose new issues may start a worker, compared case-insensitively. Anyone else's issue is ignored. A connection with `authors` of its own ([trackers.md](trackers.md#add-a-connection)) doesn't use it. | Nobody, so issue intake is off |
 | `CONTINUE_MR_PREFIXES` | Colon-separated branch prefixes a `continue-mr:` line may name ([operations.md](operations.md#continuing-an-open-mr-fix-rounds)). Each must end in `/`. | `eph/`; empty continues nothing |
 | `TURN_CAP_PUBLISH_CLEAN_COMMIT` | `1`: a code worker that hits its turn cap with a clean commit ahead of the base gets that commit published as a normal MR. `0` keeps WIP-branch-only behaviour. | `1` |
 | `MR_REVIEW_REPO` | Default repo for the reviewer (the repo in the event wins). | |
@@ -295,6 +299,7 @@ before and after. That line is written without access rules too.
 | `MR_REVIEW_QUICK_PATHS`, `MR_REVIEW_FULL_PATHS`, `MR_REVIEW_QUICK_MAX_DIFF_LINES`, `MR_REVIEW_FULL_DIFF_LINES` | Which diffs count as `quick`/`full`, see [Tiered MR review](#tiered-mr-review). | Generic built-in globs/thresholds |
 | `OPS_HANDLE` | Who gets escalations: a chat handle, the webhook's `to`, or an email address, depending on `NOTIFY_BACKEND`. | Escalations are only logged |
 | `NOTIFY_BACKEND` | How escalations and hand-off messages go out: `log`, `webhook`, `email` or `zbus`, see [Notifications](#notifications). Anything else stops the broker. | `log`: they're only in the broker's log |
+| `NOTIFY_WHAT` | Which messages go to `OPS_HANDLE`, a comma list, see [Notifications](#notifications). | `answer`, `failed` and `merge` |
 | `NOTIFY_ZBUS`, `NOTIFY_ZBUS_ENV` | With `zbus`: the chat CLI the original deployment used, and the path of the sender's credentials file (the broker never reads it). | Messages are only logged |
 | `EVENTS_WEBHOOK_URL`, `EVENTS_WEBHOOK_KINDS` | Where signed run events go, and which ones, see [events.md](events.md). | Off |
 | `RERUN_CALLER` | The name `/rerun` calls are logged and commented as. | `operator` |
@@ -735,6 +740,11 @@ of them use one channel, picked by `NOTIFY_BACKEND`. A failed send is logged and
 The default, `log`, sends nothing, so set `NOTIFY_BACKEND` and `OPS_HANDLE` to hear about escalations. Most
 installs want `webhook` or `email`.
 
+`NOTIFY_WHAT` picks what goes to `OPS_HANDLE`: `answer` (a run needs an answer), `failed` (failed or gave up), `merge` (a person has
+to merge), `opened` (every merge request opened) and `passed` (every review passed), as a comma list, or `none`. Unset, it is as it
+always was: the first three, and the other two while `MR_ROUTINE_OPS_DM` is on. What is left out still goes out as a
+[run event](events.md). Hand-offs with a handle of their own are not part of this.
+
 - `log` (the default): one warning line per message in the broker's own log. It never counts as delivered.
 - `webhook`: a JSON `POST` of `{"to": <handle>, "kind": "escalation" or "dm", "text": ...}` to
   `NOTIFY_WEBHOOK_URL`. It has to be `https`, or `http` to localhost. With `NOTIFY_WEBHOOK_SECRET` set, the body
@@ -758,6 +768,7 @@ You can rename any of them with the `*_ENV` variable in parentheses.
 | `GITLAB_WEBHOOK_TOKEN` (`GITLAB_WEBHOOK_TOKEN_ENV`) | Checking `/webhooks/gitlab` calls |
 | `GITHUB_WEBHOOK_SECRET` (`GITHUB_WEBHOOK_SECRET_ENV`) | Checking native `/webhooks/github` HMAC-SHA256 signatures |
 | `GITHUB_TOKEN` (`GITHUB_TOKEN_ENV`) | Posting summary comments; repo-scoped fine-grained PAT with Issues: write |
+| `TRACKER_<NAME>_TOKEN`, `TRACKER_<NAME>_WEBHOOK_SECRET` | A [connection](trackers.md#add-a-connection) you added: writing there, and checking what it sends. An adapter can name others |
 | `BROKER_RERUN_TOKEN` (`RERUN_TOKEN_ENV`) | Checking `/rerun` calls |
 | `NOTIFY_WEBHOOK_SECRET` (`NOTIFY_WEBHOOK_SECRET_ENV`) | Signing notification webhooks (optional) |
 | `NOTIFY_SMTP_PASSWORD` (`NOTIFY_SMTP_PASSWORD_ENV`) | Logging in to the SMTP server (optional) |

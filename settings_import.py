@@ -11,7 +11,7 @@ import settings_table as table
 import site_env
 
 KEPT = "settings.json"
-SECTIONS = ("model_denylist", "hold_labels", "windows", "cd-tier", "deploy-paths", "routes", "capabilities", "provenance",
+SECTIONS = ("model_denylist", "hold_labels", "trackers", "windows", "cd-tier", "deploy-paths", "routes", "capabilities", "provenance",
             "inbox-accounts", "zulip-wake", "pool-vikunja-ids")
 
 

@@ -343,6 +343,9 @@ def normalize(evt):
         # ever ingests after its guards pass (1:1 human DM, allowlisted sender). Missing fields give "zulip:unknown".
         bot = evt.get("bot"); sid = evt.get("sender_id")
         return f"zulip:{bot}:{sid}" if (bot and sid not in (None, "")) else "zulip:unknown"
+    if isinstance(src, str) and src in tickets.MORE:     # an added connection (connections.py), the shape of the github branch
+        repo = evt.get("repo"); issue_n = evt.get("issue")
+        return f"{src}:{repo}#{issue_n}" if (repo and issue_n is not None) else f"{src}:unknown"
     # Limitation: vikunja, gmail/mail, mr and github/gitlab-issue are wired; the bus adds one branch each later.
     return f"{src}:raw"
 
@@ -1638,10 +1641,10 @@ def _issue_block(events):
     for e in reversed(events):
         if e.get("source") == "mr" and isinstance(e.get("issue"), dict):
             return e["issue"]
-        if e.get("source") in ("github", "gitlab"):
+        if e.get("source") in ("github", "gitlab") or e.get("source") in tickets.MORE:
             return {"source": e.get("source"),
-                    "repo_ident": e.get("repo") if e.get("source") == "github" else e.get("project"),
-                    "issue_n": e.get("issue") if e.get("source") == "github" else e.get("issue_iid"),
+                    "repo_ident": e.get("repo") if e.get("source") != "gitlab" else e.get("project"),
+                    "issue_n": e.get("issue") if e.get("source") != "gitlab" else e.get("issue_iid"),
                     "title": e.get("title"), "body": e.get("body"), "web_url": e.get("web_url")}
     return None
 

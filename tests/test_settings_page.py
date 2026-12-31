@@ -4,7 +4,7 @@ mockup. What a test saves is looked for again after a reload of the page and a r
 
 With ACCESS_SHOTS=<folder> it also takes the pictures for docs/screenshots.
 """
-import http.server, json, os, pathlib, re, socket, subprocess, sys, tempfile, threading, time, unittest, urllib.parse, urllib.request
+import hashlib, hmac, http.server, json, os, pathlib, re, socket, subprocess, sys, tempfile, threading, time, unittest, urllib.error, urllib.parse, urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -12,6 +12,7 @@ import test_access_browser as access_page
 from viewer_support import BrowserTest
 
 import settings_table
+from broker_state import BrokerState
 import web_files
 
 ROOT = HERE.parent
@@ -38,12 +39,12 @@ S(os.environ['BROKER_MODULE_SOCKET'], H).serve_forever()
 class GitLab(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         path = urllib.parse.urlsplit(self.path).path.replace("/api/v4/", "")
-        found = {"user": {"username": "eph-bot"}, "namespaces": [{"full_path": n, "kind": "group"} for n in ("home", "lab", "archive")],
+        found = {"user": {"username": "eph-bot"}, "/me": {"name": "eph-bot"}, "namespaces": [{"full_path": n, "kind": "group"} for n in ("home", "lab", "archive")],
                  "projects": [{"path_with_namespace": p, "description": d, "default_branch": "main",
                                "http_url_to_repo": "https://gitlab.example.com/%s.git" % p} for p, d in
                               [("home/garden-site", "Plants and beds"), ("home/house-docs", "The handbook"), ("lab/tool-shed", ""), *AWAY]]}
         body = json.dumps(found.get(path, [])).encode()
-        self.send_response(200 if self.headers.get("PRIVATE-TOKEN") == TOKEN else 401)
+        self.send_response(200 if TOKEN in (self.headers.get("PRIVATE-TOKEN"), (self.headers.get("Authorization") or "")[7:]) else 401)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -165,6 +166,50 @@ class Site:
         return json.loads(self.path.read_text())["settings"]
 
 
+class connected_site(Site):
+    """The connections of the mockup."""
+
+    def __init__(self):
+        boxes = {n: {"email": n + "@example.com", "ledger": "/var/lib/eph-broker/" + n, "posture": "Read only."} for n in ("home", "bills")}
+        super().__init__((), {"inbox-accounts.json": json.dumps({"accounts": boxes})}, VIKUNJA_TOKEN="synthetic-vikunja", BROKER_HMAC_SECRET="synthetic-hmac",
+                         GITLAB_WEBHOOK_TOKEN="synthetic-hook", GITLAB_MERGE_TOKEN="synthetic-merge", EVENTS_WEBHOOK_SECRET="synthetic-events")
+
+    def settings(self, **more):
+        return super().settings(
+            VIKUNJA_URL="https://tickets.example.com", TICKET_URL_TEMPLATE="https://tickets.example.com/tasks/{}", ISSUE_AUTHOR_ALLOWLIST="kim,robin",
+            NOTIFY_BACKEND="email", OPS_HANDLE="kim@example.com", NOTIFY_SMTP_HOST="smtp.example.com", NOTIFY_EMAIL_FROM="broker@example.com",
+            EVENTS_WEBHOOK_URL="https://hooks.example.com/broker", trackers=[{"name": "github", "kind": "github", "authors": []}], **more)
+
+    def start(self):
+        self.env["BROKER_STATE_PATH"] = str(self.root / "state" / "broker.sqlite3")
+        now = time.time()
+        state = BrokerState(self.env["BROKER_STATE_PATH"])
+        state.put("connections_last", {"vikunja": now - 180, "gitlab": now - 3 * 86400, "mailboxes": now - 1200, "messages": now - 720})
+        state.close()
+        super().start()
+
+
+class bugs_site(Site):
+    """A broker with one adapter more, that no file of the page knows."""
+
+    def start(self):
+        plug = self.root / "plug"
+        plug.mkdir(exist_ok=True)
+        (plug / "sitecustomize.py").write_text("import made_up_tracker\n")
+        self.env["PYTHONPATH"] = os.pathsep.join(map(str, (plug, ROOT, HERE)))
+        super().start()
+
+    def deliver(self, name, body, secret):
+        """One webhook, signed like the made-up provider does it. The status of the answer."""
+        signed = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+        request = urllib.request.Request("http://127.0.0.1:%d/tracker/%s" % (self.port, name), body, {"X-Bugs-Signature": signed})
+        try:
+            with urllib.request.urlopen(request, timeout=5) as answer:
+                return answer.status
+        except urllib.error.HTTPError as e:
+            return e.code
+
+
 class Page(access_page.Page):
     def __init__(self, test, site, size=WIDE, path="#settings", **more):
         super().__init__(test, site, size, path=path, **more)
@@ -274,6 +319,29 @@ class SettingsPage(BrowserTest):
         p.tab("access"); p.at("start").wait_for(); p.look("access")
         p.tab("work"); p.do("worktab", "limits"); p.token("limits", "hold", "on ice"); p.escape(); p.save("limits")
         page.evaluate("scrollTo(0, 0)"); p.look("restart")
+
+    def test_looks_of_the_connections(self):
+        for size, scheme in ((WIDE, "light"), (NARROW, "light"), (WIDE, "dark"), (NARROW, "dark")):
+            with self.subTest(size=size, scheme=scheme), connected_site() as site:
+                p = Page(self, site, size, path="#settings/links", scheme=scheme).ready()
+                p.page.get_by_text("Connected", exact=True).first.wait_for()
+                close = lambda: None if p.wide else p.do("close")
+                p.do("setsel", "events"); p.do("test", "events"); p.page.get_by_text("The last one did not arrive").wait_for(timeout=40000)
+                p.page.evaluate("scrollTo(0, 0)"); p.look("events"); close()
+                p.do("setsel", "vikunja"); p.look("tickets", full=True); p.fill("links", "url", "https://tracker.example.com"); p.look("tickets-changed", full=True)
+                self.assertEqual(p.value("links", "tmpl"), "https://tracker.example.com/tasks/{}"); p.do("setback", "links"); close()
+                p.look("links", full=True)
+                p.do("setsel", "github"); p.look("github", full=True)
+                p.page.locator("#f-links-authors").click(); p.look("github-people"); p.escape(); p.do("combo", "links|bot"); p.look("github-ignore"); p.escape(); close()
+                p.do("setsel", "gitlab"); p.look("gitlab-issues", full=True); close()
+                p.do("setsel", "messages"); p.look("messages", full=True); p.do("setpick", "links|p"); p.look("messages-by"); p.escape()
+                p.page.locator("#f-links-what").click(); p.look("messages-when"); p.escape(); close()
+                p.do("setsel", "gitlab-code"); p.look("gitlab", full=True)
+                # the first group is the one a short repo name means, so the order shows and can be changed
+                chips = p.page.locator('[data-tk="links|groups"] .tk'); self.assertEqual(chips.all_inner_texts(), ["1\nhome", "2\nlab"])
+                chips.nth(1).drag_to(chips.nth(0)); self.assertEqual(chips.all_inner_texts(), ["1\nlab", "2\nhome"]); p.escape(); p.do("setback", "links"); close()
+                p.page.evaluate("scrollTo(0, 0)"); p.do("add", "conn"); p.look("add-connection"); p.do("addprov", "github"); p.look("add-github", full=True)
+                p.close()
 
     def test_repos_survive_a_reload_and_a_restart(self):
         with Site() as site:
@@ -475,8 +543,6 @@ class SettingsPage(BrowserTest):
             p.page.locator("#evi").fill('{"a/b": {"no_deploy_paths": ["docs/*"]}}'); p.do("varsave", "deploy-paths"); p.done("deploy-paths")
             find("<ROW>_GIT_NAME"); p.page.locator("#evk").fill("general"); p.page.locator("#evi").fill("eph-helper")
             p.do("varsave", "<ROW>_GIT_NAME"); p.done("GENERAL_GIT_NAME")
-            find("CD_MR_AUTHOR"); p.page.locator("#evi").fill(""); p.do("varuse", "eph-bot")
-            self.assertEqual(p.page.locator("#evi").input_value(), "eph-bot")
             find("TICK"); p.page.locator("#evi").fill("0"); p.do("varsave", "TICK"); p.page.locator(".eve .err").wait_for()
             self.assertIn("more than 0", p.page.locator(".eve .err").inner_text())
             site.restart(); p.again(); p.ready("sec")
@@ -500,6 +566,138 @@ class SettingsPage(BrowserTest):
             p.page.locator("#evq").fill("CONCURRENCY"); p.do("jump", "limits||all")
             p.page.wait_for_function("document.activeElement.id === 'f-limits-all'")
             self.assertEqual(p.page.evaluate("location.hash"), "#settings/work/limits")
+            p.tab("all"); p.page.locator("#evq").fill("CD_MR_AUTHOR"); p.do("jump", "links|gitlab-code|author")
+            p.page.wait_for_function("document.activeElement.dataset.v === 'links|author'")
+            # a field of another way to send: that way is picked, and nothing is saved by the link
+            p.tab("all"); p.page.locator("#evq").fill("NOTIFY_SMTP_HOST"); p.do("jump", "links|messages|host")
+            p.page.wait_for_function("document.activeElement.id === 'f-links-host'")
+            self.assertNotIn("NOTIFY_BACKEND", site.saved())
+            p.close()
+
+    def test_a_made_up_provider_needs_no_page_code(self):
+        """Its form, its address, a test and a started run come from tests/made_up_tracker.py alone, and two of it live side by side."""
+        with bugs_site() as site:
+            p = Page(self, site, path="#settings/links").ready()
+            p.do("add", "conn"); p.do("addprov", "bugs")
+            sheet = p.page.locator("dialog.detail-sheet")
+            for words in ("Whose issues start work", "The broker's account there", "Starts work on a label or a new bug", "Writes the result on the bug",
+                          "It has no people", "Made up for the tests."):
+                self.assertIn(words, sheet.inner_text())
+            p.do("setsave", "add")
+            self.assertIn("It needs an address", p.page.locator("dialog .err1").first.inner_text())
+            url = "http://127.0.0.1:%d" % site.gitlab.server_port
+            p.fill("add", "url", url); p.token("add", "authors", "kim")
+            p.do("combo", "add|bot"); p.page.locator(".pop.fr:not(#sug) input").fill("bot"); p.page.keyboard.press("Enter")
+            p.do("setsave", "add"); p.done("added the connection Bug tracker. It counts after a restart")
+            self.assertEqual(site.saved()["trackers"], [{"name": "bugs", "kind": "bugs", "title": "Bug tracker", "url": url, "authors": ["kim"], "bot": "bot"}])
+            # what is left to do, and which secrets it wants
+            side = p.page.locator("#set-side").inner_text()
+            for words in ("To finish", "TRACKER_BUGS_TOKEN is missing", "TRACKER_BUGS_WEBHOOK_SECRET is missing", "/tracker/bugs", "In the bug tracker under Hooks."):
+                self.assertIn(words, side)
+            p.do("test", "bugs"); p.page.get_by_text("Not yet: TRACKER_BUGS_TOKEN and TRACKER_BUGS_WEBHOOK_SECRET are missing on the host.").wait_for()
+            # a second one of the same provider
+            p.do("add", "conn"); p.do("addprov", "bugs"); self.assertEqual(p.value("add", "name"), "Bug tracker 2")
+            p.fill("add", "name", "Bugs at work"); p.fill("add", "url", url); p.do("setsave", "add"); p.done("added the connection Bugs at work")
+            self.assertIn("TRACKER_BUGS_AT_WORK_TOKEN is missing", p.page.locator("#set-side").inner_text())
+            # the repo says which project is meant, with the words of the provider
+            garden = str(site.git / "garden-site")
+            p.do("setsel", "bugs"); p.do("jump", "repos|%s|from_bugs" % garden)
+            p.page.wait_for_function("document.activeElement.id === 'f-repos-from_bugs'")
+            p.token("repos", "from_bugs", "nonsense"); p.do("setsave", "repos")
+            self.assertIn("is not a project there. Write it as team/project.", p.page.locator(".err1").last.inner_text())
+            p.do("tkx", "repos|from_bugs|nonsense"); p.token("repos", "from_bugs", "team/app"); p.save("repos")
+            self.assertIn("bugs:team/app=" + garden, site.saved()["ISSUE_REPO_MAP"].split(","))
+            self.assertIn("gitlab:home/garden-site=" + garden, site.saved()["ISSUE_REPO_MAP"].split(","), "the others stay")
+            site.env.update(TRACKER_BUGS_TOKEN=TOKEN, TRACKER_BUGS_WEBHOOK_SECRET="synthetic-bugs-secret")
+            site.restart(); p.again(); p.tab("links"); p.do("setsel", "bugs")
+            p.do("test", "bugs"); p.page.get_by_text("The bug tracker answers as eph-bot.").wait_for()
+            self.assertNotIn(TOKEN, p.page.content())
+            row = lambda name: p.page.locator('tr[data-v="%s"]' % name).inner_text()
+            self.assertIn("Connected", row("bugs")); self.assertIn("Not finished", row("bugs-at-work"))
+            # one signed delivery starts a run there, the same one is refused at the other address
+            bug = json.dumps({"what": "opened", "project": "team/app", "number": 9301, "title": "Broken", "text": "Details", "who": "kim"}).encode()
+            self.assertEqual(site.deliver("bugs", bug, "wrong"), 401)
+            self.assertEqual(site.deliver("bugs-at-work", bug, "synthetic-bugs-secret"), 401)
+            self.assertEqual(site.deliver("bugs", bug, "synthetic-bugs-secret"), 200)
+            for _ in range(60):
+                p.again(); p.at("setsel", "bugs").first.wait_for()
+                if "Last bug" in row("bugs"):
+                    break
+                time.sleep(0.5)
+            self.assertIn("Last bug just now", row("bugs"))
+            self.assertIn("bugs:team/app#9301", site.log(), "it went into the queue")
+            # out again: an added one is gone from the list, with what the repos say about it
+            p.do("setsel", "bugs"); p.do("linkdrop", "bugs"); p.page.locator(".askd .btn", has_text="Remove it").click(); p.done("removed the connection Bug tracker")
+            self.assertEqual([e["name"] for e in site.saved()["trackers"]], ["bugs-at-work"])
+            self.assertNotIn("bugs:", site.saved()["ISSUE_REPO_MAP"])
+            p.close()
+
+    def test_connections_survive_a_reload_and_a_restart(self):
+        with Site(GITHUB_TOKEN="synthetic-github", GITHUB_WEBHOOK_SECRET="synthetic-github-hook") as site:
+            first = site.saved()
+            p = Page(self, site, path="#settings/links").ready()
+            # whose issues start work, on the connection from before the list
+            p.do("setsel", "github"); p.token("links", "authors", "kim"); p.token("links", "authors", "robin"); p.do("combo", "links|bot")
+            p.page.locator(".pop.fr:not(#sug) input").fill("robo"); p.page.locator(".pop.fr:not(#sug)").get_by_text("Use “robo”").click()
+            p.save("links")
+            now = site.saved()
+            self.assertEqual((now["trackers"], now["GITHUB_BOT_LOGIN"]), ([{"name": "github", "kind": "github", "authors": ["kim", "robin"]}], "robo"))
+            self.assertEqual({k for k in now if now[k] != first.get(k)}, {"trackers", "GITHUB_BOT_LOGIN"}, "nothing else is written")
+            # a title is only for this page, so nothing waits because of it
+            p.do("setsel", "gitlab"); p.fill("links", "name", "Issues at home"); p.save("links")
+            self.assertIn("Issues at home", p.page.locator('tr[data-v="gitlab"]').inner_text())
+            # messages: another way, its fields, and which ones
+            p.do("setsel", "messages"); self.assertIn("Only in the log", p.page.locator('tr[data-v="messages"]').inner_text())
+            p.do("setpick", "links|p"); chat = p.page.locator('.pop.fr [data-opt="zbus"]')
+            self.assertTrue(chat.is_disabled(), "no chat program on this host"); self.assertIn("None is set up on the host", chat.inner_text())
+            p.pick("email"); p.do("setsave", "links"); self.assertEqual(p.page.locator(".err1").count(), 3)
+            p.fill("links", "to", "kim@example.com"); p.fill("links", "host", "https://smtp.example.com"); p.fill("links", "from", "broker@example.com")
+            p.do("setsave", "links"); self.assertIn("Only the name of the server", p.page.locator(".err1").inner_text())
+            p.fill("links", "host", "smtp.example.com"); p.do("tkx", "links|what|failed"); p.do("setflip", "links|tls"); p.save("links")
+            now = site.saved()
+            self.assertEqual({k: now.get(k) for k in ("NOTIFY_BACKEND", "OPS_HANDLE", "NOTIFY_SMTP_HOST", "NOTIFY_EMAIL_FROM", "NOTIFY_SMTP_STARTTLS", "NOTIFY_WHAT")},
+                             {"NOTIFY_BACKEND": "email", "OPS_HANDLE": "kim@example.com", "NOTIFY_SMTP_HOST": "smtp.example.com", "NOTIFY_EMAIL_FROM": "broker@example.com",
+                              "NOTIFY_SMTP_STARTTLS": False, "NOTIFY_WHAT": "answer,merge"})
+            p.do("tkx", "links|what|answer"); p.do("tkx", "links|what|merge"); p.save("links")
+            self.assertEqual(site.saved()["NOTIFY_WHAT"], "none", "an empty list means nothing, not the default")
+            p.do("setsel", "events"); p.fill("links", "url", "http://hooks.example.com"); p.do("setsave", "links")
+            self.assertIn("has to start with https://.", p.page.locator(".err1").inner_text())
+            p.fill("links", "url", "https://hooks.example.com/broker"); p.page.locator("#f-links-which").click(); p.page.locator("#sug").get_by_text("Run ended").click(); p.save("links")
+            self.assertEqual(site.saved()["EVENTS_WEBHOOK_KINDS"], "run.finished")
+            # the ticket link follows the address until somebody writes their own
+            p.do("add", "conn"); p.do("addprov", "vikunja"); p.fill("add", "url", "https://tickets.example.com"); self.assertEqual(p.value("add", "tmpl"), "https://tickets.example.com/tasks/{}")
+            p.do("setsave", "add"); p.done("added the connection Vikunja")
+            self.assertEqual(site.saved()["TICKET_URL_TEMPLATE"], "https://tickets.example.com/tasks/{}")
+            for again in (p.again, site.restart):
+                again(); p.again(); p.ready()
+                p.do("setsel", "github"); self.assertIn("kim", p.page.locator("#set-side .tks").inner_text())
+                p.do("setsel", "gitlab"); self.assertEqual(p.value("links", "name"), "Issues at home")
+                p.do("setsel", "messages"); self.assertEqual(p.value("links", "host"), "smtp.example.com")
+                self.assertFalse(p.page.locator('[data-tk="links|what"] .tk').count()); self.assertFalse(p.on("setflip", "links|tls"))
+                p.do("setsel", "vikunja"); self.assertEqual(p.value("links", "url"), "https://tickets.example.com")
+            # one from before the list is turned off, and can come back
+            p.do("setsel", "github"); p.do("linkdrop", "github"); p.page.locator(".askd .btn", has_text="Remove it").click(); p.done("removed the connection GitHub issues")
+            self.assertTrue(next(e for e in site.saved()["trackers"] if e["name"] == "github")["off"])
+            self.assertFalse(p.at("setsel", "github").count())
+            p.do("undo"); p.done("Undone."); p.at("setsel", "github").first.wait_for()
+            p.close()
+
+    def test_connections_with_the_keyboard(self):
+        with Site() as site:
+            p = Page(self, site, path="#settings/links").ready()
+            key = p.page.keyboard.press
+            focus = lambda: p.page.evaluate("document.activeElement.id || document.activeElement.dataset.a + '|' + document.activeElement.dataset.v")
+            p.at("add", "conn").focus(); key("Enter"); p.at("addprov", "github").focus(); key("Enter")
+            self.assertEqual(focus(), "f-add-name"); p.page.locator("#f-add-authors").focus(); p.page.keyboard.type("kim"); key("Enter"); self.assertEqual(focus(), "f-add-authors")
+            key("Escape"); p.at("combo", "add|bot").focus(); key("Enter"); p.page.keyboard.type("robo"); key("ArrowDown"); key("Enter")
+            self.assertEqual(focus(), "combo|add|bot"); self.assertIn("robo", p.at("combo", "add|bot").inner_text())
+            key("Escape"); p.page.locator(".askd .btn", has_text="Drop it").click()
+            p.page.wait_for_function("!document.querySelector('dialog.detail-sheet').open"); p.page.wait_for_function("document.activeElement.dataset.v === 'conn'")
+            for name in ("gitlab", "gitlab-code", "messages", "events"):
+                p.do("setsel", name)
+                nameless = p.page.evaluate("""() => [...document.querySelectorAll('#settings-page :is(input,textarea,button,[role=switch],[role=checkbox])')]
+                    .filter(e => !(e.getAttribute('aria-label') || e.labels?.length || e.innerText.trim())).map(e => e.outerHTML.slice(0, 90))""")
+                self.assertEqual(nameless, [], name)
             p.close()
 
     def test_drafts_mistakes_and_two_people(self):
@@ -552,7 +750,7 @@ class SettingsPage(BrowserTest):
             self.assertNotIn("beds", p.page.locator("#set-side").inner_text())
             p.do("setback", "repos"); p.do("add"); p.page.locator("#rq").wait_for(); key("Escape")
             p.page.wait_for_function("!document.querySelector('.askd').open && !document.querySelector('dialog.detail-sheet').open")
-            for tab in ("repos", "work", "modules", "display", "all"):
+            for tab in ("repos", "work", "links", "modules", "display", "all"):
                 p.page.evaluate("t => { location.hash = '#settings/' + t; }", tab)
                 if p.page.locator(".askd .btn", has_text="Drop them").is_visible():
                     p.page.locator(".askd .btn", has_text="Drop them").click()
@@ -571,7 +769,9 @@ class SettingsPage(BrowserTest):
                 p = Page(self, site, size, scheme=scheme).ready("goadd")
                 p.look("first", full=True)
                 self.assertIn("Four steps to the first run", p.text())
-                p.do("var1", "GITLAB_WEB_URL"); p.page.locator("#evi").fill("https://gitlab.example.com"); p.do("varsave", "GITLAB_WEB_URL"); p.done()
+                p.do("jump", "links|gitlab-code|url"); p.fill("links", "url", "https://gitlab.example.com/"); p.save("links")
+                if not p.wide:
+                    p.do("close")
                 self.assertEqual(site.saved(), {"GITLAB_WEB_URL": "https://gitlab.example.com"})
                 p.tab("repos"); p.do("add"); p.page.locator("#rq").fill(str(site.git / "tool-shed")); p.do("addfolder")
                 p.page.get_by_text("Tests found").wait_for(); p.do("setsave", "add"); p.done("added the repo tool-shed")

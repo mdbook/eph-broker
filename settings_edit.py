@@ -133,7 +133,7 @@ class Older:
         part, dot, key = name.partition(".")
         if part in self.doc:
             source, found = broker, self.doc[part]
-        elif part in ("model_denylist", "hold_labels", "capabilities"):
+        elif part in ("model_denylist", "hold_labels", "capabilities", "trackers"):
             return "", None                     # these are only there
         elif part in ("rows", "row_concurrency", "repo_model_pins", "trusted_creators"):
             source, found, dot, key = os.path.basename(self.overrides), _json_file(self.overrides), ".", part
@@ -159,6 +159,15 @@ def _same(setting, one, other):
     return plain(one) == plain(other)
 
 
+def _counting(name, doc):
+    """A part of the files as it counts. What a connection is called is only for the page, and that needs no restart."""
+    import connections
+    value = doc.get(name)
+    if name != "trackers":
+        return value
+    return [e for e in (connections.plain(e) for e in value or [] if isinstance(e, dict)) if e]
+
+
 def _entry(setting, older, saved, merged):
     name, why = setting.name, table.on_host(setting)
     out = {"name": name, "type": setting.kind, "default": setting.default, "live": setting.live, "where": setting.where}
@@ -177,8 +186,8 @@ def _entry(setting, older, saved, merged):
     out["source"] = source or "default"
     if table.in_environment(name):
         out["restart"] = not _same(setting, value, os.environ.get(name))
-    elif name in ("routes", "hold_labels"):
-        out["restart"] = merged.get(name) != site_env.CONFIG.get(name)
+    elif name in ("routes", "hold_labels", "trackers"):
+        out["restart"] = _counting(name, merged) != _counting(name, site_env.CONFIG)
     else:
         out["restart"] = False
     if setting.where == "secret":
@@ -195,7 +204,9 @@ def _entry(setting, older, saved, merged):
 
 
 def view(broker):
-    """GET /actions/setup: every setting with its value, where that comes from and how it can change, and the file."""
+    """GET /actions/setup: every setting with its value, where that comes from and how it can change, the connections and the
+    file."""
+    import settings_links
     config = getattr(broker, "config", None)
     older, saved = Older(getattr(config, "plain", None)), FILE.values or {}
     merged = site_env.with_saved(older.doc, FILE.values)
@@ -206,7 +217,9 @@ def view(broker):
                 for n in [*table.SETTINGS, *sorted(named)]]
     refused = problems(broker, saved, older.doc) if saved and not FILE.problem else {}
     saves = [{k: s.get(k) for k in ("at", "who", "names")} for s in reversed(FILE.undoable())]
+    now = {s["name"]: s.get("value") for s in settings}
     return {"ok": True, "revision": FILE.revision, "settings": settings, "undo": saves,
+            "connections": hide(settings_links.view(now.get, merged.get("trackers")), secrets),
             "file": {"state": "broken" if FILE.problem else "missing" if FILE.values is None else "refused" if refused else "ok",
                      "problem": FILE.problem, "refused": hide(refused, secrets), "writable": FILE.writable()}}
 
@@ -225,6 +238,7 @@ def _globs(value):
 def _part_problem(broker, name, value):
     """What is wrong with a setting that is part of a JSON file."""
     from routing_overrides import SAVED_KEYS, RoutingOverrides
+    import connections
     import runtime_settings
     part, dot, key = name.partition(".")
     if dot:
@@ -234,6 +248,8 @@ def _part_problem(broker, name, value):
             return "the broker can't use this value: %s" % e
     elif name == "windows":
         return broker.config.windows_problem(value) or ""
+    elif name == "trackers":
+        return connections.problem(value)
     elif name in SAVED_KEYS:
         try:
             RoutingOverrides._validate({name: value})
@@ -424,9 +440,10 @@ def show(handler, broker, asked):
 
 
 def change(handler, broker, asked):
-    """POST /actions/setup, /actions/setup-undo and /actions/setup-import. The caller is checked already (access_gate.py)."""
+    """POST /actions/setup, -undo, -import and -test. The caller is checked already (access_gate.py)."""
     import actions
     import settings_import
+    import settings_links
     raw = handler._body()
     if raw is None:
         return None
@@ -439,12 +456,13 @@ def change(handler, broker, asked):
         actions.audit(asked.user, verb, "-", "bad-json")
         return handler._reply(400, {"ok": False, "error": "body must be a JSON object"})
     may_roles = asked.rules is None or asked.can("broker.roles")
-    do = {"setup": save, "setup-undo": undo, "setup-import": settings_import.save}[verb]
+    do = {"setup": save, "setup-undo": undo, "setup-import": settings_import.save, "setup-test": settings_links.test}[verb]
     try:
         code, out = do(broker, body, asked.user, may_roles)
     except BaseException as e:
         actions.audit(asked.user, verb, "-", "error-" + type(e).__name__)
         raise
-    actions.audit(asked.user, verb, ",".join(out.get("changed") or out.get("errors") or ()) or "-",
+    named = [body["name"]] if verb == "setup-test" and code not in (400, 404) else []
+    actions.audit(asked.user, verb, ",".join(out.get("changed") or out.get("errors") or named) or "-",
                   "ok" if code < 300 else "refused-%d" % code)
     return handler._reply(code, out)

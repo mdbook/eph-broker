@@ -53,6 +53,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 _opener = urllib.request.build_opener(_NoRedirect)
+on_sent = None                 # called with whether it arrived, for every event that was tried ("Last sent" on the page)
 
 
 def url_ok(url):
@@ -109,15 +110,18 @@ def _run():
     while True:
         evt = _q.get()
         try:
-            deliver(evt)
+            ok = deliver(evt)
+            if on_sent is not None:
+                on_sent(ok)
         except Exception as e:   # deliver never raises; belt and braces so the thread survives
             log.warning("events: sender error: %s", e)
         finally:
             _q.task_done()
 
 
-def deliver(evt, sleep=time.sleep):
-    """POST one event (with retries). True on a 2xx. Never raises."""
+def deliver(evt, sleep=time.sleep, delays=_RETRY_DELAYS, timeout=_TIMEOUT_S, answers=None):
+    """POST one event (with retries). True on a 2xx. Never raises. `answers`: a list that gets the status code of every try,
+    None for one without an answer."""
     if not url_ok(EVENTS_WEBHOOK_URL):
         STATS["failed"] += 1
         log.warning("events: EVENTS_WEBHOOK_URL is not https or loopback http, %s not sent", evt.get("event"))
@@ -132,17 +136,19 @@ def deliver(evt, sleep=time.sleep):
     headers = {"Content-Type": "application/json", "User-Agent": "eph-broker-events/1",
                "X-Eph-Event": str(evt.get("event")), "X-Eph-Delivery": str(evt.get("id")),
                "X-Eph-Signature": sign(secret, body)}
-    delays = list(_RETRY_DELAYS)
+    delays = list(delays)
     while True:
         try:
             with _opener.open(urllib.request.Request(EVENTS_WEBHOOK_URL, data=body, headers=headers,
-                                                      method="POST"), timeout=_TIMEOUT_S) as r:
+                                                      method="POST"), timeout=timeout) as r:
                 code = r.status
             err = None
         except urllib.error.HTTPError as e:
             code, err = e.code, e
         except Exception as e:   # URLError, timeout, connection reset
             code, err = None, e
+        if answers is not None:
+            answers.append(code)
         if code is not None and 200 <= code < 300:
             STATS["sent"] += 1
             log.info("events: %s %s for %s (status=%d)", evt.get("event"), evt.get("id"), evt.get("subject_key"), code)
@@ -153,6 +159,29 @@ def deliver(evt, sleep=time.sleep):
                         err or f"status {code}")
             return False
         sleep(delays.pop(0))
+
+
+def test():
+    """One signed event called `test`, for "Test it" on the Settings page. The sentence to show, or trackers.Refused with what
+    came back: the status code, never the address or the answer itself."""
+    from trackers import TEST_TIMEOUT_S, Refused
+    if not EVENTS_WEBHOOK_URL:
+        raise Refused("There is no address to send to yet.")
+    if not os.getenv(EVENTS_WEBHOOK_SECRET_ENV, ""):
+        raise Refused("The secret that signs every event is missing on the host.")
+    evt = {"v": 1, "id": uuid.uuid4().hex, "event": "test", "ts": int(time.time()), "subject_key": None}
+    if not url_ok(EVENTS_WEBHOOK_URL):
+        raise Refused("The address has to start with https://.")
+    answers = []
+    if deliver(evt, delays=(), timeout=TEST_TIMEOUT_S, answers=answers):
+        return "A test event arrived."
+    code = answers[-1] if answers else None
+    if code is None:
+        raise Refused("The test event did not arrive. Nothing answers at that address.")
+    if 300 <= code < 400:
+        raise Refused("The test event did not arrive. The other side sends the broker to another address (%d). "
+                      "Use the final one." % code)
+    raise Refused("The test event did not arrive. The other side answers with an error (%d)." % code)
 
 
 def stats():

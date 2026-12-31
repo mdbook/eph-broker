@@ -51,6 +51,7 @@ run 2 python3 tests/test_routes.py
 run 2 python3 tests/test_routing_overrides.py
 run 2 python3 tests/test_tickets.py
 run 2 python3 tests/test_trackers.py
+run 2 python3 tests/test_connections.py
 run 2 python3 tests/test_github_tracker.py
 run 2 python3 tests/test_vikunja_bridge.py
 run 2 python3 tests/test_notify.py

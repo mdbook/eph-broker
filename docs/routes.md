@@ -24,7 +24,7 @@ which of the built-in capabilities it gets. Start from `config/routes.example.js
 | Field | Required | Meaning |
 |---|---|---|
 | `id` | yes | Row name. Lowercase letters, digits and dashes, up to 40 characters. Can't reuse a built-in row's name. |
-| `match` | yes | `{"label": "..."}`, `{"assignee": "..."}` or both. Matching is exact and case-insensitive. With both, the ticket needs the assignee and the label. |
+| `match` | yes | `{"label": "..."}`, `{"assignee": "..."}` or both. Matching is exact and case-insensitive. With both, the ticket needs the assignee and the label. `"tracker": "<connection>"` beside them names the [connection](trackers.md) they count in, Vikunja without it. A label never starts work from another connection. |
 | `prompt` | yes | `<domain>/<class>`, which means `prompts/<domain>/<class>.md`. It has to be signed in `approved-prompts.json` already. |
 | `capability` | yes | `read`, `code` or `general` (below), or one of your own [site capabilities](#site-capabilities). |
 | `repo` | yes, unless `workdir` is set | Absolute path to the repo the worker gets a throwaway worktree of. It has to be in `CODE_REPO_ALLOWLIST` or `GENERAL_REPO_ALLOWLIST` (see below). |
@@ -101,6 +101,10 @@ no allow and deny lists to add the rules to. The section is read once at startup
 A config row always works in its own `repo` (or its `workdir`, see the previous section). A `repo:` line in the ticket that names a different repo makes
 the broker refuse the ticket, and the repo inference used by the built-in code worker is skipped. The
 allowlist is checked again at every spawn.
+
+That is the same with `match.tracker`: a ticket that starts the row from another [connection](trackers.md) is worked on in the
+row's `repo`, whatever project it is in over there. `ISSUE_REPO_MAP` picks the repo only for the built-in worker for issues, the
+one that a new ticket by one of the connection's `authors` starts.
 
 A row also inherits the built-in worker's backend pin (`CODE_CHANGE_BACKEND`, `GENERAL_BACKEND`, or
 `ANSIBLE_BACKEND` for `read`), so a site-wide pin applies to your rows too.

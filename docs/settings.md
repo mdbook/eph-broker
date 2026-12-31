@@ -221,7 +221,7 @@ run escalations or suppression-tail DMs for duplicate calls.
 | `TICKET_URL_TEMPLATE` | unset | Ticket link, `{}` is the id. Unset: plain `#<id>`. |
 | `DASH_INSTANCE_NAME` | unset | Label shown next to the logo on the dashboard. |
 | `PARKED_LABEL_ID` | unset | Tracker label id added when a worker returns `blocked`. Its title also belongs in `handoff_parked_labels`. |
-| `MR_ROUTINE_OPS_DM` | `0` | `0`: no ops DM for "MR opened" or a quick-tier review PASS when the ticket comment posted (the comment is the record). FAIL/BLOCK, Full-tier PASS, review-skipped, worker errors, ticket-less MRs and a failed comment post still DM. `1`: rollback, DM every MR-opened and verdict. |
+| `MR_ROUTINE_OPS_DM` | `0` | `0`: no ops DM for "MR opened" or a quick-tier review PASS when the ticket comment posted (the comment is the record). FAIL/BLOCK, Full-tier PASS, review-skipped, worker errors, ticket-less MRs and a failed comment post still DM. `1`: rollback, DM every MR-opened and verdict. Counts only while `NOTIFY_WHAT` is unset. |
 | `COMMENT_RESPAWN_ENABLED` | on | A human comment can restart a ticket whose worker exited ([agent-refire.md](agent-refire.md)). `0` turns it off. |
 | `RERUN_CALLER` | `operator` | The name `/rerun` calls are logged and commented as. |
 | `MODEL_LABEL_TRUSTED_CREATORS` | unset | Ticket creators whose `model:` or `hermes` label is honoured. |
@@ -299,7 +299,8 @@ on your server; a local transport test cannot check server-specific author/email
 | Variable | Default | Meaning |
 |---|---|---|
 | `ISSUE_REPO_MAP` | unset | `<source>:<project>=<local path>,...`. Unset: every issue is refused. |
-| `ISSUE_AUTHOR_ALLOWLIST` | unset | Users whose new issues may start a worker. Unset: nobody. `GET /health` reports the list the running process uses as `issue_author_allowlist` (sorted, lowercased, `[]` when unset), so a check can confirm an account is not admitted without reading config files that the environment may override. |
+| `ISSUE_AUTHOR_ALLOWLIST` | unset | Users whose new issues may start a worker. For GitHub and GitLab, unless the connection has `authors` of its own in `trackers`; never for a connection you added. Unset: nobody. `GET /health` reports the list the running process uses as `issue_author_allowlist` (sorted, lowercased, `[]` when unset), so a check can confirm an account is not admitted without reading config files that the environment may override. |
+| `trackers` | `[]` | More places tickets come from, and people of their own for GitHub and GitLab. A list, so it goes in `settings.json` or as a section of the config file, not in `site.conf` ([trackers.md](trackers.md#add-a-connection)). A wrong one stops the broker. |
 | `ISSUE_TRIGGERING_EVENTS` | `issues.opened,issue.opened,issue.open` | Issue events that start work. |
 | `GITLAB_ISSUE_SOURCE`, `GITHUB_ISSUE_SOURCE` | `gitlab`, `github` | The event `source` of each issue row. Empty turns the row off. |
 | `ISSUE_CODE_TEST_RUNNER` | unset | Test runner for issue workers when `CODE_REPO_RUNNER_SEEDS` has none for the repo. Unset: no test command. |
@@ -501,6 +502,7 @@ Workers with a configured `ZBUS_ENV` may DM fleet bots using `AGENT_DM_RECIPIENT
 | Variable | Default | Meaning |
 |---|---|---|
 | `NOTIFY_BACKEND` | `log` | `log` (the broker's log only, nothing is sent), `webhook`, `email` or `zbus` ([configuration.md](configuration.md#notifications)). Anything else stops the broker. |
+| `NOTIFY_WHAT` | unset | Which messages go to `OPS_HANDLE`: a comma list of `answer`, `failed`, `merge`, `opened`, `passed`, or `none` ([configuration.md](configuration.md#notifications)). Unset: the first three, and the other two while `MR_ROUTINE_OPS_DM` is on. An unknown word stops the broker. |
 | `OPS_HANDLE` | unset | Who gets escalations. Unset: they're only logged. |
 | `OPERATOR_DM_HANDLE` | unset | Human operator's private bus DM handle for inbox triage notifications, including OTPs. Always added to triage's allowed recipients, independently of `OPS_HANDLE` and `AGENT_DM_RECIPIENTS`. Set this to the human recipient named in your triage prompts. Restart after changing. |
 | `AGENT_DM_RECIPIENTS` | `*-bot@*` | Comma-separated handles or `*` globs for workers with `ZBUS_ENV`, plus existing operator recipients. Empty disables bot DMs. No channel posts, absolute paths, chaining or expansion. In the Hermes general arm a valid DM is allowed before the exec judge. Restart after changing. |
@@ -869,7 +871,7 @@ variable when it needs it; it says nothing about whether a file reload applies.
 | `CD_ENABLED`, `CD_ACCEPT_HERMES`, `CD_REPO_ALLOWLIST`, `CD_WORKER_BRANCH_PREFIX`, `CD_RETRY_MAX`, `AUTO_MERGE_REPOS`, `AUTO_MERGE_POLLS`, `AUTO_MERGE_POLL_S` | Mixed startup/on-demand; live cd-tier already wired to review depth | **Hot**; no change to merge authorization checks |
 | `WORKER_TRY_LIMIT`, `WORKER_SAVE_COMMITS_ON_FAILURE`, `WORKER_AUTO_CONTINUE_ON_WALL_CLOCK`, `WORKER_AUTO_SALVAGE_ON_WALL_CLOCK` | On demand | **Hot**: the next failed try, kill or cleanup |
 | `MR_ROUTINE_OPS_DM`, `COMMENT_RESPAWN_ENABLED`, `CONTINUE_MR_PREFIXES`, `MR_ITERATION_MAX`, `MR_NOTE_AUTHOR_ALLOWLIST`, `MODEL_LABEL_TRUSTED_CREATORS`, `REPO_INFER_RERUN_USERS` | On demand | **Hot** through settings |
-| `NOTIFY_BACKEND`, `NOTIFY_SMTP_STARTTLS`, `EVENTS_WEBHOOK_KINDS`, `GITLAB_MR_TIMEOUT` | Startup snapshots | **Hot** |
+| `NOTIFY_BACKEND`, `NOTIFY_WHAT`, `NOTIFY_SMTP_STARTTLS`, `EVENTS_WEBHOOK_KINDS`, `GITLAB_MR_TIMEOUT` | Startup snapshots | **Hot** |
 | `REPO_CATALOG_TTL_S`, `REPO_CATALOG_HTTP_TIMEOUT`, `REPO_SUBPROJECT_REPOS`, `REPO_SUBPROJECT_STOPWORDS`, `REPO_WEAK_NAMES`, `REPO_INFER_SHORTLIST_K`, `REPO_INFER_LAYA_TIMEOUT`, `REPO_INFER_LAYA_TOP`, `REPO_INFER_LAYA_MARGIN`, `REPO_INFER_LAYA_TEXT_CHARS`, `REPO_INFER_4B_MODEL`, `REPO_INFER_4B_TIMEOUT`, `REPO_INFER_4B_MAX_TOKENS`, `REPO_INFER_4B_TEXT_CHARS` | Startup snapshots | **Hot**; existing SIGHUP catalog invalidation retained |
 | `REPO_INFER_ENABLED`, `REPO_INFER_SHADOW`, `REPO_INFER_COMMENT_RERUN_ENABLED`, `REPO_PUSH_BROAD_CRED_ENABLED`, `INBOX_PUSH_ENABLED`, `REPO_DENY`, `REPO_TIER_B`, `EPH_WRITE_GRANTS_ENABLED`, `EPH_WRITE_GRANT_CODEX_ENABLED`, `EPH_WRITE_GRANT_TTL_S` | On demand | **Hot** |
 | `MENTION_HANDOFF_ENABLED`, `MENTION_HANDOFF_DEDUP_S`, `MENTION_HANDOFF_PROJECTS` | Mixed startup/on-demand | **Hot** |
@@ -884,6 +886,7 @@ variable when it needs it; it says nothing about whether a file reload applies.
 | `BROKER_ACCESS_FILE`, `BROKER_ACCESS_ADMIN`, `BROKER_ACCESS_TOKENS` | Bootstrap access | **Needs restart**: only the contents of the rules file are read live |
 | `REPO_CATALOG_CACHE`, `REPO_CLONE_ROOT`, `REPO_ALIASES_FILE`, `REPO_CRED_FILE`, `REPO_LOCAL_ROOTS`, `REPO_LOCAL_DIRS`, `REPO_LOCAL_MAP`, `REPO_COMPANIONS_FILE`, `REPO_INFER_SHADOW_LOG`, `LAYA_PICK_SOCK`, `EPH_WRITE_GRANT_DIR`, `EPH_WIKI_SKILLS_DIR`, `BROKER_STREAM_HISTORY`, `BROKER_STEER_ROOT`, `FLEET_STATUS_PATH`, `FLEET_MD_PATH`, `SUPERVISOR_STATUS_PATH`, `FLEET_STATUS_GEN` | Bootstrap paths | **Needs restart**: cache, journal, IPC and checkout locations; file contents may have their own reload contract |
 | `WORKER_READ_WRAPPER`, `LAUNCHER_BACKEND`, `LAUNCHER_FLEET_HOST`, `LAUNCHER_FLEET_HARNESS`, `LAUNCHER_PROMPT_FILE`, `LAUNCHER_LEASE_PATTERN`, `MODEL_LABEL_ALIASES`, `MODEL_BARE_LABELS`, `EPH_WRITE_DOCKER_SYNC_WRAPPER` | Startup; worker grants and label names are built once | **Needs restart** |
+| `trackers` | Startup: the rows and addresses are built once | **Needs restart** |
 | `EPH_WRITE_BUNDLES`, `EPH_WRITE_WRAPPERS`, `EPH_WRITE_AUDIT_TAGS` | Infrastructure live-write policy | **Needs restart**: comma lists of grant bundles (default none), bare wrapper names (default `mcp-rw.sh`) and journal tags (default `mcp-rw`); [defaults and examples](configuration.md#infrastructure-live-write-grants) |
 | `EPH_WRITE_WRAPPER_USAGE` | Usage line and owned bundles per extra write wrapper | **Needs re-render and re-sign**: the infra prompts list each granted wrapper with its line; [how to add a wrapper](configuration.md#naming-extra-wrappers-in-the-infra-prompts) |
 | `WORKER_SANDBOX`, `EPH_GATE_NONSECRET_PATHS`, `EPH_GATE_TEST_ENV_ALLOW`, `EPH_GATE_TEST_COMMANDS` | On demand | **Hot** for future launches; unavailable bubblewrap, invalid path-exception policy and invalid test commands are rejected |

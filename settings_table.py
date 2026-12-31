@@ -275,6 +275,7 @@ CODEX_SANDBOX_NETWORK | flag | off | live | guard
 
 # Notifications
 NOTIFY_BACKEND | one of log zbus webhook email | log | live | links
+NOTIFY_WHAT | text | - | live | links
 OPS_HANDLE | text | - | restart | links
 OPERATOR_DM_HANDLE | text | - | restart | all
 AGENT_DM_RECIPIENTS | text | *-bot@* | live | all
@@ -553,6 +554,7 @@ row_concurrency | object | {} | live | work
 rows | object | {} | live | work
 repo-aliases | object | {} | live | repos
 routes | list | [] | restart | work
+trackers | list | [] | restart | links
 deploy-paths | object | {} | live | all
 cd-tier | object | {} | live | all
 capabilities | object | {} | restart | guard

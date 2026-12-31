@@ -6,24 +6,22 @@
 // knows its form and its name (data-fk): the draft, the mistakes and the links from All settings find it by that.
 import {esc, clone, andList, plural, wide, st, btn, lnk, seg, drop, check, ask as post, frame} from './frame.js';
 import {GROUPS, about} from './settings-names.js';
-import {FIELDS, KIND, envOf, settingsOf, placeOf, read, write, drop as without, globs, show, same, base, words, number, windowOf} from './settings-data.js';
+import {FIELDS, KIND, JOBS, PROVIDERS, WAYS, TAKEN, provOf, jobOf, infoOf, fieldsOf, fieldOf, newLink, mapped, dropLink, envOf, settingsOf, placeOf, read, write, drop as without, globs, show, same, base, words, number, windowOf} from './settings-data.js';
 
-const TABS = [['repos', 'Repos'], ['work', 'Work'], ['modules', 'Modules'], ['display', 'Display'], ['access', 'Access'], ['all', 'All settings']];
+const TABS = [['repos', 'Repos'], ['work', 'Work'], ['links', 'Connections'],['modules', 'Modules'], ['display', 'Display'], ['access', 'Access'], ['all', 'All settings']];
 const MERGE = [['person', 'A person merges', 'The worker opens the merge request and stops there.'], ['review', 'After a passed review', 'Merges by itself when the review and the GitLab pipeline pass. Big changes and sensitive files still wait for a person.'],
   ['tests', 'When the GitLab pipeline passes', 'Doesn’t wait for the review. Without a pipeline nothing merges.']];
 const TESTS = [['pytest', 'pytest', 'Python'], ['venv', 'pytest in .venv', 'Python, with the repo’s own .venv'], ['npm', 'npm test', 'JavaScript'], ['go', 'go test', 'Go'], ['repo-test', './run-tests.sh', 'The repo’s own script'], ['bash-n', 'Shell syntax check', 'bash -n on every script'],
   ['bash-n+unittest', 'Shell check and unittest', 'Scripts, plus Python unittest'], ['ansible-syntax', 'Ansible syntax check', 'Every playbook'], ['none', 'Nothing', 'Workers can’t check their work']];
-const ISSUES = [['from_gitlab', 'Issues from these GitLab projects', /^[^\s/]+(\/[^\s/]+)+$/, 'is not a project. It looks like group/name.'], ['from_github', 'Issues from these GitHub repos', /^[^\s/]+\/[^\s/]+$/, 'is not a repo. It looks like owner/name.']];
-const RESTART_COMMAND = 'sudo systemctl restart eph-broker';
+const RESTART_COMMAND = 'sudo systemctl restart eph-broker', SECRETS_COMMAND = 'sudoedit /etc/eph-broker/eph-broker.env';     // the usual names, docs/configuration.md
 const WHY = {secret: 'A secret', path: 'A file or folder on the host', run: 'A program the broker starts', net: 'How the broker itself is started', guard: 'Limits what a worker or a caller can do', sign: 'Who may sign in and do what', auto: 'Not a setting of the broker itself'};
-const PLACE = {repos: 'Repos', any: 'Repos', limits: 'Work, limits', kinds: 'Work, kinds', modules: 'Modules', display: 'Display'};
+const PLACE = {repos: 'Repos', any: 'Repos', limits: 'Work, limits', kinds: 'Work, kinds', links: 'Connections', modules: 'Modules', display: 'Display'};
 const LABEL = {all: 'most runs at the same time', order: 'reviews first', time: 'minutes per run', turns: 'turns per run', ctime: 'minutes per code run', cturns: 'turns per code run', first: 'collecting changes', warm: 'keeping a worker ready', hold: 'labels that hold a ticket', tries: 'failed runs', r1: 'first new try', r2: 'second new try', r3: 'third new try',
-  save: 'saving commits', again: 'continuing a run', kinds: 'who may work here', from_gitlab: 'issues from GitLab', from_github: 'issues from GitHub', aka: 'other names', test: 'how work is checked', merge: 'merging', pin: 'model for the work', rpin: 'model for reviews', find: 'finding the repo', home: 'repo for general work', deny: 'never touch',
+  save: 'saving commits', again: 'continuing a run', kinds: 'who may work here', aka: 'other names', test: 'how work is checked', merge: 'merging', pin: 'model for the work', rpin: 'model for reviews', find: 'finding the repo', home: 'repo for general work', deny: 'never touch',
   named: 'only when named', name: 'name', replies: 'quick replies', think: 'thinking', on: 'on', streams: 'open connections'};
 const SLOW = {limits: ['hold'], modules: ['on', 'name', 'streams'], display: ['replies'], any: ['home']};      // counts after a restart
-const RANGE = {all: [1, 1000], time: [0.01, 100000], turns: [1, 100000], ctime: [0.01, 100000], cturns: [1, 100000], first: [0, 3600], warm: [0, 3600], tries: [0, 1000], r1: [0, 1440], r2: [0, 1440], r3: [0, 1440], streams: [1, 100000]};
+const RANGE = {all: [1, 1000], time: [0.01, 100000], turns: [1, 100000], ctime: [0.01, 100000], cturns: [1, 100000], first: [0, 3600], warm: [0, 3600], tries: [0, 1000], r1: [0, 1440], r2: [0, 1440], r3: [0, 1440], streams: [1, 100000], port: [1, 65535]};
 const FILTERS = [['here', 'Change here'], ['changed', 'Not the default'], ['tab', 'On another tab'], ['host', 'Only on the host'], ['all', 'All of them']];
-const OFFER = {CD_MR_AUTHOR: ['account'], REPO_CATALOG_NS: ['groups', 1], BROKER_PUSH_HOSTS: ['hosts', 1]};     // what the broker can look up, and whether it is a list
 const sub1 = (list, v) => (list.find((x) => x[0] === v) || [])[2] || '', words1 = (list, v) => (list.find((x) => x[0] === v) || [v, v])[1];
 const SEEDS = 'CODE_REPO_RUNNER_SEEDS';        // it only counts for the repos that are in it
 const parts = (v) => (v || '').split(/,\s*/).filter(Boolean), clock = '<span class="rst" role="img" tabindex="0" data-tip="Counts after a restart" aria-label="Counts after a restart"></span>';
@@ -34,25 +32,26 @@ const loading = '<div class="card"><p class="empty">Loading the settings…</p><
 /* hooks: may(permission), access() whether the Access tab is there, modules() [{name, label, child, state}], models(),
    kinds() whether Work > Kinds can be drawn, reload(name) a module, theme(value) and mark(value) read or set */
 export function mount(host, hooks){
-  const S = {tab: 'repos', part: 'kinds', full: null, fault: '', all: new Map(), file: {}, revision: '', undo: [], lists: {}, noList: {}, pick: {}, ds: {}, bases: {}, errs: [], open: '', add: false, seen: {}, q: '', rq: '', at: 'here', sec: 'Repos', openVar: '', evv: undefined, evErr: '', hit: '', busy: '', old: null, first: false};
+  const S = {tab: 'repos', part: 'kinds', full: null, fault: '', all: new Map(), file: {}, revision: '', undo: [], lists: {}, noList: {}, pick: {}, ds: {}, bases: {}, errs: [], open: '', add: null, seen: {}, q: '', rq: '', at: 'here', sec: 'Repos', openVar: '', evv: undefined, evErr: '', hit: '', busy: '', old: null, first: false, links: null, res: null};
   let C = read(S.all, [], []), started = false;
   const $ = (id) => document.getElementById(id), seen = () => !!host.offsetParent;       // nothing is drawn while another view is open
 
   /* ---- state: what is saved, and one draft per form */
-  const listOf = {repos: 'repos', modules: 'modules'}, NEW = {id: '', forge: '', name: '', fact: {}, other: [], aka: '', kinds: ['code'], from_gitlab: '', from_github: '', test: '', merge: 'person', pin: '', rpin: ''};
-  const stored = (k) => k === 'add' ? NEW : listOf[k] ? C[k].find((x) => x.id === S.pick[k]) || C[k][0] : C[k], typeOf = (k) => k === 'add' ? 'repos' : k;
+  const listOf = {repos: 'repos', links: 'links', modules: 'modules'}, adding = (t) => S.add?.t === t, maps = () => mapped(S.all).map(([id, name, p]) => ({f: 'from_' + id, id, name, p}));
+  const NEW = () => adding('conn') ? {id: '', p: '', job: S.add.job, name: ''} : {id: '', forge: '', name: '', fact: {}, other: [], aka: '', kinds: ['code'], ...Object.fromEntries(maps().map((m) => [m.f, ''])), test: '', merge: 'person', pin: '', rpin: ''};
+  const stored = (k) => k === 'add' ? NEW() : listOf[k] ? C[k].find((x) => x.id === S.pick[k]) || C[k][0] : C[k], typeOf = (k) => k === 'add' ? adding('conn') ? 'links' : 'repos' : k;
   const mine = (k) => !!S.ds[k] && !same(S.ds[k], S.bases[k]), dirty = () => Object.keys(S.ds).filter(mine), val = (k) => S.ds[k] || stored(k);
   const put = (k, fn) => { if(!S.ds[k]){ S.bases[k] = clone(stored(k)); S.ds[k] = clone(stored(k)); } fn(S.ds[k]); };
   const forget = (k) => { delete S.ds[k]; delete S.bases[k]; S.errs = S.errs.filter((e) => e[0] !== k); };
-  const formName = (k) => k === 'add' ? 'the new repo' : {limits: 'the limits', any: 'the rules for all repos', display: 'the display'}[k] || stored(k).name;
-  const keysOf = (k, f) => settingsOf(typeOf(k), f, val(k)?.id), held = (k, f) => keysOf(k, f).filter((n) => S.all.get(n)?.service && (n !== SEEDS || val(k).seed)), slow = (k, f) => (SLOW[typeOf(k)] || []).includes(f);
+  const formName = (k) => k === 'add' ? adding('conn') ? 'the new connection' : 'the new repo' : {limits: 'the limits', any: 'the rules for all repos', display: 'the display'}[k] || stored(k).name;
+  const keysOf = (k, f) => settingsOf(typeOf(k), f, val(k)), held = (k, f) => keysOf(k, f).filter((n) => S.all.get(n)?.service && (n !== SEEDS || val(k).seed)), slow = (k, f) => typeOf(k) === 'links' ? keysOf(k, f).some((n) => S.all.get(n)?.live === false) : (SLOW[typeOf(k)] || []).includes(f);
   const items = (n) => S.lists[n] || [], usable = () => S.full && S.file.writable && S.file.state !== 'broken';
   // The forms from what is saved now. A draft keeps the fields that were changed in it and takes the others along.
   function take(){
     const was = {}; for(const k of Object.keys(S.ds)) was[k] = S.bases[k];
-    C = read(S.all, items('repos'), hooks.modules());
+    C = read(S.all, items('repos'), hooks.modules(), S.links);
     for(const k of Object.keys(was)){
-      const now = k === 'add' ? NEW : listOf[k] ? C[k].find((x) => x.id === was[k].id) : C[k]; if(!now){ forget(k); continue; }
+      const now = k === 'add' ? was[k] : listOf[k] ? C[k].find((x) => x.id === was[k].id) : C[k]; if(!now){ forget(k); continue; }
       for(const f of Object.keys(now)) if(same(S.ds[k][f], was[k][f])) S.ds[k][f] = clone(now[f]);
       S.bases[k] = clone(now); if(!mine(k)) forget(k);
     }
@@ -61,7 +60,7 @@ export function mount(host, hooks){
   async function load(){
     const {code, data} = await post('/actions/setup');
     if(code === 200){
-      Object.assign(S, {full: true, fault: '', file: data.file, revision: data.revision, undo: data.undo, all: new Map(data.settings.map((e) => [e.name, e]))});
+      Object.assign(S, {full: true, fault: '', file: data.file, revision: data.revision, undo: data.undo, links: data.connections, all: new Map(data.settings.map((e) => [e.name, e]))});
       if(data.file.state === 'missing'){ const p = await post('/actions/setup-import'); S.old = p.code === 200 && (p.data.items.length ? p.data : null); if(p.code === 409) S.fault = p.data.error + '.'; } else S.old = null;
       take(); if(!started){ started = true; S.first = !C.repos.length; }
     } else if([401, 403, 404].includes(code)){ S.full = false; take(); } else S.fault = data.error;
@@ -72,7 +71,7 @@ export function mount(host, hooks){
     for(const n of names.split(',')){ const l = code === 200 ? data.lists[n] : {error: data.error}; S.lists[n] = l.items; S.noList[n] = l.error || ''; }
     take(); render();
   }
-  async function start(){ await load(); if(S.full) for(const l of ['repos', 'groups,account']) lists(l); }
+  async function start(){ await load(); if(S.full) for(const l of ['repos', 'groups,account', 'hosts']) lists(l); }
 
   /* ---- saving. Checking takes some seconds, so the button says so. */
   async function send(path, body, busy, then){
@@ -87,7 +86,7 @@ export function mount(host, hooks){
   // The broker names settings, the page shows the mistake at the field that changes it.
   function refused(errors, k){
     const left = []; for(const [n, why] of Object.entries(errors)){
-      const f = FIELDS[typeOf(k)] && Object.keys(FIELDS[typeOf(k)]).find((x) => keysOf(k, x).includes(n));
+      const names1 = typeOf(k) === 'links' ? ['p', ...fieldsOf(val(k)).map((d) => d.f)] : FIELDS[typeOf(k)] && [...Object.keys(FIELDS[typeOf(k)]), ...(typeOf(k) === 'repos' ? maps().map((m) => m.f) : [])], f = n !== 'trackers' && names1 && names1.find((x) => keysOf(k, x).includes(n));
       if(f && fieldEl(k, f)) S.errs = S.errs.filter((e) => e[0] !== k || e[1] !== f).concat([[k, f, sentence(why)]]); else if(n === S.openVar) S.evErr = sentence(why); else left.push((n === 'settings' ? '' : n + ' ') + why); }
     if(left.length) S.fault = 'Nothing was saved: ' + left.join('; ') + '.';
     render(); if(left.length) $('set-fault')?.scrollIntoView({block: 'center'}); else toErr();
@@ -96,9 +95,12 @@ export function mount(host, hooks){
   const saveAll = (l, then) => l.length ? saveForm(l[0], () => saveAll(l.slice(1), then)) : then();
   function saveForm(k, then = () => {}){
     const v = val(k), bad = problems(k, v); S.errs = S.errs.filter((e) => e[0] !== k).concat(bad); if(bad.length){ render(); toErr(); return; }
-    const {set, reset} = write(typeOf(k), v, k === 'add' ? null : S.bases[k], S.all), what = formName(k);
-    if(!Object.keys(set).length && !reset.length){ forget(k); render(); return then(); }
-    send('/actions/setup', {set, reset}, k, (d) => { forget(k); if(k === 'add'){ S.pick.repos = v.id; S.add = false; S.open = ''; F.close(); scrollTo(0, 0); lists('repos'); } F.toast('Saved: ' + (k === 'add' ? 'added the repo ' + v.name : 'changed ' + what) + waits(d.restart || []), true); hooks.saved(); then(); });
+    if(k === 'add' && adding('conn')) v.id = idFor(v);
+    const {set, reset} = write(typeOf(k), v, k === 'add' ? null : S.bases[k], S.all), what = formName(k), t = typeOf(k);
+    if(!Object.keys(set).length && !reset.length && k !== 'add'){ forget(k); render(); return then(); }
+    send('/actions/setup', {set, reset}, k, (d) => { forget(k); S.res = null; if(k === 'add'){ S.pick[t] = v.id; S.add = null; S.open = ''; F.close(); scrollTo(0, 0); if(t === 'links' && !wide.matches) S.open = 'set'; }
+      if(k === 'add' && t === 'repos' || t === 'links' && jobOf(v).id === 'code') for(const l of t === 'repos' ? ['repos'] : ['repos', 'groups,account', 'hosts']) lists(l);
+      F.toast('Saved: ' + (k !== 'add' ? 'changed ' + what : (t === 'links' ? 'added the connection ' : 'added the repo ') + v.name) + waits(d.restart || []), true); hooks.saved(); then(); });
   }
 
   /* ---- the page's own question */
@@ -125,11 +127,13 @@ export function mount(host, hooks){
   const text = (k, f, label, o = {}) => field(label, '<span class="unit">' + box(k, f, o) + '</span>', {hint: o.hint, id: fid(k, f), fk: [k, f]});
   const lock = (html, k, f) => off(k, f) ? html.replace('<button', '<button disabled') : html;
   const pickOne = (k, f, label, o = {}) => field(label, lock(drop('setpick', words1(optionsOf(k, f), val(k)[f]), k + '|' + f, label), k, f), {hint: o.hint, fk: [k, f]});
-  const flip = (k, f, label) => '<label class="ckl"' + fk(k, f) + '>' + check('setflip', k + '|' + f, val(k)[f], label, !!off(k, f)) + '<span>' + label + (slow(k, f) ? clock : '') + (serviceNote(k, f) ? ' <span class="sub">' + serviceNote(k, f) + '</span>' : '') + '</span></label>';
+  const flip = (k, f, label, sub = '') => { sub = serviceNote(k, f) || sub; return '<label class="ckl"' + fk(k, f) + '>' + check('setflip', k + '|' + f, val(k)[f], label, !!off(k, f)) + '<span>' + label + (slow(k, f) ? clock : '') + (sub ? ' <span class="sub">' + sub + '</span>' : '') + '</span></label>'; };
+  // One name out of a list, or typed
+  const combo = (k, f, label, o = {}) => { const v = val(k)[f]; return field(label, lock(drop('combo', v || o.none || 'Pick one', k + '|' + f, label, v ? '' : 'un'), k, f), {hint: o.hint, fk: [k, f]}); };
   const line = (label, sub, ctl, key, cls = '') => { sub = key && serviceNote(...key) || sub; return '<div class="ln ' + cls + '"' + (key ? fk(...key) : '') + '><div><b>' + label + (key && slow(...key) ? clock : '') + '</b>' + (sub ? '<span class="sub">' + sub + '</span>' : '') + '</div>' + ctl + '</div>'; };
   const num = (k, f, label, unit, ph = '') => '<span class="unit">' + box(k, f, {label, num: 1, ph}) + '<span>' + unit + '</span></span>';
   const onoff = (k, f, label) => '<button type="button" class="sw go" role="switch" aria-label="' + esc(label) + '" aria-checked="' + !!val(k)[f] + '" data-a="setflip" data-v="' + k + '|' + f + '"' + off(k, f) + '></button>';
-  const group = (body) => body ? '<div class="rule">' + body + '</div>' : '';
+  const group = (body, head) => body ? '<div class="rule">' + (head ? '<h5>' + head + '</h5>' : '') + body + '</div>' : '';
   const side = (kind, name, sub, body) => '<div class="side ac"><span class="ref">' + kind + '</span><h3>' + esc(name) + '</h3>' + (sub ? '<p class="sub">' + sub + '</p>' : '') + body + '</div>';
   const formCard = (secs, foot) => '<div class="card fc">' + secs.map(([h, about1, ls]) => '<section><div class="sh"><h3>' + h + '</h3>' + (about1 ? '<p class="sub">' + about1 + '</p>' : '') + '</div><div class="sl">' + ls.join('') + '</div></section>').join('') + (foot ? '<div class="side">' + foot + '</div>' : '') + '</div>';
   const actsX = {}, late = (k) => k !== 'add' && mine(k) && (k === 'repos' && !!val(k).seed && !val(k).test || Object.keys(val(k)).some((f) => slow(k, f) && !same(val(k)[f], S.bases[k][f])));
@@ -143,15 +147,18 @@ export function mount(host, hooks){
   const models = (first) => { const l = hooks.models(), have = [...new Set([...l, ...C.repos.flatMap((r) => [r.pin, r.rpin]).filter(Boolean)])]; return [first, ...have.map((m) => [m, m, l.includes(m) ? '' : 'Not in the list of models'])]; };
   const usual = () => { const d = String(S.all.get('CODE_TEST_RUNNER')?.value || 'pytest'); return ['', 'The usual one', 'npm test with a package.json, else ' + words1(TESTS, d)]; };
   const optionsOf = (k, f) => ({merge: MERGE, test: [usual(), ...TESTS], home: [['', 'No repo', ''], ...C.repos.filter((r) => r.kinds.includes('general') || r.id === val('any').home).map((r) => [r.id, r.name, r.forge]), ...(val('any').home && !C.repos.some((r) => r.id === val('any').home) ? [[val('any').home, base(val('any').home), val('any').home]] : [])],
-    pin: models(['', 'Same as the kind of work', '']), rpin: models(['', 'Depends on the change', 'Small, normal and big changes have their own'])}[f]);
+    pin: models(['', 'Same as the kind of work', '']), rpin: models(['', 'Depends on the change', 'Small, normal and big changes have their own']),
+    p: typeOf(k) === 'links' ? PROVIDERS().filter((p) => p.job === jobOf(val(k)).id).map((p) => [p.id, p.name, p.about || '', p.off]) : []}[f]);
   const allRepos = () => items('repos').filter((r) => r.path);
-  const LIST = {aka: {none: 'None', add: 'Add a name', src: () => []}, hold: {none: 'None', add: 'Add a label', src: () => []}, deny: {none: 'None', add: 'Add repos', src: () => groupsOf()}, named: {none: 'None', add: 'Add repos', src: () => groupsOf()},
-    from_gitlab: {none: 'None', add: 'Add a project', src: () => allRepos().map((r) => [r.path])}, from_github: {none: 'None', add: 'Add a repo', src: () => []}};
+  const LIST = {aka: {none: 'None', add: 'Add a name', src: () => []}, hold: {none: 'None', add: 'Add a label', src: () => []}, deny: {none: 'None', add: 'Add repos', src: () => groupsOf()}, named: {none: 'None', add: 'Add repos', src: () => groupsOf()}};
+  // What a list offers. `only`: nothing else can be in it. A provider says it for its own fields.
+  const listFor = (k, f) => { const m = f.startsWith('from_') && maps().find((x) => x.f === f)?.p.maps, d = m || typeOf(k) === 'links' && fieldOf(val(k), f); return !d ? LIST[f] : {none: d.none || 'None', add: d.add, order: d.order, only: !!d.opts, src: () => d.opts || (d.offer === 'repos' ? allRepos().map((r) => [r.path]) : d.offer ? items(d.offer).map((x) => [x.name]) : [])}; };
+  const nameIn = (k, f, x) => { const c = listFor(k, f); return c.only ? words1(c.src(), x) : x; };
   const groupsOf = () => [...[...new Set(allRepos().map((r) => r.path.split('/')[0]))].map((g) => [g + '/*', g + '/*', plural(allRepos().filter((r) => globs(g + '/*', r.path)).length, 'repo')]), ...allRepos().map((r) => [r.path, r.path, r.about || ''])];
 
   /* ---- one box for a list: every entry a chip */
-  const chips = (k, f, label) => { const id = k + '|' + f, c = LIST[f], have = parts(val(k)[f]), no = off(k, f);
-    return '<div class="tks" data-tk="' + id + '">' + have.map((x) => '<span class="tk"><span>' + esc(x) + '</span><button type="button" data-a="tkx" data-v="' + esc(id + '|' + x) + '" aria-label="Remove ' + esc(x) + '"' + no + '></button></span>').join('')
+  const chips = (k, f, label) => { const id = k + '|' + f, c = listFor(k, f), have = parts(val(k)[f]), no = off(k, f);
+    return '<div class="tks" data-tk="' + id + '">' + have.map((x, i) => '<span class="tk"' + (c.order && !no ? ' draggable="true" data-n="' + i + '"' : '') + '>' + (c.order && have.length > 1 ? '<i>' + (i + 1) + '</i>' : '') + '<span>' + esc(nameIn(k, f, x)) + '</span><button type="button" data-a="tkx" data-v="' + esc(id + '|' + x) + '" aria-label="Remove ' + esc(nameIn(k, f, x)) + '"' + no + '></button></span>').join('')
       + '<input id="' + fid(k, f) + '" role="combobox" aria-expanded="false" aria-autocomplete="list" aria-controls="sug" aria-label="' + esc(label) + '" placeholder="' + (have.length ? c.add : c.none + '. ' + c.add) + '" autocomplete="off" autocapitalize="off" spellcheck="false"' + no + '></div>'; };
   const tokens = (k, f, label, o = {}) => field(label, chips(k, f, label), {hint: o.hint, id: fid(k, f), fk: [k, f]});
   const sug = document.createElement('div'); sug.id = 'sug'; sug.className = 'pop fr'; sug.hidden = true; sug.setAttribute('role', 'listbox'); sug.setAttribute('aria-label', 'Suggestions'); document.body.append(sug);
@@ -159,10 +166,10 @@ export function mount(host, hooks){
   function tkSet(id, l){ const [k, f] = id.split('|'); tkBusy = true; const typed = tkBox(id)?.querySelector('input'); if(typed) typed.value = ''; put(k, (d) => { d[f] = l.join(', '); }); recheck(k); render(); tkBusy = false; const i = tkBox(id)?.querySelector('input'); if(i){ i.focus(); tkOpen(i); } }
   const tkAdd = (id, x) => { const have = tkHave(id), v = x.replace(/,/g, ' ').trim(); tkSet(id, v && !have.includes(v) ? [...have, v] : have); };
   function tkOpen(i){
-    const b = i.closest('.tks'), id = b.dataset.tk, have = tkHave(id), src = LIST[id.split('|')[1]].src(), q = i.value.trim(), low = q.toLowerCase();
-    const all = src.filter((o) => !have.includes(o[0])), hit = all.filter((o) => (o[1] || o[0]).toLowerCase().includes(low)).slice(0, 50), list = [...hit.map((o) => [o[0], esc(o[1] || o[0]), o[2]]), ...(q && !have.includes(q) && !all.some((o) => o[0] === q) ? [[q, 'Add “' + esc(q) + '”']] : [])];
+    const b = i.closest('.tks'), id = b.dataset.tk, have = tkHave(id), c = listFor(...id.split('|')), src = c.src(), q = i.value.trim(), low = q.toLowerCase();
+    const all = src.filter((o) => !have.includes(o[0])), hit = all.filter((o) => (o[1] || o[0]).toLowerCase().includes(low)).slice(0, 50), list = [...hit.map((o) => [o[0], esc(o[1] || o[0]), o[2]]), ...(q && !c.only && !have.includes(q) && !all.some((o) => o[0] === q) ? [[q, 'Add “' + esc(q) + '”']] : [])];
     sug.innerHTML = list.map((o, n) => '<button type="button" tabindex="-1" role="option" id="sug-' + n + '" aria-selected="false" data-add1="' + esc(o[0]) + '"><span><b>' + o[1] + '</b>' + (o[2] ? '<small>' + esc(o[2]) + '</small>' : '') + '</span></button>').join('')
-      || (q && have.includes(q) ? '<p>' + esc(q) + ' is in the list already.</p>' : src.length ? '<p>All of them are in the list.</p>' : '<p>Type a name and press Enter.</p>');
+      || (q && have.includes(q) ? '<p>' + esc(q) + ' is in the list already.</p>' : q && c.only ? '<p>Nothing is called that.</p>' : src.length ? '<p>All of them are in the list.</p>' : '<p>Type a name and press Enter.</p>');
     (b.closest('dialog') || document.body).append(sug); sug.hidden = false; i.setAttribute('aria-expanded', 'true');
     const r = b.getBoundingClientRect(); sug.style.minWidth = sug.style.maxWidth = r.width + 'px'; const h = sug.offsetHeight;
     sug.style.left = r.left + 'px'; sug.style.top = (r.bottom + 4 + h > innerHeight - 8 && r.top - h - 4 > 8 ? r.top - h - 4 : r.bottom + 4) + 'px'; if(q && list.length) tkMark(i, 0); else i.removeAttribute('aria-activedescendant');
@@ -170,15 +177,21 @@ export function mount(host, hooks){
   function tkMark(i, n){ const o = [...sug.querySelectorAll('[role=option]')]; if(!o.length) return; n = (n + o.length) % o.length; o.forEach((b, x) => { b.classList.toggle('at', x === n); b.setAttribute('aria-selected', x === n); }); i.setAttribute('aria-activedescendant', o[n].id); o[n].scrollIntoView({block: 'nearest'}); }
   const tkShut = () => { sug.hidden = true; document.querySelectorAll('.tks input[aria-expanded=true]').forEach((i) => i.setAttribute('aria-expanded', 'false')); }, isTk = (e) => e.target.matches?.('.tks input');
   document.addEventListener('focusin', (e) => { if(isTk(e)) tkOpen(e.target); else if(!sug.contains(e.target)) tkShut(); });
-  document.addEventListener('focusout', (e) => { if(tkBusy || !isTk(e) || !e.target.isConnected) return; tkShut(); const i = e.target, id = i.closest('.tks').dataset.tk, v = i.value.trim(); if(v && !tkHave(id).includes(v)){ const [k, f] = id.split('|'); i.value = ''; put(k, (d) => { d[f] = [...tkHave(id), v].join(', '); }); recheck(k); setTimeout(render, e.relatedTarget ? 250 : 0); } });
+  document.addEventListener('focusout', (e) => { if(tkBusy || !isTk(e) || !e.target.isConnected) return; tkShut(); const i = e.target, id = i.closest('.tks').dataset.tk, v = i.value.trim(); if(v && !tkHave(id).includes(v)){ const [k, f] = id.split('|'); i.value = ''; if(listFor(k, f).only) return; put(k, (d) => { d[f] = [...tkHave(id), v].join(', '); }); recheck(k); setTimeout(render, e.relatedTarget ? 250 : 0); } });
   document.addEventListener('click', (e) => { const b = e.target.closest('.tks'); if(b && !e.target.closest('button')){ const i = b.querySelector('input'); if(document.activeElement !== i) i.focus(); else if(sug.hidden) tkOpen(i); } });
   sug.addEventListener('mousedown', (e) => e.preventDefault());
   sug.addEventListener('click', (e) => { const b = e.target.closest('[data-add1]'), i = document.activeElement; if(b && i.matches('.tks input')) tkAdd(i.closest('.tks').dataset.tk, b.dataset.add1); });
   document.addEventListener('keydown', (e) => { if(!isTk(e) || e.isComposing) return; const i = e.target, id = i.closest('.tks').dataset.tk, at1 = sug.hidden ? null : sug.querySelector('.at'), o = [...sug.querySelectorAll('[role=option]')];
     if(e.key === 'ArrowDown' || e.key === 'ArrowUp'){ e.preventDefault(); if(sug.hidden) return tkOpen(i); tkMark(i, at1 ? o.indexOf(at1) + (e.key === 'ArrowDown' ? 1 : -1) : e.key === 'ArrowDown' ? 0 : -1); }
-    else if(e.key === 'Enter' || (e.key === ',' && i.value.trim())){ e.preventDefault(); e.stopPropagation(); if(at1) tkAdd(id, at1.dataset.add1); else if(i.value.trim()) tkAdd(id, i.value); }
+    else if(e.key === 'Enter' || (e.key === ',' && i.value.trim())){ e.preventDefault(); e.stopPropagation(); if(at1) tkAdd(id, at1.dataset.add1); else if(i.value.trim() && !listFor(...id.split('|')).only) tkAdd(id, i.value); }
     else if(e.key === 'Backspace' && !i.value && tkHave(id).length){ e.preventDefault(); tkSet(id, tkHave(id).slice(0, -1)); }
     else if(e.key === 'Escape' && !sug.hidden){ e.preventDefault(); e.stopPropagation(); tkShut(); } }, true);
+  /* where the order counts: drag a chip onto another one. With the keyboard: remove it and add it again, the new one comes last */
+  let tkFrom = null; const tkOver = (e) => tkFrom && e.target.closest?.('[data-tk="' + tkFrom.id + '"]');
+  document.addEventListener('dragstart', (e) => { const t = e.target.closest?.('.tk[draggable]'); if(t){ tkFrom = {id: t.closest('.tks').dataset.tk, n: +t.dataset.n}; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', t.textContent); } });
+  document.addEventListener('dragover', (e) => { if(tkOver(e)) e.preventDefault(); });
+  document.addEventListener('drop', (e) => { if(!tkOver(e)) return; e.preventDefault(); const t = e.target.closest('.tk'), l = tkHave(tkFrom.id), [x] = l.splice(tkFrom.n, 1); l.splice(t ? +t.dataset.n : l.length, 0, x); tkSet(tkFrom.id, l); });
+  document.addEventListener('dragend', () => { tkFrom = null; });
 
   /* ---- tables */
   const table = (cls, heads, rows, foot, empty) => '<div class="card"><table class="tbl whot ' + cls + '"><thead><tr>' + heads.map((h) => '<th>' + h + '</th>').join('') + '</tr></thead><tbody>' + rows.join('') + '</tbody></table>' + (rows.length ? '' : '<div class="none"><b>' + empty[0] + '</b><p class="sub">' + empty[1] + '</p></div>') + (foot && rows.length ? '<div class="tfoot">' + foot + '</div>' : '') + '</div>';
@@ -202,8 +215,9 @@ export function mount(host, hooks){
   const whoWorks = (k) => { const r = val(k); return field('Who may work here', '<div class="ticks"><div class="tkg">' + Object.entries(KIND).map(([x, t]) => '<label class="ckl">' + check('repokind', k + '|' + x, r.kinds.includes(x), t, !usable() || !!S.all.get(kindName[x])?.service) + '<span>' + t + '</span></label>').join('') + '</div></div>',
     {fk: [k, 'kinds'], hint: r.kinds.length ? 'Reviews also read it, whenever a worker opens a merge request.' : '<span class="warn">Nothing is ticked, so no worker will touch it.</span>'}); };
   const merging = (k) => { const r = val(k), auto = r.merge !== 'person'; return !r.forge && S.lists.repos ? field('Merging', '<p class="ro">A person merges</p>', {fk: [k, 'merge'], hint: 'The broker can’t tell which project this is on GitLab. The folder needs a remote called origin.'})
-    : pickOne(k, 'merge', 'Merging', {hint: sub1(MERGE, r.merge) + (auto && r.fact.here && !r.fact.pipeline ? ' <span class="warn">This repo has no pipeline yet, so everything waits.</span>' : '') + (auto && !mergeOn() ? ' <span class="warn">Nothing merges by itself until you pick the account that opens merge requests. ' + lnk('var1', 'Pick it', 'CD_MR_AUTHOR') + '</span>' : '')}); };
-  const issues = (k) => ISSUES.map(([f, label], i) => tokens(k, f, label, {hint: i ? 'Only issues of the people in ' + lnk('var1', 'this list', 'ISSUE_AUTHOR_ALLOWLIST') + ' start work.' : ''})).join('');
+    : pickOne(k, 'merge', 'Merging', {hint: sub1(MERGE, r.merge) + (auto && r.fact.here && !r.fact.pipeline ? ' <span class="warn">This repo has no pipeline yet, so everything waits.</span>' : '') + (auto && !mergeOn() ? ' <span class="warn">Nothing merges by itself until you pick the account that opens merge requests. ' + lnk('jump', 'Pick it', placeOf('CD_MR_AUTHOR')) + '</span>' : '')}); };
+  const issues = (k) => maps().map((m, i, all) => { const l = linkBy(m.id), more = i === all.length - 1 ? ' ' + lnk('add', 'Connect another one', 'conn tickets') : '';
+    return tokens(k, m.f, mapLabel(m), {hint: (!l ? esc(m.name) + (i < all.length - 1 ? ' is not connected yet. ' + lnk('add', 'Connect it', 'conn tickets') : ' is not connected yet.') : missing(l).length || nobody(l) ? esc(l.name) + ' is not finished yet. ' + lnk('jump', 'Finish it', 'links|' + l.id + '|') : asksWho(l) ? 'Only the ones of the people in ' + lnk('jump', 'this list', 'links|' + l.id + '|authors') + ' start work.' : '') + more}); }).join('');
   function reposPanel(){
     const k = 'repos', r = val(k); if(!r) return ''; const branch = r.fact.branch;
     return side('Repo', r.name, forgeOf(r) + hosted(r) + (branch ? ', merges into ' + esc(branch) : ''), (S.lists.repos && !r.fact.here ? note('fail', 'There is no copy of it on the host', 'Workers start from a copy in ' + esc(r.id) + '. Until it is there, no run in this repo can start.') : '')
@@ -224,6 +238,91 @@ export function mount(host, hooks){
       ['Tickets', 'When a worker starts, and when it doesn’t', [n('first', 'Collect changes before starting', 'A ticket saved three times in this time starts one run, not three.', 'seconds'), n('warm', 'Keep a finished worker ready', 'A new comment in this time goes to the same worker, which still knows the ticket.', 'seconds'), line(hold, 'No worker starts while a ticket has one of these.', chips(k, 'hold', hold), [k, 'hold'])]],
       ['When something goes wrong', 'What the broker does before it asks you', [n('tries', 'Give up on a ticket after', 'Failed in a row: crashed, out of time or no result. Then it waits under Needs you until you press Run again. 0 never gives up.', 'failed runs'), line('Try again when the model is overloaded', 'Minutes to wait before each new try. 0 means no more tries. This doesn’t count as a failed run. Normally 2, 5 and 10.', '<div class="trio">' + ['First', 'Second', 'Third'].map((t, i) => num(k, 'r' + (i + 1), t + ' new try, minutes', '')).join('') + '<span class="sub">minutes</span></div>', [k, 'r1']),
         s('save', 'Save the commits of a failed run', 'Pushed to a branch of their own, with a link on the ticket.'), s('again', 'Continue a run that ran out of time', 'Only when it changes code. Once, as a new run that starts from the saved files.')]]], acts(k));
+  }
+
+  /* ---- Connections. Rows, forms, checks and steps come from what each provider says about itself, none is named here. */
+  const linkBy = (id) => C.links.find((l) => l.id === id), linksFor = (job) => C.links.filter((l) => jobOf(l).id === job), asksWho = (l) => fieldsOf(l).some((d) => d.f === 'authors'), nobody = (l) => asksWho(l) && !l.authors;
+  // What a repo calls the list of its projects over there. A second connection to the same provider needs its name too.
+  const mapLabel = (m) => esc(m.p.maps.label + (maps().filter((x) => x.p === m.p).length > 1 ? ', ' + m.name : ''));
+  const startWords = (p) => p.starts.map((x) => ({label: 'a label', person: 'an assigned person', new: 'a new ' + p.noun})[x]).join(' or '), aboutOf = (l) => { const p = provOf(l); return p.starts ? 'Starts on ' + startWords(p) : jobOf(l).by ? p.name : p.job === 'code' ? p.about : jobOf(l).about; };
+  const addrOf = (l) => { const p = provOf(l), seen1 = (p.fields || []).find((d) => d.as === 'seen'); return seen1 ? plural(parts(l[seen1.f]).length, seen1.count, 'mailboxes') : p.uses ? C.links.find((x) => x.p === p.uses)?.url : l[p.site || 'url'] ?? p.site; };
+  // What each secret is for. Only one that is needed and not there is a problem.
+  const secretsOf = (l) => (jobOf(l).pick ? WAYS()[l.p] || [] : infoOf(l).secrets).filter((s) => !s.when || l[s.when]).map((s) => s.set ? ['ok', s.use, '<code>' + esc(s.env) + '</code> is set'] : s.or ? ['off', s.use, esc(s.or)] : ['ask', s.use, '<code>' + esc(s.env) + '</code> is missing', s.env]);
+  const missing = (l) => secretsOf(l).filter((x) => x[3]).map((x) => x[3]), secretList = (l) => '<ul class="words sec1">' + secretsOf(l).map(([k, use, t]) => '<li>' + st(k) + '<span><b>' + esc(use) + '</b><span>' + t + '</span></span></li>').join('') + '</ul>';
+  const needSecret = (l) => '<p class="sub hint">Open the file with the secrets on the host, add ' + andList(l.map((n) => '<code>' + esc(n) + '=</code>')) + ' with the value, then restart the broker. This page never sees the value.</p>' + cmd(SECRETS_COMMAND);
+  const secrets = (l) => secretsOf(l).length ? field('Secrets', secretList(l), {hint: missing(l).length ? '' : 'They live on the host. This page never sees a value.'}) + (missing(l).length ? needSecret(missing(l)) : '') : '';
+  const ownRepos = (l) => C.repos.filter((r) => r['from_' + l.id]), unfinished = (l) => missing(l).length > 0 || jobOf(l).id === 'tickets' && (nobody(l) || !!provOf(l).maps && !ownRepos(l).length || (provOf(l).fields || []).some((d) => d.need && !l[d.f]));
+  function stateOfLink(l){
+    const p = provOf(l), i = infoOf(l), last = (w) => ['ok', 'Last ' + w + ' ' + ago(i.last).replace('Just', 'just')];
+    if(p.job === 'code') return S.lists.account?.length ? ['ok', 'Connected'] : unfinished(l) || !l.url ? ['off', 'Not finished'] : S.noList.account ? ['fail', 'Not answering'] : ['off', 'Asking it…'];
+    if(p.host) return i.last ? last('mail') : ['off', 'No mail yet'];
+    if(p.silent) return ['off', p.silent]; if(p.sends && !l[p.sends]) return ['off', 'Off'];
+    if(unfinished(l)) return ['off', 'Not finished']; if(i.waits) return ['off', 'Counts after a restart']; if(i.failed) return ['fail', p.sends ? 'Not delivered' : 'Test failed'];
+    return i.last ? last(p.sends ? 'sent' : p.noun) : i.tested ? ['ok', 'Connected'] : ['off', p.sends ? 'Nothing sent yet' : 'No ' + esc(p.noun) + ' yet'];
+  }
+  function linksTable(){
+    const heads = [...JOBS().filter((j) => j.many).map((j) => [j.name, linksFor(j.id)]), ['Other', JOBS().filter((j) => !j.many).flatMap((j) => linksFor(j.id))]];
+    return table('t-links', ['Connection', 'State', 'Address'], heads.flatMap(([head, l]) => l.length ? ['<tr class="grp-h"><td colspan="3">' + head + '</td></tr>', ...l.map((x) => row(x.id, [esc(x.name), esc(aboutOf(x)), okWord(...stateOfLink(x)), esc(addrOf(x) || '') || dim('None')]))] : []),
+      '<span>Something else? Each one is a small adapter in the broker, <code>docs/trackers.md</code> shows how to write one.</span>', ['No connections', 'The broker talks to nothing yet.']);
+  }
+  // One input for each field of the provider
+  function connField(k, d){
+    const l = val(k), none = !l[d.f], hint = [d.as === 'link' && (/\{\}/.test(l[d.f]) ? 'Ticket 42 becomes ' + esc(l[d.f].replace('{}', '42')) + '.' : 'Put {} where the number goes.'), none && esc(d.empty1), !(none && d.empty) && esc(d.hint), none && d.empty && '<span class="warn">' + esc(d.empty) + '</span>'].filter(Boolean).join(' '), label = esc(d.label);
+    return d.as === 'list' ? tokens(k, d.f, label, {hint}) : d.as === 'who' ? combo(k, d.f, label, {hint, none: d.none}) : d.as === 'flip' ? flip(k, d.f, label, l[d.f] ? '' : esc(d.on))
+      : d.as === 'seen' ? field(label, '<ul class="words">' + parts(l[d.f]).map((a) => '<li>' + st('ok') + '<span>' + esc(a) + '</span></li>').join('') + '</ul>', {hint}) + (infoOf(l).cmd ? cmd(infoOf(l).cmd) : '') : text(k, d.f, label, {hint, ph: d.ph, num: d.as === 'num'});
+  }
+  const connFields = (k) => { const l = provOf(val(k)).fields || []; return l.map((d, i) => d.pair && !l[i - 1]?.pair ? '<div class="two">' + connField(k, d) + connField(k, l[i + 1]) + '</div>' : d.pair ? '' : connField(k, d)).join(''); };
+  // What the provider can and can't do, in words
+  function abilities(l){
+    const p = provOf(l); if(!p.can) return ''; const li = (v, t) => '<li>' + st(v === true ? 'ok' : 'off') + '<span><b>' + esc(t) + '</b>' + (v === true ? '' : '<span>' + esc(v) + '</span>') + '</span></li>';
+    return group('<ul class="words sec1">' + li(true, 'Starts work on ' + startWords(p)) + li(p.can.comment, 'Writes the result on the ' + p.noun) + li(p.can.label, 'Sets labels') + li(p.can.assign, 'Assigns people') + '</ul>' + (p.note ? '<p class="sub hint">' + esc(p.note) + '</p>' : ''), 'What the broker can do there');
+  }
+  const hookOf = (l) => location.origin + infoOf(l).hook;
+  // A tracker needs things in several places, so an unfinished one shows how far you are
+  function stepsOf(l){
+    const p = provOf(l), miss = missing(l), f = 'from_' + l.id, rs = ownRepos(l), first = C.repos.find((r) => r.kinds.includes('issues')) || C.repos[0], m = maps().find((x) => x.id === l.id), n = esc(p.noun);
+    return [secretsOf(l).length && [!miss.length, miss.length ? 'Set ' + (miss.length > 1 ? 'the secrets' : 'the secret') + ' on the host' : 'The secrets are set', secretList(l), miss.length ? needSecret(miss) : ''],
+      [!!infoOf(l).last, 'Add this address there', esc(p.where), cmd(hookOf(l))],
+      p.maps && [rs.length, 'Say which repo the ' + n + 's belong to', rs.length ? esc(andList(rs.map((r) => r[f] + ' goes to ' + r.name))) + '.' : 'On each repo here, tick Issue fixes and fill in “' + (m ? mapLabel(m) : esc(p.maps.label)) + '”.', first ? lnk('jump', 'Open ' + esc(first.name), 'repos|' + first.id + '|' + (first.kinds.includes('issues') ? f : 'kinds')) : lnk('goadd', 'Add a repo first', 'repo')],
+      asksWho(l) && [l.authors, 'Say whose ' + n + 's start work', l.authors ? esc(andList(parts(l.authors))) + '.' : 'Nobody yet.', l.authors ? '' : lnk('focus', 'Add somebody', fid('links', 'authors'))],
+      [infoOf(l).tested, 'Test it', infoOf(l).waits ? 'With the button below, after a restart of the broker.' : 'With the button below. From then on it is in use.', '']].filter(Boolean);
+  }
+  const steps = (l) => '<ol class="steps">' + l.map(([done, head, about1, x], i) => '<li>' + (done ? st('ok') + '<span class="vh">Done:</span>' : '<span class="stn">' + (i + 1) + '</span>') + '<div><b>' + head + '</b>' + (about1[0] === '<' ? about1 : '<p class="sub">' + about1 + '</p>') + x + '</div></li>').join('') + '</ol>';
+  const result = (id) => '<div class="res" role="status">' + (S.res?.id === id ? (S.res.st ? st(S.res.st) : '<span class="spin"></span>') + '<span>' + esc(S.res.text) + '</span>' : '') + '</div>';
+  function linksPanel(){
+    const k = 'links', l = val(k); if(!l) return ''; const p = provOf(l), j = jobOf(l), i = infoOf(l), now = stored(k), open = j.id === 'tickets' && (unfinished(now) || i.waits || !i.first && !i.last), code = C.links.find((x) => x.p === p.uses), test1 = !p.host && !p.silent && !(p.sends && !l[p.sends]);
+    return side(j.name, now.name, j.many ? esc(p.name === now.name ? '' : p.name) : esc(j.about),
+      (i.failed && !p.silent && !unfinished(now) ? note('fail', p.sends ? 'The last one did not arrive' : 'The last test failed', 'Press ' + (p.job === 'messages' ? 'Send a test' : 'Test it') + ' to see what the other side says.') : '')
+      + group((p.starts ? text(k, 'name', 'Name') : j.by ? pickOne(k, 'p', j.by, {hint: p.about ? esc(p.about) + '.' : ''}) : '') + (p.uses ? field('Address', '<p class="ro">' + esc(addrOf(l) || 'Not connected yet') + '</p>', {hint: 'The same as for the code. ' + lnk('jump', 'Open ' + esc(code?.name || 'it'), 'links|' + p.uses + '|url')}) : '') + connFields(k)) + (p.silent ? '' : group((j.fields || []).map((d) => connField(k, d)).join('')))
+      + (open ? group(steps(stepsOf(l)), 'To finish') : group(secrets(l)) + (p.where ? group(field(p.starts ? 'It sends changes to' : 'It sends events to', cmd(hookOf(l)), {hint: esc(p.where)})) : '')) + abilities(l)
+      + (test1 ? result(l.id) : '') + (p.starts ? '<div class="rm">' + lnk('linkdrop', 'Remove this connection', l.id, 'bad', usable() ? '' : 'disabled') + '</div>' : '') + (p.host ? '' : acts(k, test1 ? btn('test', p.job === 'messages' ? 'Send a test' : 'Test it', '', l.id, S.res && !S.res.st ? 'disabled' : '') : '')));
+  }
+  // A new connection: what it is for, then the fields its provider asks for
+  function connAdd(){
+    const k = 'add', a = val(k), p = provOf(a), taken = (x) => x.off || x.only && C.links.some((l) => l.p === x.id) && x.only;
+    return '<div class="side ac">' + (p ? field(jobOf(a).name, '<div class="via"><div><span>' + esc(p.name) + dim(esc(aboutOf(a))) + '</span><span></span>' + lnk('addprov', 'Pick another one') + '</div></div>')
+        : JOBS().filter((j) => j.many && (!a.job || j.id === a.job)).map((j) => field(j.name, '<div class="via pickl" role="radiogroup" aria-label="' + j.name + '">' + PROVIDERS().filter((x) => x.job === j.id).map((x) => '<button type="button" role="radio" aria-checked="false" data-a="addprov" data-v="' + esc(x.id) + '"' + (taken(x) ? ' disabled' : '') + '><b>' + esc(x.name) + '</b><span class="sub">' + esc(taken(x) || aboutOf({p: x.id})) + '</span></button>').join('') + '</div>', {hint: j.about + '.'})).join(''))
+      + (p ? group((p.starts ? text(k, 'name', 'Name', {hint: 'What this page calls it.'}) : '') + connFields(k)) + abilities(a) : '')
+      + '<div class="acts"><p class="sub lt">Next it shows what to set up on the other side.</p>' + saver(k, 'Add ' + esc(p ? p.name : 'a connection'), !!p) + '</div></div>';
+  }
+  const freeName = (n) => { let x = n, i = 2; while(C.links.some((l) => l.name.toLowerCase() === x.toLowerCase())) x = n + ' ' + i++; return x; };
+  // The name in settings.json, in its address and in the names of its secrets. It stays when somebody changes the title.
+  function idFor(l){
+    const p = provOf(l); if(p.job !== 'tickets') return p.id; const used1 = [...C.links.map((x) => x.id), ...TAKEN(), ...PROVIDERS().filter((x) => x.first).map((x) => x.id)];
+    if(!C.links.some((x) => x.id === p.id) && (p.first || !TAKEN().includes(p.id))) return p.id;
+    const base1 = (l.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^[^a-z]+|-+$/g, '') || p.id).slice(0, 36); let x = base1, i = 2; while(used1.includes(x)) x = base1 + '-' + i++; return x;
+  }
+  const isWeb = (s) => /^https?:\/\/[^\s/.@][^\s@]*$/.test(s);
+  function connProblems(v, L, no){
+    const p = provOf(v); if(!p) return; if(p.starts){ if(!L('name')) no('name', 'It needs a name.'); else if(L('name').length > 60) no('name', 'A name has room for 60 characters.'); else if(C.links.some((x) => x.id !== v.id && x.name.toLowerCase() === L('name').toLowerCase())) no('name', 'There is already a connection with that name.'); }
+    for(const d of fieldsOf(v)){ const x = L(d.f); if(!x){ if(d.need) no(d.f, {web: 'It needs an address, starting with https://' + (d.safe ? '.' : ' or http://.'), mail: 'It needs an email address.', host: 'It needs the name of the server, like smtp.example.com.'}[d.as] || 'This is needed.'); continue; }
+      if(d.as === 'web' && !(d.safe ? /^(https:\/\/[^\s/@]+|http:\/\/(localhost|127\.0\.0\.1)(?=[:/]|$))\S*$/.test(x) : isWeb(x))) no(d.f, 'The address has to start with https://' + (d.safe ? '.' : ' or http://.')); if(d.as === 'link' && !(isWeb(x) && x.includes('{}'))) no(d.f, 'It has to be a web address with {} where the number goes.');
+      if(d.as === 'mail' && !/^[^@\s]+@[^@\s]+$/.test(x)) no(d.f, 'This has to be an email address.'); if(d.as === 'host' && /[/:\s]/.test(x)) no(d.f, 'Only the name of the server, like smtp.example.com.'); }
+  }
+  // A link to a ticket starts with the address, so it follows when that changes, until somebody writes their own
+  function follow(k, was){
+    const l = val(k), x = fieldsOf(l).find((d) => d.as === 'link'), cut = (s) => s.trim().replace(/\/+$/, ''); if(!x) return; const path = x.ph.replace(/^https?:\/\/[^/]+/, ''), now = cut(l.url);
+    if(l[x.f] && l[x.f] !== cut(was) + path) return; put(k, (d) => { d[x.f] = now ? now + path : ''; }); const i = $(fid(k, x.f)); if(i) i.value = val(k)[x.f];
   }
 
   /* ---- Modules */
@@ -269,23 +368,21 @@ export function mount(host, hooks){
     if(e.type === 'object' || e.type === 'list') return id + '<span class="unit big"><textarea class="inp" id="evi" rows="4" placeholder="' + esc(ph) + '" spellcheck="false"' + no + '>' + esc(v) + '</textarea></span>';
     return key + id + '<span class="unit"><input class="inp' + (e.type === 'int' || e.type === 'num' ? ' nr' : '') + '" id="evi" value="' + esc(v) + '" placeholder="' + esc(ph) + '"' + (e.type === 'int' || e.type === 'num' ? ' inputmode="decimal"' : '') + ' autocomplete="off" spellcheck="false"' + no + '>' + (u ? '<span>' + u + '</span>' : '') + '</span>';
   }
-  function offers(e){
-    const [n, many] = OFFER[e.name] || []; if(!n) return ''; const v = S.evv ?? asText(e), l = items(n).map((x) => x.name).filter((x) => !words(v).includes(x)).slice(0, 8);
-    return l.length ? '<span class="sub ofr">' + (many ? 'Add ' : 'Use ') + l.map((x) => lnk('varuse', esc(x), x)).join(', ') + '</span>' : S.noList[n] ? '<span class="sub ofr">No suggestions: ' + esc(S.noList[n]) + '. You can still type it.</span>' : '';
-  }
   function everyRow(e){
     const a = about(e.name), open = S.openVar === e.name, now = valueOf(e), to = tabOf(e), many = e.name.includes('<'), d = show({note: e.note}, e.default, a.unit);
     const doit = isHost(e) ? '<span class="sub">' + (e.where === 'auto' ? 'Not needed' : 'On the host') + '</span>' : to ? lnk('jump', PLACE[to.split('|')[0]], to) : many && !e.name.includes('<ROW>') ? '' : lnk('var', open ? 'Close' : 'Change', e.name, '', 'aria-expanded="' + open + '"');
     const why = isHost(e) && e.where !== 'secret' ? e.host ? WHY[e.where] : 'The service on the host sets it, and that wins' : '';
     return '<div class="evr' + (open ? ' on' : '') + '" data-ev="' + esc(e.name) + '"><div class="evn"><b>' + esc(a.says || e.name) + '</b><code>' + esc(e.name).replace(/_/g, '_<wbr>') + '</code></div><div class="evv">' + (isChanged(e) && !('set' in e) ? '<b>' + esc(short(now)) + '</b><span class="sub">Default: ' + esc(short(d)) + '</span>' : '<span>' + esc(short(now)) + '</span>') + (e.invalid ? '<span class="sub"><span class="warn">The broker can’t use this value</span></span>' : '') + '</div><div class="evd">' + doit + (why ? '<span class="sub why">' + why + '</span>' : '') + '</div>'
-      + (open ? '<div class="eve">' + editor(e) + btn('varsave', S.busy === 'var' ? '<span class="spin"></span>Checking…' : 'Save', 'pri', e.name, usable() && !S.busy ? '' : 'disabled') + (e.source === 'settings.json' ? btn('varback', 'Back to the default', '', e.name, S.busy ? 'disabled' : '') : '') + '<span class="sub">' + (e.live ? 'Counts right away.' : 'Counts after a restart.') + '</span>' + offers(e) + (S.evErr ? '<p class="err" role="alert">' + esc(S.evErr) + '</p>' : '') + '</div>' : '') + '</div>';
+      + (open ? '<div class="eve">' + editor(e) + btn('varsave', S.busy === 'var' ? '<span class="spin"></span>Checking…' : 'Save', 'pri', e.name, usable() && !S.busy ? '' : 'disabled') + (e.source === 'settings.json' ? btn('varback', 'Back to the default', '', e.name, S.busy ? 'disabled' : '') : '') + '<span class="sub">' + (e.live ? 'Counts right away.' : 'Counts after a restart.') + '</span>' + (S.evErr ? '<p class="err" role="alert">' + esc(S.evErr) + '</p>' : '') + '</div>' : '') + '</div>';
   }
   const allView = () => '<div class="bar at"><p class="sub">Rarely needed. Most settings are on the other tabs.</p><div class="atr"><input class="search" type="search" id="evq" placeholder="Name, meaning or value" aria-label="Find a setting" value="' + esc(S.q) + '">' + drop('allat', words1(FILTERS, S.at), '', 'Show') + '</div></div><div id="evl">' + allList() + '</div>';
   const paintAll = () => { const l = $('evl'); if(l) l.innerHTML = allList(); };
   const saveVar = (e, body, says) => send('/actions/setup', body, 'var', (d) => { S.openVar = ''; S.evv = undefined; F.toast(says + waits(d.restart || []), true); hooks.saved(); });
 
   /* ---- the bars above everything */
-  const waiting = () => { const out = []; for(const e of S.all.values()) if(e.restart){ const [k, id, f] = tabOf(e).split('|'); out.push(!k || k === 'kinds' ? e.name : ({limits: 'Limits', any: 'Repos', display: 'Display'}[k] || C.modules.find((m) => m.id === id)?.name || PLACE[k]) + ': ' + LABEL[f]); } return [...new Set(out)]; };
+  const waiting = () => { const out = []; for(const e of S.all.values()) if(e.restart){ const [k, id, f] = tabOf(e).split('|');
+    if(k === 'links'){ const l = linkBy(id), wait1 = C.links.filter((x) => infoOf(x).waits).map((x) => x.name); if(!f) out.push(...(wait1.length ? wait1 : ['Connections'])); else { const d = l && fieldOf(l, f); out.push((l?.name || 'Connections') + ': ' + (d ? d.label.toLowerCase() : about(e.name).says.replace(/\.$/, ''))); } continue; }
+    out.push(!k || k === 'kinds' ? e.name : ({limits: 'Limits', any: 'Repos', display: 'Display'}[k] || C.modules.find((m) => m.id === id)?.name || PLACE[k]) + ': ' + LABEL[f]); } return [...new Set(out)]; };
   function restartBar(){
     const l = waiting(); if(!l.length) return '';
     return '<div class="note wait slim"><span class="rst"></span><div><b>' + (l.length === 1 ? '1 change waits' : l.length + ' changes wait') + ' for a restart</b><span>' + esc(l.join('; ')) + '. A restart stops the runs that are working, so look at Now first. Then run this on the host:</span></div><div class="na rcmd">' + cmd(RESTART_COMMAND) + '</div></div>';
@@ -309,14 +406,14 @@ export function mount(host, hooks){
   const onCard = () => !!S.old && S.tab !== 'access' && S.tab !== 'display' && !(S.tab === 'work' && S.part === 'kinds');
   // Somebody who has nothing yet: four steps, until they are done
   function firstBar(){
-    if(!S.first || S.old) return ''; const v = (n) => S.all.get(n), l = [['Connect your code', 'Where your repos are', items('account').length > 0, 'var1|GITLAB_WEB_URL'], ['Connect your tickets', 'What starts the work', !!v('VIKUNJA_URL')?.value && !!v('VIKUNJA_TOKEN')?.set, 'var1|VIKUNJA_URL'],
-      ['Pick a model', 'What the workers run on', isChanged(v('NATIVE_FALLBACK_MODEL')), 'var1|NATIVE_FALLBACK_MODEL'], ['Add a repo', 'Where workers may work', C.repos.length > 0, 'goadd|']], n = l.filter((x) => x[2]).length;
-    return '<div class="card fs"><div class="fsh"><h3>' + (n === 4 ? 'All set' : 'Four steps to the first run') + '</h3><p class="sub">' + (n === 4 ? 'Give a ticket the label ' + tag(v('CODE_ROW_LABEL')?.value || 'eph:code-change') + ' and a worker starts.' : n + ' of 4 done') + '</p></div><ol>' + l.map(([a, b, ok, to], i) => '<li><button type="button" data-a="' + to.split('|')[0] + '" data-v="' + to.split('|')[1] + '">' + (ok ? st('ok') + '<span class="vh">Done:</span>' : '<span class="stn">' + (i + 1) + '</span>') + '<span><b>' + a + '</b><span class="sub">' + b + '</span></span></button></li>').join('') + '</ol></div>';
+    if(!S.first || S.old) return ''; const v = (n) => S.all.get(n), to1 = (job) => { const x = linksFor(job)[0]; return x ? 'jump|links|' + x.id + '|' + (provOf(x).fields?.[0]?.f || '') : 'goadd|conn ' + job; }, l = [['Connect your code', 'Where your repos are', items('account').length > 0, to1('code')], ['Connect your tickets', 'What starts the work', linksFor('tickets').some((x) => !unfinished(x)), to1('tickets')],
+      ['Pick a model', 'What the workers run on', isChanged(v('NATIVE_FALLBACK_MODEL')), 'var1|NATIVE_FALLBACK_MODEL'], ['Add a repo', 'Where workers may work', C.repos.length > 0, 'goadd|repo']], n = l.filter((x) => x[2]).length;
+    return '<div class="card fs"><div class="fsh"><h3>' + (n === 4 ? 'All set' : 'Four steps to the first run') + '</h3><p class="sub">' + (n === 4 ? 'Give a ticket the label ' + tag(v('CODE_ROW_LABEL')?.value || 'eph:code-change') + ' and a worker starts.' : n + ' of 4 done') + '</p></div><ol>' + l.map(([a, b, ok, to], i) => '<li><button type="button" data-a="' + to.slice(0, to.indexOf('|')) + '" data-v="' + esc(to.slice(to.indexOf('|') + 1)) + '">' + (ok ? st('ok') + '<span class="vh">Done:</span>' : '<span class="stn">' + (i + 1) + '</span>') + '<span><b>' + a + '</b><span class="sub">' + b + '</span></span></button></li>').join('') + '</ol></div>';
   }
 
   /* ---- the page around it */
-  const VIEW = {repos: [reposTable, reposPanel], modules: [modulesTable, modulesPanel]}, tabs = () => TABS.filter(([t]) => t === 'access' ? hooks.access() : S.full !== false || ['work', 'modules', 'display'].includes(t));
-  const topRow = () => S.tab === 'repos' ? '<div class="bar at one"><p class="sub">Where workers may work, and what happens with what they make.</p><div class="atr">' + btn('add', 'Add a repo', 'pri', '', usable() ? '' : 'disabled') + '</div></div>' : S.tab === 'modules' ? '<div class="bar at one"><p class="sub">Programs that add a page to this dashboard.</p></div>'
+  const VIEW = {repos: [reposTable, reposPanel], links: [linksTable, linksPanel], modules: [modulesTable, modulesPanel]}, tabs = () => TABS.filter(([t]) => t === 'access' ? hooks.access() : S.full !== false || ['work', 'modules', 'display'].includes(t));
+  const topRow = () => S.tab === 'repos' ? '<div class="bar at one"><p class="sub">Where workers may work, and what happens with what they make.</p><div class="atr">' + btn('add', 'Add a repo', 'pri', 'repo', usable() ? '' : 'disabled') + '</div></div>' : S.tab === 'links' ? '<div class="bar at one"><p class="sub">What the broker talks to.</p><div class="atr">' + btn('add', 'Add a connection', 'pri', 'conn', usable() ? '' : 'disabled') + '</div></div>' : S.tab === 'modules' ? '<div class="bar at one"><p class="sub">Programs that add a page to this dashboard.</p></div>'
     : S.tab === 'work' && S.full ? '<div class="bar at">' + seg('worktab', [['kinds', 'Kinds'], ['limits', 'Limits for all']], S.part, 'Work sections') + '</div>' : '';
   function body(){
     if(S.tab === 'access') return ''; if(S.full === null) return S.fault ? '' : loading;
@@ -334,12 +431,12 @@ export function mount(host, hooks){
 
   /* ---- adding a repo: the same fields as in the panel, and only what can't be found out */
   function addBody(){
-    const k = 'add', a = val(k), q = S.rq.trim(), all = items('repos').filter((r) => !r.named), hits = all.filter((r) => (r.path + ' ' + r.folder).toLowerCase().includes(q.toLowerCase())).slice(0, 60), r = a.forge || a.id ? a.fact : null, here = r && r.here, name = r ? base(a.forge || a.id) : '', wait = !S.lists.repos && !S.noList.repos;
+    if(adding('conn')) return connAdd(); const k = 'add', a = val(k), q = S.rq.trim(), all = items('repos').filter((r) => !r.named), hits = all.filter((r) => (r.path + ' ' + r.folder).toLowerCase().includes(q.toLowerCase())).slice(0, 60), r = a.forge || a.id ? a.fact : null, here = r && r.here, name = r ? base(a.forge || a.id) : '', wait = !S.lists.repos && !S.noList.repos;
     const dir = q.startsWith('/') && !C.repos.some((x) => x.id === q.replace(/\/+$/, ''));
     return '<div class="side ac">' + field('Repos the broker can see', '<input class="inp" type="search" id="rq" placeholder="Find a repo, or type a folder" aria-label="Find a repo, or type its folder on the host" autocomplete="off" spellcheck="false" value="' + esc(S.rq) + '"><div class="via pickl" role="radiogroup" aria-label="Repo">'
         + (dir ? '<button type="button" role="radio" aria-checked="' + (a.id === q) + '" data-a="addfolder" data-v="' + esc(q) + '"><b>' + esc(q) + '</b><span class="sub">Look in this folder on the host</span></button>' : '')
         + (hits.map((x) => '<button type="button" role="radio" aria-checked="' + (!!x.path && x.path === a.forge) + '" data-a="addrepo" data-v="' + esc(x.path) + '"><b>' + esc(x.path) + '</b><span class="sub">' + esc(x.about || (x.here ? 'There is a copy on the host' : 'No copy on the host yet')) + '</span></button>').join('') || (dir ? '' : '<p class="sub">' + (wait ? 'Asking GitLab…' : S.noList.repos && !all.length ? 'The list could not be loaded: ' + esc(S.noList.repos) + '. Type the folder of the repo on the host instead.' : all.length ? 'No repo is called that.' : 'There are no others. You can also type a folder on the host.') + '</p>')) + '</div>',
-        {id: 'rq', hint: 'Another group? Add it under ' + lnk('var1', 'All settings', 'REPO_CATALOG_NS') + '.'})
+        {id: 'rq', hint: 'Another group? Add it under ' + lnk('jump', 'Connections', placeOf('REPO_CATALOG_NS')) + '.'})
       + (r ? group('<ul class="words">' + (here ? '<li>' + st('ok') + '<span>The host has a copy in <code>' + esc(a.id) + '</code></span></li>' : '') + (r.push === false ? '<li>' + st('ask') + '<span>The broker has no login that can push it yet</span></li>' : here && r.push ? '<li>' + st('ok') + '<span>The broker can push it</span></li>' : '')
           + (here ? '<li>' + st(r.found ? 'ok' : 'ask') + '<span>' + (r.found ? 'Tests found: ' + esc(r.found) : 'No tests found. Workers can’t check their own work here.') + '</span></li>' : '') + (r.branch ? '<li>' + st('ok') + '<span>Merges into ' + esc(r.branch) + ', its default branch</span></li>' : '') + '</ul>'
           + (here ? '' : '<div class="miss">' + st('ask') + '<div><b>' + (a.forge ? 'The host has no copy of it yet' : 'There is no repo in that folder') + '</b><p class="sub hint">Workers start from a copy on the host. ' + (a.forge ? 'Make one there. The folder is only a suggestion:' : 'Make one there, then look again.') + '</p>' + (a.forge ? cmd('git clone ' + (r.url || a.forge) + ' ' + a.id) : '') + btn('cloned', 'Look again') + '</div></div>'))
@@ -347,7 +444,8 @@ export function mount(host, hooks){
       + '<div class="acts">' + saver('add', r ? 'Add ' + esc(name) : 'Add a repo', !!here) + '</div></div>';
   }
   const guess = (r) => r.folder || (C.repos[0] ? C.repos[0].id.replace(/[^/]+$/, '') : '/srv/git/') + base(r.path);
-  const choose = (r) => { put('add', (d) => { Object.assign(d, {id: guess(r), forge: r.path || '', name: base(r.folder || r.path), fact: r, test: r.tests || (r.here ? 'none' : ''), from_gitlab: d.kinds.includes('issues') ? r.path : ''}); }); render(); };
+  const choose = (r) => { put('add', (d) => { Object.assign(d, {id: guess(r), forge: r.path || '', name: base(r.folder || r.path), fact: r, test: r.tests || (r.here ? 'none' : '')}); const f = homeMap(); if(f) d[f] = d.kinds.includes('issues') ? r.path || '' : ''; }); render(); };
+  const homeMap = () => maps().find((m) => m.p.maps.offer === 'repos')?.f;       // the connection where a repo's own issues are
   async function look(folder){
     await lists('folder', '&folder=' + encodeURIComponent(folder)); const f = items('folder')[0]; if(!f) return F.toast('That did not work: ' + (S.noList.folder || 'the broker does not answer') + '.');
     const known = items('repos').find((r) => r.path && r.path === (f.path || val('add').forge)); choose({...known, ...f, path: f.path || (known ? known.path : ''), folder});
@@ -356,11 +454,12 @@ export function mount(host, hooks){
   /* ---- the checks before the broker's own. Every problem names its field, and shows there. */
   function problems(k, v){
     const out = [], L = (f) => String(v[f] ?? '').trim(), no = (f, s) => { if(!out.some((x) => x[1] === f)) out.push([k, f, s]); }, part = ['time', 'ctime', 'r1', 'r2', 'r3'];
-    for(const f of Object.keys(RANGE)) if(f in v && L(f)){ const [lo, hi] = RANGE[f], w = number(L(f)); if(w === null || !part.includes(f) && !Number.isInteger(w)) no(f[0] === 'r' ? 'r1' : f, 'This has to be a ' + (part.includes(f) ? '' : 'whole ') + 'number.'); else if(w < lo || w > hi) no(f[0] === 'r' ? 'r1' : f, w < lo && lo < 1 ? 'This has to be more than 0.' : 'This has to be ' + lo + ' to ' + hi.toLocaleString('en-US') + '.'); }
+    for(const f of Object.keys(RANGE)) if(f in v && L(f) && (typeOf(k) !== 'links' || fieldOf(v, f)?.as === 'num')){ const [lo, hi] = RANGE[f], w = number(L(f)); if(w === null || !part.includes(f) && !Number.isInteger(w)) no(f[0] === 'r' ? 'r1' : f, 'This has to be a ' + (part.includes(f) ? '' : 'whole ') + 'number.'); else if(w < lo || w > hi) no(f[0] === 'r' ? 'r1' : f, w < lo && lo < 1 ? 'This has to be more than 0.' : 'This has to be ' + lo + ' to ' + hi.toLocaleString('en-US') + '.'); }
     if(typeOf(k) === 'repos'){
       const o = C.repos.find((r) => r.id !== v.id && parts(L('aka')).some((n) => parts(r.aka).includes(n) || r.name === n)); if(o) no('aka', o.name + ' already has that name.');
-      if(v.kinds.includes('issues')){ for(const [f, , like, bad] of ISSUES){ const g = parts(L(f)).find((x) => !like.test(x)); if(g) no(f, '“' + g + '” ' + bad); } if(!L('from_gitlab') && !L('from_github')) no('from_gitlab', 'Pick whose issues come here, or untick Issue fixes.'); }
+      if(v.kinds.includes('issues')){ for(const m of maps()){ const like = new RegExp(m.p.maps.like), g = parts(L(m.f)).find((x) => !like.test(x)); if(g) no(m.f, '“' + g + '” ' + m.p.maps.bad); } if(!maps().some((m) => L(m.f))) no(maps()[0]?.f || 'kinds', 'Pick whose issues come here, or untick Issue fixes.'); }
     }
+    if(typeOf(k) === 'links') connProblems(v, L, no);
     if(k === 'modules' && !L('name')) no('name', 'It needs a name.');
     if(k === 'display') v.replies.forEach((r, i) => { const s = !r.b.trim() || !r.t.trim() ? 'A reply needs both, the button and what it sends.' : r.b.trim().length > 40 ? 'A button has room for 40 characters, this one has ' + r.b.trim().length + '.' : ''; if(s) no('replies.' + i, s); });
     return out;
@@ -378,17 +477,31 @@ export function mount(host, hooks){
 
   /* ---- what the buttons do */
   const setIn = (d, path, v) => { const p = path.split('.'), l = p.pop(); p.reduce((o, x) => o[x], d)[l] = v; }, where = (t, p) => '#settings/' + t + (p ? '/' + p : ''), to = (hash) => { if(location.hash === hash) show1(); else location.hash = hash; };
-  const openVar = (n) => { Object.assign(S, {openVar: n, evv: undefined, evErr: ''}); const o = n && OFFER[n]; if(o && !S.lists[o[0]]) lists(o[0]); };
-  const jump = (v) => { const [k, id, f] = v.split('|'), tab = {limits: 'work', kinds: 'work', any: 'repos'}[k] || k; leave(() => { F.hush(); S.add = false; if(id) S.pick[k] = id; S.hit = f ? k + '|' + f : ''; S.open = listOf[k] && (id || f) && C[k].length && !wide.matches ? 'set' : ''; if(!S.open) F.close(); to(where(tab, tab === 'work' ? k : '')); }); };
+  const openVar = (n) => { Object.assign(S, {openVar: n, evv: undefined, evErr: ''}); };
+  const jump = (v) => { const [k, id, f] = v.split('|'), tab = {limits: 'work', kinds: 'work', any: 'repos'}[k] || k; if(k === 'links' && id && !linkBy(id)) return actions.goadd('conn ' + (PROVIDERS().find((p) => p.id === id)?.job || ''), null, id);
+    leave(() => { F.hush(); S.add = null; S.res = null; if(id) S.pick[k] = id; S.hit = f ? k + '|' + f : '';
+      // Messages have one way to be sent. A link to a field of another way picks that one, and nothing is saved by it.
+      if(k === 'links' && f && f !== 'p' && !fieldOf(stored(k), f)){ const l = stored(k), p = jobOf(l).pick && PROVIDERS().find((x) => x.job === provOf(l).job && (x.fields || []).some((d) => d.f === f)); if(p) put(k, (d) => { d.p = p.id; }); } S.open = listOf[k] && (id || f) && C[k].length && !wide.matches ? 'set' : ''; if(!S.open) F.close(); to(where(tab, tab === 'work' ? k : '')); }); };
   const actions = {
     copy(t){ navigator.clipboard?.writeText(t).catch(() => {}); F.toast('Copied.'); }, again(){ start(); },
     settabs(v, b){ F.menu(b, tabs().map(([k, t]) => ({v: k, t})), S.tab, (k) => { location.hash = where(k); }); }, worktab(v){ location.hash = where('work', v); },
-    setsel(v){ const k = S.tab; if(stored(k).id === v && (S.open || wide.matches)) return; leave(() => { F.hush(); S.pick[k] = v; S.open = 'set'; S.hit = ''; render(); if(!wide.matches) F.dialog.scrollTop = 0; }, [k]); },
+    setsel(v){ const k = S.tab; if(stored(k).id === v && (S.open || wide.matches)) return; leave(() => { F.hush(); S.res = null; S.pick[k] = v; S.open = 'set'; S.hit = ''; render(); if(!wide.matches) F.dialog.scrollTop = 0; }, [k]); },
     jump, setsave(k){ saveForm(k); }, setback(k){ forget(k); render(); }, setflip(v){ const [k, f] = v.split('|'); put(k, (d) => { d[f] = !d[f]; }); recheck(k); render(); },
-    setpick(v, b){ const [k, f] = v.split('|'), l = optionsOf(k, f).map((o) => ({v: o[0], t: o[1], s: o[2] || ''})); F.menu(b, f === 'pin' || f === 'rpin' ? [l[0], {head: 'Always this one, a ticket can’t change it'}, ...l.slice(1)] : l, val(k)[f], (x) => { put(k, (d) => { d[f] = x; }); recheck(k); render(); }, l.length > 9); },
-    repokind(v){ const [k, id] = v.split('|'); put(k, (d) => { d.kinds = Object.keys(KIND).filter((x) => x === id ? !d.kinds.includes(x) : d.kinds.includes(x)); if(id === 'issues' && d.kinds.includes(id) && !d.from_gitlab && !d.from_github) d.from_gitlab = d.forge; }); recheck(k); render(); },
+    setpick(v, b){ const [k, f] = v.split('|'), l = optionsOf(k, f).map((o) => ({v: o[0], t: o[1], s: o[2] || '', off: !!o[3]})); F.menu(b, f === 'pin' || f === 'rpin' ? [l[0], {head: 'Always this one, a ticket can’t change it'}, ...l.slice(1)] : l, val(k)[f], (x) => { put(k, (d) => { d[f] = x; }); recheck(k); render(); }, l.length > 9); },
+    repokind(v){ const [k, id] = v.split('|'); put(k, (d) => { d.kinds = Object.keys(KIND).filter((x) => x === id ? !d.kinds.includes(x) : d.kinds.includes(x)); const f = homeMap(); if(id === 'issues' && f && d.kinds.includes(id) && !maps().some((m) => d[m.f])) d[f] = d.forge; }); recheck(k); render(); },
     repodrop(v){ const r = C.repos.find((x) => x.id === v); question('Remove ' + r.name + '?', 'Runs that work in it now finish. Tickets that wait for it don’t start any more. The repo itself stays as it is.', [['Keep it', ''], ['Remove ' + esc(r.name), 'bad', () => { S.open = ''; F.close(); forget('repos'); send('/actions/setup', {...without(r, S.all), reset: []}, 'repos', (d) => { F.toast('Saved: removed the repo ' + r.name + waits(d.restart || []), true); hooks.saved(); }); }]]); },
-    add(){ leave(() => { F.hush(); S.rq = ''; S.hit = ''; S.add = true; S.open = 'add'; put('add', () => {}); render(); }); }, goadd(){ if(S.tab !== 'repos') location.hash = where('repos'); setTimeout(actions.add, 0); },
+    // v: repo or conn, and for a connection what it is for. `pick`: the provider that is picked already.
+    add(v, b, pick){ const [t, job = ''] = (v || 'repo').split(' '); leave(() => { F.hush(); S.rq = ''; S.hit = ''; S.res = null; S.add = {t, job}; S.open = 'add'; put('add', () => {}); render(); if(pick) actions.addprov(pick); }); },
+    goadd(v, b, pick){ const tab = v?.startsWith('conn') ? 'links' : 'repos', go = () => actions.add(v, b, pick); if(S.tab === tab) return go(); leave(() => { location.hash = where(tab); setTimeout(go, 0); }); },
+    addprov(v){ const p = PROVIDERS().find((x) => x.id === v), {job} = val('add'); S.errs = []; put('add', (d) => { for(const f of Object.keys(d)) delete d[f]; Object.assign(d, p ? {...newLink(p, p.starts ? freeName(p.name) : p.name, S.all), job} : {id: '', p: '', job, name: ''}); }); render(); F.dialog.scrollTop = 0; F.dialog.querySelector(p ? '.inp' : '.pickl button:not(:disabled)')?.focus(); },
+    combo(v, b){ const [k, f] = v.split('|'), d = fieldOf(val(k), f), cur = val(k)[f], l = [...new Set([...items(d.offer || '-').map((x) => x.name), cur].filter(Boolean))]; F.menu(b, [{v: '', t: d.none}, ...l.map((x) => ({v: x, t: x}))], cur, (x) => { put(k, (y) => { y[f] = x; }); recheck(k); render(); }, true, 'Use'); },
+    focus(id){ const e = $(id); e?.scrollIntoView({block: 'center'}); e?.focus({preventScroll: true}); },
+    async test(id){
+      const l = val('links'), say = (st1, t) => { S.res = {id, st: st1, text: t}; render(); }, miss = missing(l); if(mine('links')) return say('ask', 'Save your changes first, then test.'); if(miss.length) return say('fail', 'Not yet: ' + andList(miss) + (miss.length > 1 ? ' are' : ' is') + ' missing on the host.');
+      say('', 'Asking the other side…'); const {code, data} = await post('/actions/setup-test', {name: id}); if(S.res?.id !== id) return; const p = provOf(l), n = p.noun;
+      S.res = code === 200 ? {id, st: 'ok', text: data.says + (n && p.maps && !ownRepos(l).length ? ' Now say which repo its ' + n + 's belong to.' : n && nobody(l) ? ' Now say whose ' + n + 's start work.' : '')} : {id, st: code === 409 ? 'ask' : 'fail', text: String(data.error || 'It did not work').replace(/^./, (c) => c.toUpperCase()).replace(/[^.]$/, '$&.')}; await load();
+    },
+    linkdrop(id){ const l = linkBy(id); question('Remove ' + l.name + '?', 'Nothing from there starts work any more. Running work finishes. The secrets stay on the host.', [['Keep it', ''], ['Remove it', 'bad', () => { S.open = ''; F.close(); forget('links'); send('/actions/setup', dropLink(l, S.all), 'links', (d) => { F.toast('Saved: removed the connection ' + l.name + waits(d.restart || []), true); hooks.saved(); }); }]]); },
     addrepo(v){ choose(items('repos').find((r) => r.path === v)); }, addfolder(v){ look(v); }, cloned(){ look(val('add').id); },
     tkx(v){ const i = v.indexOf('|', v.indexOf('|') + 1), id = v.slice(0, i); tkSet(id, tkHave(id).filter((x) => x !== v.slice(i + 1))); tkShut(); },
     async reload(v){ await hooks.reload(v); render(); }, rpadd(){ put('display', (d) => { d.replies.push({b: '', t: ''}); }); render(); $(fid('display', 'replies.' + (val('display').replies.length - 1) + '.b')).focus(); }, rpx(i){ put('display', (d) => { d.replies.splice(i, 1); }); recheck('display'); render(); },
@@ -396,8 +509,8 @@ export function mount(host, hooks){
     allat(v, b){ F.menu(b, FILTERS.map(([k, t]) => ({v: k, t, s: plural([...S.all.values()].filter((e) => k === 'all' || (k === 'changed' ? isChanged(e) : group3(e) === k)).length, 'setting')})), S.at, (k) => { Object.assign(S, {at: k, q: ''}); openVar(''); render(); }); },
     sec(v){ S.sec = S.sec === v ? '' : v; openVar(''); paintAll(); again1('sec', v); }, var(v){ openVar(S.openVar === v ? '' : v); paintAll(); (S.openVar && ($('evk') || $('evi')) || find1(S.openVar ? 'varpick' : 'var', v))?.focus({preventScroll: true}); },
     // A link from another tab opens the setting in the full list
-    var1(v){ leave(() => { F.hush(); Object.assign(S, {add: false, open: '', q: '', at: isHost(S.all.get(v)) ? 'host' : 'here', sec: about(v).group, hit: 'var:' + v}); F.close(); if(!isHost(S.all.get(v))) openVar(v); to(where('all')); }); },
-    varflip(v){ S.evv = !(S.evv ?? S.all.get(v).value); paintAll(); $('evi').focus({preventScroll: true}); }, varuse(x){ const e = S.all.get(S.openVar), v = $('evi').value.trim(); S.evv = OFFER[e.name][1] && v ? v + ',' + x : x; paintAll(); $('evi').focus({preventScroll: true}); },
+    var1(v){ leave(() => { F.hush(); Object.assign(S, {add: null, open: '', q: '', at: isHost(S.all.get(v)) ? 'host' : 'here', sec: about(v).group, hit: 'var:' + v}); F.close(); if(!isHost(S.all.get(v))) openVar(v); to(where('all')); }); },
+    varflip(v){ S.evv = !(S.evv ?? S.all.get(v).value); paintAll(); $('evi').focus({preventScroll: true}); },
     varpick(v, b){ const e = S.all.get(v); F.menu(b, e.choices.map((x) => ({v: x, t: x || 'nothing'})), S.evv ?? e.value ?? '', (x) => { S.evv = x; paintAll(); again1('varpick', v); }); },
     varsave(n){
       const e = S.all.get(n); let v = e.type === 'flag' ? S.evv ?? !!e.value : e.type === 'choice' ? S.evv ?? e.value ?? '' : $('evi').value.trim(), bad = '', name = n;
@@ -413,14 +526,14 @@ export function mount(host, hooks){
     stays(){ const by = new Map(); for(const s of S.old.skipped){ const e = S.all.get(s.name), w = e ? e.service ? 'The service on the host sets them' : WHY[e.where] || s.why : s.why; by.set(w, [...(by.get(w) || []), s.name]); }
       question(plural(S.old.skipped.length, 'setting') + (S.old.skipped.length > 1 ? ' stay' : ' stays') + ' on the host', '', [['Close', 'pri']], '<ul class="words">' + [...by].map(([w, l]) => '<li>' + st('off') + '<span><b>' + esc(w) + '.</b> ' + l.map((n) => '<code>' + esc(n) + '</code>').join(', ') + '</span></li>').join('') + '</ul><p class="sub">They keep working from there. All of them are listed under All settings, Only on the host.</p>'); },
     undo(){ send('/actions/setup-undo', {}, 'undo', () => { F.toast('Undone.'); hooks.saved(); lists('repos'); }); },
-    close(){ const shut = () => { S.open = ''; S.add = false; S.hit = ''; F.close(); render(); }; leave(shut, [S.add ? 'add' : S.tab]); }
+    close(){ const shut = () => { S.open = ''; S.add = null; S.hit = ''; F.close(); render(); }; leave(shut, [S.add ? 'add' : S.tab]); }
   };
   const find1 = (a, v) => [...host.querySelectorAll('[data-a="' + a + '"]')].find((e) => e.dataset.v === v), again1 = (a, v) => find1(a, v)?.focus({preventScroll: true});
 
   /* ---- drawing. The panel is beside the list on a wide screen, and a sheet on every other one. */
   function drawn(){
     const add = S.open === 'add', set = S.open === 'set' && !wide.matches && VIEW[S.tab] && stored(S.tab);
-    if(add) F.sheet(F.head('Add a repo') + addBody()); else if(set) F.sheet(F.head(stored(S.tab).name) + VIEW[S.tab][1]()); else { S.open = ''; F.close(); }
+    if(add) F.sheet(F.head(adding('conn') ? 'Add a connection' : 'Add a repo') + addBody()); else if(set) F.sheet(F.head(stored(S.tab).name) + VIEW[S.tab][1]()); else { S.open = ''; F.close(); }
     paintErrs();
   }
   const F = frame(host, {draw, acts: actions, drawn}), paint = F.render;
@@ -433,7 +546,7 @@ export function mount(host, hooks){
 
   const typing = (e) => { const t = e.target;
     if(t.id === 'evq'){ S.q = t.value; paintAll(); return; } if(t.id === 'evi'){ if(S.evErr){ S.evErr = ''; t.closest('.eve').querySelector('.err')?.remove(); } S.evv = t.value; return; } if(t.id === 'rq'){ S.rq = t.value; render(); return; } if(isTk(e)) return tkOpen(t);
-    if(!t.dataset.k) return; const {k, f} = t.dataset; put(k, (d) => setIn(d, f, t.value)); if(S.errs.some((x) => x[0] === k)){ recheck(k); paintErrs(); } const b = t.closest('dialog') || host, a = b.querySelector('[data-acts="' + k + '"]'); if(a) a.innerHTML = actsIn(k); };
+    if(!t.dataset.k) return; const {k, f} = t.dataset, was = val(k)[f]; put(k, (d) => setIn(d, f, t.value)); if(f === 'url' && typeOf(k) === 'links') follow(k, was); if(S.errs.some((x) => x[0] === k)){ recheck(k); paintErrs(); } const b = t.closest('dialog') || host, a = b.querySelector('[data-acts="' + k + '"]'); if(a) a.innerHTML = actsIn(k); };
   const left = (e) => { const t = e.target; if(!t.dataset?.k || !t.isConnected || !val(t.dataset.k)) return; const f = t.dataset.f; if(f.startsWith('replies')) return; recheck(t.dataset.k, f); paintErrs(); };
   const enter = (e) => { if(e.key !== 'Enter' || e.isComposing || !e.target.matches('input.inp')) return; if(['evi', 'evk'].includes(e.target.id)) return actions.varsave(S.openVar); const k = e.target.dataset.k; if(k && mine(k)) saveForm(k); };
   for(const p of [host, F.dialog]){ p.addEventListener('input', typing); p.addEventListener('focusout', left); p.addEventListener('keydown', enter); }

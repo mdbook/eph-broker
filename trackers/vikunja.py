@@ -10,12 +10,14 @@ The internals are injectable (CCAdapter passes its own comment_poster / ticket_f
 take an int task id). The defaults look the module function up at CALL time, so a test that patches
 poster.post_comment or ticket_fetch.fetch_ticket still lands here.
 """
+import os
 import re
 
 import poster
 import site_env
 import ticket_fetch
 import tickets
+import trackers
 from trackers import Ticket, Tracker
 
 
@@ -42,10 +44,36 @@ def _ticket_text_is_done(ticket_text):
 _TITLE_RE = re.compile(r'(?im)^\*\*title:\*\*[ \t]*(.*)$')
 
 
+@trackers.provider
 class VikunjaTracker(Tracker):
     name = kind = "vikunja"
 
-    def __init__(self, post_comment=None, fetch_text=None, apply_label=None, assign_user=None):
+    about = {
+        "name": "Vikunja", "noun": "ticket", "starts": ["label", "person"], "only": "Connected already",
+        "can": {"comment": True, "label": "Only the one that parks a ticket", "assign": True},
+        "fields": [
+            {"f": "url", "setting": "VIKUNJA_URL", "as": "web", "label": "Address", "ph": "https://tickets.example.com",
+             "need": True},
+            {"f": "tmpl", "setting": "TICKET_URL_TEMPLATE", "as": "link", "label": "Link to a ticket",
+             "ph": "https://tickets.example.com/tasks/{}"}],
+        "secrets": [{"key": "token", "use": "Reads and writes tickets", "env": "TOKEN"},
+                    {"key": "webhook", "use": "Checks what Vikunja sends", "env": "WEBHOOK_SECRET"}],
+        "hook": "/event",
+        "where": "Your forwarder sends what changes in Vikunja here, signed (docs/n8n.md has one). Without it nothing "
+                 "starts, even while the broker can read the tickets."}
+    secrets_today = {"token": "VIKUNJA_TOKEN", "webhook": lambda: os.getenv("HMAC_SECRET_ENV") or "BROKER_HMAC_SECRET"}
+
+    def test(self):
+        base, token = os.getenv("VIKUNJA_URL", "").rstrip("/"), self.secret("token")
+        if not base:
+            raise trackers.Refused("Vikunja has no address yet.")
+        if not token:
+            raise trackers.Refused("The token is not set on the host.")
+        me = trackers.ask(base + "/api/v1/user", {"Authorization": "Bearer " + token}, "Vikunja")
+        return trackers.answers_as("Vikunja", me.get("username") if isinstance(me, dict) else None)
+
+    def __init__(self, post_comment=None, fetch_text=None, apply_label=None, assign_user=None, entry=None):
+        super().__init__(entry)
         self._post_comment = post_comment or (lambda tid, html, run_id: poster.post_comment(tid, html, run_id))
         self._fetch_text = fetch_text or (lambda tid: ticket_fetch.fetch_ticket(tid))
         self._apply_label = apply_label or (lambda tid: poster.apply_label(tid))

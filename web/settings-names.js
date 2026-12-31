@@ -84,7 +84,7 @@ CODE_GIT_EMAIL || Email on the commits of Code changes.
 CODE_GIT_IDENTITY_ENABLED || Puts the worker’s own name on the commits of Code changes.
 - Issue fixes
 ISSUE_REPO_MAP || Which repo the issues of a GitHub or GitLab project belong to.
-ISSUE_AUTHOR_ALLOWLIST || Whose issues may start work. Empty: nobody.
+ISSUE_AUTHOR_ALLOWLIST || Whose issues may start work on a connection without a list of its own. Empty: nobody.
 ISSUE_TRIGGERING_EVENTS || What has to happen to an issue before work starts.
 GITLAB_ISSUE_SOURCE || Name of the event that brings in GitLab issues. Empty turns them off.
 GITHUB_ISSUE_SOURCE || Name of the event that brings in GitHub issues. Empty turns them off.
@@ -278,13 +278,14 @@ CODEX_SANDBOX_NETWORK || Lets workers in Codex use the network.
 
 = Connections
 - Tickets
-BROKER_MCP_SH || The script that talks to the ticket tracker.
+trackers || Connections to ticket trackers, with whose tickets may start work on each.
+BROKER_MCP_SH|| The script that talks to the ticket tracker.
 MAX_TICKET_TEXT | characters | How much of a ticket’s text a worker gets.
 VIKUNJA_URL || Address of the ticket tracker.
 VIKUNJA_TOKEN || Token for the ticket tracker.
 TICKET_URL_TEMPLATE || Link to a ticket. {} is where its number goes.
 PARKED_LABEL_ID || Id of the label a ticket gets when its worker needs an answer.
-MR_ROUTINE_OPS_DM || Also sends a message about every opened merge request and passed review.
+MR_ROUTINE_OPS_DM || Also sends a message about every opened merge request and passed review. Counts while NOTIFY_WHAT is empty.
 COMMENT_RESPAWN_ENABLED || A comment by a person restarts a ticket whose worker is gone.
 RERUN_CALLER || Name in the log for a run that was started again from the outside.
 MENTION_HANDOFF_ENABLED || Naming the code worker in a comment assigns it the ticket.
@@ -319,6 +320,7 @@ BROKER_PUSH_HOSTS || Git servers the broker may push to.
 REPO_CRED_FILE || File with the logins the broker pushes with.
 - Messages
 NOTIFY_BACKEND || How messages are sent.
+NOTIFY_WHAT || When a message is sent.
 OPS_HANDLE || Who gets the messages.
 OPERATOR_DM_HANDLE || The person who gets messages about mail, also login codes.
 AGENT_DM_RECIPIENTS || Who workers may write to in the chat. Empty: nobody.

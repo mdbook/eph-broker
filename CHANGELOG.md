@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Settings > Connections**: what the broker talks to, with the state of each connection, when something last came or went out,
+  which secrets are set, and **Test it**, which makes one real call. **Add a connection** takes tickets from more places, also from
+  a second GitHub account beside the first, each with its own secrets, address (`POST /tracker/<name>`) and people. It is
+  the new setting `trackers`. A new ticket provider is one file in `trackers/`, and the page draws its form from it. Without the
+  setting nothing changes, and `/webhooks/github` and `/webhooks/gitlab` keep working. See [docs/trackers.md](docs/trackers.md).
+- Whose issues start work can be set for each connection. GitHub and GitLab use `ISSUE_AUTHOR_ALLOWLIST` until they have a list
+  of their own.
+- A row in `routes.json` can name the connection its label counts in, `match.tracker`. Without it that is Vikunja, as before.
+- `NOTIFY_WHAT` picks which messages are sent. Unset, they are the same as before.
 - Agents page: every tool call is one line that says what was called, with what, and what came of it. Opened, it has the arguments
   as fields and the whole result in a box that scrolls, not the first 20 lines. Looking around and edits in a row share a line.
   Steps are shown from the start, **Hide steps** folds them.

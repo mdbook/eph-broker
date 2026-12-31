@@ -254,6 +254,7 @@ a new route that somebody forgot can't leak. Tests walk the same table.
 | `POST /actions/drain` | `broker.pause` | |
 | `POST /actions/settings` | `broker.settings` | |
 | `POST /actions/setup`, `/actions/setup-undo`, `/actions/setup-import` | `broker.setup` | A setting that says who gets in also needs `broker.roles` |
+| `POST /actions/setup-test` | `broker.setup` | One real call with a connection's token. The answer never has a secret in it |
 | `POST /actions/module_reload` | `broker.modules` | |
 | `GET /access`, `/access/file` | `broker.roles` | New: the data of the page, and the file as it is |
 | `GET /access/log` | `broker.log` | New |
@@ -261,6 +262,7 @@ a new route that somebody forgot can't leak. Tests walk the same table.
 | `GET /web/<file>` | any rule | The scripts and styles of the page, only the names listed in `web_files.py`. Without a file whoever is signed in |
 | `POST /access/pane-pass` | `agents.pane` or `agents.message` on it | New, see [The pane server](#the-pane-server) |
 | `POST /event`, `/webhooks/gitlab`, `/webhooks/github`, `/forge/gitlab` | own signature or token | Unchanged |
+| `POST /tracker/<name>` | own signature or token | New: the address of a [connection](trackers.md). Each checks its own secret, and an unknown name is a 404 |
 | `POST /rerun`, `/message`, `/reconcile`, `/drain`, `/move-to-front`, `/canary`, `GET /canary` | rerun token | Unchanged |
 | `POST /catalog/refresh` | catalog token | Unchanged |
 

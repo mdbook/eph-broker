@@ -41,7 +41,7 @@ from adapters import launch_check
 from adapters.cc import (CCAdapter, scrub_worker_env, _sweep_stale_inbox_chat_mcp_configs,
                           _sweep_stale_thread_dirs)
 from trackers.vikunja import VikunjaTracker
-from trackers.github import GitHubTracker
+import connections      # the trackers, and who may start work on each (POST /tracker/<name>)
 from liveness import LivenessDriver, resolve_progress_timeout
 import poster
 import notify
@@ -518,6 +518,9 @@ class Broker:
                     interrupted = True
             if interrupted:
                 self.state.put("canary_results", results)
+            connections.remember(self.state.get("connections_last", {}))
+        notify.on_sent, events.on_sent = (lambda ok: connections.mark("messages", ok)), (
+            lambda ok: connections.mark("events", ok))
         self._held_tickets = set(self.state.get("held_tickets", []) if self.state else [])
         self._mr_iterations = {}             # legacy in-memory mode; journal mode reads receipts atomically
         self._mr_tasks = {}                  # project/MR -> originating ticket; journal mode is durable
@@ -1306,6 +1309,8 @@ class Broker:
         if self._schedule() is False:        # stopped at a row whose ticket wasn't fetched: once more, with it
             self._schedule()
         self._cd_retry_send_owed()
+        if self.state:
+            connections.keep(self.state)
 
     def _schedule(self):
         """One scheduling pass. False when it stopped at a queued row whose ticket is still to be fetched."""
@@ -1488,6 +1493,10 @@ class Broker:
                         self.rejected)
             return None
         key = C.normalize(evt)
+        if connections.off(key.partition(":")[0]):
+            self.rejected += 1
+            log.info("INGEST REJECT: the connection of key=%s is removed (total=%d)", key, self.rejected)
+            return None
         evt.pop("ref", None)                  # the ref is derived from the key, never taken from the body
         ref = tickets.ref_from_key(key)
         if ref is not None:
@@ -1495,6 +1504,7 @@ class Broker:
         kept = self.echo_guard.filter(evt)
         if kept is None:
             return None                       # dropped worker echo
+        connections.came(str(evt.get("source") or "").lower())
         self._repo_parked_prune(key, kept)
         row = self.router.classify(key, kept)  # decide the row on the RAW event (signal present)
         if row is None:
@@ -1701,7 +1711,7 @@ class Broker:
         try:
             return notify.delivered(notify.wake_ops(
                 f"[CD] the informed re-review of {key} could not be dispatched ({why}) - "
-                f"the operator should re-review it by hand", subject=f"cd:{key}"))
+                f"the operator should re-review it by hand", subject=notify.tag("merge", f"cd:{key}")))
         except Exception as e:
             log.warning("cd: retry-delivery escalation DM raised: %s", e)
             return False
@@ -2601,6 +2611,41 @@ class Handler(BaseHTTPRequestHandler):
     def _route_webhook_github(self, asked):
         return self._forge_github()
 
+    def _route_tracker(self, asked):
+        """POST /tracker/<name>, what a connection sends. `github` and `gitlab` are the same as their older addresses; every
+        added connection checks its own signature with its own secret, first and on the raw bytes."""
+        name = asked.rest
+        old = {"github": self._forge_github, "gitlab": self._forge_gitlab}.get(name)
+        if old is not None and not connections.off(name):
+            return old()
+        tracker = connections.added(name) if name in tickets.MORE else None
+        if tracker is None:
+            return self._reply(404, {"error": "no such connection"})
+        raw = self._body()
+        if raw is None:
+            return
+        try:
+            good = tracker.verify(self.headers, raw) is True
+        except Exception as e:                    # an adapter that can't tell is a no
+            log.warning("tracker/%s: the signature check failed (%s)", name, type(e).__name__)
+            good = False
+        if not good:
+            return self._reply(401, {"error": "bad or missing signature"})
+        try:
+            payload = json.loads(raw)
+        except (ValueError, TypeError, RecursionError):
+            return self._reply(400, {"error": "bad json"})
+        try:
+            events_in = connections.receive(tracker, self.headers, payload)
+        except Exception as e:                    # acknowledged, so the other side doesn't turn its webhook off
+            log.warning("tracker/%s IGNORE a delivery it could not read (%s)", name, type(e).__name__)
+            events_in = []
+        for evt in events_in:
+            if self._refused_event(evt):
+                return
+        keys = [BROKER.ingest(evt) for evt in events_in]
+        self._reply(200, {"ok": True, "subject_keys": [k for k in keys if k]})
+
     def _route_drain(self, asked):
         return self._drain()
 
@@ -2639,6 +2684,9 @@ class Handler(BaseHTTPRequestHandler):
         if _is_zulip_event(body):             # zulip events are internal-only (zulip_wake), never HTTP
             log.warning("POST /event REJECT: source=zulip is not accepted over HTTP")
             return self._reply(403, {"error": "source=zulip is internal-only"})
+        if connections.added(body.get("source")) is not None:    # it checks its own signature, at its own address
+            log.warning("POST /event REJECT: this source has its own address, /tracker/<name>")
+            return self._reply(403, {"error": "this connection only takes events at /tracker/<name>"})
         if self._refused_event(body):
             return
         key = BROKER.ingest(body)
@@ -2804,7 +2852,7 @@ class Handler(BaseHTTPRequestHandler):
         raw = self._body()
         if raw is None:
             return
-        tracker = GitHubTracker()
+        tracker = connections.ALL["github"]
         if not tracker.verify(self.headers, raw):
             return self._reply(401, {"error": "bad or missing X-Hub-Signature-256"})
         try:
@@ -2813,11 +2861,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._reply(400, {"error": "bad json"})
         keys = []
         for evt in tracker.normalize(self.headers, payload):
-            if forge.author_allowed(evt.get("doer")):
+            if connections.author_allowed("github", evt.get("doer")):
                 keys.append(BROKER.ingest(evt))
             else:
                 log.info("webhooks/github IGNORE author=%s (not in ISSUE_AUTHOR_ALLOWLIST%s)", evt.get("doer"),
-                         "" if routing.ISSUE_AUTHOR_ALLOWLIST else ", which is empty: issue intake is off")
+                         "" if connections.authors("github") else ", which is empty: issue intake is off")
         self._reply(200, {"ok": True, "subject_keys": keys})
 
     def _forge_gitlab(self):
@@ -2855,10 +2903,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._reply(200, {"ok": True, "ignored": "not a gitlab issue event"})
         if self._refused_event(evt):
             return
-        if not forge.author_allowed(evt.get("doer")):
+        if not connections.author_allowed("gitlab", evt.get("doer")):
             log.info("webhooks/gitlab IGNORE author=%s project=%s (not in ISSUE_AUTHOR_ALLOWLIST%s)",
                      evt.get("doer"), evt.get("project"),
-                     "" if routing.ISSUE_AUTHOR_ALLOWLIST else ", which is empty: issue intake is off")
+                     "" if connections.authors("gitlab") else ", which is empty: issue intake is off")
             return self._reply(200, {"ok": True, "ignored": "author not in ISSUE_AUTHOR_ALLOWLIST"})
         key = BROKER.ingest(evt)
         self._reply(200, {"ok": True, "subject_key": key, "dropped": key is None})

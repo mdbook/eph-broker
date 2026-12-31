@@ -413,7 +413,7 @@ def test_builtin_rows_never_shadow_or_get_shadowed_by_config_rows():
        "refuses the file; narrow-before-broad config rows load")
 
 
-def _spawn_repo(route, ticket):
+def _spawn_repo(route, ticket, key="vikunja:task:7", brief=None):
     """Run _run_worker up to the worktree cut; return (make kwargs list, ops alerts)."""
     class _Stop(Exception):
         pass
@@ -430,7 +430,7 @@ def _spawn_repo(route, ticket):
     a = CCAdapter(router=_R(), worktree_mgr=wt, prompt_loader=None, envelope_parser=EnvelopeParser(),
                   ticket_fetcher=lambda tid: ticket, alert_ops=lambda m, **k: alerts.append(m),
                   comment_poster=lambda *a, **k: None)
-    a._run_worker("vikunja:task:7", {"task_id": 7, "n_events": 1}, "run-7")
+    a._run_worker(key, brief or {"task_id": 7, "n_events": 1}, "run-7")
     return [kw.get("base_repo") for kw in wt.made], [m for m in alerts if "rejected" in m]
 
 
@@ -453,6 +453,15 @@ def test_config_code_and_general_rows_bind_their_repo_at_spawn():
             assert _spawn_repo(r, base + f"repo:{mine}\n") == ([mine], []), r.row_key   # same repo is fine
             made, alerts = _spawn_repo(r, base + f"repo:{other}\n")
             assert made == [] and alerts and "differs" in alerts[0], (r.row_key, made, alerts)
+        # a ticket of another connection (match.tracker): the row's repo too, whatever ISSUE_REPO_MAP says about its project
+        issue = {"n_events": 1, "issue": {"source": "github", "repo_ident": "acme/app", "issue_n": 9001, "title": "T", "body": "B"}}
+        before = routing.ISSUE_REPO_MAP
+        try:
+            for routing.ISSUE_REPO_MAP in ({"github:acme/app": other}, {}):
+                for r in (code, gen):
+                    assert _spawn_repo(r, None, "github:acme/app#9001", issue) == ([mine], []), r.row_key
+        finally:
+            routing.ISSUE_REPO_MAP = before
         routing.CODE_REPO_ALLOWLIST.discard(mine); routing.GENERAL_REPO_ALLOWLIST.discard(mine)
         for r in (code, gen):                                       # allowlist re-checked at spawn
             made, alerts = _spawn_repo(r, "**id:** 7\n**done:** false\n")

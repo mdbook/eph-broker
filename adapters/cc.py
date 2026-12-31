@@ -46,10 +46,8 @@ from worktree import format_wip_skipped, WIP_SKIPPED_LIST_MAX   # turn-cap WIP: 
 import tickets                        # ticket ref grammar (ref_from_key, vikunja_ref, vikunja_id)
 import ticket_fetch                   # fail-closed rendered metadata diagnostics (deny-only)
 from outbox import ResultOutbox       # a result comment stays journaled until the tracker took it
-from trackers import Registry         # ticket reads and write-back by ref (docs/trackers.md)
+import connections                    # ticket reads and write-back by ref (docs/trackers.md)
 # The done predicate lives in the Vikunja tracker now; re-exported here, where the tests import it from
-from trackers.gitlab import GitLabTracker   # GitLab issue notes (write-back only; intake is forge.py)
-from trackers.github import GitHubTracker   # native opened-issue intake and issue comments
 from trackers.vikunja import VikunjaTracker, _TICKET_DONE_RE, _ticket_text_is_done   # noqa: F401
 from worktree import KEEP_REPO_INSTRUCTIONS   # charters stay in the checkout: the brief must not say otherwise
 from worktree import CutShaMismatch      # Review worktree could not be cut at the MR head
@@ -259,8 +257,9 @@ def _env_flag(name, default="0"):
 # review-skipped, worker errors and ticket-less MRs (no comment to land on) still DM. Rollback to the old
 # DM-on-everything behaviour: set MR_ROUTINE_OPS_DM=1 (read at call time, no code change). A DM is only
 # suppressed when the ticket comment actually posted; if it fails (or returns falsy) the DM is sent instead.
-def _mr_routine_ops_dm():
-    return _env_flag("MR_ROUTINE_OPS_DM", "0")
+# NOTIFY_WHAT (notify.py) decides instead as soon as somebody sets it.
+def _mr_routine_ops_dm(what):
+    return notify.chosen(what, _env_flag("MR_ROUTINE_OPS_DM", "0"))
 
 # A code worker can stop after committing but before emitting its final envelope. With this on (default),
 # any stopped worker with a CLEAN commit ahead of the cut uses normal MR/review gates. Dirty or commit-less
@@ -439,7 +438,7 @@ def _forge_issue_ref(worker):
     """The ref when this worker's subject is a forge issue, else None. Forge issue briefs carry no
     task_id, so their ticket is the subject key itself."""
     key = getattr(worker, "key", None)
-    return key if tickets.tracker_of(key) in ("gitlab", "github") else None
+    return key if tickets.is_issue(key) else None
 
 
 def _ops_ref(key):
@@ -3072,10 +3071,10 @@ class CCAdapter(Adapter):
         # Ticket reads and write-back go through a tracker by ref (trackers/, docs/trackers.md). The Vikunja
         # tracker wraps the three sinks above LATE-BOUND, so they stay its int-task-id internals and a test
         # that swaps one after construction still reaches it. Assign has no sink here: poster.assign_user.
-        self._trackers = Registry([VikunjaTracker(
+        self._trackers = connections.registry(VikunjaTracker(
             post_comment=lambda tid, body, run_id: self._comment_poster(tid, body, run_id),
             fetch_text=lambda tid: self._ticket_fetcher(tid),
-            apply_label=lambda tid: self._label_poster(tid)), GitLabTracker(), GitHubTracker()])
+            apply_label=lambda tid: self._label_poster(tid)))
         # Finished results on their way to the ticket. Late-bound like the tracker sinks; app.Broker attaches the
         # journal and calls tick().
         self.results = ResultOutbox(lambda ref, body, run_id: self._tracker_comment(ref, body, run_id),
@@ -3482,7 +3481,7 @@ class CCAdapter(Adapter):
                 self._alert_ops(f"hermes general worker: {_gate_providers.label()} denied {len(mintable)} call(s)"
                                 f"{ticket_link} - {hint}, then comment to respawn:\n{lines}"
                                 + wrap_untrusted(subj, cap=4000),
-                                subject=f"gate-deny:{getattr(worker, 'key', None) or task_id}")
+                                subject=notify.tag("answer", f"gate-deny:{getattr(worker, 'key', None) or task_id}"))
             except Exception as e:                         # never let an alert failure wedge the worker
                 log.warning("gate-deny ops DM failed task_id=%s run_id=%s: %s", task_id, run_id, e)
         if env.get("status") != "blocked":
@@ -3499,7 +3498,8 @@ class CCAdapter(Adapter):
         try:
             self._alert_ops(f"worker blocked{ticket_link}{cap_note}"
                             + wrap_untrusted(_plain_reason(env.get("summary"))),
-                            subject=f"blocked:{getattr(worker, 'key', None) or task_id}")
+                            subject=notify.tag("failed" if turn_capped else "answer",
+                                               f"blocked:{getattr(worker, 'key', None) or task_id}"))
         except Exception as e:                             # never let an alert failure wedge the worker
             log.warning("blocked ops DM failed task_id=%s run_id=%s: %s", task_id, run_id, e)
         # Apply the "waiting on operator" label ONLY when the envelope explicitly says it
@@ -3825,12 +3825,12 @@ class CCAdapter(Adapter):
             except Exception as e:                         # never let a poster failure wedge the worker
                 log.warning("mr-open ticket comment failed task_id=%s run_id=%s: %s", task_id, run_id, e)
         ticket_link = self._ticket_link(ref)
-        if commented and not _mr_routine_ops_dm():
+        if commented and not _mr_routine_ops_dm("opened"):
             log.info("mr-open ops DM suppressed (ticket comment posted) task_id=%s run_id=%s", task_id, run_id)
         else:
             try:
                 self._alert_ops(f"MR opened{ticket_link} -> {web_url}",
-                                subject=f"mr-open:{task_id if task_id is not None else branch}")
+                                subject=notify.tag("opened", f"mr-open:{task_id if task_id is not None else branch}"))
             except Exception as e:                         # never let an alert failure wedge the worker
                 log.warning("mr-open ops DM failed task_id=%s run_id=%s: %s", task_id, run_id, e)
         if notify_handle:                                  # e.g. infra row -> the standing deployer
@@ -3867,14 +3867,15 @@ class CCAdapter(Adapter):
                 log.warning("mr-verdict ticket comment failed task_id=%s run_id=%s: %s", task_id, run_id, e)
         ticket_link = self._ticket_link(ref)
         full_tier = str(mr.get("tier") or "").lower() == "full"
-        if verdict == "PASS" and not prereq and not full_tier and commented and not _mr_routine_ops_dm():
+        if verdict == "PASS" and not prereq and not full_tier and commented and not _mr_routine_ops_dm("passed"):
             log.info("mr-verdict PASS ops DM suppressed (ticket comment posted) task_id=%s run_id=%s", task_id, run_id)
         else:
             try:
                 # The DM names the prereq without its (model-written) text; the note and ticket carry it.
                 dm_label = f"{verdict} with prereq (held for its owner)" if prereq else verdict
                 self._alert_ops(f"MR review {dm_label}{ticket_link} -> {note_url}",
-                                subject=f"mr-verdict:{task_id if task_id is not None else mr.get('mr_iid')}")
+                                subject=notify.tag("merge" if verdict == "FAIL" or prereq or full_tier else "passed",
+                                                   f"mr-verdict:{task_id if task_id is not None else mr.get('mr_iid')}"))
             except Exception as e:                         # never let an alert failure wedge the worker
                 log.warning("mr-verdict ops DM failed task_id=%s run_id=%s: %s", task_id, run_id, e)
 
@@ -4340,7 +4341,7 @@ class CCAdapter(Adapter):
             "<code>MAX_TICKET_TEXT</code> and restart), then re-trigger. The operator has been notified.</p>"),
             run_id, parked=True)
         self._alert_ops(f"eph worker {key} parked: {reason}{self._dash_url(ticket.ref)}",
-                        subject=f"reject:{key}")
+                        subject=notify.tag("answer", f"reject:{key}"))
         return True
 
     def _refuse_continue_mr(self, key, run_id, reason):
@@ -4437,7 +4438,7 @@ class CCAdapter(Adapter):
         if quiet:
             log.info("repo-infer key=%s re-parked after comment rerun: %s", key, alert)
         else:
-            self._alert_ops(f"code worker {key} parked: {alert}", subject=f"reject:{key}")
+            self._alert_ops(f"code worker {key} parked: {alert}", subject=notify.tag("answer", f"reject:{key}"))
         return None, None
 
     # ---- ladder-parked marker and comment-rerun queue (REPO_INFER_COMMENT_RERUN_ENABLED) ----
@@ -5346,7 +5347,7 @@ class CCAdapter(Adapter):
                                 parked=True)
                             self._alert_ops(f"infra worker {key} rejected: {e}", subject=f"reject:{key}")
                             return
-                    elif issue and issue.get("source") in ("github", "gitlab"):
+                    elif issue and (issue.get("source") in ("github", "gitlab") or issue.get("source") in tickets.MORE):
                         try:
                             target_repo = routing.resolve_issue_repo(
                                 issue.get("source"), issue.get("repo_ident"))

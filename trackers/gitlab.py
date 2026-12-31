@@ -17,6 +17,7 @@ import urllib.parse
 import gitlab_mr
 import poster
 import site_env
+import trackers
 from trackers import Tracker
 
 log = logging.getLogger("eph-broker.trackers.gitlab")
@@ -35,8 +36,39 @@ def _token():
     return os.getenv(GITLAB_ISSUE_TOKEN_ENV) or os.getenv(gitlab_mr.GITLAB_MR_TOKEN_ENV)
 
 
+def user_of(token):
+    """One real call for "Test it": whose token this is. Also for the connection that opens merge requests."""
+    api = site_env.gitlab_api_url()
+    if not api:
+        raise trackers.Refused("GitLab has no address yet.")
+    if not token:
+        raise trackers.Refused("The token is not set on the host.")
+    me = trackers.ask(api.rstrip("/") + "/user", {"PRIVATE-TOKEN": token}, "GitLab")
+    return trackers.answers_as("GitLab", me.get("username") if isinstance(me, dict) else None)
+
+
+@trackers.provider
 class GitLabTracker(Tracker):
     name = kind = "gitlab"
+    about = {
+        "name": "GitLab issues", "noun": "issue", "starts": ["new"], "uses": "gitlab-code",
+        "only": "Connected already",
+        "can": {"comment": True, "label": "Not built yet", "assign": "Not built yet"},
+        "fields": [trackers.AUTHORS],
+        "maps": {"label": "Issues from these GitLab projects", "add": "Add a project", "offer": "repos",
+                 "like": r"^[\w.-]+(/[\w.-]+)+$",
+                 "bad": "is not a project. It looks like group/name."},
+        "secrets": [{"key": "token", "use": "Comments on issues", "env": "TOKEN",
+                     "or": "Uses the one that opens merge requests"},
+                    {"key": "webhook", "use": "Checks what GitLab sends", "env": "WEBHOOK_TOKEN"}],
+        "hook": "/webhooks/gitlab",
+        "where": "In each repo on GitLab under Settings, Webhooks. The same one as for merge requests, with Issues ticked "
+                 "too."}
+    secrets_today = {"token": lambda: GITLAB_ISSUE_TOKEN_ENV,
+                     "webhook": lambda: os.getenv("GITLAB_WEBHOOK_TOKEN_ENV") or "GITLAB_WEBHOOK_TOKEN"}
+
+    def test(self):
+        return user_of(_token())
 
     def url(self, ref):
         p = parse_ref(ref)

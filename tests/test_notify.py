@@ -252,6 +252,34 @@ def test_log_is_the_default_and_sends_nothing():
     ok("NOTIFY_BACKEND unset = log: every message is one log line, nothing runs and nothing counts as delivered")
 
 
+def test_only_the_chosen_messages_are_sent():
+    sent = []
+    with _Patch(NOTIFY_BACKEND="webhook", OPS_HANDLE="me", _send_webhook=lambda h, text, kind: sent.append(text) or True):
+        def wake(what):
+            sent.clear()
+            return N.wake_ops("x", subject=N.tag(what, "ticket-" + what) if what else "plain"), len(sent)
+        for what in (*N.WHAT, None):
+            assert wake(what) == (True, 1), "unset sends everything, as before"
+        assert N.chosen("opened", False) is False and N.chosen("opened", True) is True, "and leaves MR_ROUTINE_OPS_DM to decide"
+        with _Patch(NOTIFY_WHAT=N.parse_what("answer, opened")):
+            assert [wake(w) for w in ("answer", "failed", "merge", "opened", "passed", None)] == [
+                (True, 1), (True, 0), (True, 0), (True, 1), (True, 0), (True, 0)], "left out counts as done, nothing retries it"
+            for _ in range(30):
+                N.wake_ops("x", subject=N.tag("failed", "other"))
+            assert wake("answer") == (True, 1), "what nobody wants must not use up the caps"
+        with _Patch(NOTIFY_WHAT=N.parse_what("none")):
+            assert [wake(w)[1] for w in N.WHAT] == [0] * 5
+    assert N.parse_what("") is N.parse_what(None) is None and N.tag("merge", "a") == "a"
+    for bad in ("none,answer", "everything"):
+        try:
+            N.parse_what(bad)
+        except ValueError as e:
+            assert "NOTIFY_WHAT" in str(e)
+        else:
+            raise AssertionError(bad)
+    ok("NOTIFY_WHAT picks the messages, unset changes nothing, and one left out is never retried")
+
+
 def test_zbus_is_unchanged():
     log = os.path.join(_TMP.name, "zbus.log")
     fake = os.path.join(_TMP.name, "zbus")

@@ -49,10 +49,11 @@ if not os.getenv("BROKER_CONFIG") and not os.path.exists(BROKER_CONFIG):
         BROKER_CONFIG = _json_config
 # Top-level keys of the broker config. `settings` feeds the environment; every other key is the content of the
 # config/<key>.json file it replaces (routes: the rows list), except `capabilities` (routing.load_site_capabilities),
-# which has no file, and `model_denylist` / `hold_labels` (launch/intake policies).
+# which has no file, `model_denylist` / `hold_labels` (launch/intake policies) and `trackers` (connections.py).
 # Anything else is a typo and stops the broker.
 SECTIONS = frozenset({"settings", "routes", "capabilities", "constraints", "windows", "provenance", "inbox-accounts",
-                      "zulip-wake", "cd-tier", "deploy-paths", "pool-vikunja-ids", "model_denylist", "hold_labels"})
+                      "zulip-wake", "cd-tier", "deploy-paths", "pool-vikunja-ids", "model_denylist", "hold_labels",
+                      "trackers"})
 
 
 class BrokerConfigError(ValueError):
@@ -184,7 +185,7 @@ def with_saved(doc, saved):
     if not isinstance(settings, dict):
         raise BrokerConfigError(f"{BROKER_CONFIG}: settings must be a mapping of NAME: value")
     names = [n for n in saved if settings_table.in_environment(n) and n not in SERVICE]
-    return {**doc, **{k: saved[k] for k in ("model_denylist", "hold_labels", "routes") if k in saved},
+    return {**doc, **{k: saved[k] for k in ("model_denylist", "hold_labels", "routes", "trackers") if k in saved},
             "settings": {**settings, **{n: settings_table.as_text(saved[n]) for n in names}}}
 
 

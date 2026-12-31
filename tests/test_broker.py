@@ -377,8 +377,8 @@ def test_cc_thinking_summaries_opt_in_settings():
     ok("CC thinking summaries: default/off omitted, opt-in true on fresh/resumed turns; hooks preserved")
 
 
-def test_cc_thinking_summary_fixture_replay_and_dash_render():
-    """Recorded-shape fixture -> real history SSE -> real dashboard JS, without a socket or model call."""
+def test_cc_thinking_summary_fixture_replay():
+    """Recorded-shape fixture -> real history SSE -> the same record, without a socket or model call."""
     import io
     import stream as S
     from types import SimpleNamespace
@@ -403,133 +403,7 @@ def test_cc_thinking_summary_fixture_replay_and_dash_render():
     records = [json.loads(line[6:]) for line in sse.splitlines() if line.startswith("data: {")]
     assert len(records) == 1 and records[0] == json.loads(fixture), records
     assert records[0]["message"]["content"][0]["thinking"].strip()
-
-    node = shutil.which("node")
-    if not node:
-        SKIPPED.append("cc_thinking_summary_dashboard_js")
-        print("  SKIP  cc_thinking_summary_dashboard_js: node unavailable (history replay passed)")
-        return
-
-    # Execute the shipped renderer functions with a tiny DOM, not a duplicate Python renderer.
-    def js_between(start, end):
-        return start + dash.PAGE.split(start, 1)[1].split(end, 1)[0]
-
-    js = r'''
-const fs = require('fs');
-const document = {createElement(tag){ return {tag, children: [], appendChild(c){this.children.push(c); return c;}}; }};
-const log = document.createElement('div');
-const $ = id => log;
-'''
-    for start, end in (("function esc(s)", "function fmtNum"),
-                       ("function inline(t)", "// ---- sanitized HTML"),
-                       ("const NAMED_ENTITY_RE", "function sanitizeHtml"),
-                       ("function timeEl(o)", "function bubble"),
-                       ("function card(cls", "function toolCard"),
-                       ("function thinkingCard(p", "// A stream that ended"),
-                       ("function renderRecord(o", "// ---- Codex progress")):
-        js += js_between(start, end) + "\n"
-    js += r'''
-for(const record of JSON.parse(fs.readFileSync(0, 'utf8'))) renderRecord(record, record.type, JSON.stringify(record));
-process.stdout.write(JSON.stringify(log.children));
-'''
-    out = subprocess.run([node, "-e", js], input=json.dumps(records), capture_output=True, text=True, timeout=10)
-    assert out.returncode == 0, out.stderr
-    rendered = json.loads(out.stdout)
-    assert len(rendered) == 3, rendered
-    thinking, empty, redacted = rendered
-    assert thinking["tag"] == "details" and thinking["className"] == "tool think", thinking
-    assert not thinking.get("open"), thinking
-    summary, body = thinking["children"]
-    assert summary["children"][1]["textContent"] == "Thinking", summary
-    assert "both options" in summary["children"][2]["textContent"], summary
-    html = body["children"][0]["innerHTML"]
-    assert "<strong>both options</strong>" in html and "&lt;example&gt;" in html, html
-    for row in (empty, redacted):
-        assert row["tag"] == "div" and row["className"] == "think-empty", row
-    assert "fixture-signature" not in out.stdout and "fixture-empty-signature" not in out.stdout
-    assert "fixture-redacted-data" not in out.stdout
-    ok("CC thinking fixture: history SSE preserves text, dash renders expandable escaped summary; empty/redacted stay plain")
-
-
-def test_dash_message_width():
-    """Operator messages stretch like tool rows, without changing ordinary user bubbles or status styling."""
-    rule = re.search(r"\.ev\.user\.you\{([^}]+)\}", dash.PAGE).group(1)
-    tool = re.search(r"details\.tool\{([^}]+)\}", dash.PAGE).group(1)
-    assert "align-self:stretch" in rule
-    assert re.search(r"max-width:([^;]+)", rule).group(1) == re.search(r"max-width:([^;]+)", tool).group(1)
-    assert ".ev.you.pending{border-style:dashed}" in dash.PAGE
-    assert "Read mid-turn" in dash.PAGE and "Queued:" in dash.PAGE
-    ok("dash: operator messages share tool-row width and keep queued/read status styling")
-
-
-def test_dash_worker_replies_render_as_text_and_preserve_old_messages():
-    node = shutil.which("node")
-    if not node:
-        SKIPPED.append("dash_worker_replies: node unavailable")
-        return
-    js = r'''
-const assert = require('assert');
-class Node {
-  constructor(tag){ this.tag = tag; this.children = []; this.textContent = ''; this.className = ''; }
-  get innerHTML(){ throw Error('reply rendering must not use markup'); }
-  set innerHTML(v){ throw Error('reply rendering must not use markup'); }
-  get classList(){ return {
-    add: c => { this.className += ' ' + c; },
-    remove: c => { this.className = this.className.split(' ').filter(x => x !== c).join(' '); }
-  }; }
-  remove(){ if(this.parent){ this.parent.children.splice(this.parent.children.indexOf(this), 1); this.parent = null; } }
-  appendChild(n){ n.remove(); n.parent = this; this.children.push(n); return n; }
-  prepend(n){ n.remove(); n.parent = this; this.children.unshift(n); }
-  after(n){ n.remove(); n.parent = this.parent; this.parent.children.splice(this.parent.children.indexOf(this)+1, 0, n); }
-  replaceWith(n){ const p = this.parent, i = p.children.indexOf(this); this.remove(); n.parent = p; p.children.splice(i, 0, n); }
-  get lastElementChild(){ return this.children.at(-1); }
-  get previousElementSibling(){ return this.parent.children[this.parent.children.indexOf(this)-1]; }
-  querySelector(sel){
-    for(const c of this.children){ if(sel === 'time.ts' && c.tag === 'time') return c;
-      const match = c.querySelector(sel); if(match) return match; }
-    return null;
-  }
-}
-const document = {createElement: tag => new Node(tag)};
-const log = new Node('div'), $ = id => log, atBottom = () => true;
-'''
-    js += "function el(tag, cls, text){" + dash.PAGE.split("function el(tag, cls, text){", 1)[1].split(
-        "\n}", 1)[0] + "\n}\n"
-    js += "function timeEl(o){" + dash.PAGE.split("function timeEl(o){", 1)[1].split("function bubble", 1)[0]
-    js += r'''
-const text = '<img src=x onerror=bad()> <script>bad()</script>';
-function event(id, state, extra={}){ webMsg({id, state, timestamp:'2026-11-01T12:00:00Z', via:'tool', ...extra}); }
-event('old', 'queued', {text:'an old message'});
-assert.equal(webMsgs.get('old').chip.textContent.startsWith('Queued:'), true);
-event('old', 'delivered');
-assert.equal(webMsgs.get('old').chip.textContent, 'Read mid-turn');
-assert.equal(webMsgs.get('old').reply, null);
-event('new', 'queued', {text:'operator note'});
-event('new', 'delivered');
-event('new', 'reply', {text});
-const m = webMsgs.get('new');
-assert.equal(m.chip.textContent, 'Replied');
-assert.equal(m.body.textContent, 'operator note');
-assert.equal(m.reply.children[0].textContent, 'Worker reply');
-assert.equal(m.reply.children[1].textContent, text);
-assert.equal(webPending.has(m.ev), false);
-const count = m.ev.children.length;
-event('new', 'queued', {text:'operator note'});
-event('new', 'delivered');
-event('new', 'reply', {text:'duplicate'});
-assert.equal(m.ev.children.length, count);
-assert.equal(m.chip.textContent, 'Replied');
-assert.equal(m.reply.children[1].textContent, text);
-// SSE replay can receive a reply before its queued line. Keep the two bodies separate.
-event('reordered', 'reply', {text});
-event('reordered', 'queued', {text:'original operator note'});
-assert.equal(webMsgs.get('reordered').body.textContent, 'original operator note');
-assert.equal(webMsgs.get('reordered').chip.textContent, 'Replied');
-assert.equal(log.children.length, 3);
-'''
-    result = subprocess.run([node, "-e", js], capture_output=True, text=True, timeout=10)
-    assert result.returncode == 0, result.stderr
-    ok("dash: replies are plain text under the right message; old read-only logs, replay and duplicates remain safe")
+    ok("CC thinking fixture: history SSE preserves the summary text (how it looks: tests/test_viewer_cards.py)")
 
 
 def test_dash_detail_surfaces():
@@ -763,13 +637,9 @@ function focused(control){
 
 
 def test_dash_scroll_layout():
-    """CSS layout contract: the last transcript row stays reachable at short viewport heights.
-
-    The log is at most 60vh (420px in a 700px window), with no fixed minimum or shrinking rows.
-    Its auto-height ancestors remain in document flow, so the document can scroll to the entire
-    log/composer even with a wrapped title or taller sidebar. The same outer contract covers every
-    view at both short and desktop heights; no browser or production state is needed for this check.
-    """
+    """CSS layout contract: every view is in document flow with an automatic height, so the document scrolls to all of it at
+    short and desktop heights, also with a wrapped title or a tall sidebar. No browser needed. The transcript of a run or an
+    agent, which scrolls by itself, is in tests/test_run_view.py and tests/test_viewer_ui.py."""
     css = dash.PAGE.split("<style>", 1)[1].split("</style>", 1)[0]
     css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
     rules = re.findall(r"([^{}]+)\{([^{}]*)\}", css)
@@ -791,57 +661,9 @@ def test_dash_scroll_layout():
         # The auto-height card clips its rounded corners, never the height of the page or log.
         assert s.get("overflow", "visible") in ("visible", "auto", "scroll"), selector
         assert s.get("overflow-y", "visible") in ("visible", "auto", "scroll"), selector
-    log = style(".tl")
-    assert log["overflow"] == "auto" and log["max-height"] == "60vh"
-    assert log["min-height"] == "0" and log["flex"] == "none"
-    assert style(".tl > *")["flex-shrink"] == "0"
     assert style(".ph h1")["min-width"] == "0"
     assert style(".ph h1")["overflow-wrap"] == "anywhere"
-    ok("dash: all views document-scroll; short-window transcript scrolls without shrinking its last row")
-
-
-def test_dash_command_classifier():
-    """The transcript folds look-around commands into one "Explored" row, Codex TUI style. Run the shipped
-    classifier: wrapper and gate cd prefix stripped, paths relative, filters on a pipe ignored, tests judged by
-    the program run (never by an argument such as `git add tests/x.py`)."""
-    node = shutil.which("node")
-    if not node:
-        SKIPPED.append("dash_command_classifier")
-        print("  SKIP  dash_command_classifier: node unavailable")
-        return
-    js = "function clip(s, n){ s = String(s ?? ''); return s.length > n ? s.slice(0, n) + '\u2026' : s; }\n"
-    js += "let root = " + dash.PAGE.split("let root = ", 1)[1].split("function lastStep(tl)", 1)[0]
-    js += r'''
-const out = [];
-for(const c of JSON.parse(require('fs').readFileSync(0, 'utf8'))){
-  root = '';
-  const {text, segs} = unwrapCmd(c), acts = exploreActions(segs);
-  out.push([acts ? 'explore' : isTest(segs) ? 'test' : 'run', acts ? actLine(acts) : text]);
-}
-process.stdout.write(JSON.stringify(out));
-'''
-    q = "'\\''"   # a single quote inside zsh -c '...'
-    cases = [
-        ("/bin/zsh -c 'cd /w/t || exit 1; rg -n allow_tokenless src tests'", "explore", 'Search "allow_tokenless" in src, tests'),
-        ("/bin/zsh -c 'cd /w/t || exit 1; sed -n " + q + "1,92p" + q + " tests/test_server.py'", "explore", "Read tests/test_server.py"),
-        ("/bin/zsh -c 'cd /w/t || exit 1; head -n 50 a.py | cat -n'", "explore", "Read a.py"),
-        ("/bin/zsh -c 'cd /w/t || exit 1; cat /w/t/src/a.py /w/t/b.py'", "explore", "Read src/a.py, b.py"),
-        ("/bin/zsh -c 'cd /w/t || exit 1; rg --files | grep -c test'", "explore", "List ."),
-        ("/bin/zsh -c 'cd /w/t || exit 1; git diff --stat'", "explore", "git diff --stat"),
-        ("/bin/zsh -c 'cd /w/t || exit 1; git add tests/test_x.py && git commit -m x'", "run", "git add tests/test_x.py && git commit -m x"),
-        ("/bin/zsh -c 'cd /w/t || exit 1; ./run-tests.sh'", "test", "./run-tests.sh"),
-        ('bash -lc "cd /w/t || exit 1; python3 -m pytest -q"', "test", "python3 -m pytest -q"),
-        ("/bin/zsh -c 'cd /w/t || exit 1; npm install'", "run", "npm install"),
-        ("/bin/zsh -c 'cd /w/t || exit 1; cp /w/t2/f /w/t/g'", "run", "cp /w/t2/f g"),   # whole components only
-        ("/bin/zsh -c 'cd src && ls /src2'", "explore", "List /src2"),   # a relative cd is not the worker root
-    ]
-    r = subprocess.run([node, "-e", js], input=json.dumps([c for c, _, _ in cases]), capture_output=True, text=True,
-                       timeout=10)
-    assert r.returncode == 0, r.stderr
-    got = json.loads(r.stdout)
-    for (c, kind, label), g in zip(cases, got):
-        assert g == [kind, label], (c, g)
-    ok("dash: commands unwrap, classify and fold into Explored rows like the Codex TUI; tests by program, not args")
+    ok("dash: all views document-scroll, nothing has a fixed height")
 
 
 def test_big_prompt_rides_stdin_no_e2big():
@@ -16318,7 +16140,7 @@ def test_dash_model_chip_shared_by_both_views():
     if not node:
         ok("model chip static invariants only (node not installed - JS execution skipped)")
         return
-    js = (page[page.index("function esc("):page.index("function clip(")]
+    js = (page[page.index("function esc("):page.index("function el(")]
           + page[page.index("function ago(s)"):page.index("function agoT(")]
           + page[page.index("function modelFamily(a)"):page.index("function ctxMeter(")])
     cases = [
@@ -19041,107 +18863,29 @@ def test_provenance_covers_whole_registry():
        "as agent; a plain human username stays user")
 
 
-def test_dash_harness_collapse_page_contains_grouping():
-    """The harness-record collapse (every non-turn record run -> one expandable "N harness records" row,
-    hidden until the Harness toggle) lives entirely in dash.PAGE's client-side JS; it groups a live SSE
-    stream of transcript lines in the browser. The static half asserts the shipped code path; the
-    classifier itself (recordKind) is executed under node when it is installed."""
-    page = dash.PAGE
-
-    # allowlist, not a denylist: only turns (and system/summary meta rows) render, everything else folds
-    for name, want in (("TURN_TYPES", {"assistant", "user"}), ("META_TYPES", {"system", "summary"})):
-        m = re.search(name + r"\s*=\s*new Set\(\[([^\]]+)\]\)", page)
-        assert m, name + " set not found in dash.PAGE"
-        assert {t.strip().strip("'\"") for t in m.group(1).split(",")} == want, m.group(1)
-    assert "if(kind === 'harness'){ addHarness(o, ty); return; }" in page
-    # hidden by default, one toggle shows them, the count stays visible
-    assert "details.harness{font-size:12px;color:var(--muted);padding:0 4px;display:none}" in page
-    assert ".show-harness details.harness{display:block}" in page
-    node = shutil.which("node")
-    if node:
-        js = page[page.index("const TURN_TYPES"):page.index("let harnessGroup = null;")]
-        recs = [{"type": "assistant", "message": {"role": "assistant"}}, {"type": "user"}, {"type": "system"},
-                {"type": "summary"},
-                # api-request-blob carries a message copy with a role: its own type must win (stuck pills)
-                {"type": "api-request-blob", "message": {"role": "assistant", "content": [{"type": "tool_use"}]}},
-                {"type": "api-request"}, {"type": "session-owner"}, {"type": "cost-state"},
-                {"type": "some-future-record"}, {"message": {"role": "user"}}, None, "x"]
-        prog = js + "\nprocess.stdout.write(JSON.stringify(" + json.dumps(recs) + ".map(recordKind)));\n"
-        r = subprocess.run([node, "-e", prog], capture_output=True, text=True, timeout=30)
-        assert r.returncode == 0, r.stderr
-        assert json.loads(r.stdout) == ["turn", "turn", "meta", "meta", "harness", "harness", "harness",
-                                        "harness", "harness", "turn", "line", "line"], r.stdout
-
-    # collapsed row: native <details>/<summary> (closed by default - no code ever sets .open),
-    # literal "N harness records" wording, one row per run (harnessGroup reused across addHarness calls).
-    assert "createElement('details')" in page and "createElement('summary')" in page
-    assert ".open = " not in page and ".open=" not in page, "must stay collapsed by default"
-    assert "' harness records'" in page
-
-    # expanded: "attachment · <attachment.type>"; non-attachment types fall back to the bare record
-    # type when there's no obvious same-named nested subtype (no invented subtype).
-    assert "function harnessLabel" in page
-    assert "nested.type" in page and "o[ty]" in page
-
-    # record content is untrusted: the collapsed body must use textContent, never innerHTML, of the label.
-    assert "div.textContent = harnessLabel(o, ty)" in page
-
-    # a non-harness line still ends/resets any open collapsed run and goes to the normal renderer
-    # (the one-line innerHTML row was replaced by the timeline renderer; see the transcript-UI test below).
-    assert "harnessGroup = null" in page
-    assert "renderRecord(o, ty, data)" in page
-
-    ok("dash.PAGE ships the harness-record grouping (TURN_TYPES allowlist, hidden-by-default collapsed <details> row, "
-       "harnessLabel subtype extraction, textContent-only rendering, non-harness lines unaffected)")
-
-
-def test_dash_human_timeline_page():
-    """The dash is a human UI: Now / Runs / Queue / Fleet views + a run view, transcript as a chat/timeline (markdown
-    assistant text, collapsed tool cards with folded-in results, highlighted errors), raw jsonl behind a
-    toggle, light/dark theme. Client-side only (node-free, like the harness-record test): assert the shipped page carries
-    each piece, the escape-first markdown invariant, and that nothing server-side / auth-ish moved."""
+def test_dash_human_page():
+    """The dash is a human UI: Now / Runs / Queue / Fleet views and one run, light/dark theme. Client-side only: assert
+    that the shipped page carries each piece, that agent and ticket strings are escaped, and that its script parses. A
+    run's transcript is viewer/ui.js: tests/test_run_view.py and tests/test_viewer_cards.py."""
     page = dash.PAGE
 
     # layout: four views + a run view (hash routed), still fed by the same /state poll and /stream SSE endpoints
     for needle in ('id="v-now"', 'id="v-runs"', 'id="v-queue"', 'id="v-run"', "fetch('/state'",
                    "'/stream/' + encodeURIComponent(key)", "window.addEventListener('hashchange', route)"):
         assert needle in page, needle
-    # status badges + timestamps
-    assert "function timeEl" in page and "o.timestamp" in page
-
-    # markdown renderer: escape FIRST (esc() before any tag), links http(s)-only, fences escaped
-    assert "function md(" in page and "function inline(" in page
-    assert "t = esc(unent(t)).replace(" in page, "inline() must decode entities then escape before adding tags"
-    assert r"(https?:\/\/[^\s)]+)" in page, "links must be restricted to http(s)"
-    assert "'<pre><code>' + esc(code" in page
-    assert 'rel="noopener noreferrer"' in page
-    # named entities a model writes literally ("&rarr;", "&mdash;") must decode to the glyph, not
-    # survive as escaped entity text
-    assert "rarr:" in page and "mdash:" in page and "NAMED_ENTITY_RE" in page
-
-    # tool calls: collapsed <details> card with name + short args summary; results fold into the card
-    assert "el('details', 'tool'" in page and "function argSummary" in page
-    assert "tools.get(p.tool_use_id)" in page
-    # errors highlighted (tool is_error + record-level API errors)
-    assert "p.is_error" in page and "t.d.classList.add('err')" in page and "o.isApiErrorMessage" in page
-    # collapsed by default: no code path ever opens a <details>
-    assert ".open = " not in page and ".open=" not in page
-
-    # no raw JSONL pane for humans; behind-the-scenes rows live behind the "Everything" toggle, off by default
-    assert 'id="raw"' not in page and 'id="sv-raw"' not in page and "function setRaw" not in page
     # dark / light / auto
     assert "prefers-color-scheme:dark" in page and ":root[data-theme=dark]" in page
     assert "THEMES = ['auto', 'light', 'dark']" in page
 
-    # untrusted transcript text only ever enters the DOM via textContent or md() (escape-first)
+    # untrusted text only ever enters the DOM via textContent or esc()
     sinks = list(re.finditer(r"(\S+)\.innerHTML = ([^;]+);", page))
     assert len(sinks) >= 8, [m.group(0) for m in sinks]
     for m in sinks:
         rhs = m.group(2)
-        assert rhs == "''" or rhs.startswith("md(") or "esc(" in rhs or "tiles.map" in rhs or "].map" in rhs \
+        assert rhs == "''" or "esc(" in rhs or "tiles.map" in rhs or "].map" in rhs \
             or "ss.length" in rhs or "d.pending.length" in rhs \
             or "hs.length" in rhs or "agentRow(" in rhs \
-            or rhs.startswith("sanitizeHtml(") or "needCard(" in rhs or "runwayRow(" in rhs \
+            or "needCard(" in rhs or "runwayRow(" in rhs \
             or "modelChip(" in rhs \
             or re.match(r"(sel \? )?(cell|segHtml|runCard|drainHead|bars)\(", rhs) \
             or re.search(r"\.map\((agentRow|needRow|needCard)\)", rhs) or "map(w => runRow(" in rhs \
@@ -19159,346 +18903,12 @@ def test_dash_human_timeline_page():
     assert all(' href="data:' in l for l in links), links
     assert 'src="http' not in page and "@import" not in page
 
-    ok("dash.PAGE is a human UI (session list/detail, markdown timeline, collapsed tool cards, "
-       "error highlight, Everything toggle, dark/light) with escape-first rendering and no external assets")
-
-
-def _dash_md_js():
-    """esc() + unent() + inline()/mdBlocks()/md() source exactly as shipped in dash.PAGE (pure string code,
-    no DOM): the pieces the entity-decode fix touches."""
-    page = dash.PAGE
-    return (page[page.index("function esc("):page.index("function clip(")]
-            + page[page.index("function inline("):page.index("// ---- sanitized HTML")]
-            + page[page.index("const NAMED_ENTITY_RE"):page.index("function sanitizeHtml(")])
-
-
-def test_dash_md_entity_decode():
-    """Assistant transcript text containing a literal named HTML entity ("&rarr;", "&mdash;") showed
-    that text verbatim in the webui instead of the arrow/dash it meant, because inline() escaped the
-    source BEFORE any entity decoding; esc() turns the entity's own "&" into "&amp;", so it survives as
-    text. Fix: inline() now runs unent() (already used by sanitizeHtml) first, decoding named +
-    numeric entities, THEN esc() re-escapes only the real specials. Executed under node when available;
-    the static invariants in the transcript-UI test always run."""
-    node = shutil.which("node")
-    if not node:
-        ok("entity-decode static invariants only (node not installed - JS execution skipped)")
-        return
-    js = _dash_md_js()
-    cases = [
-        "left &rarr; right &mdash; done",
-        "quote: &lsquo;hi&rsquo; &amp; &lt;tag&gt;",   # &amp;/&lt;/&gt; must NOT come back as live markup
-        "&#8594; and &#x2192; both arrows",
-    ]
-    prog = js + "\nconst cases = " + json.dumps(cases) + ";\nprocess.stdout.write(JSON.stringify(cases.map(c => md(c))));\n"
-    r = subprocess.run([node, "-e", prog], capture_output=True, text=True, timeout=30)
-    assert r.returncode == 0, r.stderr
-    outs = json.loads(r.stdout)
-    assert outs[0] == "<p>left → right \u2014 done</p>", outs[0]
-    assert outs[1] == "<p>quote: ‘hi’ &amp; &lt;tag&gt;</p>", outs[1]
-    assert outs[2] == "<p>→ and → both arrows</p>", outs[2]
-    ok("md()/inline() (executed under node) decode named + numeric HTML entities to their glyph "
-       "before esc() re-escapes the real specials, so '&rarr;'/'&mdash;' etc. now render as the character, "
-       "while '&amp;'/'&lt;'/'&gt;' still round-trip to escaped (non-live) text")
-
-
-def _no_actions(page):
-    """dash.PAGE minus its actions block (request bodies for POST /actions), for the transcript-rendering counts."""
-    a, b = page.index("// ---- actions:"), page.index("// ---- end actions")
-    return page[:a] + page[b:]
-
-
-def test_dash_tool_cards_human_readable():
-    """Tool-call cards no longer dump JSON.stringify(input/result) by default. Known tools get
-    purpose-built renderers, other objects become key/value tables, text blocks render as markdown, and
-    any remaining pretty JSON only lives inside a collapsed "details" toggle. Node-free, like the other dash tests."""
-    page = dash.PAGE
-
-    # no JSON on screen at all: the collapsed jsonDetails() toggle renders an indented outline instead
-    page = _no_actions(page)   # the actions block serializes request bodies, not transcript content
-    assert not re.search(r"JSON\.stringify\(", page), "no JSON.stringify outside the actions block"
-    jd = page[page.index("function jsonDetails("):page.index("function kvValue(")]
-    assert "outline(v).join" in jd and "function outline(" in page
-    assert "el('details', 'jd')" in page and "'details · '" in page
-
-    # purpose-built input renderers: Bash command, file path + diff/snippet, Grep/Glob pattern, kv table for the rest
-    for needle in ("function renderInput(", "name === 'Bash'", "pre('$ ' + inp.command)", "el('div', 'fpath', inp.file_path)",
-                   "diffView(inp.old_string, inp.new_string)", "clipLines(inp.content, 80)",
-                   "(name === 'Grep' || name === 'Glob')", "tlabel('Arguments')", "kvTable(inp, 0)"):
-        assert needle in page, needle
-    assert "renderInput(c.body, p.name, p.input ?? {})" in page
-
-    # results: JSON-in-text -> table, code tools verbatim, other text blocks as (escape-first) markdown
-    for needle in ("function renderResult(", "tryJSON(s)", "structured(j)", "b.innerHTML = md(clip(s, 20000))",
-                   "renderResult(t.body, p.content, bad, t.name)", "renderResult(c.body, p.content, bad, '')"):
-        assert needle in page, needle
-    # code-tool output / errors stay verbatim (red for errors); checked BEFORE the JSON->table path
-    rr = page.index("function renderResult(")
-    assert rr < page.index("if(code || bad) return pre(s", rr) < page.index("const j = tryJSON(s)", rr)
-
-    # harness records + unknown blocks: field table behind a collapsed toggle, never raw objects
-    assert "more.appendChild(structured(nested))" in page and "u.body.appendChild(structured(p))" in page
-
-    # invariants kept: nothing opens a <details>, and no raw JSONL pane
-    assert ".open = " not in page and ".open=" not in page
-    assert 'id="raw"' not in page and "function setRaw" not in page
-
-    ok("dash tool cards are human-readable (Bash/Read/Edit/Write/Grep renderers, kv tables, markdown "
-       "text, deep values as an outline behind a collapsed details toggle, never JSON)")
-
-
-def _dash_sanitizer_js():
-    """The esc() + unent() + sanitizeHtml() source exactly as shipped in dash.PAGE (pure string code, no DOM)."""
-    page = dash.PAGE
-    return (page[page.index("function esc("):page.index("function clip(")]
-            + page[page.index("const SAFE_TAGS"):page.index("// ---- end sanitizeHtml")])
-
-
-_XSS_CASES = [
-    '<p>ok</p><script>alert(1)</script><img src=x onerror="alert(2)">',
-    '<a href="javascript:alert(3)">x</a><a href=" JaVaScRiPt:alert(4)">y</a>',
-    "<a href='jav&#x61;script:alert(5)' onclick='alert(6)'>z</a><p onmouseover=\"alert(7)\">p</p>",
-    '<svg onload=alert(8)><script>alert(9)</script></svg><iframe src="https://evil"></iframe>',
-    '<a href="data:text/html,<script>alert(10)</script>">d</a><!-- <script>alert(11)</script> -->',
-    '&lt;script&gt;alert(12)&lt;/script&gt;<style>*{}</style><script>unclosed alert(13)',
-]
-
-
-def test_dash_sanitizer_xss():
-    """HTML strings in JSON message bodies (worker `summary`, ticket `description`) are rendered via
-    a small allowlist sanitizer. XSS cases: <script>, on* attributes and javascript:/data: hrefs must not
-    survive. Executes the shipped JS under node when it's installed; the static invariants always run."""
-    page = dash.PAGE
-    # static: allowlist exactly as specced, http(s)-only href, attributes never copied through
-    m = re.search(r"SAFE_TAGS = new Set\(\[([^\]]+)\]\)", page)
-    assert m, "SAFE_TAGS not found"
-    assert {t.strip().strip("'") for t in m.group(1).split(",")} == \
-        {"p", "ul", "ol", "li", "b", "i", "strong", "em", "code", "pre", "a", "br"}
-    js = _dash_sanitizer_js()
-    assert "/^https?:\\/\\/\\S+$/i.test(url)" in js
-    assert "out.push('<' + name + '>')" in js, "non-<a> tags must be re-emitted bare (no attributes)"
-    assert "esc(unent(s.slice(last" in js, "text runs must be re-escaped"
-    assert "'script'" in js and "'style'" in js
-
-    node = shutil.which("node")
-    if not node:
-        ok("sanitizer static invariants (node not installed - JS execution skipped)")
-        return
-    prog = js + "\nconst cases = " + json.dumps(_XSS_CASES + [
-        '<p>Hi <b>there</b> <a href="https://tracker.example.test/tasks/1" title="t">#1</a><br/>x &amp; y</p><ul><li>a</li></ul>'
-    ]) + ";\nprocess.stdout.write(JSON.stringify(cases.map(sanitizeHtml)));\n"
-    r = subprocess.run([node, "-e", prog], capture_output=True, text=True, timeout=30)
-    assert r.returncode == 0, r.stderr
-    outs = json.loads(r.stdout)
-    for src, out in zip(_XSS_CASES, outs):
-        # every tag that survives is a bare allowlisted tag, or <a> with an http(s) href only
-        for tag in re.findall(r"<[^>]*>", out):
-            assert re.fullmatch(r"</?(p|ul|ol|li|b|i|strong|em|code|pre|a|br)>", tag) or re.fullmatch(
-                r'<a href="https?://[^"\s]+" target="_blank" rel="noopener noreferrer">', tag), (src, tag)
-        assert "alert(1)" not in out and "alert(9)" not in out and "alert(13)" not in out, (src, out)
-    assert outs[0] == "<p>ok</p>", outs[0]
-    assert outs[1] == "<a>x</a><a>y</a>", outs[1]
-    assert outs[5].startswith("&lt;script&gt;alert(12)&lt;/script&gt;"), outs[5]   # escaped text stays text
-    assert outs[-1] == ('<p>Hi <b>there</b> <a href="https://tracker.example.test/tasks/1" target="_blank" '
-                        'rel="noopener noreferrer">#1</a><br>x &amp; y</p><ul><li>a</li></ul>'), outs[-1]
-    ok("sanitizeHtml (executed under node) strips <script>, on* attrs, javascript:/data: hrefs; keeps the allowlist")
-
-
-def test_dash_json_message_cards():
-    """A transcript message whose body is JSON (worker kickoff / result envelope) renders as a
-    structured card: chips for short scalars, markdown or sanitized HTML for long strings, nested objects
-    collapsed, and no JSON syntax on screen. Node-free, like the other dash tests."""
-    page = dash.PAGE
-    for needle in ("function splitJSON(", "function jsonCard(", "function richText(", "function looksHtml(",
-                   "const sj = splitJSON(text)", "jsonCard(sj.obj, 0)", "b.innerHTML = sanitizeHtml(s)", "b.innerHTML = md(s)",
-                   "el('details', 'jd')", "a.rel = 'noopener noreferrer'"):
-        assert needle in page, needle
-    # bare http(s) URLs (ticket refs) are autolinked by the escape-first inline() renderer
-    assert "https?:\\/\\/(?:[^\\s<&*\\u0000\\u0001]|&amp;)+" in page
-    # invariants kept: nothing opens a <details>; still one JSON.stringify (inside jsonDetails)
-    assert ".open = " not in page and ".open=" not in page
-    assert not re.findall(r"JSON\.stringify\(", _no_actions(page))   # no JSON on screen (outline() instead)
     node = shutil.which("node")
     if node:   # the whole inline <script> must at least parse
         src = page[page.index("<script>") + len("<script>"):page.index("</script>")]
-        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
-            f.write(src)
-        try:
-            r = subprocess.run([node, "--check", f.name], capture_output=True, text=True, timeout=30)
-            assert r.returncode == 0, r.stderr
-        finally:
-            os.unlink(f.name)
-    ok("JSON message bodies render as structured cards (chips, markdown / sanitized HTML, collapsible "
-       "nesting, no raw JSON) and bare URLs are clickable")
-
-
-_VIKUNJA_GET = """## ✅ Success
-
-Retrieved task "Example task title"
-
-**Operation:** get-task
-
-**success:** true
-**id:** 42
-**title:** Example task title
-**done:** false
-**done_at:** 0001-01-01T00:00:00Z
-**assignees:** [
-  {
-    "id": 13,
-    "name": "",
-    "username": "dev"
-  }
-]
-**labels:** [
-  {
-    "id": 20,
-    "title": "opus {x}",
-    "hex_color": "8338ec",
-    "created_by": {
-      "id": 7,
-      "name": "",
-      "username": "ops"
-    }
-  }
-]
-**hex_color:**
-**percent_done:** 0
-**identifier:** #42
-**related_tasks:** {}
-**created_by:** {
-  "id": 7,
-  "name": "",
-  "username": "ops"
-}
-"""
-
-
-def _dash_js():
-    """clip() + isScalar/scalar/shape + tryJSON and the pure helpers + argSummary, as shipped (no DOM)."""
-    page = dash.PAGE
-    return (page[page.index("function clip("):page.index("function el(")]
-            + page[page.index("function isScalar("):page.index("function pre(")]
-            + page[page.index("function tryJSON("):page.index("// ---- end structured tool results")]
-            + page[page.index("const ARG_KEYS"):page.index("// ---- human-readable")])
-
-
-def test_dash_codex_activity_feed():
-    """Codex transcript records ({"type":"system","subtype":"codex","content":"<event json>"}) render as a
-    human activity feed under node: finished steps in plain words, a run of one kind folded into one counted
-    row, turn usage in words, errors as an error row, and started/updated/session events only under the
-    "Everything" bookkeeping. Steps that carry detail (message text, command line + exit code, edited paths,
-    MCP tool name) get their own row or Assistant bubble. No event JSON ever reaches the timeline."""
-    node = shutil.which("node")
-    if not node:
-        SKIPPED.append("codex activity feed: node unavailable")
-        return
-    page = dash.PAGE
-    def grab(start, end):
-        return page[page.index(start):page.index(end, page.index(start))]
-    js = r"""
-const assert = require('node:assert/strict');
-function mk(tag){ return {tag: tag.toUpperCase(), children: [], parent: null, className: '', textContent: '', title: '',
-  get tagName(){ return this.tag; },
-  get isConnected(){ return !!this.parent; },
-  get classList(){ const n = this; return {add(c){ n.className += ' ' + c; }, contains(c){ return n.className.split(' ').includes(c); }}; },
-  get firstChild(){ return this.children[0] || null; },
-  get lastElementChild(){ return this.children[this.children.length - 1] || null; },
-  sib(d){ const p = this.parent; return p ? p.children[p.children.indexOf(this) + d] || null : null; },
-  get previousElementSibling(){ return this.sib(-1); }, get nextElementSibling(){ return this.sib(1); },
-  appendChild(c){ c.parent = this; this.children.push(c); return c; },
-  insertBefore(c, ref){ c.parent = this; this.children.splice(this.children.indexOf(ref), 0, c); return c; },
-  remove(){ if(this.parent){ this.parent.children.splice(this.parent.children.indexOf(this), 1); this.parent = null; } },
-  replaceWith(n){ const i = this.parent.children.indexOf(this); n.parent = this.parent; this.parent.children[i] = n; this.parent = null; },
-  querySelector(sel){ const c = sel.slice(1);
-    for(const k of this.children){ if(k.className.split(' ').includes(c)) return k; const f = k.querySelector(sel); if(f) return f; } return null; }}; }
-const document = {createElement: mk};
-const md = s => String(s), pre = t => { const p = mk('pre'); p.textContent = t; return p; }, tlabel = t => { const l = mk('div'); l.textContent = t; return l; };
-const log = mk('div'), $ = id => log;
-const quiet = [];
-let harnessGroup = null;
-function addHarness(o){ quiet.push(o.codex.type); }
-function metaRow(head, body, o, bad){ const r = mk('div'); r.className = 'meta' + (bad ? ' err' : ''); r.textContent = head + ': ' + body; return r; }
-const kfmt = n => Math.round(n / 1000) + 'k';
-function bubble(role, text){ const b = mk('div'); b.className = 'ev ' + role; b.textContent = 'Assistant: ' + text; return b; }
-""" + grab("function clip(", "\n") + grab("function el(", "function fmtNum") + grab("function timeEl(o)", "function bubble") \
-       + grab("function tryJSON(", "// ---- structured") + grab("function card(cls", "function toolCard") \
-       + grab("const CODEX_ITEM", "function ccExplore") + grab("function codexDetail", "function addLine") + r"""
-const rec = (ev, ts) => ({type: 'system', subtype: 'codex', timestamp: ts || '2026-11-06T15:00:00Z', content: JSON.stringify(ev)});
-const feed = [
-  {type: 'thread.started', thread_id: 't1'}, {type: 'turn.started'},
-  {type: 'item.started', item_type: 'command_execution'}, {type: 'item.completed', item_type: 'command_execution'},
-  {type: 'item.started', item_type: 'command_execution'}, {type: 'item.completed', item_type: 'command_execution'},
-  {type: 'item.completed', item_type: 'command_execution'},
-  {type: 'item.completed', item_type: 'file_change'},
-  {type: 'item.completed', item_type: 'brand_new_kind'},
-  {type: 'turn.completed', usage: {input_tokens: 12000, output_tokens: 3000}},
-  {type: 'turn.failed', message: 'model overloaded'},
-  {type: 'future.event'},
-];
-for(const ev of feed){ const o = rec(ev); codexRecord(o, codexEvent(o)); }
-const text = n => n.textContent + n.children.map(text).join(' ');
-const rows = log.children.map(text);
-assert.equal(rows.length, 5, JSON.stringify(rows));
-assert(rows[0].includes('Ran 3 commands'), rows[0]);
-assert(rows[1].includes('Edited files'), rows[1]);
-assert(rows[2].includes('Finished a step'), rows[2]);
-assert(rows[3].includes('Turn finished') && rows[3].includes('12k tokens read') && rows[3].includes('3k written'), rows[3]);
-assert(rows[4].includes('Turn failed') && rows[4].includes('model overloaded') && log.children[4].className.includes('err'), rows[4]);
-assert(!rows.some(r => r.includes('{') || r.includes('item.')), 'no event JSON on the timeline');
-assert.deepEqual(quiet, ['Session started', 'Turn started', 'Step started: ran a command', 'Step started: ran a command', 'future.event']);
-assert.equal(codexEvent({type: 'system', subtype: 'codex', content: 'not json'}), null);
-// steps that carry detail (message text, command line, paths, tool name) get their own row, never folded
-log.children.length = 0; codexRun = null;
-const detail = [
-  {type: 'item.completed', item_type: 'reasoning'},
-  {type: 'item.completed', item_type: 'command_execution', command: 'pytest -q', exit_code: 0},
-  {type: 'item.completed', item_type: 'command_execution', command: 'make lint', exit_code: 2},
-  {type: 'item.completed', item_type: 'file_change', paths: ['a.py', 'b.py']},
-  {type: 'item.completed', item_type: 'mcp_tool_call', tool: 'gh.search'},
-  {type: 'item.completed', item_type: 'agent_message', text: 'All green, opening the MR.'},
-  {type: 'item.completed', item_type: 'command_execution'},
-];
-for(const ev of detail){ const o = rec(ev); codexRecord(o, codexEvent(o)); }
-const d = log.children.map(text);
-assert.equal(d.length, 7, JSON.stringify(d));
-assert(d[0].includes('Thought'), d[0]);
-assert(d[1].includes('Ran') && d[1].includes('pytest -q') && !d[1].includes('exit'), d[1]);
-assert(d[2].includes('make lint') && d[2].includes('exit 2'), d[2]);
-assert(d[3].includes('Edited') && d[3].includes('a.py, b.py'), d[3]);
-assert(d[4].includes('Used') && d[4].includes('gh.search'), d[4]);
-assert(log.children[5].className === 'ev assistant' && d[5].includes('All green'), d[5]);
-assert(d[6].includes('Ran a command'), 'a step without detail still gets the plain row');
-assert(!d.some(r => r.includes('{') || r.includes('item.')), 'no event JSON on the timeline');
-// look-around commands fold into ONE "Explored" row (wrapper + cd prefix gone, paths relative); thoughts show
-// their text; consecutive edits merge into one row with +/- counts and per-file diffs
-log.children.length = 0; codexRun = null; root = '';
-const z = c => "/bin/zsh -c 'cd /w/t || exit 1; " + c + "'";
-const steps = [
-  {type: 'item.completed', item_type: 'reasoning', text: '**Finding the fallback**'},
-  {type: 'item.completed', item_type: 'command_execution', command: z('rg -n tokenless src'), exit_code: 0, output: 'src/a.py:3:x'},
-  {type: 'item.started', item_type: 'command_execution'},
-  {type: 'item.completed', item_type: 'command_execution', command: z('sed -n 1,80p /w/t/src/a.py'), exit_code: 0},
-  {type: 'item.completed', item_type: 'command_execution', command: z('rg -n nothing src'), exit_code: 1},
-  {type: 'item.completed', item_type: 'file_change', files: [{path: 'src/a.py', kind: 'update', added: 2, removed: 1, diff: '@@ -1 +1,2 @@\n-a\n+b\n+c'}]},
-  {type: 'item.completed', item_type: 'file_change', files: [{path: 'tests/t.py', kind: 'add', added: 3, removed: 0, diff: '@@ -0,0 +1,3 @@\n+x\n+y\n+z'}]},
-  {type: 'item.completed', item_type: 'command_execution', command: z('./run-tests.sh'), exit_code: 1, output: '1 failed', output_lines: 40},
-  {type: 'item.completed', item_type: 'todo_list', todo: [{text: 'find it', done: true}, {text: 'fix it', done: false}]},
-];
-for(const ev of steps){ const o = rec(ev); codexRecord(o, codexEvent(o)); }
-const s = log.children.map(text);
-assert.equal(s.length, 5, JSON.stringify(s));
-assert(s[0].includes('Finding the fallback') && !s[0].includes('**'), s[0]);
-assert(s[1].includes('Explored') && s[1].includes('1 file, 2 searches') && s[1].includes('Read src/a.py'), s[1]);
-assert(s[1].includes('no matches') && !s[1].includes('exit 1') && !s[1].includes('/w/t') && !s[1].includes('zsh'), s[1]);
-assert(s[2].includes('Edited 2 files') && s[2].includes('+5') && s[2].includes('Created tests/t.py') && s[2].includes('+c'), s[2]);
-assert(s[3].includes('Ran tests') && s[3].includes('./run-tests.sh') && s[3].includes('exit 1') && s[3].includes('1 failed'), s[3]);
-assert(s[4].includes('Plan') && s[4].includes('1 of 2 done') && s[4].includes('fix it'), s[4]);
-console.log('ok');
-"""
-    r = subprocess.run([node, "-e", js], capture_output=True, text=True, timeout=10)
-    assert r.returncode == 0, r.stderr
-    ok("Codex records render as a human activity feed (counted runs, usage in words, errors flagged, "
-       "messages/commands/edits/tools on their own rows, bookkeeping only under Everything, no event JSON)")
+        r = subprocess.run([node, "--check", "-"], input=src, capture_output=True, text=True, timeout=30)
+        assert r.returncode == 0, r.stderr
+    ok("dash.PAGE is a human UI (views, one run, dark/light) with escaped strings, a script that parses and no external assets")
 
 
 def test_history_title_round_trip():
@@ -19561,74 +18971,6 @@ def test_history_finish_fields():
         assert h[0]["model"] == "gpt" and h[0]["ended"] == 26.0 and h[1] == want[1], h
     ok("stream history finish(): model/harness/tokens/end time fold into the start record, survive reload + "
        "compaction, junk dropped, unknown sessions never written")
-
-
-def test_dash_tool_result_json_detection():
-    """MCP tool results that are markdown "**key:** value" records with embedded multi-line JSON (the
-    Vikunja get-task dump) used to render as one wall of bold keys + loose braces. They now parse into a
-    record (JSON values parsed, scalars typed) shown as a kv table with empty/default fields folded, entity
-    objects (labels/users) shown by name, a one-line fact in the card header, and mcp input summaries read
-    "get · id 42" instead of "N fields". Static wiring always runs; the pure helpers execute under node."""
-    page = dash.PAGE
-    for needle in ("function mdRecord(", "function jsonSpanEnd(", "function isBlank(", "function entity(",
-                   "function resultFact(", "function mdFenced(", "function recordView(", "details', 'jd blank'",
-                   "const r = mdRecord(clip(s, 200000))", "const fact = renderResult(t.body, p.content, bad, t.name)",
-                   "el('span', 'tres'", "k + ' · ' + peek(v)", "const r = !looksHtml(s) && mdRecord(s)"):
-        assert needle in page, needle
-    # escape-first kept: the new paths only reach innerHTML through md(); still one JSON.stringify, nothing opens
-    assert "p.innerHTML = md(r.prose)" in page and "b.innerHTML = md(i % 2 ?" in page
-    assert not re.findall(r"JSON\.stringify\(", _no_actions(page))   # no JSON on screen (outline() instead)
-    assert ".open = " not in page and ".open=" not in page
-
-    node = shutil.which("node")
-    if not node:
-        ok("tool-result JSON detection static wiring (node not installed - JS execution skipped)")
-        return
-    prog = _dash_js() + "\nconst V = " + json.dumps(_VIKUNJA_GET) + ";\n" + r"""
-const r = mdRecord(V);
-const out = {
-  prose: r && r.prose, obj: r && r.obj, fact: r && resultFact(r.obj),
-  blank: r && Object.keys(r.obj).filter(k => isBlank(r.obj[k])),
-  notRecord: mdRecord('just **bold:** text\nand more prose'),
-  fenced: tryJSON('{"a": 1}'),
-  args: [argSummary({operation: 'get', id: 42}), argSummary({operation: 'update', task_id: 5, title: 'New  title'}),
-         argSummary({command: 'ls -la', description: 'list'}), argSummary({test_runner: {key: 'pytest', command: 'python -m pytest'}, n: 0})],
-  peeks: [peek({key: 'pytest', command: 'python -m pytest'}), peek([{id: 20, title: 'opus'}, {id: 21, title: 'dev'}]), peek({a: {}, b: []})],
-  ent: [entityLabel({id: 7, name: '', username: 'ops'}), entityLabel({x: 1}), entityLabel([1])],
-  blanks: [isBlank(0), isBlank(''), isBlank('0001-01-01T00:00:00Z'), isBlank({}), isBlank([]), isBlank(null),
-           isBlank(false), isBlank('x'), isBlank(1)],
-  size: [fmtSize('abc'), fmtSize('a\nb'), fmtSize('x'.repeat(2048))],
-};
-process.stdout.write(JSON.stringify(out));
-"""
-    r = subprocess.run([node, "-e", prog], capture_output=True, text=True, timeout=30)
-    assert r.returncode == 0, r.stderr
-    out = json.loads(r.stdout)
-    obj = out["obj"]
-    assert obj is not None, out
-    # the preamble stays markdown prose; every **key:** line became a field
-    assert out["prose"] == '## ✅ Success\n\nRetrieved task "Example task title"', out["prose"]
-    assert list(obj) == ["Operation", "success", "id", "title", "done", "done_at", "assignees", "labels",
-                         "hex_color", "percent_done", "identifier", "related_tasks", "created_by"], list(obj)
-    # multi-line JSON blocks parsed (incl. a brace inside a string and a nested object), scalars typed
-    assert obj["assignees"] == [{"id": 13, "name": "", "username": "dev"}]
-    assert obj["labels"][0]["title"] == "opus {x}" and obj["labels"][0]["created_by"]["username"] == "ops"
-    assert obj["created_by"] == {"id": 7, "name": "", "username": "ops"} and obj["related_tasks"] == {}
-    assert obj["id"] == 42 and obj["success"] is True and obj["done"] is False and obj["percent_done"] == 0
-    assert obj["identifier"] == "#42" and obj["hex_color"] == ""
-    # empty / zero / default fields are the ones that fold; done:false stays visible
-    assert sorted(out["blank"]) == ["done_at", "hex_color", "percent_done", "related_tasks"], out["blank"]
-    assert out["fact"] == "#42 Example task title", out["fact"]
-    assert out["notRecord"] is None
-    assert out["args"] == ["get · id 42", "update · task 5 · New title", "ls -la",
-                           "test_runner: pytest · python -m pytest"], out["args"]
-    assert out["peeks"] == ["pytest · python -m pytest", "opus #20, dev #21", "2 fields"], out["peeks"]
-    assert out["ent"] == ["ops #7", "", ""], out["ent"]
-    assert out["blanks"] == [True, True, True, True, True, True, False, False, False], out["blanks"]
-    assert out["size"] == ["3 B", "2 lines · 3 B", "2.0 KB"], out["size"]
-    ok("markdown/JSON tool results (executed under node) parse into records - embedded multi-line JSON, "
-       "typed scalars, empty/default fields folded, entity labels, header fact - and mcp input summaries "
-       "show verb + ids instead of 'N fields'")
 
 
 # =====================================================================================

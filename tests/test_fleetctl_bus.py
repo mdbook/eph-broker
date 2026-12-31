@@ -569,6 +569,8 @@ def test_packaging_check_applies_dockerignore():
     assert not P.docker_ignored("app.py", rules) and not P.docker_ignored("adapters/x/y.py", rules)
     assert P.docker_ignored("fleetctl/__pycache__/a.pyc", rules) and P.docker_ignored(".git/config", rules)
     assert P.docker_ignored("docs/x.md", rules) and P.docker_ignored("tools/check.sh", rules)
+    # of config/ only the demo's example goes in, never a site's own files
+    assert P.docker_ignored("config/site.conf", rules) and not P.docker_ignored("config/demo/broker.example.json", rules)
     # a .dockerignore that forgets the fleetctl/ allow makes the Docker staging fail, as docker build would
     import tempfile
     with tempfile.TemporaryDirectory() as d:

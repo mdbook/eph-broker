@@ -22,6 +22,48 @@ GAPS = """() => { const out = [], lines = [...document.querySelectorAll('.ov-ln'
   }
   return {lines: lines.length, out, wide: document.documentElement.scrollWidth > innerWidth}; }"""
 
+# How a tracker tool prints a ticket: "**key:** value" lines, some with JSON over many lines.
+TICKET = """## ✅ Success
+
+Retrieved task "Example task title"
+
+**Operation:** get-task
+
+**success:** true
+**id:** 42
+**title:** Example task title
+**done:** false
+**done_at:** 0001-01-01T00:00:00Z
+**assignees:** [
+  {
+    "id": 13,
+    "name": "",
+    "username": "dev"
+  }
+]
+**labels:** [
+  {
+    "id": 20,
+    "title": "opus {x}",
+    "hex_color": "8338ec",
+    "created_by": {
+      "id": 7,
+      "name": "",
+      "username": "ops"
+    }
+  }
+]
+**hex_color:**
+**percent_done:** 0
+**identifier:** #42
+**related_tasks:** {}
+**created_by:** {
+  "id": 7,
+  "name": "",
+  "username": "ops"
+}
+"""
+
 
 class Cards(BrowserTest):
     def open(self, width=1440, status='busy'):
@@ -164,6 +206,60 @@ class Cards(BrowserTest):
         assert found == [0, 0, ['https://example.test/x']], found
         assert page.locator('.ov-card dt').all_inner_texts() == ['status', 'summary'] and page.locator('.log b', has_text='you').count() == 4
 
+    def test_no_html_gets_a_script_or_an_address_past_the_view(self):
+        page = self.open()
+        for html in ('<p>ok</p><script>window.hit=1</script><img src=x onerror="window.hit=1">', '<a href=" JaVaScRiPt:window.hit=1">y</a><p>ok</p>',
+                     "<p onmouseover='window.hit=1'>ok</p><a href='jav&#x61;script:window.hit=1' onclick='window.hit=1'>z</a>",
+                     '<p>ok</p><svg onload=window.hit=1><script>window.hit=1</script></svg><iframe src="https://example.test"></iframe>',
+                     '<p>ok</p><a href="data:text/html,<script>window.hit=1</script>">d</a><!-- <script>window.hit=1</script> -->',
+                     '<p>ok &lt;script&gt;x&lt;/script&gt;</p><style>*{display:none}</style><script>window.hit=1'):
+            self.send(page, *self.call('mcp__x__y', {}, html), self.say(json.dumps({'status': 'done', 'summary': html})), self.say('and'))
+            page.locator('.ov-th').last.click()
+            assert 'ok' in page.locator('.ov-tb').last.inner_text(), html
+        assert page.evaluate("() => [window.hit || 0, document.querySelectorAll('.log :is(script,style,iframe,img[src],[onclick],[onerror],[onload],[onmouseover])').length, document.querySelectorAll('.log a').length]") == [0, 0, 0]
+        assert '<script>x</script>' in page.locator('.ov-tb').last.inner_text()
+
+    def test_a_printed_ticket_is_a_record(self):
+        page = self.open()
+        self.send(page, *self.call('mcp__tickets__crud', {'operation': 'get-task', 'id': 42}, TICKET))
+        assert self.lines(page) == [['tickets › crud', 'get-task · id 42', '#42 Example task title']], self.lines(page)
+        page.locator('.ov-th').click()
+        got = page.locator('.ov-tb dl').last
+        names = got.locator('> dt').all_inner_texts()
+        assert names[:5] == ['Operation', 'success', 'id', 'title', 'done'] and 'labels' in names and 'due' not in names, names
+        inside = page.locator('.ov-tb').inner_text()
+        assert 'opus {x} #20' in inside and 'dev #13' in inside and 'ops #7' in inside and '3 empty: done_at, hex_color, related_tasks' in inside and '"id"' not in inside, inside
+
+    def test_thinking_shows_its_words_and_no_signature(self):
+        page = self.open()
+        record = json.loads((Path(__file__).parent / 'fixtures' / 'cc-thinking-summary.jsonl').read_text())
+        del record['timestamp']      # send() gives it one
+        self.send(page, record)
+        assert self.lines(page) == [['Thinking', 'I will compare both options; literal <example> stays text.']], self.lines(page)     # the empty and the hidden one are gone
+        page.locator('.ov-th').click()
+        assert page.locator('.ov-tb strong').inner_text() == 'both options' and '<example>' in page.locator('.ov-tb').inner_text()
+        assert 'fixture-' not in page.content().split('<main', 1)[1]
+
+    def test_a_codex_run(self):
+        page = self.open()
+        z = lambda c: "/bin/zsh -c 'cd /w/t || exit 1; " + c + "'"
+        done = lambda kind, **more: dict(type='item.completed', item_type=kind, **more, **({'cwd': '/w/t'} if kind == 'command_execution' else {}))
+        diff = lambda path, kind, body, added, removed: dict(path=path, kind=kind, added=added, removed=removed, diff=body)
+        self.send(page, *[dict(type='system', subtype='codex', content=json.dumps(ev)) for ev in (
+            dict(type='thread.started', thread_id='t1'), dict(type='turn.started'), dict(type='item.started', item_type='command_execution'),
+            done('reasoning', text='**Finding the fallback**'), done('command_execution', command=z('rg -n tokenless src'), exit_code=0, output='src/a.py:3:x'),
+            done('command_execution', command=z('sed -n 1,80p src/a.py'), exit_code=0), done('command_execution', command=z('rg -n nothing src'), exit_code=1),
+            done('file_change', files=[diff('src/a.py', 'update', '@@ -1 +1,2 @@\n-a\n+b\n+c', 2, 1)]), done('file_change', files=[diff('tests/t.py', 'add', '@@ -0,0 +1,3 @@\n+x\n+y\n+z', 3, 0)]),
+            done('command_execution', command=z('./run-tests.sh'), exit_code=1, output='1 failed', output_lines=40), done('mcp_tool_call', tool='gh.search'),
+            done('todo_list', todo=[dict(text='find it', done=True), dict(text='fix it', done=False)]), done('agent_message', text='All green.'),
+            dict(type='turn.completed', usage=dict(input_tokens=12000, output_tokens=3000)), dict(type='turn.failed', message='model overloaded'), dict(type='future.event'))])
+        assert self.lines(page) == [['Thinking', 'Finding the fallback'], ['Looked around', '1 file, 2 searches'], ['Edited 2 files', 'a.py, t.py', '+5 −1'],
+                                    ['Ran tests', './run-tests.sh', 'exit 1, 1 failed'], ['gh.search']], self.lines(page)
+        page.locator('.ov-th', has_text='Ran tests').click()
+        assert page.locator('pre.cmd').inner_text() == '$ ' + z('./run-tests.sh') + '\n1 failed' and 'last 1 of 40 lines' in page.locator('.ov-tb').inner_text()
+        text = page.locator('.log').inner_text()
+        assert 'All green.' in text and 'model overloaded' in text and 'item.' not in text and '{' not in text and 'future.event' not in text, text
+
     def shown(self, command, cwd='/srv/work', out='x'):
         """The closed line of one command, then the command in the opened card."""
         self.send(self.page, self.say('and'), *self.call('Bash', {'command': command}, out, cwd=cwd))
@@ -229,6 +325,17 @@ class Cards(BrowserTest):
         assert 'success' in inside[5] and 'empty' not in inside[5], inside[5]
         assert 'empty' in inside[2] and '12345678901234567890' in inside[4], (inside[2], inside[4])
         assert page.locator('.ov-tb').nth(3).locator('dt').all_inner_texts() == ['a', 'failed', 'id'] and '1 empty: due' in inside[3], inside[3]
+
+    def test_what_is_beside_an_error_or_an_output_is_shown(self):
+        page = self.open()
+        self.send(page, *self.call('mcp__notes__add', {}, {'success': False, 'output': '', 'reason': 'quota'}), self.say('and'),
+                  *self.call('mcp__notes__get', {}, {'error': 'no such note', 'details': 'dropped in May'}), self.say('and'),
+                  *self.call('Bash', {'command': 'make'}, {'exit_code': 0, 'output': 'ok', 'warning': 'old compiler'}))
+        assert [x[-1] for x in self.lines(page)] == ['quota', 'no such note', 'ok'], self.lines(page)
+        for i in range(3):
+            page.locator('.ov-th').nth(i).click()
+        inside = page.locator('.ov-tb').all_inner_texts()
+        assert 'dropped in May' in inside[1] and 'old compiler' in inside[2], inside
 
     def test_long_runs_of_spaces_do_not_hold_up_the_page(self):
         page = self.open()

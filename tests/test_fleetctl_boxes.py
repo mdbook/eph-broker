@@ -304,7 +304,7 @@ class Page(Case):
         fresh["agents"].append(dict(fresh["agents"][1], name="x", hosts=[HTML]))
         page = dash.PAGE
         js = "".join(page[page.index(a):page.index(b, page.index(a))] for a, b in (
-            ("function esc(", "function clip("), ("function fmtNum(", "function age("),
+            ("function esc(", "function el("), ("function fmtNum(", "\n"),
             ("function kTok(", "\n"), ("function ago(", "function clock("),
             ("// ---- Fleet: fleet-status.json", "// Tower: click a `fleetctl attach`")))
         js += r"""

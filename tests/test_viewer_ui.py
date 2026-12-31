@@ -156,8 +156,6 @@ class UI(ViewerTest):
         script = request(directory, '/ui.js', 'X-Forwarded-User: operator\r\n')[1]
         assert b'Not delivered: agent idle, no wake channel' in script
         assert b'Sent, not read yet' in script and b'receipt(m.id, rec)' in script
-        renderer = request(directory, '/transcript.js', 'X-Forwarded-User: operator\r\n')[1]
-        assert b"o.state === 'not_delivered'" in renderer and b'Not delivered: ' in renderer
 
     def test_legacy_steer_cap_has_no_pull_composer_or_queue_access(self):
         directory = Directory(KEY, self.tmp_path, clock=lambda: 100)
@@ -666,6 +664,12 @@ assert(toolResult({content: '{"output": "a", "exit_code": 0}'}).raw === 'a' && t
 const raw = (o) => toolResult({content: JSON.stringify(o)}).raw;
 assert(raw({exit_code: 1, stdout: '', stderr: 'boom'}) === 'boom' && raw({exit_code: 1, error: {code: 5}}) === '{"code":5}' && raw({output: '', exit_code: 0}) === '', 'what went wrong');
 assert(raw({success: false, message: 'disk is full'}) === '{"success":false,"message":"disk is full"}' && raw({success: true, output: ''}) === '', 'no output, not empty');
+const also = (o) => { const r = toolResult({content: JSON.stringify(o)}); return JSON.stringify([r.raw, r.also, r.failed]); };
+const coded = {success: false, output: '', error: 404};
+assert(also(coded) === JSON.stringify([JSON.stringify(coded), null, true]), also(coded));
+assert(also({output: 'half', error: true, exit_code: 0}) === '["half",{"error":true},true]', 'an error that is no text');
+assert(also({error: 'no', details: 'quota'}) === '["no",{"details":"quota"},true]', 'beside the error');
+assert(also({exit_code: 0, output: 'ok', warning: 'old', cut: false}) === '["ok",{"warning":"old"},false]', 'beside the output');
 assert(rowItems({id: 1, role: 'user', content: 'hi', source: 'zulip'})[0].source === 'zulip', 'source line');
 const noon = new Date(2026, 10, 25, 12).getTime();
 assert(dayLabel(noon, noon + 3600e3) === 'Today' && dayLabel(noon - 864e5, noon) === 'Yesterday', 'days');

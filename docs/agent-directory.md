@@ -932,8 +932,8 @@ The command can reach agents on any box, so one server can take messages for age
   [access rules](modules.md#module-server-contract): whoever passes its login sees every agent. A broker with rules
   that has one as a module opens it only for people who may read all agents.
 
-UI routes are `/healthz`, the page's own files (`/ui.js`, `/pane.js`, `/transcript.js`, `/transcript.css`,
-`/vendor/...`, `/hermes-ui/...`, and `/` in standalone mode), `/fleet-index`, `/api/agents`,
+UI routes are `/healthz`, the page's own files (`/ui.js`, `/pane.js`, `/vendor/...`, `/hermes-ui/...`, and `/` in
+standalone mode), `/fleet-index`, `/api/agents`,
 `/api/agents/NAME/events` (SSE presence snapshots every five seconds, ending with null on removal),
 `/api/agents/NAME/transcript` (SSE, for `tail` agents, with a `presence` event when the agent's entry changes) and POST
 `/api/agents/NAME/steer`, `/interrupt` and `/stop`. `ui.js` exports `mount(el, ctx)` and

@@ -13,6 +13,7 @@ def item_detail(item, cwd=None, snaps=None, file_diffs=None):
         out["text"] = red(item.get("text"), 4000)
     elif t == "command_execution":
         out["command"] = red(item.get("command"), 2000)
+        out["cwd"] = red(cwd, 1000)      # the view leaves out the way into this folder, which starts every command of a worker
         if isinstance(item.get("exit_code"), int):
             out["exit_code"] = item["exit_code"]
         o = item.get("aggregated_output")

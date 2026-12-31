@@ -28,8 +28,6 @@ import subprocess
 import threading
 import time
 
-from transcript_assets import transcript_basic, transcript_css, transcript_format, transcript_renderer, transcript_text
-
 import coalescer
 import icon_svg
 import site_env  # noqa: F401  config/site.conf carries the FLEET_*/SUPERVISOR_STATUS_PATH values
@@ -1009,12 +1007,8 @@ def _round(v):
 # Limitation: a plain fetch-and-repaint loop, not a websocket. At 5s on a table this size the
 # difference is invisible, and a socket is another thing to keep alive across broker restarts.
 #
-# Human-first layout: session list (sidebar) plus session detail; the SSE
-# transcript renders as a chat/timeline. Assistant text is markdown (escape-FIRST renderer: every byte of
-# transcript content goes through esc() before any tag is added, links are http(s)-only), tool calls as
-# collapsed cards (name + short args summary) with their result folded in, errors highlighted. The raw
-# jsonl stays one click away (Raw toggle). Light/dark/auto theme. Server side (auth, /state, /stream)
-# is untouched.
+# One run opens in the same view as an agent (viewer/ui.js, served as /web/agent-view.js), which renders its
+# transcript. Every other agent or ticket string on this page goes through esc() or textContent.
 PAGE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1046,11 +1040,10 @@ PAGE = r"""<!DOCTYPE html>
       --run:#4cc38a; --wait:#e3a63d; --block:#f27c71; --shadow:none;
     }
   }
-  /* The transcript styles below predate the tokens and use these names */
+  /* Older names, still used by the pills, the pane line and the context meter below */
   :root{
-    --panel:var(--s1); --panel2:var(--s2); --ink:var(--t1); --muted:var(--t2); --faint:var(--t3);
+    --panel2:var(--s2); --ink:var(--t1); --muted:var(--t2); --faint:var(--t3);
     --accent:var(--brand); --green:var(--run); --amber:var(--wait); --red:var(--block);
-    --user:color-mix(in srgb,var(--brand) 7%,var(--s1)); --code:var(--s2);
     --r:12px; --btn:120px;
     /* One control height for buttons, selects and text boxes, so a row of them lines up by construction.
        Module views (the Agents tab) raise it to the 44px tap target on phones. */
@@ -1299,7 +1292,6 @@ PAGE = r"""<!DOCTYPE html>
   .pill.bad{color:var(--red);background:color-mix(in srgb,var(--red) 13%,transparent)}
   @keyframes pulse{50%{opacity:.3}}
 
-/* TRANSCRIPT_CSS */
   .led{min-width:0;font-size:13px;line-height:1.45;color:color-mix(in srgb,var(--ink) 80%,var(--muted));overflow:hidden;
        overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
   .led i{font-style:normal;color:var(--faint)}
@@ -1604,12 +1596,15 @@ const $ = id => document.getElementById(id);
 // Phone-only list behaviour (row caps, fleet grouping). Desktop rendering never reads it.
 const PHONE = matchMedia('(max-width:720px)');
 
-/* TRANSCRIPT_TEXT_HELPERS */
-function fmtNum(n){ return Number(n || 0).toLocaleString(); }
-function age(s){
-  if(s === null || s === undefined) return 'n/a';
-  return s < 60 ? s.toFixed(1) + 's' : Math.floor(s/60) + 'm' + String(Math.floor(s%60)).padStart(2,'0') + 's';
+function esc(s){ return String(s ?? '').replace(/[&<>"']/g, c =>
+  ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function el(tag, cls, text){
+  const e = document.createElement(tag);
+  if(cls) e.className = cls;
+  if(text !== undefined && text !== null) e.textContent = text;   // untrusted text: textContent only
+  return e;
 }
+function fmtNum(n){ return Number(n || 0).toLocaleString(); }
 
 // ---- theme (auto follows the OS; the choice is remembered per browser)
 const THEMES = ['auto', 'light', 'dark'];
@@ -1645,7 +1640,6 @@ $('theme').onclick = () => {
   if(settingsView) settingsView.changed();
 };
 
-/* TRANSCRIPT_MARKDOWN */
 // ---- state view
 function title(key){
   const p = String(key).split(':');
@@ -1676,7 +1670,7 @@ const WAIT_GROUP = {repo_lock: 'Repository lock', concurrency: 'Slots full'};
 
 // ---- shared renderers. Every agent/ticket string goes through esc(); numbers are formatted first.
 function kTok(n){ return Math.round(Number(n) / 1000) + 'k'; }
-/* TRANSCRIPT_FORMAT */
+function kfmt(n){ n = Number(n || 0); return n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1000 ? (n / 1000).toFixed(1).replace(/\.0$/, '') + 'k' : String(n); }
 function dur(s){
   if(s === null || s === undefined) return '-';
   s = Math.max(0, Math.round(s));
@@ -2250,7 +2244,6 @@ detailFlag();
 $('n-strip').addEventListener('click', e => { const c = e.target.closest('[data-go]'); if(c && PHONE.matches) location.hash = c.dataset.go; });
 PHONE.addEventListener('change', () => { if(lastState) paint(lastState); });
 
-/* TRANSCRIPT_RENDERER */
 // ---- one run, live or finished, in the same view as an agent (viewer/ui.js, which the broker has as /web/agent-view.js).
 let runView = null, runCode = null;    // the open one: its AbortController
 function closeRun(){
@@ -2742,12 +2735,7 @@ FILL_CSS = (
 
 # Optional module UI is inserted only for authorized modules. With none configured
 # the returned HTML is exactly PAGE, including the original navigation and script.
-PAGE = (PAGE.replace('/* TRANSCRIPT_TEXT_HELPERS */', transcript_basic())
-        .replace('/* TRANSCRIPT_FORMAT */', transcript_format())
-        .replace('/* TRANSCRIPT_MARKDOWN */', transcript_text())
-        .replace('/* TRANSCRIPT_RENDERER */', transcript_renderer())
-        .replace('/* FILL_CSS */', FILL_CSS)
-        .replace('/* TRANSCRIPT_CSS */', transcript_css())
+PAGE = (PAGE.replace('/* FILL_CSS */', FILL_CSS)
         .replace('__FAVICON__', icon_svg.data_uri(icon_svg.FAVICON))
         .replace('__HEADER_ICON__', icon_svg.data_uri(icon_svg.SMALL)))
 

@@ -1527,7 +1527,7 @@ function clip(s) {
 }
 const RAW = 200000, ENVELOPE = new Set(['output', 'stdout', 'stderr', 'result', 'content', 'exit_code', 'returncode', 'exitCode', 'error', 'success']);
 export function toolResult(row) {
-  let v = row && row.content, out = '', exit = null, failed = row && row.is_error === true, whole = null;
+  let v = row && row.content, out = '', exit = null, failed = row && row.is_error === true, whole = null, also = null;
   if (typeof v === 'string' && /^\s*\{/.test(v)) { try { v = JSON.parse(v); } catch (e) { /* plain text */ } }
   if (Array.isArray(v)) out = v.map((x) => x && typeof x === 'object' ? String(x.text || '') : String(x)).join('\n');
   else if (v && typeof v === 'object') {
@@ -1537,19 +1537,22 @@ export function toolResult(row) {
     exit = Number.isInteger(code) ? code : null;
     if (typeof v.error === 'string' && v.error) { out = out ? out + '\n' + v.error : v.error; failed = true; }
     else if (v.error && typeof v.error === 'object') out = (out ? out + '\n' : '') + JSON.stringify(v.error);
-    if (v.success === false) failed = true;
+    const coded = !!v.error && !/^(string|object)$/.test(typeof v.error);     // "error": 404, "error": true
+    if (v.success === false || v.error === true) failed = true;
     if (typeof v.stderr === 'string' && v.stderr.trim()) out = out ? out.trimEnd() + '\n' + v.stderr : v.stderr;
     // Around a command's output it is an envelope. Anything else is the result, and every field of it counts: so does an
     // object without any output, such as {"success": false, "message": "disk is full"}.
-    const more = Object.keys(v).some((k) => !ENVELOPE.has(k) && !isBlank(v[k]));
-    if (more && exit == null && !v.error || !out.trim() && (more || o == null && exit == null)) whole = typeof row.content === 'string' ? row.content : JSON.stringify(v);
+    const rest = Object.keys(v).filter((k) => ENVELOPE.has(k) ? k === 'error' && coded : !isBlank(v[k])), more = rest.length > 0;
+    if (more && exit == null && (!v.error || coded) || !out.trim() && (more || o == null && exit == null)) whole = typeof row.content === 'string' ? row.content : JSON.stringify(v);
     if (!out.trim() && more) out = whole;    // {"success": true} alone is no output, opened it is still there
+    const said = whole ? [] : rest.filter((k) => v[k] !== false);
+    if (said.length) also = Object.fromEntries(said.map((k) => [k, v[k]]));     // beside the output: a warning, details
   } else {
     out = v == null ? '' : String(v);
     const code = failed && /^Exit code (\d+)(?:\n|$)/.exec(out);     // how Claude Code reports a command that failed
     if (code) { exit = Number(code[1]); out = out.slice(code[0].length); }
   }
-  return {out: clip(out), raw: clipText(whole || out, RAW), exit, failed: failed || !!exit};
+  return {out: clip(out), raw: clipText(whole || out, RAW), exit, failed: failed || !!exit, also};
 }
 
 const readRows = new WeakMap();     // a view joins all its rows again at every paint
@@ -2107,6 +2110,13 @@ const INLINE = [
   /(?<bare>https?:\/\/[^\s<>()]*[^\s<>().,;:!?'"*])/,
   /(?<![\w/&#])#(?<ticket>\d{3,6})\b/,
 ].map((r) => r.source).join('|');
+// Models write "&rarr;" and mean the arrow. The result is text in a node, never markup.
+const NAMED = {amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', mdash: '\u2014', ndash: '–', hellip: '…', lsquo: '‘', rsquo: '’', ldquo: '“', rdquo: '”',
+  rarr: '→', larr: '←', harr: '↔', uarr: '↑', darr: '↓', bull: '•', middot: '·', trade: '™', copy: '©', reg: '®', deg: '°', times: '×', divide: '÷', plusmn: '±', sect: '§', para: '¶'};
+const signs = (s) => s.replace(/&(?:#x([0-9a-f]{1,6})|#(\d{1,7})|([a-z]{2,6}));/gi, (all, hex, dec, name) => {
+  const n = hex ? parseInt(hex, 16) : Number(dec);
+  return name ? NAMED[name.toLowerCase()] || all : n > 31 && n <= 0x10ffff ? String.fromCodePoint(n) : all;
+});
 function inlineNodes(text) {
   const out = [], re = new RegExp(INLINE, 'g');
   let last = 0, m;
@@ -2127,10 +2137,10 @@ function inlineNodes(text) {
       if (!/^https?:\/\//.test(address)) continue;
       node = link('#' + g.ticket, address); node.classList.add('ov-tix'); delete node.dataset.to;
     }
-    if (m.index > last) out.push(text.slice(last, m.index));
+    if (m.index > last) out.push(signs(text.slice(last, m.index)));
     out.push(node); last = re.lastIndex;
   }
-  if (last < text.length) out.push(text.slice(last));
+  if (last < text.length) out.push(signs(text.slice(last)));
   return out;
 }
 
@@ -2736,7 +2746,7 @@ function resultFact(v){   // the key fact of a parsed result for the card header
   if(!v || typeof v !== 'object') return '';
   const e = entity(v);
   if(e) return e.id ? e.id + ' ' + e.name : e.name;
-  for(const k of ['message', 'status', 'result']) if(typeof v[k] === 'string' && v[k].trim()) return clipText(v[k].replace(/\s+/g, ' '), 80);
+  for(const k of ['error', 'message', 'reason', 'status', 'result']) if(typeof v[k] === 'string' && v[k].trim()) return clipText(v[k].replace(/\s+/g, ' '), 80);
   return '';
 }
 
@@ -2958,7 +2968,7 @@ function bodyOf(s, inGroup) {
     out.push(scrolls(pre, 'Command and output')); rest(['command', 'description']);
     const ended = s.exit != null ? [el('span', bad ? 'bad' : null, 'exit ' + s.exit)] : s.failed ? [el('span', 'bad', 'failed')] : [];
     const size = s.raw ? [el('span', null, s.outLines > n ? 'last ' + n + ' of ' + s.outLines + ' lines' : sizeOf(s.raw))] : [];
-    return [...out, ...metaRow(s, ...ended, ...size)];
+    return [...out, ...(s.also ? [fields(s.also)] : []), ...metaRow(s, ...ended, ...size)];
   }
   if (/ › /.test(s.tool || '')) out.push(el('p', 'ov-full', s.tool));
   if (Object.keys(i).length) out.push(fields(i));
@@ -2966,6 +2976,7 @@ function bodyOf(s, inGroup) {
   const r = resultFor(s, s.failed || /^(Read|Grep|Glob|LS|NotebookEdit|read_file|search_files)$/.test(s.name));
   if (r.none) out.push(lab('Result', 'empty'));
   else out.push(lab(s.failed ? 'Error' : 'Result', [sizeOf(r.text), s.ms != null ? 'took ' + secs(s.ms) : ''].filter(Boolean).join(', '), r.text), s.failed ? textBox(r.text, 'bad') : r.node());
+  if (s.also) out.push(fields(s.also));
   return out;
 }
 // One line and, once it is opened, what is under it. `store` keeps which lines are open and the lines themselves.
@@ -4170,7 +4181,7 @@ function codexItems(ev, key, ts, agentName) {
   const step = {kind: 'step', key, ts, verb: CODEX_VERB[t] || 'Finished a step', code: '', callId: s(ev.id) || null, done: true};
   if (t === 'reasoning') step.text = s(ev.text);
   else if (t === 'command_execution') {
-    Object.assign(step, {cmd: s(ev.command).slice(0, 2000), code: s(ev.command).split('\n')[0].slice(0, 120), input: {command: s(ev.command)},
+    Object.assign(step, {cmd: s(ev.command).slice(0, 2000), code: s(ev.command).split('\n')[0].slice(0, 120), input: {command: s(ev.command)}, cwd: s(ev.cwd).replace(/\/+$/, ''),
       out: clip(s(ev.output)), raw: s(ev.output), outLines: ev.output_lines || 0, exit: Number.isInteger(ev.exit_code) ? ev.exit_code : null});
     step.failed = !!step.exit || ev.failed === true;
   } else if (t === 'file_change') {
@@ -4266,7 +4277,7 @@ export function foldResults(items) {
     if (it.kind === 'step' && it.callId) calls.set(it.callId, it);
     if (it.kind !== 'result') { out.push(it); continue; }
     const step = it.callId && calls.get(it.callId);
-    const res = {out: it.out, raw: it.raw, exit: it.exit, failed: it.failed, stopped: it.stopped};
+    const res = {out: it.out, raw: it.raw, exit: it.exit, failed: it.failed, stopped: it.stopped, also: it.also};
     if (step) Object.assign(step, res, {ms: Number.isFinite(it.ts) && Number.isFinite(step.ts) ? Math.max(0, it.ts - step.ts) : null});
     else out.push({kind: 'step', key: it.key, verb: 'Tool result', code: '', ts: it.ts, ...res});
   }

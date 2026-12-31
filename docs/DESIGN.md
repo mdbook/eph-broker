@@ -70,7 +70,6 @@ status color for chips and pills, 8% `--block` for the error banner, 16% for sta
 | Body, table cells, buttons | 14px | 400; 600 for buttons and emphasis |
 | Secondary text, labels, meta (`.sub`, `.when`) | 13px | 400 |
 | Table headers, count badges, tags, form labels | 12px | 500 headers, 600 badges |
-| Transcript meta and timestamps | 11 to 11.5px | 400 |
 
 ## Spacing and layout
 
@@ -149,7 +148,7 @@ status color for chips and pills, 8% `--block` for the error banner, 16% for sta
   | `fail` | Tinted circle with a cross | Failed |
   | `off` | `--s3` circle with a dash | Off |
 
-- **Pill** (`.pill`): 11.5px/500 with a 6px dot, used in the transcript. Variants `run`, `ok`/`idle`,
+- **Pill** (`.pill`): 11.5px/500 with a 6px dot. Variants `run`, `ok`/`idle`,
   `warn`/`pend`/`close`, `bad`.
 - **Meter** (`.meter`): 6px `--s3` track, `--brand` fill, `warm` (amber) past the floor tick, `hot` (red) past
   the ceiling, with a 12px value line underneath.
@@ -168,9 +167,6 @@ status color for chips and pills, 8% `--block` for the error banner, 16% for sta
 - **Error banner** (`.err-banner`): `role=alert`, `--block` text on an 8% `--block` tint, 10px radius, under
   the header.
 - **Toast** (`.toast`): bottom center, inverted (`--t1` fill, `--s1` text), 14px/600. `.bad` uses `--block`.
-- **Transcript** (`.tl`, `.ev`, `details.tool`): message cards (14px radius) and collapsible tool cards (12px
-  radius) with a 20px tinted tool icon, monospace argument summary and a rotating `›` chevron. Errors get a
-  `--block` border and tint.
 - **Agent view** (`viewer/ui.js`, `ov-` classes): the Agents tab detail, the Fleet quick view and a run, ported from
   the approved mockup `docs/mockups/agent-view.html`, which is the reference for every value. A transcript,
   not a chat: every turn, user and agent alike, is a full-width left-aligned row with a right-aligned 5.4rem
@@ -244,17 +240,16 @@ The JSON API and log line conventions are in [STANDARDS.md](STANDARDS.md#error-h
 
 ## Known drift
 
-1. Two token layers: the transcript styles use older aliases (`--panel`, `--panel2`, `--ink`, `--muted`,
-   `--faint`, `--accent`, `--green`, `--amber`, `--red`, `--user`, `--code`) mapped onto the main tokens. New
-   code should use the main tokens.
+1. Two token layers: the pills, the pane line and the context meter use older aliases (`--panel2`, `--ink`, `--muted`,
+   `--faint`, `--accent`, `--green`, `--amber`, `--red`) mapped onto the main tokens. New code should use the main
+   tokens.
 2. The dark palette is written twice (`[data-theme=dark]` and the `prefers-color-scheme` block). Both must
    change together.
 3. Radius has twelve distinct pixel values (2 to 14px) plus 999px, where a four-step scale would do.
-4. Transcript styles use half-pixel sizes (11.5, 12.5, 14.5px) outside the type scale.
+4. Pills, the meter's value line and some phone rows use half-pixel sizes (11.5, 12.5px) outside the type scale.
 5. The running pill (`.pill.run`) uses `--brand` blue, while every other running indicator uses `--run` green.
 6. Hard-coded `#fff` on the switch knob and the bad toast text instead of a token.
-7. Several mono stacks (`.targs`, `.sline`, `.fpath`, `.pm`, `.cmd`, `details.harness .ln`) omit
-   `"JetBrains Mono"`.
+7. The mono stack of `.cmd` omits `"JetBrains Mono"`.
 8. The state-fetch error banner text is lowercase ("state fetch failed: ...") while all other UI copy is
    sentence case.
 9. On the Now view's Running table the Tokens column is left-aligned; on Runs it is right-aligned.

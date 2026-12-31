@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import access, adapters, assets, transcripts
+from . import access, adapters, transcripts
 from .directory import LISTS_BYTES, Refused
 from .pictures import PICTURE_BYTES
 
@@ -382,18 +382,6 @@ def handler(directory, agent_api=False, auth=None, standalone=False):
             if path in SCRIPTS or path in VENDOR:
                 kind, keep = SCRIPTS.get(path) or VENDOR[path], 'private, max-age=31536000, immutable'
                 return self.send(200, (ASSETS / path[1:]).read_bytes(), kind, {'Cache-Control': keep} if path in VENDOR else None)
-            if path == '/transcript.js':
-                try:
-                    script = assets.transcript_module().encode()
-                except ImportError:
-                    return self.send(503, {'error': 'install the core eph-broker package for transcript rendering'})
-                return self.send(200, script, 'text/javascript; charset=utf-8')
-            if path == '/transcript.css':
-                try:
-                    css = assets.transcript_css().encode()
-                except ImportError:
-                    return self.send(503, {'error': 'install the core eph-broker package for transcript rendering'})
-                return self.send(200, css, 'text/css; charset=utf-8')
             if path in VIEW_UI:
                 return self.view_ui(path)
             if path == '/' and standalone:

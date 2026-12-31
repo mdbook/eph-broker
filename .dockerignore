@@ -11,8 +11,6 @@
 !web/
 !web/**
 !viewer/ui.js
-!config/
-!config/demo/
 !config/demo/broker.example.json
 **/__pycache__
 **/*.pyc

@@ -1,5 +1,4 @@
 """Signed push, bounded replay, file following and shared renderer contracts."""
-import base64
 import io
 import json
 import os
@@ -14,7 +13,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from viewer import assets, auth, steer, transcripts, wake
+from viewer import auth, steer, transcripts, wake
 from viewer.clients.agentdir import APIError, Client
 from viewer.clients.tail import Follower, Newest, NewestCodex, Pusher, follow
 from viewer.directory import Directory, Refused
@@ -905,78 +904,6 @@ if (todoOf([plan]).map((t) => t.text + ' ' + t.state).join() !== 'Read done,Fix 
             self.run_tail(client, path, 20, each)
         assert len(stopped) == 1 and stopped[0][1] == 'stop' and 7 <= stopped[0][0] <= 8, stopped
         assert self.directory.snapshot()[0]['status'] == 'idle'
-
-    def test_shared_assets_are_authenticated_and_renderer_mounts(self):
-        client = self.client()
-        for path in ('/transcript.js', '/transcript.css'):
-            assert request(self.directory, path)[0] == 401
-            assert request(self.directory, path, 'X-Forwarded-User: reader\r\n')[0] == 200
-        import dash
-        assert assets.transcript_renderer().strip() in dash.PAGE
-        assert assets.transcript_text().strip() in dash.PAGE
-        assert assets.transcript_css().strip() in dash.PAGE
-        ui = (Path(__file__).parents[1] / 'viewer/ui.js').read_text()
-        assert "import(base + 'transcript.js')" not in ui and 'function tailView(' in ui
-        node = shutil.which('node')
-        if not node:
-            self.skipTest('node unavailable; shared source identity checked')
-        url = 'data:text/javascript;base64,' + base64.b64encode(assets.transcript_module().encode()).decode()
-        script = r'''
-const {mount} = await import(URL);
-function mk(tag) { return {tag, children: [], className: '', textContent: '', scrollTop: 0,
-  scrollHeight: 0, clientHeight: 0, setAttribute() {}, addEventListener(k, fn) {this.on = fn;},
-  querySelectorAll() {return [];},
-  get childNodes() {return this.children;},
-  append(...nodes) {for (const n of nodes) this.appendChild(n);},
-  appendChild(n) {this.children.push(n); n.parent = this; return n;},
-  replaceChildren(...nodes) {this.children = []; this.append(...nodes);},
-  set innerHTML(s) {this.markup = s; if (!s) this.children = [];},
-  get classList() {return {toggle: () => true, contains: () => false};}
-}; }
-globalThis.document = {createElement: mk};
-globalThis.requestAnimationFrame = fn => fn();
-let stream;
-let reconnect;
-globalThis.setTimeout = fn => {reconnect = fn; return 1;};
-globalThis.clearTimeout = () => {reconnect = null;};
-globalThis.EventSource = class {
-  static CLOSED = 2;
-  constructor(url) {this.url = url; this.listeners = {}; stream = this;}
-  addEventListener(k, fn) {this.listeners[k] = fn;}
-  close() {this.closed = true;}
-};
-const host = mk('host'); host.attachShadow = () => host;
-const mounted = mount(host, {url: '/live', css: '/transcript.css'});
-stream.onopen();
-const log = host.children.at(-2), latest = host.children.at(-1);
-if (latest.textContent !== 'Latest') throw Error('Latest pill follows the log');
-log.scrollHeight = 500; log.clientHeight = 100;
-stream.onmessage({data: JSON.stringify({type:'assistant', message:{content:'hello <script>bad()</script>'}})});
-stream.onmessage({data: JSON.stringify({type:'system', subtype:'codex', content:JSON.stringify({
-  type:'item.completed', item_type:'agent_message', text:'Codex says hello'})})});
-stream.onmessage({data: JSON.stringify({type:'system', subtype:'codex', content:JSON.stringify({
-  type:'turn.completed', usage:{input_tokens:12, output_tokens:4}})})});
-if (log.children.length !== 3) throw Error('both harnesses and usage render live');
-if (log.scrollTop !== 500) throw Error('follows the newest line until the reader scrolls up');
-log.scrollTop = 100; log.on();
-stream.onmessage({data: JSON.stringify({type:'assistant', message:{content:'later'}})});
-if (log.scrollTop !== 100 || latest.hidden) throw Error('scrolled up: stay put, offer Latest');
-log.children.pop();
-const body = log.children[0].children.at(-1);
-if (body.markup.includes('<script>') || !body.markup.includes('&lt;script&gt;')) throw Error('escape first');
-stream.listeners.reset();
-if (log.children.length) throw Error('replay resets timeline');
-const oldStream = stream;
-stream.readyState = EventSource.CLOSED; stream.onerror();
-if (!reconnect) throw Error('retry a reload gap that closed EventSource');
-reconnect();
-if (!oldStream.closed || stream === oldStream) throw Error('one new stream after reload gap');
-mounted.destroy();
-if (!stream.closed || reconnect) throw Error('unmount closes stream and retry timer');
-console.log('ok');
-'''.replace('import(URL)', 'import(' + json.dumps(url) + ')')
-        result = subprocess.run([node, '--input-type=module', '-e', script], capture_output=True, text=True, timeout=30)
-        assert result.returncode == 0 and result.stdout.strip() == 'ok', result.stderr[-2000:]
 
 
 if __name__ == '__main__':

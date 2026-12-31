@@ -202,7 +202,7 @@ later = lambda codes, code: tuple(code if c == 200 else c for c in codes)
 # (method, path, body, the code for each of CALLERS). Tokens can't open modules. `hidden` is an operator for these agents.
 ROUTES = (
     *(("GET", "/viewer/agents" + path, None, OPEN) for path in (
-        "/healthz", "/ui.js", "/pane.js", "/vendor/xterm-6.0.0.css", "/transcript.js", "/transcript.css", "/api/agents", "/fleet-index")),
+        "/healthz", "/ui.js", "/pane.js", "/vendor/xterm-6.0.0.css", "/api/agents", "/fleet-index")),
     ("GET", "/viewer/agents/hermes-ui/view.js", None, later(OPEN, 404)),        # not installed here
     ("GET", A + "/events", None, OPEN),
     ("GET", A + "/transcript", None, READ),

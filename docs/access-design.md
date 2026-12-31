@@ -276,7 +276,7 @@ All `POST /actions/*` and `POST /access/*` keep the browser protections: `X-Brok
 | Route | Needs |
 |---|---|
 | `GET /healthz` | nothing, asked by the broker only |
-| `GET /ui.js`, `/pane.js`, `/vendor/*`, `/transcript.js`, `/transcript.css`, `/hermes-ui/*` | nothing more: the same files for everybody |
+| `GET /ui.js`, `/pane.js`, `/vendor/*`, `/hermes-ui/*` | nothing more: the same files for everybody |
 | `GET /api/agents`, `/fleet-index` | rows by `agents.see` |
 | `GET /api/agents/<name>/events` | `agents.see` on it |
 | `GET /api/agents/<name>/transcript`, `/details`, `/picture` | `agents.read` on it |

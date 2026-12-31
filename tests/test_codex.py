@@ -3685,6 +3685,7 @@ def test_codex_item_detail_contract():
     assert cmd["exit_code"] == 2 and "hunter2" not in cmd["command"] and "[redacted]" in cmd["command"], cmd
     assert cmd["output_lines"] == 2 and "hunter2" not in cmd["output"] and cmd["output"].startswith("line1"), cmd
     assert set(cmd) == {"command", "exit_code", "output", "output_lines"}, "no status noise"
+    assert d({"type": "command_execution", "command": "ls"}, "/w/t") == {"command": "ls", "cwd": "/w/t"}
     long = d({"type": "command_execution", "command": "x", "aggregated_output": "a" * 5000 + "END"})
     assert long["output"].endswith("END") and len(long["output"]) == 3003, "output keeps its tail"
     fc = d({"type": "file_change", "changes": [{"path": "a.py", "kind": "update", "diff": "FILE-BODY"}] * 30})

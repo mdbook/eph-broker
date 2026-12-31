@@ -48,6 +48,8 @@
 - A run opens in the same view as an agent, live and ended, with its message box, **Cancel run** and **Run again**. **Run
   details** links the merge request the worker opened and the other sessions of the ticket. A message you started stays with its
   run. When a transcript can't be shown, the page says why in plain words. The Agents module isn't needed for it.
+- The older transcript view is gone, with the files `/transcript.js` and `/transcript.css` of the Agents module.
+- The Docker build no longer sends the files in `config/` to Docker, except the demo's example.
 - A new **Settings** page replaces the old one: Repos, Work, Models, Connections, Modules, Display, Access and All settings. Everything that
   `settings.json` can hold is changed there, with a search over every setting. A mistake is shown at its field, and what you
   typed stays when somebody else saved in the meantime. It says which changes wait for a restart and shows the command. On the

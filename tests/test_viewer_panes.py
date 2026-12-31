@@ -21,16 +21,19 @@ SECRET = 's' * 40
 PASS_KEY = 'k' * 40
 # Prints its terminal size on start and on every resize, echoes each line it reads, and leaves a mark on hangup.
 ATTACH = '''
-import os, signal, sys
+import os, signal, sys, time
 def size(*a):
     s = os.get_terminal_size(0); print("SIZE %dx%d" % (s.columns, s.lines), flush=True)
 def hup(*a):
     open(sys.argv[2], "w").close(); os._exit(0)
 signal.signal(signal.SIGWINCH, size); signal.signal(signal.SIGHUP, hup)
 print("PANE", sys.argv[1], os.ttyname(0) == os.ttyname(1), os.tcgetpgrp(0) == os.getpgrp(), flush=True); size()
-for line in sys.stdin:
-    if line.strip() == "quit": break
-    print("GOT", line.strip(), flush=True)
+try:
+    for line in sys.stdin:
+        if line.strip() == "quit": sys.exit()
+        print("GOT", line.strip(), flush=True)
+except OSError: pass
+while True: time.sleep(0.05)   # the input can end just before the SIGHUP comes: stay for it, or the mark is missing
 '''
 
 

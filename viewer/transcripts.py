@@ -22,7 +22,6 @@ DIFF_BYTES = 12000  # all diffs of one edit together, so the record stays inside
 def require_shared():
     # The core RPM owns these pure modules. Presence-only installations of the
     # optional viewer still work without it; refuse tail registration clearly.
-    import transcript_assets
     import transcript_codex
     import transcript_redaction
 
@@ -226,7 +225,7 @@ def _codex(record, calls):
         # Already projected by this client. Keep only the broker's display fields.
         if not isinstance(view, dict):
             return None
-        keys = ('type', 'id', 'item_type', 'failed', 'text', 'command', 'exit_code', 'output', 'output_lines',
+        keys = ('type', 'id', 'item_type', 'failed', 'text', 'command', 'cwd', 'exit_code', 'output', 'output_lines',
                 'paths', 'files', 'tool', 'todo', 'query', 'message', 'usage', 'model', 'used', 'window')
         return _view({k: view[k] for k in keys if k in view}, stamp)
     if typ in ('assistant', 'user'):

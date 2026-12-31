@@ -239,6 +239,10 @@ class Messages(BrowserTest):
                 assert not page.evaluate('document.documentElement.scrollWidth > innerWidth')
                 shot(page, 'rich-text-%d.png' % width)
 
+    def test_written_out_signs_become_the_sign(self):
+        page = self.open([self.said('left &rarr; right &mdash; &lt;b&gt;done&lt;/b&gt; &#' + '8594; &#x2192; &nope; `&rarr;`')])
+        assert page.inner_text('.ov-reply').strip() == 'left → right \u2014 <b>done</b> → → &nope; &rarr;' and page.locator('.ov-reply b').count() == 0
+
     def test_hostile_lines_stay_quick(self):
         page = self.open([self.said('hello')])
         took = page.evaluate("""() => { const t = performance.now();

@@ -17,6 +17,7 @@ import json, logging, os, re, subprocess, sys, threading
 
 import access_file
 import config_paths
+import instructions
 import models
 import settings_file
 import settings_table as table
@@ -221,6 +222,7 @@ def view(broker):
     saves = [{k: s.get(k) for k in ("at", "who", "names")} for s in reversed(FILE.undoable())]
     now = {s["name"]: s.get("value") for s in settings}
     return {"ok": True, "revision": FILE.revision, "settings": settings, "undo": saves, "models": hide(models.view(), secrets),
+            "instructions": {"write": instructions.available(), "sign": hide(instructions.command(), secrets)},
             "connections": hide(settings_links.view(now.get, merged.get("trackers")), secrets),
             "file": {"state": "broken" if FILE.problem else "missing" if FILE.values is None else "refused" if refused else "ok",
                      "problem": FILE.problem, "refused": hide(refused, secrets), "writable": FILE.writable()}}
@@ -416,10 +418,45 @@ def reload(broker):
     repo_catalog.invalidate()
 
 
+def _used(values):
+    """The instructions that the routes of these settings name."""
+    routes = (values or {}).get("routes")
+    return {r["prompt"] for r in routes if isinstance(r, dict) and isinstance(r.get("prompt"), str)} if isinstance(routes, list) else set()
+
+
+def _write_texts(texts, new):
+    """Put new instructions down, for the kinds of work that get them with this save. -> ({name: its files}, errors)."""
+    made = {}
+    for name, text in texts.items():
+        try:
+            if not instructions.available():
+                raise instructions.Refused("can't be written here, this installation can't build prompts")
+            if name not in _used(new):
+                raise instructions.Refused("belongs to no kind of work of this save")
+            both = [text, instructions.clean(text.get("text"))]     # as it was sent and as it would be kept
+            if hide(both) != both:
+                raise instructions.Refused("has a secret in it. Workers get theirs from the host")
+            made[name] = instructions.write(name, text.get("text"), text.get("may"))
+        except (instructions.Refused, OSError) as e:
+            _forget_texts(made, None)
+            return {}, {"text": str(e) if isinstance(e, instructions.Refused) else "could not be saved (%s)" % type(e).__name__}
+    return made, {}
+
+
+def _forget_texts(made, values):
+    """Take the files away again that no kind of work uses, because the save did not happen."""
+    for name in set(made) - _used(values):
+        instructions.drop(made[name])
+
+
 def save(broker, body, user, may_roles):
-    """POST /actions/setup {"revision", "set": {name: value}, "reset": [name]}: a reset takes the setting out of the file."""
-    given, reset = body.get("set", {}), body.get("reset", [])
-    if set(body) - {"revision", "set", "reset"} or not isinstance(given, dict) or not isinstance(reset, list) \
+    """POST /actions/setup {"revision", "set": {name: value}, "reset": [name]}: a reset takes the setting out of the file.
+    With "texts": {"yours/report": {"text", "may"}} it also writes the new instructions that a route in "set" names. They
+    are not signed, so that kind of work waits (instructions.py)."""
+    given, reset, texts = body.get("set", {}), body.get("reset", []), body.get("texts", {})
+    if not isinstance(texts, dict) or not all(isinstance(t, dict) and not set(t) - {"text", "may"} for t in texts.values()):
+        return 400, {"ok": False, "error": "texts must map names to a text and what it may do"}
+    if set(body) - {"revision", "set", "reset", "texts"} or not isinstance(given, dict) or not isinstance(reset, list) \
             or not all(isinstance(n, str) for n in reset) or set(given) & set(reset):
         return 400, {"ok": False, "error": "send revision, set (an object) and reset (a list), a name in only one of them"}
     with _saving:
@@ -438,9 +475,15 @@ def save(broker, body, user, may_roles):
                 errors[name[:80]] = why
             else:
                 new[name] = table.clean(table.find(name), value)
+        made = {}
+        if not errors:                          # the files first: whether a broker with these settings starts needs them
+            made, errors = _write_texts(texts, new)
         if errors:
             return 400, {"ok": False, "error": "nothing was saved", "errors": errors}
-        return commit(broker, new, body["revision"], user, "saved", may_roles)
+        try:
+            return commit(broker, new, body["revision"], user, "saved", may_roles)
+        finally:
+            _forget_texts(made, FILE.values)
 
 
 def undo(broker, body, user, may_roles):
@@ -470,23 +513,27 @@ def undo(broker, body, user, may_roles):
 # ---------------------------------------------------------------- the requests
 
 def show(handler, broker, asked):
-    """GET /actions/setup, /actions/setup-lists and /actions/setup-import."""
+    """GET /actions/setup, /actions/setup-lists, /actions/setup-import and /actions/setup-restart."""
     import settings_import
     import settings_lists
     if asked.route.name == "setup":
         return handler._reply(200, view(broker))
     if asked.route.name == "setup_lists":
         return handler._reply(*settings_lists.answer(asked.sent))
+    if asked.route.name == "setup_restart":
+        return handler._reply(200, broker.restart.status())
     return handler._reply(*settings_import.preview(broker))
 
 
 def change(handler, broker, asked):
-    """POST /actions/setup, -undo and -import, and -test and -model-test, which save nothing. The caller is checked already
-    (access_gate.py)."""
+    """POST /actions/setup, -undo and -import, and -test, -model-test, -check and -restart, which save no setting. The caller
+    is checked already (access_gate.py)."""
     import actions
     import model_test
+    import restart
     import settings_import
     import settings_links
+    import ticket_check
     raw = handler._body()
     if raw is None:
         return None
@@ -500,13 +547,15 @@ def change(handler, broker, asked):
         return handler._reply(400, {"ok": False, "error": "body must be a JSON object"})
     may_roles = asked.rules is None or asked.can("broker.roles")
     do = {"setup": save, "setup-undo": undo, "setup-import": settings_import.save, "setup-test": settings_links.test,
-          "setup-model-test": model_test.answer}[verb]
+          "setup-model-test": model_test.answer, "setup-restart": restart.answer,
+          "setup-check": lambda broker, body, user, may_roles: ticket_check.check(broker, body, asked)}[verb]
     try:
         code, out = do(broker, body, asked.user, may_roles)
     except BaseException as e:
         actions.audit(asked.user, verb, "-", "error-" + type(e).__name__)
         raise
-    named = [body["name"]] if verb == "setup-test" and code not in (400, 404) else []
+    named = [body["name"]] if verb == "setup-test" and code not in (400, 404) else \
+        [body["do"]] if verb == "setup-restart" and code != 400 else []
     actions.audit(asked.user, verb, ",".join(out.get("changed") or out.get("errors") or named) or "-",
                   "ok" if code < 300 else "refused-%d" % code)
     return handler._reply(code, out)

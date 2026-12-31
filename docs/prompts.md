@@ -47,7 +47,7 @@ No differences means you can delete the site copies. If you changed a prompt and
 
 | Path | What it is |
 |---|---|
-| `modules/` | 20 Markdown fragments, one concern each |
+| `modules/` | 22 Markdown fragments, one concern each, and `own.json`, what stands around instructions written on the Settings page |
 | `workers/<domain>/<class>.json` | One manifest per worker class; four ship |
 | `prompts/<domain>/<class>.md` | The rendered prompts, committed so you can read and diff them |
 | `approved-prompts.json` | The sha256 you approved for each rendered prompt |
@@ -75,6 +75,8 @@ modules/
   constraints/code-change.md         hard rules it must not break
   constraints/general.md
   constraints/mr-review.md
+  constraints/read-only.md           for instructions from the Settings page that only read
+  outputs/tickets/answer.md          the JSON result of such a kind of work
   outputs/tickets/code.md            the JSON result it must end with
   outputs/tickets/general.md
   outputs/mr-review.md
@@ -304,9 +306,13 @@ Signing means reading the rendered prompt and recording its hash.
 ```sh
 python3 tools/render-prompts.py
 less prompts/general/agent.md
-sha256sum prompts/general/agent.md
-$EDITOR approved-prompts.json            # "general/agent": "<that sha256>"
+tools/eph-broker sign general/agent      # shows the whole text and asks
 ```
+
+On an installed broker the command is `eph-broker sign general/agent`. It takes the name of a prompt or the id of a kind of
+work of your own. It shows the text in full, with characters that nobody would see written out as escapes (`\u200b`), says how
+long it is and whether it was signed before, and writes the sha256 of exactly the bytes it showed once you type `yes`. It needs a terminal, there is no option that skips the question, and no request to the broker can
+sign. Writing the hash into `approved-prompts.json` by hand (`sha256sum prompts/general/agent.md`) does the same.
 
 At every worker start, `prompts.py` hashes `prompts/<domain>/<class>.md` and compares it with the entry for
 `<domain>/<class>`. A missing entry or a different hash raises `PromptNotApproved`, the worker doesn't start,
@@ -317,17 +323,44 @@ Any change to a module, a site override, a manifest or the rendered file changes
 stops starting until you sign again. That's deliberate. The hashes in this repo cover the generic prompts as
 shipped; read them before you accept them.
 
+## Instructions written on the page
+
+**Settings > Work > Kinds** can write instructions for a kind of work of your own: pick **Write new ones** and say what the worker
+should do. The text becomes one section of a prompt. `modules/own.json` says which modules stand before and after it for each of
+the three things a kind may do, so the hard constraints and the way to answer are always there, and `tools/render-prompts.py`
+builds it like every other prompt. Manifest and prompt land in `instructions/yours/` in your config directory.
+
+Until you sign it, no worker gets it:
+
+- The kind waits. Its tickets stay in the queue, the page shows **Waits for your signature** and the command, and every other
+  kind works on. The broker also starts with it.
+- `eph-broker sign yours/<name>` on the host shows the whole prompt and asks. Then the kind starts, without a restart when the
+  broker knows the kind already.
+- A text that was changed after it was signed waits again, whether a hand or a program changed it.
+- Changing the instructions on the page writes a new file, `yours/<name>-2`, and the kind waits from that save on. The signed text
+  stays as it was, so **Undo** goes back to it. Files that no kind uses any more stay too; delete them when you don't want to undo.
+
+The signatures of these texts are in a file of their own, `APPROVED_OWN_PROMPTS`, by default `approved-own-prompts.json` beside
+the file of `APPROVED_PROMPTS`. The broker only reads it. Keep it, and `approved-prompts.json`, where the user of the service has
+no right to write: the RPM does. In a source checkout that belongs to that user, the signature protects you from the page and
+from mistakes, not from a program that runs as that user
+([security-residual-same-uid.md](security-residual-same-uid.md)).
+
+A broker that can't build prompts, because `modules/` or `tools/` is not there as in the container image, doesn't offer
+**Write new ones**. Everything on this page works there as before.
+
 ## Adding an agent type
 
 A new kind of worker takes a signed prompt and one row in `config/routes.json`. No Python changes.
 
 1. Write the prompt. Add any new modules under `modules/` (or reuse existing ones) and a manifest at
-   `workers/<domain>/<class>.json`. Render it, read it, and add its hash to `approved-prompts.json`.
+   `workers/<domain>/<class>.json`. Render it, and sign it with `eph-broker sign <domain>/<class>`. Or write the
+   [instructions on the Settings page](#instructions-written-on-the-page).
 2. Add a row to `config/routes.json` naming the label or assignee that starts it, the prompt as
    `<domain>/<class>`, a capability (`read`, `code` or `general`) and the repo it works in. Start from
    `config/routes.example.json`. [routes.md](routes.md) has every field.
-3. Restart the broker. It checks the file at startup and won't start if a row is wrong: an unsigned prompt,
-   an unknown capability, a repo outside the allowlist, or a trigger a built-in row already claims.
+3. Restart the broker. It checks the file at startup and won't start if a row is wrong: an unknown
+   prompt, an unknown capability, a repo outside the allowlist, or a trigger a built-in row already claims.
 
 The capability picks the tool grant, and the grants stay in `adapters/cc.py`. A config row can only choose
 from those three, or a site capability (a built-in base plus extra allow and deny rules,

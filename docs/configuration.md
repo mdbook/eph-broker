@@ -218,8 +218,9 @@ The gear on the dashboard opens it. It has these tabs:
 All of them except Access need `broker.setup`, see [below](#the-settings-api). Somebody who may only change worker settings gets
 a table of backends, models and numbers under Kinds instead.
 
-A clock beside a field means that it counts after a restart. After such a save a bar shows the command for it. Nothing
-restarts by itself.
+A clock beside a field means that it counts after a restart. After such a save a bar offers the restart, which
+waits for the running work first ([how it works](operations.md#restarting-from-the-settings-page)). Where nothing starts the
+broker again, the bar shows the command instead. Nothing restarts by itself.
 
 On the first visit without `settings.json` the page lists what the older files hold. **Move them into settings.json** takes
 over the values that count today and changes nothing in the old files. Until then nothing else can be changed there except
@@ -263,7 +264,13 @@ same fields; what is part of the broker, such as the instructions of a built-in 
   until you change that.
 - **May do** is one of three: only read, change code, or general work. What each may do in detail is fixed, see
   [routes.md](routes.md#capabilities).
-- **Instructions** are the signed ones that exist. The page signs nothing, see [Signing a prompt](#signing-a-prompt).
+- **Instructions** are the ones that exist, or **Write new ones**. The page signs nothing: a kind with new or changed text waits
+  until you ran `eph-broker sign` on the host, see [prompts.md](prompts.md#instructions-written-on-the-page).
+- **Check a ticket** says why a ticket does not start, with a link to the field, or which kind takes it, in which repo and on
+  which model. It goes through the code of a real start up to the point where a worktree would be made, and starts, writes and
+  sends nothing. It only knows what the broker runs with now, not what waits for a restart, and it checks tickets of Vikunja.
+  For a ticket that names no repo it may ask the model that infers one, if you turned that on. With access rules, a ticket
+  whose kind or repo you may not see gets the same answer as one that is not there.
 - **Works in** is set on each repo, under Settings > Repos. The broker checks it against the ticket at every start, and
   `CODE_REPO_ALLOWLIST` and `GENERAL_REPO_ALLOWLIST` stay the outer limit. A kind that only reads can do without a repo: it
   works in an empty folder and only knows its ticket.
@@ -304,12 +311,15 @@ gets in, such as `BROKER_ACTIONS_GROUP`, need `broker.roles` too.
 | Call | What it does |
 |---|---|
 | `GET /actions/setup` | Every setting: `value`, `source`, `default`, `live`, `restart` (saved, but it waits for one), `host` (why it is changed only there), `service` (it is set there). Also `revision`, the state of the file and the saves that can be undone. Of a secret it has the name of the variable and whether it is set |
-| `POST /actions/setup` | `{"revision": "...", "set": {"CONCURRENCY": 4}, "reset": ["TICK"]}`. A reset takes the setting out of the file |
+| `POST /actions/setup` | `{"revision": "...", "set": {"CONCURRENCY": 4}, "reset": ["TICK"]}`. A reset takes the setting out of the file. `"texts": {"yours/weekly": {"text": "...", "may": "read"}}` writes new instructions that a row in `set` uses, never over a text that is there, and never signed |
 | `POST /actions/setup-undo` | `{"revision": "..."}`. Back to what was there before the last save, up to 20 times. With a broken file, back to the last good one |
+| `GET /actions/setup-restart` | Whether the page may restart the broker (`possible`), whether the queue is saved (`saved`), how many runs are working (`runs`), how many minutes the longest can still take (`minutes`), how many tickets wait (`waiting`), and whether a restart waits for the runs (`going`) or can't be cancelled any more (`leaving`). `boot` is another one after each start |
+| `POST /actions/setup-restart` | `{"do": "start"}` or `{"do": "cancel"}`. The answer is the one of the `GET`. 409 when nothing on the host starts the broker again, or when it is too late to cancel |
 | `POST /actions/setup-model-test` | `{"via": "own", "url": "http://den.example.com:8000", "secret": "DEN_LOCAL_TOKEN"}`, or only `via` for a login. The answer has `st` (`ok`, `ask` or `fail`), `text`, and for a server `models` and `speaks` (`cc`, `hermes`). It saves nothing, sends only a secret of `MODEL_SECRETS`, and follows no redirect |
 | `GET /actions/setup-import` | What the older files have, where they differ (`conflict`), and what can't be taken over and why |
 | `POST /actions/setup-import` | `{"revision": "...", "hash": "...", "choices": {"CONCURRENCY": "site.conf", "TICK": null}}`. Without a choice the value that counts today is taken, `null` leaves it out |
-| `GET /actions/setup-lists?lists=repos,account` | What the page offers to pick from: `repos`, `folder` (one, `&folder=/srv/repos/x`), `branches` (`&repo=owner/name`), `groups`, `account` (whose token the broker uses), `hosts`, `secrets` (names of the ones that are set), `labels` and `people` (from Vikunja, with `VIKUNJA_URL` and `VIKUNJA_TOKEN`), `kinds` (every kind of work and what counts for it now), `prompts` (which instructions are there and signed), `prompt` (the text of one, `&prompt=code/change-proposer`) and `files` (`&pattern=deploy/*`: how many files of each repo it hits). Each list has `items` or an `error` with the reason, so one that fails takes nothing else with it. A repo has `used`, the time of the last run in it, as long as `BROKER_STREAM_ENABLED` is on: only then the broker keeps that |
+| `GET /actions/setup-lists?lists=repos,account` | What the page offers to pick from: `repos`, `folder` (one, `&folder=/srv/repos/x`), `branches` (`&repo=owner/name`), `groups`, `account` (whose token the broker uses), `hosts`, `secrets` (names of the ones that are set), `labels` and `people` (from Vikunja, with `VIKUNJA_URL` and `VIKUNJA_TOKEN`), `kinds` (every kind of work and what counts for it now), `prompts` (which instructions are there, and whether they are signed), `prompt` (the text of one, `&prompt=code/change-proposer`) and `files` (`&pattern=deploy/*`: how many files of each repo it hits). Each list has `items` or an `error` with the reason, so one that fails takes nothing else with it. A repo has `used`, the time of the last run in it, as long as `BROKER_STREAM_ENABLED` is on: only then the broker keeps that |
+| `POST /actions/setup-check` | `{"ticket": "31"}`, a link to a ticket, or words. `ticket`, `stop` (why it does not start, `""` when it does), `detail`, `kind`, `repo` and `model`. For words `list` has the tickets with them in the title. Nothing is saved or started |
 | `POST /actions/setup-test` | `{"name": "github-work"}`: one real call of that connection with the token on the host, or one test message or event for `messages` and `events`. 200 has `says`, 502 an `error` in plain words, never an address, a secret or what the other side sent. It follows no redirect and gives up after some seconds. One test at a time. Only what the broker runs with now is tested: a connection that waits for a restart gets a 409 |
 
 A `POST` checks everything first and then saves all of it or nothing. A 400 has `errors` with a reason for each setting. The
@@ -352,7 +362,7 @@ before and after. That line is written without access rules too.
 | `FLEET_MODEL_SH` | Script that prints the model for an agent name: a full `claude-...` id or a backend name, see [Models and backends](#models-and-backends). | `NATIVE_FALLBACK_MODEL` |
 | `NATIVE_FALLBACK_MODEL` | The `claude-*` model a worker gets when `FLEET_MODEL_SH` is unset or fails. | `claude-sonnet-5` |
 | `TFA_BACKEND` | Backend flag passed to `SPAWN_SH` as `--<name>` when the external launcher row starts an agent. | No flag |
-| `USAGE_CAP_FALLBACK_CHAIN` | Comma list of registry backends a usage-capped worker retries on (with `USAGE_CAP_FALLBACK_ENABLED`). | No fallback |
+| `USAGE_CAP_FALLBACK_CHAIN` | Comma list of registry backends a usage-capped worker retries on (with `USAGE_CAP_FALLBACK_ENABLED`). | No fallback: new runs [wait](#when-no-model-is-left) |
 | `FLEET_USAGE_FILE` | Usage snapshot JSON; at the thresholds the capped Anthropic attempt is skipped up front. | Not read |
 | `WORKER_ENV_PASSTHROUGH` | Comma list of extra environment variable names a worker keeps from the broker env, on top of the fixed allowlist (`PATH`, `HOME`, locale, ...), e.g. the interpreter a repo's test runner reads. Names containing `TOKEN`, `SECRET`, `KEY` or `PASSWORD` (any case) are refused. File changes apply on SIGHUP for future turns. | Allowlist only |
 | `PARKED_LABEL_ID` | Tracker label id added when a worker returns `blocked`. | No label |
@@ -369,7 +379,7 @@ before and after. That line is written without access rules too.
 | `CODEX_AUTH_FILE`, `CODEX_BACKEND`, `CODEX_BIN`, `CODEX_HOME_ROOT`, `CODEX_SANDBOX_NETWORK` | The Codex harness, see [The Codex harness](#the-codex-harness). | Codex workers are refused |
 
 Process settings read by `app.py`: `PORT` (8787), `BIND_HOST` (127.0.0.1), `CONCURRENCY` (5), `CONFIG_DIR`, `PROMPTS_DIR`,
-`APPROVED_PROMPTS`, `WORKTREES_ROOT`, `EVENTS_LOG`, `BROKER_MAX_BODY` (largest POST body in bytes, 1048576).
+`APPROVED_PROMPTS`, `APPROVED_OWN_PROMPTS`, `WORKTREES_ROOT`, `EVENTS_LOG`, `BROKER_MAX_BODY` (largest POST body in bytes, 1048576).
 `routing.py` reads `ROUTES_PATH` (default
 `CONFIG_DIR/routes.json`), the file with your own agent types ([routes.md](routes.md)). Everything else is in
 [settings.md](settings.md).
@@ -842,9 +852,7 @@ The prompt text is the thing you're trusting, so you approve its hash yourself.
 ```sh
 $EDITOR modules/scopes/general.md                 # or a manifest in workers/<domain>/<class>.json
 python3 tools/render-prompts.py                   # rewrites prompts/<domain>/<class>.md
-less prompts/general/agent.md                     # read the rendered text: this is your review
-sha256sum prompts/general/agent.md                # put this digest in approved-prompts.json
-$EDITOR approved-prompts.json                     # "general/agent": "<sha256>"  <- this edit is the sign-off
+tools/eph-broker sign general/agent               # shows the rendered text and asks: this is your review and your sign-off
 ```
 
 [prompts.md](prompts.md) explains manifests, modules, site overrides, inline sources and the render check.
@@ -932,8 +940,19 @@ whether the host is signed in, not whether the login still works. After 12 secon
 together. The next model starts the turn from the beginning, with the same rights as the one before, so one that may not
 change code is skipped for code work, and a run with a live-write grant only goes on in the same harness. A model on a server
 or key is used up when the other side says so. A login is also left before that, at the percentages on the page: the Claude
-login needs `FLEET_USAGE_FILE` for it, the Codex login says it in each run. A repo with its own model never switches. When no
-model is left, the run fails with a message.
+login needs `FLEET_USAGE_FILE` for it, the Codex login says it in each run. A repo with its own model never switches.
+
+#### When no model is left
+
+When a login is used up and no fallback is left, new runs on that login wait for its reset. Waiting is not a failed run and
+doesn't count towards `WORKER_TRY_LIMIT`. The Queue says which login a ticket waits for and until when, `OPS_HANDLE` gets one
+message, and runs on other logins go on. The waiting survives a restart when the queue is saved
+([drain.md](drain.md#storage-and-administration)). When the login doesn't say when it resets, the broker tries again after 5, 15
+and 30 minutes and then every hour (`USAGE_CAP_RETRY_DELAYS_S`). A new model, or a fallback switched on, counts for the
+waiting ones at once.
+
+A run that already did some work when the login ran out still fails with a message, and so does one on a server or an API key.
+With an empty `USAGE_CAP_RETRY_DELAYS_S` nothing waits.
 
 #### Who may change code
 

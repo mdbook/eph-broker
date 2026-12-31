@@ -9,15 +9,35 @@ sha256 matches the approved digest in approved-prompts.json. A missing entry or 
 PromptNotApproved and nothing spawns; changing a prompt means re-rendering it and signing the new
 digest.
 
+Instructions written on the Settings page are "yours/<class>". They and their signatures have a place of their own
+(config_paths.py) and pass the same gate. The broker never writes a signature: sign.py on the host does.
+
 Value-free: the gate compares hashes; it neither generates nor embeds a prompt.
 """
 import hashlib, json, os, logging
 
+import config_paths
+
 log = logging.getLogger("eph-broker.prompts")
+
+
+OWN = "yours"                           # the domain of what is written on the page
 
 
 class PromptNotApproved(Exception):
     pass
+
+
+# Characters that count as printable and still draw nothing: fillers, vowel signs without a shape, variation selectors.
+# Not all of category Mn, normal accents are in it. viewer/ask.py is installed without this file and has the same list
+# (tests/test_viewer_ask.py compares them).
+UNSEEN = frozenset("\u034f\u115f\u1160\u17b4\u17b5\u180b\u180c\u180d\u180f\u2800\u3164\uffa0").union(
+    map(chr, range(0xFE00, 0xFE10)), (chr(ord("\N{VARIATION SELECTOR-17}") + i) for i in range(240)))
+
+
+def unseen(c):
+    """Whether somebody who reads a text would not see this character. True for a line break and a tab too."""
+    return not c.isprintable() or c in UNSEEN
 
 
 def warn_ignored_site_copies(ignored, packaged_prompts_dir):
@@ -36,9 +56,9 @@ class PromptLoader:
         self.approved_path = approved_path
         self.domain = domain
 
-    def _read_approved(self):
+    def _read_approved(self, path=None):
         try:
-            with open(self.approved_path) as f:
+            with open(path or self.approved_path) as f:
                 return json.load(f)          # {"<domain>/<class>": "<sha256>"}
         except (OSError, ValueError):
             return {}
@@ -58,11 +78,31 @@ class PromptLoader:
                         "diff the configured prompts against the package for stale copies",
                         self.approved_path, ", ".join(drifted))
 
-    def sha256(self, prompt_class, domain=None):
+    def place(self, prompt_class, domain=None):
+        """(the file with the text, the file with its signature). A yours/ file in the prompts folder wins, as before the
+        page could write any."""
         d = domain or self.domain
         path = os.path.join(self.prompts_dir, d, f"{prompt_class}.md")
+        if d == OWN and not os.path.lexists(path):
+            return os.path.join(config_paths.own_prompts_dir(), d, f"{prompt_class}.md"), config_paths.own_approved_path()
+        return path, self.approved_path
+
+    def sha256(self, prompt_class, domain=None):
+        path, _ = self.place(prompt_class, domain)
         with open(path, "rb") as f:
             return hashlib.sha256(f.read()).hexdigest(), path
+
+    def read(self, prompt_class, domain=None):
+        """(state, the bytes): "ok" is signed, "new" never was, "changed" is another text than the signed one. Raises OSError
+        without a file."""
+        path, signed = self.place(prompt_class, domain)
+        with open(path, "rb") as f:
+            raw = f.read()
+        approved = self._read_approved(signed)
+        want = approved.get(f"{domain or self.domain}/{prompt_class}") if isinstance(approved, dict) else None
+        if want is None:
+            return "new", raw
+        return ("ok" if want == hashlib.sha256(raw).hexdigest() else "changed"), raw
 
     def load(self, prompt_class, domain=None):
         """Return the prompt text ONLY if its sha256 is the approved (signed-off) digest.
@@ -70,17 +110,17 @@ class PromptLoader:
         domain defaults to self.domain (for single-domain callers). Multi-domain
         callers thread the route's domain so both the prompts/<domain>/<class>.md path and the
         <domain>/<class> approved-prompts.json key resolve from that domain, not the frozen one.
+        The file is read once: the text that is returned is the text that was hashed.
         """
         d = domain or self.domain
-        digest, path = self.sha256(prompt_class, d)
-        approved = self._read_approved().get(f"{d}/{prompt_class}")
-        if approved is None:
+        state, raw = self.read(prompt_class, d)
+        if state != "ok":
+            digest, signed = hashlib.sha256(raw).hexdigest(), self.place(prompt_class, d)[1]
+            if state == "new":
+                raise PromptNotApproved(
+                    f"{d}/{prompt_class} has no approved sha256 in {signed} "
+                    f"(operator sign-off required before this prompt can run). computed={digest}")
             raise PromptNotApproved(
-                f"{d}/{prompt_class} has no approved sha256 in {self.approved_path} "
-                f"(operator sign-off required before this prompt can run). computed={digest}")
-        if approved != digest:
-            raise PromptNotApproved(
-                f"{d}/{prompt_class} sha256 mismatch: file={digest} approved={approved} "
+                f"{d}/{prompt_class} sha256 mismatch: file={digest}, not the one approved in {signed} "
                 f"- prompt changed since sign-off; refusing to run")
-        with open(path, encoding="utf-8") as f:
-            return f.read()
+        return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")

@@ -27,7 +27,7 @@ which of the built-in capabilities it gets. Start from `config/routes.example.js
 |---|---|---|
 | `id` | yes | Row name. Lowercase letters, digits and dashes, up to 40 characters. Can't reuse a built-in row's name. |
 | `match` | yes | `{"label": "..."}`, `{"assignee": "..."}` or both. Matching is exact and case-insensitive. With both, the ticket needs the assignee and the label. With `"any": true` beside them, one of the two is enough: the row starts on whichever comes first, and while that run waits or works the other one starts no second run. Once it has ended, a later edit of the ticket by a person starts the ticket again, as with every row, also when that edit adds the other one. `"tracker": "<connection>"` beside them names the [connection](trackers.md) they count in, Vikunja without it. A label never starts work from another connection. |
-| `prompt` | yes | `<domain>/<class>`, which means `prompts/<domain>/<class>.md`. It has to be signed in `approved-prompts.json` already. |
+| `prompt` | yes | `<domain>/<class>`, which means `prompts/<domain>/<class>.md`. `yours/<name>` is one that was [written on the Settings page](prompts.md#instructions-written-on-the-page). The file has to be there; until it is signed the row waits. |
 | `capability` | yes | `read`, `code` or `general` (below), or one of your own [site capabilities](#site-capabilities). |
 | `repo` | yes, or one of the next two | Absolute path to the repo the worker gets a throwaway worktree of. It has to be in `CODE_REPO_ALLOWLIST` or `GENERAL_REPO_ALLOWLIST` (see below). |
 | `repos` | instead of `repo` | A list of absolute paths, when a row may work in more than one repo, or in none ([below](#where-a-row-works)). Each one has to be in the same allowlists. |
@@ -211,7 +211,7 @@ edit or a `/rerun` does. A row with an `assignee` in its `match` is not started 
 The file is read once at startup. Restart the broker after you change it; `SIGHUP` doesn't reload it.
 
 Every problem stops the broker from starting, with a message naming the row and the field. That includes
-an unknown capability, an unsigned prompt, a prompt edited since it was signed, a repo outside the allowlist,
+an unknown capability, a prompt that is not there, a repo outside the allowlist,
 a label or assignee another row already matches, and a malformed file. Nothing is half-loaded. To check a
 file before a restart:
 
@@ -219,7 +219,9 @@ file before a restart:
 ROUTES_PATH=config/routes.json python3 -c "import routing"
 ```
 
-The prompt check runs again at every spawn, so editing a prompt after startup without re-signing it stops
-that row's workers from starting rather than running the new text.
+A row whose prompt is not signed, or was edited since it was signed, is loaded and waits. It never starts a worker: its tickets
+stay in the queue, the log has a `ROW-UNSIGNED` line, and every other row works on. Sign it with `eph-broker sign <domain>/<class>`
+([prompts.md](prompts.md#signing)) and the waiting tickets start, without a restart. The check runs again at every start of a
+worker, so a prompt edited after startup makes its row wait too rather than running the new text.
 
 Without a `routes.json` the routing table is exactly the built-in one.

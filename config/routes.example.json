@@ -1,5 +1,5 @@
 {
-  "_comment": "Copy to routes.json to add your own agent types. Each prompt must be rendered into prompts/<domain>/<class>.md and its sha256 signed in approved-prompts.json first. Restart the broker after editing; a bad file stops it from starting.",
+  "_comment": "Copy to routes.json to add your own agent types. Each prompt must be rendered into prompts/<domain>/<class>.md and signed with `eph-broker sign <domain>/<class>`; until then its row waits. Restart the broker after editing; a bad file stops it from starting.",
   "routes": [
     {
       "id": "docs",

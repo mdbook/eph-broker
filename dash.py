@@ -904,7 +904,9 @@ def _pending_view(key, p, now, held_by=None):
             "title": _event_title(p.get("events") or []),
             "arrived_age": _round(max(0.0, now - p["armed_at"])) if p.get("armed_at") is not None else None,
             "spawn_in": _round(max(0.0, (p.get("spawn_at") or now) - now)),
-            "held_by": list(held_by or [])}
+            "held_by": list(held_by or []),
+            **({"login": p["waits_for"], "login_until": round(p["spawn_at"]), "login_resets": bool(p.get("wait_known"))}
+               if p.get("waits_for") and p["spawn_at"] > now else {})}
 
 
 def _worker_items(broker):
@@ -2052,6 +2054,10 @@ function queueWhy(q, d){
   if(d.drain && (d.drain.recovery_subjects || []).length) return 'Launch recovery needs a decision';
   if(d.drain && d.drain.enabled) return 'Paused: broker draining';
   if(q.why) return q.why;
+  if(q.login){
+    const name = q.login[0].toUpperCase() + q.login.slice(1), t = stamp(q.login_until);
+    return q.login_resets ? 'Waits for the ' + name + ' login, which is used up until ' + t : 'The ' + name + ' login is used up, tries again at ' + t;
+  }
   if(q.spawn_in > 0) return 'Collecting events, ready in ' + dur(q.spawn_in);
   if((q.held_by || []).length) return 'Held behind same-repo follow-up(s): ' + q.held_by.join(', ');
   return 'Awaiting admission: dispatch policy, group limits and capacity apply';

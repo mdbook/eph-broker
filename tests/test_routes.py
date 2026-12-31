@@ -104,6 +104,21 @@ def refused(routes, needle, **site_kw):
     raise AssertionError(f"expected RoutesConfigError containing {needle!r}")
 
 
+def waiting(site, row_key="docs"):
+    """What the row waits for while the broker runs with this site."""
+    with patch.object(routing, "PROFILES", table(site.load())), patch.dict(os.environ, {
+            "PROMPTS_DIR": site.prompts_dir, "APPROVED_PROMPTS": site.approved}):
+        return routing.waits_for_signature(row_key)
+
+
+def waits(routes, name, **site_kw):
+    s = Site(routes, **site_kw)
+    try:
+        assert waiting(s, routes[0]["id"]) == name
+    finally:
+        s.close()
+
+
 def table(extra):
     return routing._with_config_routes(routing._build_profiles(), extra)
 
@@ -262,20 +277,25 @@ def test_unknown_or_unsupported_capability_refused():
     ok("capability outside read/code/general (incl. built-in-only ones and case variants) refuses the file")
 
 
-def test_unsigned_or_changed_prompt_refused():
-    refused([row()], "not signed", unsigned=("docs/agent",))
-    s = Site([row()])
+def test_unsigned_or_changed_prompt_waits():
+    waits([row()], "docs/agent", unsigned=("docs/agent",))
+    s = Site([row(), row(id="other", match={"label": "eph:other"}, prompt="docs/other")],
+             prompts={"docs/agent": "You write docs.\n", "docs/other": "Other.\n"})
     try:
+        assert waiting(s) == "" == waiting(s, "code") == waiting(s, "nothing")
         with open(os.path.join(s.prompts_dir, "docs", "agent.md"), "a") as f:
             f.write("one more line\n")                       # edited after sign-off
-        try:
-            s.load(); raise AssertionError("edited prompt must be refused")
-        except RoutesConfigError as e:
-            assert "mismatch" in str(e), e
+        assert waiting(s) == "docs/agent" and waiting(s, "other") == ""
+        # the row stays in the table, or its ticket would go to a catch-all row that may do more
+        assert classify(table(s.load()), labels=["eph:docs", "eph:general"]) == "docs"
+        with open(s.approved, "w") as f:
+            f.write("[]")                                    # a file that says nothing signs nothing
+        assert waiting(s) == "docs/agent"
     finally:
         s.close()
     refused([row(prompt="docs/missing")], "missing")
-    ok("unsigned prompt, a prompt edited after signing, and a missing prompt file all refuse the file")
+    ok("a row with an unsigned prompt, or one edited after signing, is loaded and waits; a missing prompt file still "
+       "refuses the file")
 
 
 def test_bad_rows_refused():
@@ -325,6 +345,8 @@ def test_bad_rows_refused():
             json.dump({"routes": [row()]}, f)
         with open(os.path.join(s.prompts_dir, "docs", "agent.md"), "wb") as f:
             f.write(b"\xff not utf-8\n")
+        with open(s.approved, "w") as f:
+            json.dump({"docs/agent": hashlib.sha256(b"\xff not utf-8\n").hexdigest()}, f)
         try:
             s.load(); raise AssertionError("non-UTF-8 prompt must be refused")
         except RoutesConfigError as e:

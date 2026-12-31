@@ -105,6 +105,7 @@ class Broker:
             liveness=SimpleNamespace(cancel=lambda key, why: 0 if key in live else None),
             route_stamps={KEY: row}, module_host=host, set_drain=Mock(return_value={"enabled": True}), rejected=0,
             echo_guard=SimpleNamespace(dropped=0), ingest=Mock(return_value=None), move_to_front=done,
+            restart=SimpleNamespace(status=lambda: {"ok": True}),
             reconcile_recovery=done, ops_rerun=Mock(side_effect=done), _ticket=lambda ref: SimpleNamespace(assignees=[], labels=[]),
             drain_status=lambda: {"error": "", "recovery_required": 0, "dispatching": False, "live_workers": 1,
                                   "recovery_subjects": [KEY]})
@@ -527,7 +528,10 @@ CASES = (
     ("POST", "/actions/setup", {}, (401, 401, 403, 403, 403, 403, 409, 403)),
     ("POST", "/actions/setup-undo", {}, (401, 401, 403, 403, 403, 403, 409, 403)),
     ("POST", "/actions/setup-import", {}, (401, 401, 403, 403, 403, 403, 409, 403)),
+    ("GET", "/actions/setup-restart", None, (401, 401, 403, 403, 403, 403, 200, 403)),
+    ("POST", "/actions/setup-restart", {}, (401, 401, 403, 403, 403, 403, 400, 403)),       # it says neither start nor cancel
     ("POST", "/actions/setup-model-test", {}, (401, 401, 403, 403, 403, 403, 400, 403)),    # 400: it names no address
+    ("POST", "/actions/setup-check", {"ticket": 7}, (401, 401, 403, 403, 403, 403, 400, 403)),
     ("POST", "/actions/setup-test", {"name": "nothing"}, (401, 401, 403, 403, 403, 403, 404, 403)),   # no such connection
     ("POST", "/actions/made-up", {}, (404,) * 8),
     ("POST", "/access/pane-pass", {"agent": "willow"}, (401, 401, 403, 403, 403, 200, 200, 404)),

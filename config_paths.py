@@ -4,6 +4,10 @@ BROKER_CONFIG_DIR selects operator config, not signed release content. It is a b
 setting supplied by the service environment, not by a file inside the directory it selects.
 Prompts and approvals default to the package; only PROMPTS_DIR and APPROVED_PROMPTS replace
 those paths. Source checkouts retain their in-tree config defaults.
+
+What the owner writes on the Settings page has two places of its own. The broker writes the text in the config directory.
+Its signature is in a file that the broker only reads, beside the signatures of the package by default, where the user of
+the service has no right to write in an RPM installation and where an upgrade leaves it alone.
 """
 import os
 import subprocess
@@ -23,6 +27,15 @@ def prompts_dir():
 
 def approved_path():
     return os.getenv("APPROVED_PROMPTS") or os.path.join(HERE, "approved-prompts.json")
+
+
+def own_prompts_dir():
+    return os.path.join(config_dir(), "instructions")
+
+
+def own_approved_path():
+    return os.getenv("APPROVED_OWN_PROMPTS") or os.path.join(os.path.dirname(os.path.realpath(approved_path())),
+                                                             "approved-own-prompts.json")
 
 
 def ignored_site_prompt_copies():

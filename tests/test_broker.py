@@ -5809,7 +5809,7 @@ def _assert_prompt_hash_gate(prompt_class, domain):
             pass
     # Simulate the later operator sign-off in memory, never in the real approval file.
     fixture_loader = PromptLoader(prompt_dir, approved_path)
-    fixture_loader._read_approved = lambda: {key: digest}
+    fixture_loader._read_approved = lambda path=None: {key: digest}
     assert fixture_loader.load(prompt_class, domain) == text
     return text
 
@@ -16134,6 +16134,9 @@ for(const drain of [{enabled: true, durable: true}, {enabled: false, durable: tr
   assert.equal(dom['q-wait-drain'].hidden, !paused);
   assert.equal(allRuns(d, D).filter(r => r.grp === 'waiting').length, 3);
 }
+const used = {key: 'vikunja:task:9010', spawn_in: 900, login: 'claude', login_until: d.now + 900, login_resets: true};
+assert.equal(queueWhy(used, {drain: null}), 'Waits for the Claude login, which is used up until ' + stamp(d.now + 900));
+assert.equal(queueWhy({...used, login_resets: false}, {drain: null}), 'The Claude login is used up, tries again at ' + stamp(d.now + 900));
 '''
     result = subprocess.run([node, "-e", js + harness], capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
@@ -16651,6 +16654,10 @@ def test_dash_queue_preview_metadata_and_stages():
     now = 1800000000
     event = {'title': 'Fix <unsafe> ticket'}
     assert dash._pending_view('vikunja:task:9001', {'events': [event], 'armed_at': now - 20}, now)['arrived_age'] == 20
+    waits = {'events': [event], 'spawn_at': now + 60, 'waits_for': 'codex', 'wait_known': True}
+    shown = dash._pending_view('vikunja:task:9001', waits, now)
+    assert (shown['login'], shown['login_until'], shown['login_resets']) == ('codex', round(now + 60), True)
+    assert 'login' not in dash._pending_view('vikunja:task:9001', {**waits, 'spawn_at': now}, now), 'its turn has come'
     row = dash._live_view('vikunja:task:9002', {'events': [event], 'admitted_at': now - 50}, now)
     assert row['title'] == event['title'] and row['arrived_age'] == 50
     assert dash._live_view('old', {}, now)['arrived_age'] is None

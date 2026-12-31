@@ -90,9 +90,28 @@ def unread_delay(fails):
     return UNREAD_BACKOFF[min(fails, len(UNREAD_BACKOFF)) - 1]
 
 
-def awaiting_ticket(pending, now=None):
-    """Is this pending entry waiting out the delay after a failed ticket read? It then holds up nobody else."""
-    return bool(pending.get("unread")) and (time.time() if now is None else now) < pending["spawn_at"]
+# What an entry keeps over its tries on a used-up login.
+LOGIN_WAIT_FIELDS = ("wait_tries", "wait_since", "wait_policy")
+
+
+def read_delays(text):
+    """The comma list of USAGE_CAP_RETRY_DELAYS_S. ValueError when one is no number of seconds above 0."""
+    delays = tuple(float(part) for part in str(text or "").split(",") if part.strip())
+    if not all(math.isfinite(d) and d > 0 for d in delays):
+        raise ValueError("every delay must be a number of seconds above 0")
+    return delays
+
+
+# A run whose login is used up waits for the reset. Without a known reset time it is tried again after these delays
+# (seconds, the last repeats). Empty: a used-up login fails the run, and that run counts towards WORKER_TRY_LIMIT.
+USAGE_CAP_RETRY_DELAYS_S = read_delays(os.getenv("USAGE_CAP_RETRY_DELAYS_S", "300,900,1800,3600"))
+
+
+def set_aside(pending, now=None):
+    """Does this pending entry wait out the delay after a failed ticket read, or for a used-up login? It then holds up
+    nobody else."""
+    return bool(pending.get("unread") or pending.get("waits_for")) and (
+        time.time() if now is None else now) < pending["spawn_at"]
 
 
 def worker_try_limit():
@@ -137,6 +156,16 @@ def row_paused(row):
     below it go on, and so does what already runs."""
     from routing_overrides import OVERRIDES
     return OVERRIDES.extra(row).get("paused") is True
+
+
+def row_unsigned(row):
+    """The instructions that this row waits for, "" when it doesn't. Its work waits in the queue like that of a paused row."""
+    import routing
+    return routing.waits_for_signature(row) if row else ""
+
+
+def row_waits(row):
+    return row_paused(row) or bool(row_unsigned(row))
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 log = logging.getLogger("eph-broker.coalescer")
@@ -377,6 +406,7 @@ class Coalescer:
     def __init__(self, adapter=None, on_close=None, completed_path=None, row_of=None, emit=None, state_store=None,
                  restore_row=None, slots=None, held=None):
         self.slots = slots
+        self.stopped = False   # without a journal: nothing starts any more, the broker restarts when the last run ends
         self.held = held or (lambda key: False)   # key -> is a hold recorded for it (app: _held_tickets)
         # key to route row key (app: the ingest route_stamps), for the ROW_CONCURRENCY cap. None means no cap.
         self.row_of = row_of
@@ -522,6 +552,71 @@ class Coalescer:
         self._emit_finished(key, "rejected", w)
         return fails
 
+    def login_waits(self, login=None, now=None):
+        """{login: until} of the logins that work in the queue waits for, or the one time (0 for none) with `login`.
+        It is read off the waiting entries, so it survives a restart with them and ends with the last one."""
+        now = time.time() if now is None else now
+        out = {}
+        with self.lock:
+            for p in self.pending.values():
+                if p.get("waits_for") and p["spawn_at"] > now:
+                    out[p["waits_for"]] = max(p["spawn_at"], out.get(p["waits_for"], 0))
+        return out if login is None else out.get(login, 0)
+
+    def wait_for_login(self, key, login, until=None, restore=None, policy=None):
+        """Put an unstarted launch, or one that its used-up login refused, back into pending until the login resets.
+
+        `until` is the time the login said, None when it is not known: then growing delays count. Who comes while others
+        wait for the same login joins them. restore() puts back what the first turn already took out of the journal and
+        commits together with the move. `policy` names the choice of models that led here (recheck_logins). Returns "first" when nobody waited for this login yet, "again" when somebody did
+        or this ticket did before, "gone" when a drain or a hold settled it, None when there is no open launch."""
+        now = time.time()
+        with self.lock:
+            w = self.live.get(key)
+            if w and w["state"] == "parking":
+                return "gone"
+            if not w or w["state"] != "open_running" or not USAGE_CAP_RETRY_DELAYS_S:
+                return None
+            if self.held(key):
+                w["fwd_buffer"] = []                     # else settle_self arms the ticket again with these
+                log.info("LOGIN-WAIT DROP key=%s: the ticket is on hold", key)
+                return "gone"
+            mates = [p for p in self.pending.values() if p.get("waits_for") == login and p["spawn_at"] > now]
+            tries, known = int(w.get("wait_tries") or 0), until is not None and until > now
+            if known:
+                tries = 0
+                for p in mates:                          # the time is known now, so it counts for all of them
+                    p.update(spawn_at=until, wait_known=True, wait_tries=0)
+            elif mates:
+                last = max(mates, key=lambda p: p["spawn_at"])
+                until, known = last["spawn_at"], bool(last.get("wait_known"))
+                # the longer interval stays, whoever of them was refused first
+                tries = 0 if known else max(tries, int(last.get("wait_tries") or 0))
+            else:
+                until = now + USAGE_CAP_RETRY_DELAYS_S[min(tries, len(USAGE_CAP_RETRY_DELAYS_S) - 1)]
+                tries += 1
+            since = w.get("wait_since")
+            self._unlaunch(key, w, {"waits_for": login, "wait_known": known, "wait_tries": tries,
+                                    "wait_since": since or now, "wait_policy": policy, "unread": 0, "unread_since": None,
+                                    "spawn_at": until}, before=restore)
+            log.info("LOGIN-WAIT key=%s: the %s login is used up, waits until %s%s", key, login,
+                     time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(until)), "" if known else " (a new try)")
+        self._emit_finished(key, "waiting", w)
+        return "again" if mates or since else "first"
+
+    def recheck_logins(self, policy):
+        """What waits for a login under another choice of models than `policy` gets its next look now: maybe there is a
+        fallback for it. Returns how many."""
+        now = time.time()
+        with self.lock:
+            waiting = [p for p in self.pending.values()
+                       if p.get("waits_for") and p["spawn_at"] > now and p.get("wait_policy") != policy]
+            for p in waiting:
+                p["spawn_at"] = now
+            if waiting:
+                self._save_pending()
+        return len(waiting)
+
     def move_launch(self, key, events=(), requeue=None):
         """An unstarted launch whose ticket now belongs to another row leaves this one: back into pending with
         `events` added, for the row the caller has just stamped, or out of the coalescer when requeue() stores what
@@ -536,9 +631,9 @@ class Coalescer:
         self._emit_finished(key, "rejected", w)
         return True
 
-    def _unlaunch(self, key, w, fields, requeue=None):
+    def _unlaunch(self, key, w, fields, requeue=None, before=None):
         """Caller holds self.lock and `w` is the open, unstarted live[key]. Move it back into pending with `fields`
-        set, or call requeue() instead. Uses the drain's parking tombstone: the setup thread's settle_self then
+        set, or call requeue() instead. before() writes in the same transaction. Uses the drain's parking tombstone: the setup thread's settle_self then
         drops only the live entry."""
         pending, active = self.pending, self.active_intents
         entry = {"armed_at": time.time(), **active.get(key, {}), "events": list(w["events"]), **fields}
@@ -547,6 +642,8 @@ class Coalescer:
             entry["row"] = row
         try:
             with self._retirement_transaction():
+                if before is not None:
+                    before()
                 if requeue is None:
                     self.pending = {**pending, key: entry}
                 else:
@@ -650,13 +747,19 @@ class Coalescer:
         _append_raw(key, evt)
         return key
 
+    def held_up(self):
+        """What keeps every new run back: "journal" (it can't be written), "draining" or "recovery", "" when nothing does."""
+        if not self.state_store:
+            return ""
+        return ("journal" if self.state_store.error else "draining" if self.state_store.get("draining", False)
+                else "recovery" if self.recovery else "")
+
     def tick(self):
         now = time.time()
         with self.lock:                                  # same lock as on_event -> handoff is atomic
             n_pending = len(self.pending)                # persist below iff a spawn fired/dropped
             priority = reviews_first()
-            blocked = self.state_store and (self.state_store.error or self.state_store.get("draining", False)
-                                           or self.recovery)
+            blocked = self.stopped or self.held_up()
             if priority and not blocked:
                 self._queue_dispatch_contexts()
             order, contexts, held_by = self._dispatch_order() if priority and not blocked else (
@@ -676,10 +779,9 @@ class Coalescer:
                     held.discard(front)  # explicit operator choice supersedes advisory review/fairness hints
             self._followup_held.intersection_update(held_by.keys() & held)
             for key in order:                            # leading-edge: initial window elapsed -> spawn ONE
-                if self.state_store and (self.state_store.error or self.state_store.get("draining", False)
-                                         or self.recovery):
+                if self.stopped or self.held_up():
                     break
-                if awaiting_ticket(self.pending[key], now):
+                if set_aside(self.pending[key], now):
                     continue
                 if self.state_store and not priority and now < self.pending[key]["spawn_at"]:
                     break  # durable admission is FIFO; no overtaking a debounce/capped head
@@ -719,12 +821,14 @@ class Coalescer:
                     if self._row_capped(key):      # row at its ROW_CONCURRENCY cap: stay queued
                         if self.slots:
                             self.slots.defer(key)
-                        if self.state_store and not priority and not row_paused(
+                        if self.state_store and not priority and not row_waits(
                                 self.row_of(key) or self.pending[key].get("row")):
                             break       # a full row holds the line, a paused one steps out of it
                         continue
                     self._row_queued.discard(key)
                     pending = self.pending.pop(key)
+                    pending.pop("waits_for", None)   # it has its turn now, whether the login works shows
+                    pending.pop("wait_known", None)
                     if self.restore_row and pending.get("row"):
                         self.restore_row(key, pending["row"])
                     if self.state_store:
@@ -743,6 +847,7 @@ class Coalescer:
                         self._would_spawn(key, pending["events"], now)
                         if pending.get("unread"):    # the delay keeps growing over failed reads in a row
                             self.live[key].update(unread=pending["unread"], unread_since=pending.get("unread_since"))
+                        self.live[key].update({f: pending[f] for f in LOGIN_WAIT_FIELDS if pending.get(f)})
                         if key in contexts:
                             repo, followup = contexts[key]
                             self.live[key]["dispatch"] = (repo, followup)
@@ -868,7 +973,7 @@ class Coalescer:
         # Keep blocker identities as well as repos so all operator surfaces explain the same rule.
         followups = {}
         for key, (repo, followup) in contexts.items():
-            if repo and followup and key not in self.completed and not awaiting_ticket(self.pending[key]):
+            if repo and followup and key not in self.completed and not set_aside(self.pending[key]):
                 followups.setdefault(repo, set()).add(key)
         for key, w in self.live.items():
             repo, followup = w.get("dispatch") or (None, False)
@@ -922,6 +1027,12 @@ class Coalescer:
             if log_hold and key not in self._row_queued:
                 self._row_queued.add(key)
                 log.info("ROW-PAUSED key=%s: row %r is paused -> queued", key, row)
+            return True
+        unsigned = row_unsigned(row)
+        if unsigned:
+            if log_hold and key not in self._row_queued:
+                self._row_queued.add(key)
+                log.info("ROW-UNSIGNED key=%s: row %r waits, %s is not signed -> queued", key, row, unsigned)
             return True
         caps = row_concurrency()
         for group in _cap_groups(row, caps):
@@ -1123,6 +1234,11 @@ class Coalescer:
             if consume:
                 self.state_store.put("code_continuations", {**used, key: {"consumed": True}})
             return context
+
+    def restore_continuation(self, key, context):
+        """The first turn that consumed it was refused by a used-up login: the next one gets it. Caller holds self.lock."""
+        used = self.state_store.get("code_continuations", {})
+        self.state_store.put("code_continuations", {**used, key: {**context, "consumed": False}})
 
     def finish_close(self, key):
         """After the lock-free teardown, set closed and pop UNDER LOCK. Returns the popped record (its
@@ -1460,6 +1576,8 @@ class Coalescer:
         Each row carries its first-arm time; a row older than PENDING_MAX_AGE is dropped (logged) so a
         ticket closed/unassigned during a long outage never spawns. A legacy 2-field row (older file format, written
         by the process just replaced) has no arm time and is treated as armed now.
+        A row that waits for a used-up login has a 4th field with what it waits for. It keeps its time and never goes
+        stale: the wait is the broker's own.
         Also, armed_at must be finite with -PENDING_FUTURE_SKEW <= age <= PENDING_MAX_AGE (a future/NaN arm
         time would otherwise never age out); anything else is dropped with a WARN. Each row is parsed in its own
         try/except, so one malformed row is logged and dropped while the good rows still restore."""
@@ -1477,6 +1595,13 @@ class Coalescer:
                     if not events:
                         continue
                     events = list(events)
+                    waits = dict(row[3]) if len(row) > 3 and row[3] else {}
+                    if waits:
+                        spawn_at = float(waits["spawn_at"])
+                        if not math.isfinite(spawn_at) or not isinstance(waits.get("waits_for"), str):
+                            raise ValueError("no time to wait until")
+                        self.pending[key] = {**waits, "events": events, "armed_at": armed_at, "spawn_at": spawn_at}
+                        continue
                     age = now - armed_at
                     if not math.isfinite(age) or age < -PENDING_FUTURE_SKEW:
                         log.warning("PENDING-BAD drop key=%s: armed_at=%r not a finite past time, not re-armed",
@@ -1523,9 +1648,10 @@ class Coalescer:
                 os.makedirs(d, exist_ok=True)
             tmp = self.pending_path + ".tmp"
             with open(tmp, "w") as f:
-                now = time.time()                        # rows are [key, events, armed_at]
-                json.dump([[k, p["events"], p.get("armed_at", now)] for k, p in self.pending.items()
-                           if not k.startswith("zulip:")], f)
+                now = time.time()                        # rows are [key, events, armed_at], and the wait if there is one
+                json.dump([[k, p["events"], p.get("armed_at", now)] + (
+                    [{f: p[f] for f in ("waits_for", "wait_known", "spawn_at", *LOGIN_WAIT_FIELDS) if f in p}]
+                    if p.get("waits_for") else []) for k, p in self.pending.items() if not k.startswith("zulip:")], f)
                 f.flush(); os.fsync(f.fileno())
             os.replace(tmp, self.pending_path)
             _fsync_dir(self.pending_path)

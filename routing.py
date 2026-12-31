@@ -2785,8 +2785,9 @@ def _builtin_row_keys():
 def load_config_routes(path=None, prompts_dir=None, approved_path=None, site_caps=None):
     """Read routes.json (or the broker.yaml `routes:` list) and return its rows as PROFILES entries, in file order.
     No file -> [] (the built-in table, unchanged). Any problem -> RoutesConfigError naming the row and field; nothing is half-loaded.
-    Each row's prompt must already be signed: it is loaded through PromptLoader (the same sha256 gate a spawn
-    uses), so an unsigned or edited prompt fails here at load and again at every spawn."""
+    A row whose prompt is not signed, or was changed afterwards, is loaded and waits: it still takes its tickets, so none
+    falls through to a row with other rights, and the queue keeps them (waits_for_signature). Every spawn passes the same
+    sha256 gate again."""
     from prompts import PromptLoader, PromptNotApproved
     site_caps = SITE_CAPABILITIES if site_caps is None else site_caps
     rows = None if path or os.getenv("ROUTES_PATH") else site_env.section("routes")   # an explicit path wins
@@ -2876,8 +2877,9 @@ def load_config_routes(path=None, prompts_dir=None, approved_path=None, site_cap
             raise RoutesConfigError(f"{where}: prompt domain {domain!r} is reserved for a built-in row")
         try:
             loader.load(prompt_class, domain)
-        except PromptNotApproved as e:
-            raise RoutesConfigError(f"{where}: prompt not signed: {e}")
+        except PromptNotApproved:
+            log.warning("routes: %s waits, its instructions need a signature. Run on the host: eph-broker sign %s", rid,
+                        row["prompt"])
         except (OSError, UnicodeDecodeError) as e:
             raise RoutesConfigError(f"{where}: prompt file missing or unreadable ({e})")
         workdir, repos = row.get("workdir"), row.get("repos")
@@ -2955,6 +2957,28 @@ def load_config_routes(path=None, prompts_dir=None, approved_path=None, site_cap
             (assignee, _assignee_signal_predicates) if assignee else (label, _exact_label_signal_predicates)
         entries.append((ns, signal, route, _only_from(tracker, factory) if own else factory))
     return entries
+
+
+def waits_for_signature(row_key):
+    """The name of the instructions that this row waits for, "" when it can start. Only the rows from the config wait, a
+    built-in one refuses at its start. It is asked again each time, so a signature counts at once. Instructions that were
+    saved for the row and only count after a restart hold it too: nobody has read them yet."""
+    from prompts import PromptLoader
+    names = ["%s/%s" % (e[2].domain, e[2].prompt_class) for e in PROFILES if e[2].from_config and e[2].row_key == row_key]
+    if not names:
+        return ""
+    saved = (site_env.SAVED.values or {}).get("routes")
+    names += [r["prompt"] for r in saved if isinstance(r, dict) and r.get("id") == row_key and isinstance(r.get("prompt"), str)
+              ] if isinstance(saved, list) and not os.getenv("ROUTES_PATH") else []
+    loader = PromptLoader(config_paths.prompts_dir(), config_paths.approved_path())
+    for name in dict.fromkeys(names):
+        domain, _, prompt_class = name.partition("/")
+        try:
+            if loader.read(prompt_class, domain)[0] != "ok":
+                return name
+        except OSError:
+            return name
+    return ""
 
 
 def _only_from(name, factory):

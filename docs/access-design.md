@@ -254,6 +254,8 @@ a new route that somebody forgot can't leak. Tests walk the same table.
 | `POST /actions/drain` | `broker.pause` | |
 | `POST /actions/settings` | `broker.settings` | |
 | `POST /actions/setup`, `/actions/setup-undo`, `/actions/setup-import` | `broker.setup` | A setting that says who gets in also needs `broker.roles` |
+| `GET /actions/setup-restart`, `POST /actions/setup-restart` | `broker.setup` | What a restart waits for, and starting or cancelling it |
+| `POST /actions/setup-check` | `broker.setup` | Why a ticket does not start. A ticket whose kind and repo aren't in reach of `work.see` gets the answer of one that doesn't exist, and only people with `work.see` on everything can search for tickets |
 | `POST /actions/setup-test` | `broker.setup` | One real call with a connection's token. The answer never has a secret in it |
 | `POST /actions/module_reload` | `broker.modules` | |
 | `GET /access`, `/access/file` | `broker.roles` | New: the data of the page, and the file as it is |

@@ -20,7 +20,7 @@ The 7 constraints:
                                           max-forwards/resumes 10 (counter).
   7. session rotation                  -> after 20 turns OR ~120k tokens: drop --resume, start fresh session.
 """
-import html, importlib.util, inspect, json, os, queue, re, shlex, shutil, subprocess, sys, tempfile, threading, time, uuid, logging, weakref
+import hashlib, html, importlib.util, inspect, json, os, queue, re, shlex, shutil, subprocess, sys, tempfile, threading, time, uuid, logging, weakref
 from contextlib import contextmanager
 from datetime import datetime
 from urllib.parse import urlsplit
@@ -81,7 +81,7 @@ class WorkerSpawnFailed(OSError):
 
 
 class WorkerParked(Exception):
-    """Drain returned this setup attempt to pending before any worker turn."""
+    """This attempt went back to pending: a drain took it before any worker turn, or its login is used up."""
 
 
 # MR-reviewer: box-local scratch root for the throwaway review worktree (checked out at the MR
@@ -100,6 +100,7 @@ CHAT_FALLBACK_REPLY = ("Sorry, I couldn't finish that one (the worker produced n
 # guarded broker reply path) instead of going silent.
 CHAT_LIMIT_REPLY = ("I've hit my limit for this conversation, so I've stopped here. "
                     "DM me again to start fresh.")
+CHAT_WAIT_REPLY = "I'm out of model usage right now. I'll answer when my limit resets."
 
 # Postmortem capture of a FAILED turn (non-zero exit or parse miss). The raw stdout/stderr of that turn
 # is written, size-capped, under the broker state dir. Explicit TURN_CAPTURE_DIR wins; else it sits beside an
@@ -334,10 +335,12 @@ def _detect_turn_cap(raw):
 def classify_try(worker, last_env, error):
     """How one finished run counts toward the per-ticket try limit: None (not a try), or
     (failed, reason). Only a launched harness process is a try: a spawn-time reject, a drain park or a
-    ticket-done drop never started one. An API-overload give-up is transient and not counted. A failed try is a
+    ticket-done drop never started one. An API-overload give-up is transient and not counted, nor is a run that its
+    used-up login refused and that waits for the reset. A failed try is a
     crash (the run raised), a wall-clock kill, or an exit without a result envelope (a turn-cap stop included).
     Any parsed result, done or blocked, is a success."""
-    if worker is None or not getattr(worker, "process_started", False) or getattr(worker, "api_overloaded", False):
+    if (worker is None or not getattr(worker, "process_started", False) or getattr(worker, "api_overloaded", False)
+            or getattr(worker, "waits_for", None)):
         return None
     if error is not None:
         return True, f"crash: {type(error).__name__}"
@@ -3203,6 +3206,7 @@ class CCAdapter(Adapter):
         self._comment_respawn_queue = {}
         self._inbox_push_alerts = {}              # inbox repo -> {failure cause: time of its last alert}; _push_inbox_repo
         self._review_refusals = {}                # MR review key -> refusal reason already on its ticket
+        self._seeds = {}                          # subject_key -> what its first turn took out of the queues (_keep_seed)
         self._model_choice = {}                   # subject_key -> model for its next run (queue_model_choice)
         self.places = None                        # places.Places, set by the broker (see _note_place)
         # The startup sweep used to run HERE (once per CCAdapter construction),
@@ -3302,10 +3306,109 @@ class CCAdapter(Adapter):
                     self.state_store.put("comment_respawn", {k: v for k, v in self._comment_respawn_queue.items()
                                                              if k != key})
                     self.state_store.put("repo_rerun", {k: v for k, v in self._repo_rerun.items() if k != key})
-                self._comment_respawn_queue.pop(key, None)
-                self._repo_rerun.pop(key, None)
+                self._keep_seed(key, comments=self._comment_respawn_queue.pop(key, None),
+                                rerun=self._repo_rerun.pop(key, None))
             with self._lock:
                 self._unstarted.discard(key)
+
+    def _keep_seed(self, key, **taken):
+        """Remember what the first turn took out of the queues, for a login that refuses that turn (_restore_seed)."""
+        with self._lock:
+            self._seeds[key] = {**self._seeds.get(key, {}), **{k: v for k, v in taken.items() if v}}
+
+    def _restore_seed(self, key):
+        """Put back what _keep_seed remembers, before anything that came in since. Caller holds coalescer.lock."""
+        seed = self._seeds.get(key, {})
+        store = getattr(self, "state_store", None)
+        comments, rerun = dict(self._comment_respawn_queue), dict(self._repo_rerun)
+        if seed.get("comments"):
+            comments[key] = seed["comments"] + comments.get(key, [])
+        if seed.get("rerun"):
+            rerun[key] = seed["rerun"] + ("\n" + rerun[key] if rerun.get(key) else "")
+        if store:
+            store.put("comment_respawn", comments)
+            store.put("repo_rerun", rerun)
+            if seed.get("continuation"):
+                self.coalescer.restore_continuation(key, seed["continuation"])
+        self._comment_respawn_queue, self._repo_rerun = comments, rerun
+        if seed.get("choice") and not store:             # with a journal the launch intent carries the pick
+            self._model_choice = {key: seed["choice"], **self._model_choice}
+
+    def _models_policy(self):
+        """Short name of the settings that say which models a run can go on with."""
+        from routing_overrides import _MODEL_FIELDS, OVERRIDES
+        saved = OVERRIDES.reload()
+        rows = {name: {k: v for k, v in row.items() if k in _MODEL_FIELDS}
+                for name, row in saved.get("rows", {}).items() if isinstance(row, dict)}
+        said = [USAGE_CAP_FALLBACK_ENABLED, USAGE_CAP_FALLBACK_CHAIN, routing._NATIVE_FALLBACK_MODEL, saved.get("models"), saved.get("repo_model_pins"), rows]
+        return hashlib.sha256(json.dumps(said, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+    def recheck_logins(self):
+        """The scheduler asks on each tick: a new fallback, or another model, ends the wait for a used-up login."""
+        if self.coalescer is not None and self.coalescer.login_waits():
+            n = self.coalescer.recheck_logins(self._models_policy())
+            if n:
+                log.info("LOGIN-WAIT: the models changed, %d waiting run(s) are tried now", n)
+
+    def _wait_if_used_up(self, worker, route):
+        """Before the first turn: every model this run could use is on a login that others wait for already, so it waits
+        with them and nothing is started. Raises WorkerParked then."""
+        waits = self.coalescer.login_waits() if self.coalescer is not None else {}
+        if not waits:
+            return
+        logins = {self._login_of(on) for on in self._candidates(worker, route)}
+        if logins and all(login in waits for login in logins):
+            # without a time: `waits` has guessed ones too, and the queue knows which of them the login really said
+            self._wait_for_login(worker, min(logins, key=waits.get), {})
+
+    @staticmethod
+    def _login_of(route):
+        """claude or codex for the login a run on this route uses, "" when its model has a key of its own."""
+        return "codex" if getattr(route, "adapter", "cc") == "codex" else models.login_of(getattr(route, "backend", "") or "")
+
+    def _waited(self, key):
+        """Whether this run waited for a used-up login before, so what it says at its start is on the ticket already."""
+        if self.coalescer is None:
+            return False
+        with self.coalescer.lock:
+            return bool((self.coalescer.live.get(key) or {}).get("wait_since"))
+
+    def _wait_or_go_on(self, worker, refused, resume):
+        """After a turn that its used-up login refused and that has no fallback left: `refused` is {login: raw output}.
+        A new run without any work done goes back to the queue (WorkerParked). Everything else returns, and the caller
+        reports it as a failure."""
+        if (self.coalescer is None or resume or getattr(worker, "forwards", 0) or getattr(worker, "done", False)
+                or not refused or getattr(worker, "worked", False)):
+            return
+        until = {login: models.resets_at(login, raw) for login, raw in refused.items()}
+        login = min(until, key=lambda name: until[name] or float("inf"))
+        self._wait_for_login(worker, login, until)
+
+    def _wait_for_login(self, worker, login, until):
+        with self.coalescer.lock:                        # the policy and the move belong together
+            waited = self._waited(worker.key)
+            how = self.coalescer.wait_for_login(worker.key, login, until.get(login),
+                                                lambda: self._restore_seed(worker.key), self._models_policy())
+        if how is None:
+            return
+        # whoever wrote hears it once per wait, also when others wait for this login already; ops hear once per login
+        worker.waits_for, worker.waits_first = login, how != "gone" and not waited
+        if how == "first":
+            at = self.coalescer.login_waits(login)
+            when = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(at)) if at else "soon"
+            self._alert_ops(f"the {login.capitalize()} login is used up and no fallback model is left: new runs on it wait. "
+                            f"Next try {when}", subject=f"login:{login}")
+        raise WorkerParked()
+
+    def _note_work(self, worker, items):
+        """After a turn: did this run do anything yet? A run cut off in the middle has changes in its tree, and one that
+        was refused at the start has none."""
+        try:
+            tokens = parse_cli_json(getattr(worker, "last_output", None))[2]
+        except Exception:                                # no wrapper: a crash or a kill, which is no plain refusal
+            tokens = 1
+        if tokens or (getattr(worker, "items", None) or 0) > items:
+            worker.worked = True
 
     def _acquire_wait(self, key, lock, reason, cancellable=True):
         """Expose a blocked acquisition without changing the coalescer's synchronization token."""
@@ -4523,6 +4626,38 @@ class CCAdapter(Adapter):
             self._alert_ops(f"code worker {key} parked: {alert}", subject=notify.tag("answer", f"reject:{key}"))
         return None, None
 
+    def _refuse_no_repo(self, key, run_id):
+        """A code ticket that names no repo -> no worker, never a default. The ticket and ops hear how to fix it."""
+        allow = ", ".join(sorted(routing.CODE_REPO_ALLOWLIST)) or "(none configured)"
+        log.warning("code spawn REJECTED key=%s: no repo: token in ticket (fail-closed, no default)", key)
+        _tref = _ops_ref(key)
+        if _tref is not None:
+            try:
+                self._tracker_comment(_tref, (
+                    "<p><b>⏳ WAITING ON YOU:</b> this code ticket has no target repo, so "
+                    "no worker was spawned (fail-closed).</p><p>Add a bare line "
+                    "<code>repo:&lt;absolute-path&gt;</code> to the ticket description, then "
+                    "re-trigger.</p><p>Allowlisted repos: "
+                    f"<code>{html.escape(allow)}</code></p>"), run_id)
+            except Exception as e:                 # a lost comment must never wedge the abort
+                log.warning("code no-repo comment post failed key=%s: %s", key, e)
+        self._alert_ops(f"code worker {key} rejected: ticket has no repo: token "
+                        f"(fail-closed, no default; allowlist: {allow})", subject=f"reject:{key}")
+
+    # ---- what a start does to this host before its worker is there. Each has a name of its own, so that "Check a ticket"
+    # (ticket_check.py) can go through the same start without any of it.
+    def _reached(self, step, route, repo=None):
+        """A start got this far: "place", before it looks for its folder, and "cut", before the worktree of `repo`."""
+
+    def _repo_copy(self, catalog, repo):
+        return repo_catalog.ensure_clone(catalog, repo)
+
+    def _shadow_pick(self, key, ticket_text, declared):
+        repo_infer.shadow_async(key, ticket_text, declared, repo_catalog.get_catalog)
+
+    def _prepare_tests(self, repo, runner):
+        return test_environment.prepare(repo, runner, scrub_worker_env(os.environ, passthrough=()))
+
     # ---- ladder-parked marker and comment-rerun queue (REPO_INFER_COMMENT_RERUN_ENABLED) ----
     def _save_repo_parked(self):
         """Atomic rewrite (tmp + os.replace), caller holds _parked_lock. A write failure only loses durability."""
@@ -4624,6 +4759,8 @@ class CCAdapter(Adapter):
                                                         if k != key})
             entries = (self._comment_respawn_queue.get(key) if durable and defer
                        else self._comment_respawn_queue.pop(key, None))
+            if not durable:
+                self._keep_seed(key, comments=entries)
         if not entries:
             return None
         body = "\n".join(entries[:-1] + [f'<div><b>⭐ NEWEST COMMENT:</b></div>{entries[-1]}'])
@@ -4639,6 +4776,8 @@ class CCAdapter(Adapter):
             # admission, so drain can park and replay the whole seed.
             rerun_comment = (self._repo_rerun.get(key) if getattr(self, "state_store", None)
                              else self._repo_rerun.pop(key, None))
+            if not getattr(self, "state_store", None):
+                self._keep_seed(key, rerun=rerun_comment)
         try:
             if default is None:
                 declared, note = self._code_repo_ladder(key, ticket_text, run_id, comment=rerun_comment)
@@ -4751,7 +4890,7 @@ class CCAdapter(Adapter):
                 "An operator needs to add a path-scoped credential for this repo (or widen the broker's "
                 "token).</p>", f"no push cred for {repo.path} (picked via {decision.step})")
         try:
-            path = repo_catalog.ensure_clone(cat, repo)
+            path = self._repo_copy(cat, repo)
         except Exception as e:
             log.warning("repo-infer key=%s: clone/fetch of %s failed: %s", key, repo.path, e)
             return park(key, run_id, f"couldn't clone <code>{html.escape(repo.path)}</code>",
@@ -5010,6 +5149,8 @@ class CCAdapter(Adapter):
             # for some later, unrelated spawn of the same ticket. Drain parking is not an abort: the
             # intent retains this pick so a restart need not wait for the WorkerParked handler.
             choice = self._pop_model_choice(key)
+            with self._lock:
+                self._seeds[key] = {"choice": choice} if choice else {}
             pub = getattr(route, "publish", None) or {}
             # Fetch and inject the ticket's rendered text EARLY (before any worktree cut) so BOTH
             # the seed brief (enrichment) AND the per-ticket target-repo resolution (code/general,
@@ -5278,6 +5419,7 @@ class CCAdapter(Adapter):
                 or getattr(route, "capability", "") == "mr-review" or bool(
                 getattr(route, "capability", "") in ("code", "general") and _branch
                 and not routing.continue_mr_refusal(_branch, routing.parse_base_branch(routing_text))))
+            self._reached("place", route)
             if getattr(route, "domain", "") == "inbox" or getattr(route, "capability", "read") == "inbox":
                 # SPAWN-TIME fail-closed on an unknown account. Derive the account from
                 # the per-account subject key (coalescer.normalize: "gmail:<account>"); inbox_fact_block
@@ -5470,7 +5612,7 @@ class CCAdapter(Adapter):
                                 if declared is False:
                                     return
                             if routing.repo_infer_shadow():  # shadow mode: log the would-be pick, change nothing
-                                repo_infer.shadow_async(key, ticket_text, declared, repo_catalog.get_catalog)
+                                self._shadow_pick(key, ticket_text, declared)
                         # A CODE ticket with NO `repo:` token
                         # must FAIL CLOSED, never silently default to the row repo (a ticket with no
                         # repo: line once ran in the wrong repo).
@@ -5479,23 +5621,7 @@ class CCAdapter(Adapter):
                         # row falls back to its default repo when the ticket names none, see the general branch
                         # above; a declared-but-not-allowlisted repo still rejects below. This adds the ABSENT case.)
                         if not declared:
-                            allow = ", ".join(sorted(routing.CODE_REPO_ALLOWLIST)) or "(none configured)"
-                            log.warning("code spawn REJECTED key=%s: no repo: token in ticket "
-                                        "(fail-closed, no default)", key)
-                            _tref = _ops_ref(key)
-                            if _tref is not None:
-                                try:
-                                    self._tracker_comment(_tref, (
-                                        "<p><b>⏳ WAITING ON YOU:</b> this code ticket has no target repo, so "
-                                        "no worker was spawned (fail-closed).</p><p>Add a bare line "
-                                        "<code>repo:&lt;absolute-path&gt;</code> to the ticket description, then "
-                                        "re-trigger.</p><p>Allowlisted repos: "
-                                        f"<code>{html.escape(allow)}</code></p>"), run_id)
-                                except Exception as e:                 # a lost comment must never wedge the abort
-                                    log.warning("code no-repo comment post failed key=%s: %s", key, e)
-                            self._alert_ops(f"code worker {key} rejected: ticket has no repo: token "
-                                            f"(fail-closed, no default; allowlist: {allow})",
-                                            subject=f"reject:{key}")
+                            self._refuse_no_repo(key, run_id)
                             return
                         try:
                             target_repo = routing.resolve_target_repo(
@@ -5541,8 +5667,7 @@ class CCAdapter(Adapter):
                     code_runner = routing.resolve_test_runner(target_repo, getattr(route, "test_runner", "") or None)
                 test_env_error = None
                 if getattr(route, "capability", "") == "code":
-                    code_runner, test_env_error = test_environment.prepare(
-                        target_repo, code_runner, scrub_worker_env(os.environ, passthrough=()))
+                    code_runner, test_env_error = self._prepare_tests(target_repo, code_runner)
                 if code_runner == "venv" and not os.access(routing.code_venv_python(target_repo), os.X_OK):
                     test_env_error = test_env_error or "configured venv runner unavailable"
                 if test_env_error:
@@ -5595,6 +5720,7 @@ class CCAdapter(Adapter):
                     publish.pop("continue_branch", None)
                     if continuation.get("continue_branch"):
                         publish["continue_branch"] = continuation["continue_branch"]
+                self._reached("cut", route, target_repo)
                 repo_lock = self._repo_lock(target_repo)
                 if getattr(route, "repo_lock_scope", "phases") == "run":
                     self._acquire_wait(key, repo_lock, "repo_lock")
@@ -5644,7 +5770,7 @@ class CCAdapter(Adapter):
                         raise
                     return
                 worker_cwd = worktree                    # whole-repo cwd (code edits span files); acceptEdits confines to it
-                if infer_note:                           # Say which repo was inferred, and why
+                if infer_note and not self._waited(key):  # Say which repo was inferred, and why, once
                     self._post_ticket_note(key, infer_note, run_id)
             elif getattr(route, "capability", "read") == "write":
                 # Wiki defaults to whole-run single-flight. A route may opt into phase locking;
@@ -5797,6 +5923,7 @@ class CCAdapter(Adapter):
                     self._alert_ops(f"worker {key} rejected: {reason} (fail-closed)", subject=f"reject:{key}")
                     return
                 attempted = True
+                self._reached("cut", route)
                 worker_cwd = wd                           # worktree stays None: nothing to remove
                 place = self._note_place(key, route, "")
             elif getattr(route, "repos", None) == ():
@@ -5804,8 +5931,9 @@ class CCAdapter(Adapter):
                 if route.capability != "read":
                     raise ValueError("a row without a repo must be capability read")
                 attempted = True
-                worker_cwd = empty_dir = test_environment.empty_dir()       # worktree stays None: no git here
                 place = self._note_place(key, route, "")
+                self._reached("cut", route)
+                worker_cwd = empty_dir = test_environment.empty_dir()       # worktree stays None: no git here
             else:
                 if getattr(route, "repos", None) is not None:
                     target_repo = self._route_repo(key, run_id, route, ticket_text, brief)
@@ -5815,6 +5943,7 @@ class CCAdapter(Adapter):
                 attempted = True                          # ansible-default row has no spawn-time reject gate
                 place = self._note_place(key, route, (route.repo if getattr(route, "from_config", False)
                                                       else getattr(self.worktree_mgr, "base_repo", None)) or None)
+                self._reached("cut", route, route.repo)
                 if getattr(route, "from_config", False):   # routes.json "read" row: its own repo
                     worktree = self.worktree_mgr.make(key, base_repo=route.repo)
                 else:
@@ -6006,7 +6135,13 @@ class CCAdapter(Adapter):
                     self._advertise_idle(key)            # turn-boundary -> open_idle
             publish_on_completion = True
         except WorkerParked:
-            log.info("DRAIN parked setup key=%s run_id=%s", key, run_id)
+            attempted = False                            # it runs later, so nothing here completes the subject
+            if getattr(worker, "waits_for", None):
+                log.info("LOGIN-WAIT parked key=%s run_id=%s login=%s", key, run_id, worker.waits_for)
+                if worker.waits_first:
+                    self._chat_notice(chat_zc, CHAT_WAIT_REPLY, run_id)
+            else:
+                log.info("DRAIN parked setup key=%s run_id=%s", key, run_id)
         except Exception as e:                           # a worker failure must never wedge the broker
             log.exception("worker key=%s run_id=%s failed: %s", key, run_id, e)
             run_error = e
@@ -6281,6 +6416,8 @@ class CCAdapter(Adapter):
             if repo_lock_held:                           # whole-run route: release AFTER teardown
                 repo_lock.release()
             self._dispatch_followup.pop(key, None)
+            with self._lock:
+                self._seeds.pop(key, None)
             # Settle THIS worker's coalescer entry if it exited under its OWN power (turn finished,
             # max-forwards, or RAISED) and the LivenessDriver has NOT already begun the close. Without this
             # a self-exited worker left live[key] in open_running with a dead thread, so the next liveness
@@ -6352,13 +6489,16 @@ class CCAdapter(Adapter):
     def _turn(self, worker, route, system_prompt, prompt_text, resume, run_id):
         """Run one turn under the concurrency cap (acquired PER TURN, off the coalescer lock), with the
         envelope re-prompt. Returns the parsed envelope or None."""
+        if not resume:
+            self._wait_if_used_up(worker, route)
         if self._sem is not None:
             self._acquire_wait(worker.key, self._sem, "concurrency")
         try:
             if not resume:
+                self._wait_if_used_up(worker, route)     # the login may have run out while this one waited for a slot
                 self._begin_worker_turn(worker.key)
                 if getattr(worker, "code_continuation", False) and self.coalescer is not None:
-                    self.coalescer.code_continuation(worker.key, consume=True)
+                    self._keep_seed(worker.key, continuation=self.coalescer.code_continuation(worker.key, consume=True))
                     worker.code_continuation = False
             return self._turn_with_envelope(worker, route, system_prompt, prompt_text, resume, run_id)
         finally:
@@ -6393,7 +6533,13 @@ class CCAdapter(Adapter):
             if result is None and exhausted:
                 return None
         else:
+            items = getattr(worker, "items", None) or 0
             result = self._one_turn(worker, route, system_prompt, prompt_text, resume)
+            raw = getattr(worker, "last_output", None)
+            login = self._login_of(route)
+            if result is None and login and models.used_up(raw):
+                self._note_work(worker, items)
+                self._wait_or_go_on(worker, {login: raw}, resume)
         if tabled:                                       # the run may be on a fallback now, with another harness
             route = self._route_of_session(worker, route)
         failure = self._inbox_failure(worker, route, run_id)
@@ -6637,7 +6783,10 @@ class CCAdapter(Adapter):
         if models.table() is not None:
             return self._dispatch_on_models(worker, route, system_prompt, prompt_text, resume, run_id)
         chain = self._usage_cap_chain(route)
-        tried, last, ran = [], None, 0
+        waits = self.coalescer.login_waits() if self.coalescer is not None else {}
+        if "claude" in waits and any(not self._backend_native(be) and load_backend(be)[0] is not None for be in chain):
+            chain = [be for be in chain if not self._backend_native(be)]    # used up, and another one is left
+        tried, last, ran, refused = [], None, 0, {}
         for be in chain:
             if not self._backend_native(be) and load_backend(be)[0] is None:
                 log.warning("usage-cap fallback: backend %r unresolvable in %s (or %s) -> skipping",
@@ -6647,6 +6796,7 @@ class CCAdapter(Adapter):
             use_resume = resume if ran == 0 else False     # only the first ACTUAL attempt may --resume (a
             ran += 1                                        # fallback backend can't resume the prior session)
             tried.append(label)
+            items = getattr(worker, "items", None) or 0
             last = self._one_turn(worker, route, system_prompt, prompt_text, use_resume,
                                   backend_override=be)
             # A parsed envelope or teardown/run-limit stop wins over a usage-cap signal in
@@ -6657,6 +6807,10 @@ class CCAdapter(Adapter):
                 return last, False                         # result/stop/no cap -> this backend's result stands
             log.warning("usage-cap DETECTED on backend=%s key=%s run_id=%s -> falling through to next",
                         label, worker.key, run_id)
+            self._note_work(worker, items)
+            if self._backend_native(be) and models.used_up(worker.last_output):
+                refused["claude"] = worker.last_output
+        self._wait_or_go_on(worker, refused, resume)
         self._loud_fail_all_backends(worker, route, run_id, tried)
         return last, True
 
@@ -6706,10 +6860,8 @@ class CCAdapter(Adapter):
             return None, str(e)
         return out, ""
 
-    def _dispatch_on_models(self, worker, route, system_prompt, prompt_text, resume, run_id):
-        """_dispatch_with_fallback for a broker with a table of models: the model of the run first, then the fallback models
-        in their order, each at most once. Models on the same login run out together, so when one of them is refused, or the
-        broker reads that the login is at its limit, the others on it are skipped. A rung brings its own harness."""
+    def _rungs(self, worker, route):
+        """The routes this run may use with a table of models, in order: its own, then the fallback models it can go on with."""
         fixed = bool(getattr(route, "repo_model_pin", ""))         # a repo with its own model never switches
         names = [] if fixed else [n.strip() for n in (USAGE_CAP_FALLBACK_CHAIN or "").split(",") if n.strip()]
         rungs, seen = [route], {route.backend}
@@ -6723,10 +6875,30 @@ class CCAdapter(Adapter):
                 continue
             seen.add(on.backend)
             rungs.append(on)
-        out_of = {login for login in models.LOGINS if models.login_used_up(login)}
-        if all(models.login_of(on.backend) in out_of for on in rungs):
-            out_of = set()                                         # nothing else to go to: try it, it may still work
-        tried, result = [], None
+        return rungs
+
+    def _candidates(self, worker, route):
+        """The routes this run may use, in order, however the fallbacks are set."""
+        if not USAGE_CAP_FALLBACK_ENABLED:
+            return [route]
+        if models.table() is not None:
+            return self._rungs(worker, route)
+        if getattr(route, "adapter", "cc") == "codex":
+            return [route]
+        return [routing.replace(route, backend=be) for be in self._usage_cap_chain(route)
+                if self._backend_native(be) or load_backend(be)[0] is not None]
+
+    def _dispatch_on_models(self, worker, route, system_prompt, prompt_text, resume, run_id):
+        """_dispatch_with_fallback for a broker with a table of models: the model of the run first, then the fallback models
+        in their order, each at most once. Models on the same login run out together, so when one of them is refused, or the
+        broker reads that the login is at its limit, the others on it are skipped. A rung brings its own harness."""
+        rungs = self._rungs(worker, route)
+        waits = set(self.coalescer.login_waits()) if self.coalescer is not None else set()
+        out_of = waits | {login for login in models.LOGINS if models.login_used_up(login)}
+        for less in (waits, set()):                                # nothing else to go to: one near its limit may still work
+            if all(models.login_of(on.backend) in out_of for on in rungs):
+                out_of = less
+        tried, result, refused = [], None, {}
         for on in rungs:
             login = models.login_of(on.backend)
             if login in out_of:
@@ -6735,6 +6907,7 @@ class CCAdapter(Adapter):
             if tried:                                              # another model can't resume the session before it
                 worker.session_id, worker.context_tokens = None, None
             keeps = resume and on is route
+            items = getattr(worker, "items", None) or 0
             result = self._one_turn(worker, on, system_prompt, prompt_text, keeps)
             tried.append(on.backend)
             raw = getattr(worker, "last_output", None)
@@ -6744,8 +6917,12 @@ class CCAdapter(Adapter):
                     worker.moved_to = (on.backend, on.model, on.adapter)
                 return result, False
             log.warning("model %s is used up: key=%s run_id=%s -> next fallback model", on.backend, worker.key, run_id)
+            self._note_work(worker, items)
             if login:
                 out_of.add(login)
+                if models.used_up(raw):
+                    refused[login] = raw
+        self._wait_or_go_on(worker, refused, resume)
         self._loud_fail_all_backends(worker, route, run_id, tried)
         return result, True
 

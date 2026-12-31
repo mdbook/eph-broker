@@ -64,6 +64,8 @@ cp -a web %{buildroot}/opt/eph-broker/
 install -m 0644 viewer/ui.js %{buildroot}/opt/eph-broker/web/agent-view.js
 cp -a approved-prompts.json %{buildroot}/opt/eph-broker/
 
+install -D -m 0755 packaging/eph-broker.sh %{buildroot}%{_bindir}/eph-broker
+
 install -d -m 0755 %{buildroot}%{_unitdir}
 install -m 0644 packaging/eph-broker.service %{buildroot}%{_unitdir}/eph-broker.service
 install -d -m 0755 %{buildroot}%{_unitdir}/eph-broker.service.d
@@ -74,6 +76,7 @@ install -m 0644 packaging/eph-fleetctl.service %{buildroot}%{_unitdir}/eph-fleet
 %dir /opt/eph-broker
 /opt/eph-broker/*
 %exclude /opt/eph-broker/viewer
+%{_bindir}/eph-broker
 %{_unitdir}/eph-broker.service
 %{_unitdir}/eph-fleetctl.service
 %dir %{_unitdir}/eph-broker.service.d

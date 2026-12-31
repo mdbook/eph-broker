@@ -44,6 +44,11 @@ broker's own uid, and nothing in it is signed. It also holds private message and
 read. Without a journal yet, the first start imports `pending.json`, which is spawn-bearing in the same way. The
 `PENDING_MAX_AGE` drop on that import is **not** a same-uid mitigation, because the writer controls `armed_at`.
 
+The signatures of the prompts (`approved-prompts.json` and `approved-own-prompts.json`) keep foreign instructions out only as
+long as the broker's uid can't write them. The RPM keeps them in a folder of root. In a checkout that belongs to the broker's
+user, a same-uid process could sign its own text. Point `APPROVED_PROMPTS` and `APPROVED_OWN_PROMPTS` at files of another user
+to close that.
+
 The mid-turn message inbox (`steer.py`, under `BROKER_STEER_ROOT`) is in the same position. A worker that can
 write files as the broker's uid there could drop a file into another ticket's inbox, and that worker's next tool
 call would read it as an operator message. It could also write fake records into a ticket's `log.jsonl`, which

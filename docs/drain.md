@@ -456,6 +456,12 @@ outside the coalescer; `detached_tfas_tracked == false` makes this limitation
 explicit. A deployment owner must account for detached TFAs separately and fail
 closed if it cannot. This version does not publish a universal `drained` assertion.
 
+## Restart from the Settings page
+
+The [button there](operations.md#restarting-from-the-settings-page) uses this drain. It turns drain on, keeps in the journal
+that a restart was asked for, and leaves once nothing runs. The next start turns drain off again, unless it was on before or
+somebody turned it on while the restart waited. Turning drain off cancels a waiting restart.
+
 ## Unexpected interruption
 
 Normal drain/restart preserves queued and pending work and resumes it once. A

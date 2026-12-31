@@ -11,6 +11,9 @@ that external doc is inlined VERBATIM (no {{var}} replace), under `heading`. Ren
 source's sha256 in prompts/<domain>/<class>.sources.json; --check fails when a source has changed since (re-render
 and re-sign). A manifest whose inline source is unreadable (e.g. in CI) is skipped by --check.
 
+A section {"text": "...", "heading": "..."} is text inside the manifest itself, also verbatim: what somebody wrote on the
+Settings page (instructions.py, which builds with compose() below).
+
 A few slots (CONFIG_VARS) come from the broker's config rather than a manifest: the infra live-write wrapper
 names and usage lines (write_grant.prompt_vars). Changing that config means re-rendering and re-signing.
 
@@ -39,7 +42,7 @@ def strip_frontmatter(text):
 def inline_sources(manifest_path: pathlib.Path):
     """The absolute paths a manifest inlines, in section order."""
     m = json.loads(manifest_path.read_text(encoding="utf-8"))
-    return [sec["inline"] for sec in m["sections"] if isinstance(sec, dict)]
+    return [sec["inline"] for sec in m["sections"] if isinstance(sec, dict) and "inline" in sec]
 
 
 def sources_path(out: pathlib.Path):
@@ -73,13 +76,13 @@ def config_vars():
     return _config_vars
 
 
-def render(manifest_path: pathlib.Path):
-    m = json.loads(manifest_path.read_text(encoding="utf-8"))
+def compose(m, name):
+    """The prompt that a manifest describes. `name` is what a mistake in it is reported with."""
     vars_ = m.get("vars", {})
     parts = []
     for sec in m["sections"]:
         if isinstance(sec, dict):
-            text = pathlib.Path(sec["inline"]).read_text(encoding="utf-8")
+            text = sec["text"] if "text" in sec else pathlib.Path(sec["inline"]).read_text(encoding="utf-8")
             if sec.get("strip_frontmatter"):
                 text = strip_frontmatter(text)
             text = text.strip("\n")
@@ -92,13 +95,17 @@ def render(manifest_path: pathlib.Path):
             if k not in vars_ and k in CONFIG_VARS:
                 return config_vars()[k]
             if k not in vars_:
-                raise SystemExit(f"{manifest_path.name}: module {sec} needs var '{k}' not in manifest")
+                raise SystemExit(f"{name}: module {sec} needs var '{k}' not in manifest")
             return str(vars_[k])
         text = SLOT.sub(sub, text).rstrip("\n")
         if text.strip():  # an empty module adds nothing: a generic slot the site layer may fill
             parts.append(text)
-    out = ROOT / "prompts" / m["domain"] / f"{m['class']}.md"
-    return out, "\n\n".join(parts) + "\n"
+    return "\n\n".join(parts) + "\n"
+
+
+def render(manifest_path: pathlib.Path):
+    m = json.loads(manifest_path.read_text(encoding="utf-8"))
+    return ROOT / "prompts" / m["domain"] / f"{m['class']}.md", compose(m, manifest_path.name)
 
 
 def check_sources(out: pathlib.Path, paths):

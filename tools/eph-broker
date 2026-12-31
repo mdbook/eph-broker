@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+"""eph-broker: the command line on the host. `eph-broker sign <kind>` signs the instructions of a kind of work (sign.py).
+
+It looks where the broker looks, so it needs the same CONFIG_DIR, PROMPTS_DIR and APPROVED_* as the service, if those are
+set in its environment and not in site.conf.
+"""
+import os
+import sys
+
+sys.path[0] = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.dont_write_bytecode = True          # run as another user than the service, it leaves no files behind
+
+import site_env  # noqa: E402, F401  (the settings, before anything reads them)
+import sign  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(sign.main())

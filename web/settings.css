@@ -10,7 +10,7 @@
 :where(.fr) .unit>span{flex:none;font-size:13px;color:var(--t2)}
 :where(.fr) .unit>span:empty{display:none}
 :where(.fr) .hint{margin:6px 0 0}
-:where(.fr) :is(.hint,.ln .sub,.words,.ofr,.blt) .lnk{display:inline;min-height:0;font-size:inherit;text-align:left}
+:where(.fr) :is(.hint,.ln .sub,.words,.ofr,.blt,.ans) .lnk{display:inline;min-height:0;font-size:inherit;text-align:left}
 :where(.fr) .warn{color:var(--wait)}
 :where(.fr) .ro{margin:0;font-size:14px}
 :where(.fr) code{font-size:12.5px;overflow-wrap:anywhere}
@@ -134,6 +134,7 @@
 :where(.fr) .side .note{margin:16px 0 0;padding:12px 14px;align-items:flex-start;flex-wrap:nowrap}
 :where(.fr) .note .btn{margin-top:10px;max-width:100%;white-space:normal}
 :where(.fr) .note .na .btn{margin:0}
+:where(.fr) .note>.spin{width:16px;height:16px;margin:0;border-color:color-mix(in srgb,var(--wait) 30%,transparent);border-top-color:var(--wait)}
 :where(.fr) .note>.rst{align-self:flex-start;margin-top:4px}
 :where(.fr) .spin{flex:none;display:inline-block;width:14px;height:14px;margin-right:8px;vertical-align:-2px;border:2px solid color-mix(in srgb,currentColor 30%,transparent);border-top-color:currentColor;border-radius:50%;animation:spin 1s linear infinite}
 @keyframes spin{to{rotate:360deg}}
@@ -191,8 +192,14 @@
 :where(.fr) .pickl .sub{display:block}
 :where(.fr) .pickl>p{margin:0;padding:8px 10px}
 :where(.fr) .pickl>button:hover{background:var(--s2)}
-:where(.fr) .pickl>button[aria-checked=true]{background:color-mix(in srgb,var(--brand) 12%,var(--s1))}
-:where(.fr) .pickl>[aria-checked=true] b{color:var(--brand)}
+:where(.fr) .pickl>button:is([aria-checked=true],[aria-current=true]){background:color-mix(in srgb,var(--brand) 12%,var(--s1))}
+:where(.fr) .pickl>:is([aria-checked=true],[aria-current=true]) b{color:var(--brand)}
+:where(.fr) .ac>.pickl{margin-top:16px !important}
+:where(.fr) .ans{margin-top:16px;padding:14px;border:1px solid var(--line);border-radius:10px;background:var(--s2);font-size:14px}
+:where(.fr) .ans b{font-weight:600}
+:where(.fr) .ans p{display:flex;gap:10px;margin:6px 0 0}
+:where(.fr) .ans p>span:last-child{min-width:0}
+:where(.fr) .ans .st{margin-top:2px}
 
 /* connections: a title inside a panel, what each secret is for, the steps to finish one, what a test said */
 :where(.fr) .rule h5{margin:0 0 12px;font-size:14px;font-weight:600}
@@ -272,7 +279,8 @@
 :where(.fr)#sug [aria-selected=true]::after{content:none}
 
 /* one solid button at a time: while something waits for Save, Add steps back */
-:where(.fr) .acc:has(.acts .btn.pri:not(:disabled)) .atr .btn.pri{background:var(--s1);border-color:var(--line);color:var(--t1)}
+:where(.fr) .acc:has(.acts .btn.pri:not(:disabled),.na .btn.pri) .atr .btn.pri,
+:where(.fr) .acc:has(.acts .btn.pri:not(:disabled)) .na .btn.pri{background:var(--s1);border-color:var(--line);color:var(--t1)}
 
 @media (min-width:721px) and (max-width:1100px){
   :where(.fr) .fc section, :where(.fr) .stack:has(.whot) .fc section{grid-template-columns:minmax(0,1fr);gap:12px}

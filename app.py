@@ -69,6 +69,7 @@ import fleet_launcher    # interactive agents on another box (LAUNCHER_BACKEND=f
 import zulip_wake        # Zulip DM wake and retired-agent auto-reply (ZULIP_WAKE_ENABLED / ZULIP_AUTOREPLY_ENABLED)
 from fleetctl import service as fleet_service       # supervise loop, clear driver, context watcher (each off by default)
 from fleetctl import status as fleet_status         # what those three report in /health and /fleetctl/status
+import restart                 # the restart from the Settings page
 from broker_state import STUCK_INTAKE, BrokerState, StateError
 
 log = logging.getLogger("eph-broker.app")
@@ -508,6 +509,8 @@ class Broker:
         if drain_on_create and not path:
             raise StateError("initial drain requires a durable broker state path")
         self.state = BrokerState(path, drain_on_create=drain_on_create) if path else None
+        self.restart = restart.Restart(self)
+        self.restart.resume()
         self._canary_active = False
         if self.state:
             # An interrupted release probe is evidence of failure, never an intent to replay.
@@ -957,7 +960,7 @@ class Broker:
 
     def _fifo_blocked(self):
         """FIFO: a subject already taken in goes first, unless it only waits for its ticket to become readable."""
-        return any(not C.awaiting_ticket(p) for p in self.coalescer.pending.values())
+        return any(not C.set_aside(p) for p in self.coalescer.pending.values())
 
     def _fetch_queued_tickets(self):
         """The tickets this tick's queued intake reads, fetched before tick() takes the lock."""
@@ -1004,7 +1007,9 @@ class Broker:
             self._state_ready()
             if not enabled and self._canary_active:
                 raise StateError("cannot lift drain while a release canary is active")
-            self.coalescer.set_drain(enabled, self.adapter.unstarted_keys())
+            with self.state.atomic():
+                self.restart.by_hand(enabled)
+                self.coalescer.set_drain(enabled, self.adapter.unstarted_keys())
             if enabled:
                 self.semaphore.defer(self.semaphore.front)
             log.info("DRAIN enabled=%s", enabled)
@@ -1307,11 +1312,13 @@ class Broker:
             self.fleet_launches.tick()
         self._alert_stuck_intake()
         self._retry_kept_events()
+        self.adapter.recheck_logins()
         if self._schedule() is False:        # stopped at a row whose ticket wasn't fetched: once more, with it
             self._schedule()
         self._cd_retry_send_owed()
         if self.state:
             connections.keep(self.state)
+        self.restart.tick()
 
     def _schedule(self):
         """One scheduling pass. False when it stopped at a queued row whose ticket is still to be fetched."""
@@ -2888,10 +2895,8 @@ class Handler(BaseHTTPRequestHandler):
             # CD hand-off (only when CD_ENABLED; otherwise a pipeline hook falls through to the
             # original "not a gitlab issue event" ack below). Off-thread with an immediate 200: the GitLab API/zbus
             # calls can take seconds and GitLab disables a hook that times out.
-            threading.Thread(target=cd.handle_pipeline, daemon=True,
-                             args=(payload, BROKER.config.data.get("deploy-paths")),
-                             kwargs={"comment": poster.post_comment, "dm": notify.dm,
-                                     "dm_ops": notify.wake_ops}).start()
+            cd.in_background(cd.handle_pipeline, payload, BROKER.config.data.get("deploy-paths"), name="cd-pipeline",
+                             comment=poster.post_comment, dm=notify.dm, dm_ops=notify.wake_ops)
             return self._reply(200, {"ok": True, "cd": "pipeline event accepted"})
         if isinstance(payload, dict) and payload.get("object_kind") == "note":
             evt = forge.normalize_gitlab_mr_note(payload)
@@ -2974,7 +2979,7 @@ class Handler(BaseHTTPRequestHandler):
     def _route_setup(self, asked):
         return settings_edit.show(self, BROKER, asked)
 
-    _route_setup_import = _route_setup_lists = _route_setup
+    _route_setup_import = _route_setup_lists = _route_setup_restart = _route_setup
 
     def _route_setup_change(self, asked):
         return settings_edit.change(self, BROKER, asked)
@@ -3164,17 +3169,23 @@ def main():
     log.info("eph-broker up on %s:%d  concurrency=%d hmac_env=%s", BIND_HOST, PORT, CONCURRENCY, HMAC_SECRET_ENV)
     log_hmac_startup()
     log.info("sign-in: BROKER_AUTH_MODE=%s", identity.mode())
+    server = ThreadingHTTPServer((BIND_HOST, PORT), Handler)
+    BROKER.restart.stop = lambda: server.shutdown()     # looked up only when a restart needs it
     if not host.modules:
-        ThreadingHTTPServer((BIND_HOST, PORT), Handler).serve_forever()
+        server.serve_forever()
+        if BROKER.restart.leaving:               # a restart from the page; a server that ends otherwise just returns
+            BROKER.restart.leave()
         return
     BROKER.module_host = host
     # SIGTERM must unwind just like Ctrl-C so supervised children do not outlive us.
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
     try:
         host.start()
-        ThreadingHTTPServer((BIND_HOST, PORT), Handler).serve_forever()
+        server.serve_forever()
     finally:
         host.stop()
+    if BROKER.restart.leaving:
+        BROKER.restart.leave()
 
 
 if __name__ == "__main__":

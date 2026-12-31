@@ -26,7 +26,7 @@ const list = (v) => String(v ?? '').split(',').map((x) => x.trim()).filter(Boole
 export function workKeys(f, id = ''){
   const b = BUILT[id];
   if(f === 'label' || f === 'who') return b ? [b[f]].filter(Boolean) : ['routes'];
-  if(['may', 'prompt', 'repos', 'both'].includes(f)) return ['routes'];
+  if(['may', 'prompt', 'text', 'repos', 'both'].includes(f)) return ['routes'];
   if(f === 'git' || f === 'mail') return [id ? gitEnv(id, f === 'git' ? 'NAME' : 'EMAIL') : '<ROW>_GIT_' + (f === 'git' ? 'NAME' : 'EMAIL')];
   return ENV[f] ? [ENV[f]] : f === 'cap' ? ['row_concurrency'] : ['rows'];
 }
@@ -59,20 +59,28 @@ export function readWork(get, facts){
       label: route ? text(match.label) : b.label ? text(get(b.label)) : start('label')[0] || '', who: route ? text(match.assignee) : b.who ? text(get(b.who)) : start('who')[0] || '', both: route ? !!match.label && !!match.assignee && match.any !== true : (x.starts || []).some((s) => s.label && s.who && !s.any),
       at: text(match.tracker), go: !r.paused, may, base: route && !['read', 'code', 'general'].includes(may) ? x.may || '' : may, model: own, ask: r.model ? true : r.model_pin || !own && u.fixed ? false : 'pin' in r ? !r.pin : given ? false : u.open, ...u,
       cap: text(caps[id.toLowerCase()]), time: minutes(r.wall_clock_s ?? route?.wall_clock_s), turns: text(r.max_turns),
-      prompt: route ? text(route.prompt) : x.prompt || '', folder: route?.workdir || '', queued: x.queued !== false, narrowed: Array.isArray(r.repos), always: x.always || {},
+      prompt: route ? text(route.prompt) : x.prompt || '', text: '', folder: route?.workdir || '', queued: x.queued !== false, narrowed: Array.isArray(r.repos), always: x.always || {},
       ...(['code', 'general'].includes(route ? may : b.may || x.may) || id === ISSUE ? {git: text(get(gitEnv(id, 'NAME'))), mail: text(get(gitEnv(id, 'EMAIL')))} : {}),
       ...(id === REVIEW ? Object.fromEntries(Object.entries(REV).map(([f, n]) => [f, f === 'care' || f === 'skip' ? list(get(n)) : text(get(n))])) : {}), ...(id === 'code' ? {fixers: list(get(FIX.fixers)), fixes: text(get(FIX.fixes))} : {})};
   };
   return [...Object.entries(BUILT).map(([id, b]) => one(id, b)), ...site.map((id) => one(id, {})), ...routes.map((r) => one(r.id, {}, r))];
 }
 // An empty form for a new one
-export const NEW = {id: '', built: false, name: '', about: '', event: '', label: '', who: '', both: false, at: '', go: true, may: 'read', base: 'read', model: '', ask: true, usual: '', fixed: '', open: true, cap: '1', time: '', turns: '', prompt: '', folder: '', queued: true, repos: ''};
+export const NEW = {id: '', built: false, name: '', about: '', event: '', label: '', who: '', both: false, at: '', go: true, may: 'read', base: 'read', model: '', ask: true, usual: '', fixed: '', open: true, cap: '1', time: '', turns: '', prompt: '', text: '', folder: '', queued: true, repos: ''};
 export const slug = (s) => s.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40).replace(/^-+|-+$/g, '');
 // A new id is never one that is taken, also not by a row that is off or that only goes with the next restart.
 export function freeId(name, work, facts){
   const taken = new Set([...work, ...facts].map((x) => x.id.toLowerCase().replace(/[^a-z0-9]+/g, '-'))), first = slug(name); let id = first;
   for(let i = 2; taken.has(id); i++) id = first.slice(0, 37) + '-' + i;
   return id;
+}
+
+// Instructions that are written with this save get a name of their own, never one that is there: what is signed stays as it is.
+export const OWN = 'yours/', NEWTEXT = 'new';
+export function freeText(id, prompts){
+  const taken = new Set(prompts.map((p) => p.name)), first = OWN + (slug(id) || 'text'); let name = first;
+  for(let i = 2; taken.has(name); i++) name = first + '-' + i;
+  return name;
 }
 
 /* ---- where they work. Each tick of a repo stands by itself: the two shared lists are what the kinds need together, and a kind

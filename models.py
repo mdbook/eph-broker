@@ -21,6 +21,7 @@ backend "claude" is no name: it is the Claude login of the host, with the exact 
 still use "claude" as a name of an entry. running() is for what a Route carries, find() for what somebody wrote.
 """
 import contextlib
+import datetime
 import json
 import logging
 import os
@@ -28,6 +29,7 @@ import re
 import threading
 import time
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 import settings_table
 
@@ -412,13 +414,12 @@ def login_of(name):
     return "codex" if isinstance((backend(name) or {}).get("codex"), dict) else ""
 
 
-_USED_UP = re.compile(r"hit your (?:weekly|usage) limit|usage limit|credit balance is too low|insufficient[_ ](?:quota|credits|balance)"
+_USED_UP = re.compile(r"hit your (?:weekly |usage |session |5-hour |five-hour )?limit|(?:5|five)-hour limit reached|usage limit|credit balance is too low|insufficient[_ ](?:quota|credits|balance)"
                       r"|exceeded your current quota|payment required|(?<!\d)402(?!\d)", re.I)
 
 
-def used_up(raw):
-    """Whether a run without an answer says that its key or login is used up. Only what the harness reports as an error
-    counts, never what a worker wrote."""
+def _reported(raw):
+    """What the last record of a run without an answer reports as its errors, as texts. Never what a worker wrote."""
     for line in reversed(str(raw or "").strip().splitlines()):
         try:
             said = json.loads(line)
@@ -426,12 +427,89 @@ def used_up(raw):
             continue
         if not isinstance(said, dict):
             continue
-        errors = [said.get("error"), said.get("result") if said.get("is_error") else None]
-        if any(_USED_UP.search(json.dumps(e) if isinstance(e, (dict, list)) else str(e)) for e in errors if e):
-            return True
-        if said.get("type") == "result" or "error" in said:
-            return False
-    return False
+        errors = [e for e in (said.get("error"), said.get("result") if said.get("is_error") else None) if e]
+        if errors or said.get("type") == "result" or "error" in said:
+            return [json.dumps(e) if isinstance(e, (dict, list)) else str(e) for e in errors]
+    return []
+
+
+def used_up(raw):
+    """Whether a run without an answer says that its key or login is used up. Only what the harness reports as an error
+    counts, never what a worker wrote."""
+    return any(_USED_UP.search(e) for e in _reported(raw))
+
+
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+_DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+_EPOCH = re.compile(r"limit reached\|(\d{10})(?!\d)")
+_IN = re.compile(r"try again in ((?:\d+ (?:day|hour|minute)s?[, ]*(?:and )?)+)", re.I)
+_AT = re.compile(r"(?:resets|try again) (?:at |on )?(?:(?P<day>mon|tue|wed|thu|fri|sat|sun)[a-z]*,? (?:at )?"
+                 r"|(?P<month>%s)[a-z]*\.? (?P<date>\d{1,2})(?:st|nd|rd|th)?,? (?:(?P<year>20\d\d),? )?(?:at )?)?"
+                 r"(?P<hour>\d{1,2})(?::(?P<minute>\d\d))? ?(?P<half>[ap])m(?: \((?P<zone>[\w+/-]+)\))?" % "|".join(_MONTHS), re.I)
+RESET_MAX_S = 32 * 86400                # no login waits longer than its month; a later time was read wrong
+RESET_MARGIN_S = 60                     # the clocks of the two sides differ a little
+
+
+def _time_in(text, now):
+    """The time a refusal says its login resets, or None. A time of day without a zone is the host's own."""
+    hit = _EPOCH.search(text)
+    if hit:
+        return float(hit[1])
+    hit = _IN.search(text)
+    if hit:
+        size = {"day": 86400, "hour": 3600, "minute": 60}
+        return now + sum(int(n) * size[unit.lower()] for n, unit in re.findall(r"(\d+) (day|hour|minute)", hit[1], re.I))
+    hit = _AT.search(text)
+    if not hit:
+        return None
+    try:
+        zone = ZoneInfo(hit["zone"]) if hit["zone"] else None
+        today = datetime.datetime.fromtimestamp(now, zone)
+        gone = today - datetime.timedelta(minutes=10)    # just past is this reset, not the one of the next day
+        at = today.replace(hour=int(hit["hour"]) % 12 + (12 if hit["half"].lower() == "p" else 0),
+                           minute=int(hit["minute"] or 0), second=0, microsecond=0)
+        if hit["month"]:
+            at = at.replace(year=int(hit["year"] or at.year), month=_MONTHS.index(hit["month"].lower()) + 1, day=int(hit["date"]))
+            if not hit["year"] and at < today - datetime.timedelta(days=1):
+                at = at.replace(year=at.year + 1)
+        elif hit["day"]:
+            at += datetime.timedelta(days=(_DAYS.index(hit["day"].lower()) - at.weekday()) % 7)
+            at += datetime.timedelta(days=7 if at <= gone else 0)
+        elif at <= gone:
+            at += datetime.timedelta(days=1)
+        return at.timestamp()
+    except (ValueError, OverflowError, KeyError, OSError):   # no such date, or a zone this host doesn't know
+        return None
+
+
+def _full_until(login, now):
+    """When the full limits of a login reset, by what Codex said last or FLEET_USAGE_FILE says. None when none is full."""
+    if login == "codex":
+        full = [until for percent, until in _codex.values() if percent >= 100]
+    else:
+        from adapters import cc
+        try:
+            with open(cc.FLEET_USAGE_FILE, encoding="utf-8") as f:
+                usage = json.load(f)
+            full = [_moment(usage[part + "_resets_at"]) for part in ("five_hour", "seven_day")
+                    if float(usage.get(part + "_pct") or 0) >= 100]
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return None
+    return max((t for t in full if t > now), default=None)
+
+
+def _moment(value):
+    """A time in a usage file: seconds since 1970, or ISO 8601."""
+    if isinstance(value, (int, float)):
+        return float(value)
+    return datetime.datetime.fromisoformat(re.sub(r"Z$", "+00:00", str(value))).timestamp()
+
+
+def resets_at(login, raw):
+    """When this login can be used again after the refusal in `raw`, or None when nothing says it."""
+    now = time.time()
+    said = next((at for at in (_time_in(e, now) for e in _reported(raw)) if at), None) or _full_until(login, now)
+    return said + RESET_MARGIN_S if said and now < said <= now + RESET_MAX_S else None
 
 
 # ---------------------------------------------------------------- what counts without a table

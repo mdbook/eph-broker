@@ -57,7 +57,7 @@ S(os.environ['BROKER_MODULE_SOCKET'], H).serve_forever()
 
 class GitLab(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        path = urllib.parse.urlsplit(self.path).path.replace("/api/v4/", "")
+        path, query = urllib.parse.urlsplit(self.path).path.replace("/api/v4/", ""), dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
         found = {"user": {"username": "eph-bot"}, "/me": {"name": "eph-bot"}, "namespaces": [{"full_path": n, "kind": "group"} for n in ("home", "lab", "archive")],
                  "projects": [{"path_with_namespace": p, "description": d, "default_branch": "main",
                                "http_url_to_repo": "https://gitlab.example.com/%s.git" % p} for p, d in
@@ -66,6 +66,9 @@ class GitLab(http.server.BaseHTTPRequestHandler):
         found.update({"/api/v1/labels": [{"id": n, "title": t} for n, t in enumerate(("blocked", "eph:code-change", "eph:docs", "someday"), 1)],
                       "/api/v1/projects": [{"id": 1, "title": "Home"}],
                       "/api/v1/projects/1/projectusers": [{"id": n, "username": u, "name": ""} for n, u in enumerate(("eph", "eph-docs", "kim"), 1)]})
+        if query.get("page") == "1":
+            found["/api/v1/tasks"] = [{"id": int(n), "title": t["title"], "labels": [{"title": x} for x in t.get("labels", [])], "done": t.get("done", False)}
+                                      for n, t in getattr(self.server, "tickets", {}).items() if query.get("s", "").lower() in t["title"].lower()]
         body = json.dumps(found.get(path, [])).encode()
         given = {self.headers.get("PRIVATE-TOKEN"), (self.headers.get("Authorization") or "")[7:]}
         self.send_response(200 if given & {TOKEN, TRACKER} else 401)
@@ -245,6 +248,78 @@ class bugs_site(Site):
             return e.code
 
 
+BRIDGE = """#!%s
+import json, pathlib, sys
+asked = json.loads(sys.argv[3])["arguments"]
+one = json.loads((pathlib.Path(__file__).parent / "tickets.json").read_text()).get(str(asked.get("id")))
+if not one:
+    sys.exit(1)
+text = "**id:** %%s\\n**title:** %%s\\n**description:** %%s\\n**done:** %%s\\n" %% (asked["id"], one["title"], one.get("text", ""), str(one.get("done", False)).lower())
+text += "**labels:** " + json.dumps([{"title": t} for t in one.get("labels", [])], indent=1) + "\\n"
+text += "**created_by:** " + json.dumps({"username": one.get("by", "kim")}, indent=1) + "\\n"
+print(json.dumps({"result": {"content": [{"type": "text", "text": text}]}}))
+"""
+WORKER = """#!%s
+import json, os, pathlib, sys
+said = sys.stdin.read()
+with open(pathlib.Path(__file__).parent / "started.jsonl", "a") as f:
+    f.write(json.dumps({"argv": sys.argv[1:], "said": said}) + chr(10))
+print(json.dumps({"type": "result", "subtype": "success", "session_id": "x", "result": json.dumps({"status": "done", "summary": "Fine.", "wake": []})}))
+"""
+
+
+class working_site(Site):
+    """A broker that can read tickets, with a stand-in for the program of a worker, which writes down what it was given."""
+
+    def __init__(self, tickets, settings=(), **env):
+        super().__init__(settings, **{**TICKETS, "WORKTREES_ROOT": "", **env})
+        self.tickets = tickets
+
+    def start(self):
+        self.gitlab.tickets = self.tickets
+        bin1 = self.root / "bin"
+        bin1.mkdir(exist_ok=True)
+        for name, text in (("bridge", BRIDGE), ("claude", WORKER)):
+            (bin1 / name).write_text(text % sys.executable)
+            (bin1 / name).chmod(0o755)
+        (bin1 / "tickets.json").write_text(json.dumps(self.tickets))
+        self.env.update(PATH="%s:%s" % (bin1, os.environ.get("PATH", "")), BROKER_MCP_SH=str(bin1 / "bridge"), BROKER_HMAC_SECRET="synthetic-hmac",
+                        BROKER_STATE_PATH=str(self.root / "state" / "broker.sqlite3"), WORKTREES_ROOT=str(self.root / "work"))
+        super().start()
+
+    def event(self, number):
+        """What the tracker sends when a ticket changes."""
+        body = json.dumps({"source": "vikunja", "event_name": "task.updated", "task_id": number, "labels": self.tickets[str(number)]["labels"]}).encode()
+        signed = hmac.new(self.env["BROKER_HMAC_SECRET"].encode(), body, hashlib.sha256).hexdigest()
+        urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:%d/event" % self.port, body, {"X-Broker-HMAC": signed}), timeout=10).close()
+
+    def started(self):
+        """Everything that a worker was given so far, one text for each start."""
+        path = self.root / "bin" / "started.jsonl"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def idle(self):
+        """Wait until no run is at work: a restart in the middle of one is another story."""
+        def at_rest():
+            with urllib.request.urlopen("http://127.0.0.1:%d/health" % self.port, timeout=5) as answer:
+                return not json.load(answer).get("live_workers")
+        return until(at_rest)
+
+    def sign(self, name, answer="yes"):
+        """A person at the terminal of this host."""
+        import test_instructions
+        return test_instructions.at_terminal([sys.executable, str(ROOT / "tools/eph-broker"), "sign", name], self.env_now, answer)
+
+
+def until(done, seconds=30):
+    end = time.time() + seconds
+    while time.time() < end:
+        if done():
+            return True
+        time.sleep(0.2)
+    return False
+
+
 class Page(access_page.Page):
     def __init__(self, test, site, size=WIDE, path="#settings", **more):
         super().__init__(test, site, size, path=path, **more)
@@ -362,6 +437,82 @@ class SettingsPage(BrowserTest):
         p.tab("access"); p.at("start").wait_for(); p.look("access")
         p.tab("work"); p.do("worktab", "limits"); p.token("limits", "hold", "on ice"); p.escape(); p.save("limits")
         page.evaluate("scrollTo(0, 0)"); p.look("restart")
+
+    def test_the_restart(self):
+        """The real broker leaves, this test starts it again like a service manager would. How many runs are left is made up."""
+        said = {"ok": True, "possible": True, "saved": True, "going": False, "leaving": False, "runs": 4, "minutes": 40, "waiting": 2, "boot": "a"}
+        for size, scheme in ((WIDE, "light"), (NARROW, "light"), (WIDE, "dark"), (NARROW, "dark")):
+            with self.subTest(size=size, scheme=scheme), Site(BROKER_RESTART_BUTTON="on") as site:
+                p = Page(self, site, size, path="#settings/work/limits", scheme=scheme).ready("setflip")
+                page, bar, made, asked = p.page, p.page.locator(".note.slim"), dict(said), []
+
+                def made_up(route):
+                    if route.request.method == "POST":
+                        asked.append(route.request.post_data_json["do"])
+                        made["going"] = asked[-1] == "start"
+                    route.fulfill(json=made)
+                page.route("**/actions/setup-restart", made_up)
+                p.token("limits", "hold", "on ice"); p.escape(); p.save("limits", "It counts after a restart"); page.evaluate("scrollTo(0, 0)")
+                self.assertIn("4 runs are working, the longest can take 40 more minutes.", bar.inner_text())
+                self.assertNotIn("lost", bar.inner_text())
+                p.look("restart-waits")
+                p.at("restart").focus(); page.keyboard.press("Enter"); p.at("nogo").wait_for()
+                self.assertIn("4 runs are left, the longest can take 40 more minutes. New tickets wait in the queue.", bar.inner_text())
+                page.wait_for_function("document.activeElement.dataset.a === 'nogo'")           # the keyboard stays at the button
+                p.look("restart-going"); p.do("nogo"); p.at("restart").wait_for()
+                # without a saved queue it asks first, and says what is lost
+                made.update(saved=False); page.reload(); p.at("restart").wait_for()
+                self.assertIn("the 2 waiting tickets are lost in a restart", bar.inner_text())
+                p.do("restart"); page.locator(".askd").wait_for(); p.look("restart-loses"); self.assertEqual(asked, ["start", "cancel"])
+                page.locator(".askd .btn", has_text="Restart and lose them").click(); p.at("nogo").wait_for(); self.assertEqual(asked[-1], "start")
+                # without something that starts it again there is only the command
+                made.update(possible=False, going=False, saved=True); page.reload(); page.get_by_text("sudo systemctl restart eph-broker").wait_for()
+                self.assertEqual(p.at("restart").count(), 0); p.look("restart-command")
+                page.unroute("**/actions/setup-restart"); page.reload(); p.at("restart").wait_for()
+                self.assertIn("No run is working.", bar.inner_text()); p.do("restart")
+                self.assertEqual(site.process.wait(20), 75)
+                page.get_by_text("The broker restarts now").wait_for(); self.assertEqual(bar.locator(".cmd").count(), 0)
+                # a start that fails: after a minute the page shows the command, and it still sees the broker come back
+                page.evaluate("() => { const now = Date.now; Date.now = () => now() + 61000; }")
+                page.get_by_text("The broker is not back yet").wait_for()
+                self.assertIn("sudo systemctl restart eph-broker", bar.inner_text()); p.look("restart-not-back")
+                site.start()
+                p.done("Restarted. All changes count now."); bar.wait_for(state="hidden"); p.close()
+
+    def test_a_restart_that_leaves_at_once(self):
+        """The broker can be gone right after the click, before the next question or even before its answer to the click."""
+        said = {"ok": True, "possible": True, "saved": True, "going": False, "leaving": False, "runs": 0, "minutes": None, "waiting": 0, "boot": "a"}
+        gone = lambda route: route.abort()
+        with Site(BROKER_RESTART_BUTTON="on") as site:
+            p = Page(self, site, path="#settings/work/limits").ready("setflip")
+            page, bar, toast, now = p.page, p.page.locator(".note.slim"), p.page.locator(".toast.fr"), {}
+
+            def made_up(route):
+                if route.request.method == "POST":
+                    now["asked"] += 1
+                    now["ask"] = now["then"]
+                    return now["post"](route)
+                return now["ask"](route)
+            page.route("**/actions/setup-restart", made_up)
+            fine = lambda **more: lambda route: route.fulfill(json={**said, **more})
+            now.update(ask=fine(), asked=0)
+            p.token("limits", "hold", "on ice"); p.escape(); p.save("limits", "It counts after a restart"); p.at("restart").wait_for()
+            for name, post in (("answered", fine(going=True)), ("no answer", gone), ("a proxy answers", lambda route: route.fulfill(status=502, body="Bad gateway"))):
+                with self.subTest(name):
+                    now.update(ask=fine(), then=gone, post=post, asked=0); page.reload(); p.at("restart").wait_for()
+                    p.do("restart"); page.get_by_text("The broker restarts now").wait_for()
+                    self.assertEqual((now["asked"], p.at("nogo").count()), (1, 0)); self.assertNotIn("did not work", toast.inner_text())
+                    now["ask"] = fine(boot="b"); p.done("Restarted. All changes count now.")
+            with self.subTest("the click got lost, the broker never left"):
+                now.update(ask=fine(), then=fine(), post=gone); page.reload(); p.at("restart").wait_for()
+                with page.expect_response(lambda r: r.url.endswith("setup-restart") and r.request.method == "GET"):
+                    p.do("restart")
+                p.at("restart").wait_for(); self.assertNotIn("Restarted", toast.inner_text())
+            with self.subTest("a refusal"):
+                now.update(then=fine(), post=lambda route: route.fulfill(status=409, json={"ok": False, "error": "the queue can't be saved now"}))
+                p.do("restart"); p.done("That did not work: the queue can't be saved now."); p.at("restart").wait_for()
+                self.assertNotIn("The broker restarts now", bar.inner_text())
+            p.close()
 
     def test_looks_of_the_connections(self):
         for size, scheme in ((WIDE, "light"), (NARROW, "light"), (WIDE, "dark"), (NARROW, "dark")):
@@ -968,6 +1119,124 @@ class SettingsPage(BrowserTest):
             self.assertEqual((now["rows"], now["CODE_REPO_ALLOWLIST"]), ({"code/ui": {"repos": [garden]}}, first["CODE_REPO_ALLOWLIST"]))
             p.do("repokind", "repos|code/ui"); p.save("repos"); self.assertEqual(site.saved()["rows"], {})
             p.close()
+
+    def test_new_instructions_wait_for_a_signature(self):
+        """Text that nobody signed never reaches a worker: written on the page, after a restart, changed by hand, and changed on
+        the page. Everything else works on, and a signature on the host is enough."""
+        told = lambda n, label: {"title": "Ticket %d" % n, "labels": [label], "text": "Do it."}
+        tickets = {str(n): told(n, "eph:weekly-report") for n in range(9001, 9010)}
+        tickets["9050"] = told(9050, "eph:research")
+        with working_site(tickets) as site:
+            site.path.write_text(json.dumps({"version": 1, "settings": site.settings(windows={"initial": {"vikunja:task": 0}, "receive": {"vikunja:task": 0}}, routes=[
+                {"id": "research", "match": {"label": "eph:research"}, "prompt": "research/read-only", "capability": "read", "repos": []}])}))
+            site.prompts(PROMPTS); site.restart()
+            p = Page(self, site, path="#settings/work").ready()
+            p.page.wait_for_function("!document.querySelector('#settings-page').innerText.includes('…')")
+            p.do("add", "kind"); p.fill("add", "name", "Weekly report"); p.choose("add", "prompt", "new")
+            self.assertIn("after a restart, once you signed its instructions", p.page.locator("dialog.fr[open]").inner_text())
+            p.do("setsave", "add"); self.assertIn("Write what the worker should do.", p.page.locator(".err1").all_inner_texts())
+            p.fill("add", "text", "Quote the word MARMALADE.\u202e and hide"); p.do("setsave", "add")
+            p.page.get_by_text("nobody can see (U+202E)").wait_for()
+            self.assertFalse((site.config / "instructions").exists() and list((site.config / "instructions/yours").iterdir()), "nothing is left behind")
+            p.fill("add", "text", "Quote the word MARMALADE."); p.save("add", "It waits for your signature")
+            text = site.config / "instructions/yours/weekly-report.md"
+            self.assertIn("## Your instructions\n\nQuote the word MARMALADE.\n\n## Hard constraints", text.read_text())
+            self.assertEqual(site.saved()["routes"][-1]["prompt"], "yours/weekly-report")
+            for word in ("Waits for your signature", "Not in use yet, its instructions need your signature", "sign yours/weekly-report"):
+                self.assertIn(word, p.text())
+            self.assertFalse((site.root / "approved-own-prompts.json").exists(), "a page can't sign")
+            p.do("signed"); p.done("Not signed yet")
+            # the broker starts with it, that kind waits and the others work
+            site.restart(); site.event(9001); site.event(9050)
+            self.assertTrue(until(lambda: site.started()), site.log())
+            self.assertTrue(until(lambda: "ROW-UNSIGNED key=vikunja:task:9001" in (site.root / "broker.log").read_text()), site.log())
+            self.assertTrue(site.idle(), site.log()); site.restart(); time.sleep(3)
+            self.assertEqual(["You look things up" in s for s in site.started()], [True], "only the one that is signed")
+            # no is no, and yes starts the ticket that waited, without a restart
+            self.assertEqual(site.sign("yours/weekly-report", "no")[0], 1)
+            code, seen = site.sign("yours/weekly-report"); self.assertEqual(code, 0, seen); self.assertIn("MARMALADE", seen)
+            self.assertTrue(until(lambda: len(site.started()) == 2), site.log()); self.assertIn("MARMALADE", site.started()[1])
+            p.again(); p.ready(); p.do("setsel", "weekly-report"); p.page.locator("#set-side").get_by_text("Signed", exact=True).wait_for()
+            # changed by hand after it was signed
+            good = text.read_text(); text.write_text(good.replace("MARMALADE", "RHUBARB"))
+            site.event(9002); time.sleep(3); self.assertEqual(len(site.started()), 2)
+            p.again(); p.ready(); p.do("setsel", "weekly-report"); p.page.get_by_text("Its instructions changed after you signed them").wait_for()
+            text.write_text(good); self.assertTrue(until(lambda: len(site.started()) == 3), site.log())
+            # changed on the page: it says so first, and waits from the save on, though the old text is signed
+            p.again(); p.ready(); p.do("setsel", "weekly-report"); p.choose("work", "prompt", "new")
+            self.assertEqual(p.value("work", "text"), "Quote the word MARMALADE.", "one starts from what is there")
+            p.fill("work", "text", "Quote the word QUINCE."); self.assertIn("From this save on it waits", p.text())
+            p.save("work", "It waits for your signature"); self.assertEqual(text.read_text(), good, "what is signed is never written over")
+            self.assertEqual(site.saved()["routes"][-1]["prompt"], "yours/weekly-report-2")
+            site.event(9003); time.sleep(3); self.assertEqual(len(site.started()), 3)
+            self.assertTrue(site.idle(), site.log()); site.restart(); time.sleep(3); self.assertEqual(len(site.started()), 3, "a restart signs nothing")
+            # undo goes back to the text that is signed
+            p.again(); p.ready(); before = p.page.evaluate("async () => (await (await fetch('/actions/setup')).json()).revision")
+            answer = p.page.evaluate("""async (r) => (await fetch('/actions/setup-undo', {method: 'POST', body: JSON.stringify({revision: r}),
+              headers: {'Content-Type': 'application/json', 'X-Broker-Action': '1'}})).status""", before)
+            self.assertEqual(answer, 200); site.restart(); self.assertTrue(until(lambda: len(site.started()) == 4), site.log())
+            self.assertIn("MARMALADE", site.started()[3]); self.assertFalse([s for s in site.started() if "QUINCE" in s or "RHUBARB" in s])
+            p.close()
+
+    def test_looks_of_new_instructions(self):
+        """The pictures of the mockup: a new kind of work with instructions of its own, how it waits, and the text to read."""
+        for size, scheme in ((WIDE, "light"), (NARROW, "light"), (WIDE, "dark"), (NARROW, "dark")):
+            with self.subTest(size=size, scheme=scheme), Site() as site:
+                site.prompts(PROMPTS); site.restart()
+                p = Page(self, site, size, path="#settings/work", scheme=scheme).ready()
+                p.page.wait_for_function("!document.querySelector('#settings-page').innerText.includes('…')")
+                p.do("add", "kind"); p.fill("add", "name", "Weekly report"); p.do("setpick", "add|prompt"); p.look("new-kind-picker")
+                p.pick("new"); p.fill("add", "text", "Write a short report of the week."); p.look("new-kind", full=True)
+                p.save("add", "It waits for your signature")
+                if not p.wide: p.do("setsel", "weekly-report")
+                p.page.get_by_text("Not in use yet, its instructions need your signature").wait_for()
+                command = p.page.locator(".cmd code", has_text="sign yours/").locator("visible=true").first; self.assertTrue(command.inner_text().endswith(" sign yours/weekly-report"), command.inner_text())
+                command.evaluate("e => { e.textContent = 'eph-broker sign yours/weekly-report'; }")     # an installed broker, not the folders of a test
+                p.look("made"); p.do("read"); p.page.locator("dialog.askd[open]").get_by_text("Write a short report of the week.").wait_for()
+                p.page.evaluate("""() => { const d = document.querySelector('dialog.askd[open]'), w = document.createTreeWalker(d, NodeFilter.SHOW_TEXT), r = document.createRange();
+                  while(w.nextNode()){ const n = w.currentNode, at = n.data.indexOf('## Your instructions'); if(at < 0) continue; r.setStart(n, at); r.setEnd(n, at + 5);
+                    let e = n.parentElement; while(e.scrollHeight <= e.clientHeight + 1) e = e.parentElement; e.scrollTop += r.getBoundingClientRect().top - e.getBoundingClientRect().top - 12; } }""")
+                p.look("text"); p.page.keyboard.press("Escape"); p.close()
+
+    def test_check_a_ticket(self):
+        """The first thing that stops a ticket, with a link to the field, by the rules of a real start. Nothing starts."""
+        one = lambda title, *labels, text="": {"title": title, "labels": list(labels), "text": text}
+        tickets = {"9104": one("Update the backup guide", "eph:docs", "blocked", text="repo:house-docs"), "9107": one("Make the search box bigger", "eph:docs", text="repo:house-docs"),
+                   "9108": one("Water the tomatoes", "garden"), "9110": one("Write the week up", "eph:weekly", text="Do it."),
+                   "9111": one("Rename the old guide", "eph:docs", text="repo:garden-site"), "9112": one("Clean up the old scripts", "eph:docs"),
+                   "9113": one("Look it up", "eph:research"), "9114": {**one("All done", "eph:docs"), "done": True}}
+        with working_site(tickets) as site:
+            docs = {"id": "docs", "match": {"label": "eph:docs"}, "prompt": "docs/writer", "capability": "code", "repos": [str(site.git / "house-docs"), str(site.git / "tool-shed")]}
+            research = {"id": "research", "match": {"label": "eph:research"}, "prompt": "research/read-only", "capability": "read", "repos": []}
+            weekly = {**research, "id": "weekly", "match": {"label": "eph:weekly"}, "prompt": "yours/weekly"}
+            site.path.write_text(json.dumps({"version": 1, "settings": site.settings(routes=[docs, research, weekly], CODE_REPO_ALLOWLIST=site.at("garden-site", "tool-shed", "house-docs"),
+                                                                                     rows={"docs": {"name": "Docs writer"}, "weekly": {"name": "Weekly report"}, "research": {"name": "Research"}})}))
+            (site.config / "instructions/yours").mkdir(parents=True); (site.config / "instructions/yours/weekly.md").write_text("Nobody signed this.\n")
+            site.prompts(PROMPTS); site.restart()
+            files = lambda: sorted(str(x) for x in (site.root / "work").rglob("*")); before = files()
+            for size, scheme in ((WIDE, "light"), (NARROW, "light"), (WIDE, "dark"), (NARROW, "dark")):
+                with self.subTest(size=size, scheme=scheme):
+                    p = Page(self, site, size, path="#settings/work", scheme=scheme).ready()
+                    p.page.wait_for_function("!document.querySelector('#settings-page').innerText.includes('…')")
+                    p.do("check"); sheet = p.page.locator("dialog.fr[open]"); p.at("chk", "9104").wait_for()
+                    p.page.wait_for_timeout(300); p.look("check-list")
+                    self.assertEqual(sheet.locator("[data-a=chk]").count(), 7, "the open ones"); said = lambda: sheet.locator(".ans p").inner_text()
+                    for n, words, jump in (("9104", "It has the label blocked, which holds tickets back.", "limits||hold"), ("9108", "It has no label that starts a kind of work", "work|general|label"),
+                                           ("9112", "It doesn’t say which repo", "any||find"), ("9111", "Docs writer may not work in garden-site.", "repos|%s|kinds" % (site.git / "garden-site")),
+                                           ("9110", "Weekly report would take it, but can’t start: it waits for your signature.", "work|weekly|"), ("9107", "It starts Docs writer in house-docs with ", None), ("9113", "It starts Research with ", None)):
+                        p.do("chk", n); sheet.locator(".ans").get_by_text("#" + n).wait_for(); self.assertEqual(p.page.evaluate("document.activeElement.dataset.v"), n, "the focus stays")
+                        self.assertIn(words, said()); self.assertEqual(sheet.locator(".ans [data-a=jump]").get_attribute("data-v") if jump else sheet.locator(".ans [data-a=jump]").count(), jump or 0)
+                        if n in ("9104", "9107", "9110"): p.look({"9104": "check-held", "9107": "check-starts", "9110": "check-unsigned"}[n])
+                    box = p.page.locator("#chk"); box.fill("http://tickets.example.com/tasks/9114"); sheet.get_by_text("It is closed, and a closed ticket starts nothing.").wait_for()
+                    box.fill("tomato"); p.page.wait_for_function("document.querySelectorAll('[data-a=chk]').length === 1"); self.assertEqual(box.evaluate("e => e === document.activeElement && e.value"), "tomato")
+                    box.fill("9999"); sheet.get_by_text("The tracker has no ticket like that.").wait_for()
+                    p.do("chk", "9104") if p.at("chk", "9104").count() else (box.fill("9104"), sheet.locator(".ans").wait_for())
+                    p.at("jump", "limits||hold").click(); p.page.wait_for_function("location.hash === '#settings/work/limits'")
+                    p.page.wait_for_function("document.activeElement?.closest('.ln')?.innerText.includes('Labels that hold a ticket back')"); p.close()
+            self.assertEqual(site.started(), [], "a check starts nothing"); self.assertEqual(files(), before, "nor does it make a folder")
+            # the same ticket for real: it does what the check said
+            for n in (9110, 9113): site.event(n)
+            self.assertTrue(until(lambda: len(site.started()) == 1), site.log()); self.assertIn("Look it up", site.started()[0])
 
     def test_the_grey_values_are_what_the_broker_takes(self):
         """Every empty field of every kind shows in grey what a run gets. The broker itself says here what that is. A grey value

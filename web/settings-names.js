@@ -243,6 +243,7 @@ CODE_NONCLAUDE_OK || Models that aren’t from Claude may change code too.
 CC_PRELOAD_MCP_TOOLS_NONANTHROPIC || Claude Code loads all its tools at the start when the model comes from another provider.
 USAGE_CAP_FALLBACK_ENABLED || Goes on with another model when one is used up.
 USAGE_CAP_FALLBACK_CHAIN || The models to go on with, in order.
+USAGE_CAP_RETRY_DELAYS_S | seconds | How long to wait before each new try when a login is used up and nobody knows when it resets. Empty: such a run fails.
 FLEET_USAGE_FILE || File with how full your plans are. Something else on the host has to write it.
 USAGE_CAP_FIVE_HOUR_THRESHOLD | % | Switches before the 5-hour limit of the Claude login is reached.
 USAGE_CAP_SEVEN_DAY_THRESHOLD | % | Switches before the weekly limit of the Claude login is reached.
@@ -447,6 +448,7 @@ BROKER_CONFIG_DIR || Folder with the settings.
 CONFIG_DIR || Older name for the folder with the settings.
 PROMPTS_DIR || Folder with the instructions for workers.
 APPROVED_PROMPTS || File that says which instructions you signed.
+APPROVED_OWN_PROMPTS || File that says which instructions from this page you signed.
 BROKER_CONFIG || File with settings of the broker.
 BROKER_SITE_ENV || File with settings, one per line.
 BROKER_PROVENANCE_PATH || File that says which accounts are agents.
@@ -462,6 +464,7 @@ EVENTS_LOG_MAX_BYTES | bytes | Size at which the events log starts a new file. 0
 COMPLETED_PATH || File where older versions kept the finished tickets.
 BROKER_STATE_PATH || File in which the broker keeps the queue.
 BROKER_DRAIN_ON_NEW_JOURNAL || Starts with an empty queue and takes no work yet.
+BROKER_RESTART_BUTTON || Whether this page may restart the broker. auto asks systemd, on trusts the host.
 MAX_COMPLETED || How many finished tickets the broker remembers, so it doesn’t start them again.
 PENDING_MAX_AGE | seconds | Waiting tickets from an old version that are older than this are dropped.
 WORKTREES_ROOT || Folder for working copies without a folder of their own.

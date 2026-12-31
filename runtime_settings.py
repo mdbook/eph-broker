@@ -107,7 +107,8 @@ GLOBALS = {
     "coalescer": {name: (name, parser) for name, parser in (
         ("INITIAL_DEFAULT", number), ("RECEIVE_DEFAULT", number), ("TICK", positive),
         ("MAX_SPAWNS_PER_HOUR", integer), ("MAX_COMPLETED", integer), ("DM_HISTORY_MAX_CHARS", integer),
-        ("EVENTS_LOG_MAX_BYTES", lambda v: number(v, integral=True)))},
+        ("EVENTS_LOG_MAX_BYTES", lambda v: number(v, integral=True)),
+        ("USAGE_CAP_RETRY_DELAYS_S", lambda v: _retry_delays(v)))},
     "adapters.cc": {name: (name, parser) for name, parser in (
         ("TURN_CAPTURE_MAX_CHARS", integer), ("TURN_CAPTURE_KEEP", integer), ("TURN_CAPTURE_MAX_AGE_S", positive),
         ("LOCAL_WALL_CLOCK_MULT", positive), ("HARDKILL_REPROMPT_CAP_S", positive),
@@ -167,6 +168,11 @@ def _add_patterns(value, builtin):
     import routing
     replaced = builtin == "_MR_REVIEW_FULL_PATHS_BUILTIN" and routing.MR_REVIEW_FULL_PATHS_REPLACE
     return ",".join(dict.fromkeys(([] if replaced else csv(getattr(routing, builtin))) + csv(value)))
+
+
+def _retry_delays(value):
+    import coalescer
+    return coalescer.read_delays(text(value))
 
 
 def _notify_what(value):

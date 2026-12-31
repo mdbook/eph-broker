@@ -475,7 +475,9 @@ Every worker gets these, whichever harness runs it ([adapters.md](adapters.md)).
   available locally. This conservative guard does not infer permission from ticket prose: intentional charter
   deletions need a human-controlled publication path. `WORKER_KEEP_REPO_INSTRUCTIONS=1` leaves the files in place
   ([prompts.md](prompts.md#charter-free-worktrees)).
-- The signed prompt, checked against `approved-prompts.json` before every start. See [prompts.md](prompts.md).
+- The signed prompt, checked before every start against `approved-prompts.json`, or against `approved-own-prompts.json` for
+  [instructions written on the Settings page](prompts.md#instructions-written-on-the-page). The text that is checked is the text
+  that is used, the file is read once. No request can sign: that takes `eph-broker sign` in a terminal on the host.
 - An environment with the broker's secrets removed (`scrub_worker_env` in `adapters/cc.py`).
 - A tool grant built from its row's `capability`. The allow and deny lists live in `adapters/cc.py`, and both
   harnesses enforce the same lists. A deny entry always wins.

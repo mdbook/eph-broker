@@ -1,0 +1,16 @@
+{
+  "_comment": "What surrounds the instructions that somebody writes on the Settings page (instructions.py), for each thing a kind of work may do. A name is a manifest in workers/, whose sections are used as they are; an object names its own sections and vars. The owner's text goes in right before the first constraints section, so the rules always come after it.",
+  "read": {
+    "sections": [
+      "role/ephemeral-oneshot",
+      "scopes/fleet-names",
+      "capabilities/file-access",
+      "capabilities/fleet-dm",
+      "constraints/read-only",
+      "outputs/tickets/answer"
+    ],
+    "vars": {"worker_kind": "read-only"}
+  },
+  "code": "code/change-proposer",
+  "general": "general/agent"
+}

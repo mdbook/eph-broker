@@ -118,6 +118,21 @@ class ModelsPage(BrowserTest):
                 p.page.locator("#evi").wait_for(); p.look("trusted-creators")
                 p.close()
 
+    def test_without_a_fallback_it_says_that_runs_wait(self):
+        for size, scheme in ((WIDE, "light"), (NARROW, "light"), (WIDE, "dark"), (NARROW, "dark")):
+            with self.subTest(size=size, scheme=scheme), Site() as site:
+                p = self.open(Page(self, site, size, scheme=scheme, path="#settings/models"))
+                p.do("setflip", "pick|full")
+                p.page.get_by_text("Off: new runs wait for the reset", exact=True).wait_for(); p.look("models-off", full=True)
+                p.close()
+        with Site() as site:                             # and with the wait switched off it says what happens then
+            values = json.loads(site.path.read_text())
+            values["settings"].update(USAGE_CAP_RETRY_DELAYS_S="", USAGE_CAP_FALLBACK_ENABLED=False)
+            site.path.write_text(json.dumps(values)); site.restart()
+            p = self.open(Page(self, site, path="#settings/models"))
+            p.page.get_by_text("Off: runs fail until the limit resets, and a ticket stops after 2 failed runs.").wait_for()
+            p.close()
+
     def test_the_first_model(self):
         for size, scheme in ((WIDE, "light"), (NARROW, "light"), (WIDE, "dark"), (NARROW, "dark")):
             with self.subTest(size=size, scheme=scheme), Site({}, logins=()) as site:

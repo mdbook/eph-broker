@@ -46,6 +46,11 @@ class ResultOutbox:
         with self._lock:
             return {k: dict(v) for k, v in self._items.items()}
 
+    def sending(self):
+        """Whether a comment is on its way now: a restart here could post it twice. One that waits for its next try is safe."""
+        with self._lock:
+            return bool(self._busy)
+
     def post(self, ref, body, run_id):
         """Journal the comment, then try it once now. True when it posted."""
         item_id, now = uuid.uuid4().hex, self._clock()

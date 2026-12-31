@@ -1,6 +1,7 @@
 # Operations
 
-For a planned restart, use the authenticated [durable drain](drain.md): enable it,
+For a planned restart, use the button on the [Settings page](#restarting-from-the-settings-page), or the authenticated
+[durable drain](drain.md) by hand: enable it,
 wait on the documented health values while current workers finish, restart with
 the same journal, verify the persisted flag, then disable it. New intake waits
 durably. Queued/pending work may be nonzero during a safe coalesced-worker restart;
@@ -17,6 +18,30 @@ restart the unit after a clean SIGTERM, so killing a stuck broker leaves the uni
 
 Day-to-day running: where the logs go, what to reload and how, what the dashboard shows, and how to re-run a
 ticket by hand. Installation is in [install.md](install.md).
+
+## Restarting from the Settings page
+
+When a change waits for a restart, the bar on the Settings page has the button **Restart when they are done**. The broker then
+takes no new work, waits until the running work is done, saves the queue and leaves with exit code 75, and the service manager
+starts it again. The bar shows how many runs are left. **Cancel the restart** works until the broker leaves, and so does
+**Resume** on the dashboard. New tickets wait in the queue meanwhile and start after the restart. A broker that was paused
+before is paused afterwards too.
+
+It also waits for a merge that is being decided, a pipeline that is being handed on and a result that is being posted, so it can
+take some minutes more after the last run. When the broker doesn't answer for a minute after it left, the page shows the command
+that starts it.
+
+- **systemd:** the broker asks systemd whether it starts the unit again, so the unit needs `Restart=on-failure`, as in the
+  shipped one, or `Restart=always`. It also needs 75 to count as a failure: not in `RestartPreventExitStatus`, nor in
+  `SuccessExitStatus` with `on-failure`. More than `StartLimitBurst` starts in `StartLimitIntervalSec` (5 in 300 seconds in the
+  shipped unit) keep it down.
+- **A container or another service manager:** the broker can't see whether something starts it again, so there is no button, only
+  the command. With a restart policy such as `restart: unless-stopped`, set `BROKER_RESTART_BUTTON=on`.
+- **Without a saved queue** (no `BROKER_STATE_PATH`) the waiting tickets are lost. The page says how many and asks first.
+- `BROKER_RESTART_BUTTON=off` takes the button away.
+
+Agents that the launcher started outside the broker keep running and are not waited for. Restarting needs `broker.setup`, and
+each start and cancel is logged with the name of who did it.
 
 ## Logs
 
@@ -137,7 +162,7 @@ systemctl kill -s HUP eph-broker
 | `cd-tier.json`, `deploy-paths.json` | Applies right away |
 | Runtime `settings`, `model_denylist` in broker config | Applies to future requests/turns/routes; environment values are startup defaults |
 | `constraints.json` or `constraints` section | Applies to adapter/coalescer/liveness; fractional durations stay fractional, running invocations keep their timeout |
-| `approved-prompts.json` | Read at every worker start, so no reload or restart needed |
+| `approved-prompts.json`, `approved-own-prompts.json` | Read at every worker start, so no reload or restart needed |
 | Bootstrap settings, `routes.json`, provenance, inbox accounts, `config/site.conf` and the environment | Restart the broker. See [the lifecycle inventory](settings.md#runtime-settings-and-reload-inventory) |
 
 A bad edit never takes the broker down. A file that can't be read or parsed, or a `windows` value that isn't a
@@ -407,6 +432,8 @@ JSON config (a directory of your own with every `config/*.json` you use), `BROKE
 
 ### Upgrade notes
 
+- A row in `routes.json` whose prompt is not signed no longer stops the broker from starting. The row waits and the others work.
+  If you relied on the refusal, look for `ROW-UNSIGNED` in the log or at Settings > Work > Kinds.
 - GitHub Issues intake adds `POST /webhooks/github` (off until `GITHUB_WEBHOOK_SECRET` is set). Summary comments use `GITHUB_TOKEN` by default (rename with `GITHUB_TOKEN_ENV`). If a GitHub tap of yours already exports `GITHUB_TOKEN`, the broker will start posting summary comments on those issues after you upgrade; set `GITHUB_TOKEN_ENV` to another name first if you don't want that.
 - The GitLab webhook endpoint is now `POST /webhooks/gitlab`. The old path, `POST /forge/gitlab`, still works
   for one more release and logs a `DEPRECATED POST /forge/gitlab` warning on every call. Point your GitLab

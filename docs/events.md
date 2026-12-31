@@ -46,6 +46,8 @@ When it does not arrive, the page says which status code came back.
 - `closed`: the worker went idle and was shut down normally.
 - `exited`: the worker exited on its own (turn done, out of forwards, or it crashed after it started working).
 - `rejected`: the worker was refused at spawn and never ran (no allowed repo, unknown account, and so on).
+- `waiting`: the login of the worker's model is used up, so the ticket is back in the queue and starts again after the reset.
+  Not a failure.
 - `force_closed`: the liveness check killed a stuck worker. The subject can start again.
 
 An example:

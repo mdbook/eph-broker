@@ -13,6 +13,8 @@ from unittest.mock import patch
 
 import pytest
 
+import prompts
+import sign
 from viewer import ask, auth
 from viewer.clients.agentdir import Client
 from viewer.directory import ANSWER_S, ASK_CHARS, Directory, Refused
@@ -173,7 +175,10 @@ def test_what_a_yes_depends_on_is_never_cut():
 
 
 def test_nothing_hides_in_what_is_shown():
-    assert ask.shown(ask.BLANK) == '\\u115f\\u1160\\u2800\\u3164\\uffa0'
+    assert ask.shown('a\u115f\u1160\u2800\u3164\uffa0\u034f\ufe01') == 'a\\u115f\\u1160\\u2800\\u3164\\uffa0\\u034f\\ufe01'
+    assert ask.shown('caf\u00e9 cafe\u0301') == 'caf\u00e9 cafe\u0301'
+    every = ''.join(map(chr, range(sys.maxunicode + 1)))
+    assert ask.BLANK == prompts.UNSEEN and ask.shown(every) == sign.visible(every), 'the hook and eph-broker sign hide the same'
     shown, _ = ask.read(dict(BASH, tool_input={'command': 'ls ' + chr(8238) + 'txt.x\x1b[2K\nrm', 'dangerouslyDisableSandbox': True}))
     assert shown['cmd'] == 'ls \\u202e' + 'txt.x\\x1b[2K\nrm' and 'dangerouslyDisableSandbox' in shown['detail']
 

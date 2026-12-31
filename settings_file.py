@@ -101,14 +101,14 @@ def _read(path, most=MAX_BYTES + 1):
         return None
 
 
-def _write(path, raw, still=None):
-    """Replace a file in one step. It keeps its mode, a new one gets 0600; `still` is asked right before and may raise. A
+def _write(path, raw, still=None, mode=0o600):
+    """Replace a file in one step. It keeps its mode, a new one gets `mode`; `still` is asked right before and may raise. A
     link stays a link. Raises OSError."""
     path = os.path.realpath(path)
     try:
         mode = os.stat(path).st_mode & 0o777
     except FileNotFoundError:
-        mode = 0o600
+        pass
     fd, tmp = tempfile.mkstemp(prefix=".settings-", dir=os.path.dirname(path))
     try:
         with os.fdopen(fd, "wb") as f:

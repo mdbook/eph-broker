@@ -26,6 +26,8 @@ run 1 python3 coalescer.py --selftest
 run 1 python3 tests/test_check.py
 run 1 python3 tests/test_drain.py
 run 1 python3 tests/test_drain_boundaries.py
+run 1 python3 tests/test_used_up_login.py
+run 1 python3 tests/test_restart.py
 run 1 python3 -m unittest discover -s tests -p test_dispatch_priority.py
 run 1 python3 -m unittest discover -s tests -p test_move_to_front.py
 run 1 python3 tests/test_actions.py
@@ -93,6 +95,8 @@ run 2 python3 tests/test_config.py
 run 2 python3 tests/test_settings.py
 run 2 python3 tests/test_settings_lists.py
 run 2 python3 tests/test_models.py
+run 1 python3 tests/test_instructions.py
+run 1 python3 tests/test_ticket_check.py
 run 1 python3 tests/test_settings_page.py
 run 1 python3 tests/test_settings_models_page.py
 run 2 python3 tests/test_quickstart.py

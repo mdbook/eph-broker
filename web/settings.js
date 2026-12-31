@@ -6,7 +6,7 @@
 // knows its form and its name (data-fk): the draft, the mistakes and the links from All settings find it by that.
 import {esc, clone, andList, plural, wide, st, btn, lnk, seg, drop, check, ask as post, frame} from './frame.js';
 import {GROUPS, about} from './settings-names.js';
-import {FIELDS, ISSUE, REVIEW, NEWWORK, tickOf, freeId, slug, dropWork, JOBS, PROVIDERS, WAYS, TAKEN, provOf, jobOf, infoOf, fieldsOf, fieldOf, newLink, mapped, dropLink, envOf, settingsOf, placeOf, read, write, drop as without, globs, show, same, base, words, number, windowOf} from './settings-data.js';
+import {FIELDS, ISSUE, REVIEW, NEWWORK, tickOf, freeId, freeText, OWN, NEWTEXT, slug, dropWork, JOBS, PROVIDERS, WAYS, TAKEN, provOf, jobOf, infoOf, fieldsOf, fieldOf, newLink, mapped, dropLink, envOf, settingsOf, placeOf, read, write, drop as without, globs, show, same, base, words, number, windowOf} from './settings-data.js';
 import {NOTHING, FRESH, slug as inLabel, called, find as modelOf, without as withoutModel, usedBy as usersOf} from './settings-models.js';
 
 const TABS = [['repos', 'Repos'], ['work', 'Work'], ['models', 'Models'], ['links', 'Connections'], ['modules', 'Modules'], ['display', 'Display'], ['access', 'Access'], ['all', 'All settings']];
@@ -16,6 +16,7 @@ const TESTS = [['pytest', 'pytest', 'Python'], ['venv', 'pytest in .venv', 'Pyth
   ['bash-n+unittest', 'Shell check and unittest', 'Scripts, plus Python unittest'], ['ansible-syntax', 'Ansible syntax check', 'Every playbook'], ['none', 'Nothing', 'Workers can’t check their work']];
 const MAY = [['read', 'Read only', 'Answers in a comment and changes nothing'], ['code', 'Change code', 'Commits to a branch and opens a merge request'], ['general', 'General work', 'Commands, web and files, behind the command check']];
 const TEXTS = {'code/change-proposer': 'Code changes', 'general/agent': 'General', 'mr-review/agent': 'Reviews', 'mr-review/quick': 'Small reviews'};      // names of the instructions the broker comes with
+const GONE_MS = 60000;                  // a restart takes seconds, so after this long without an answer the page shows the command
 const RESTART_COMMAND = 'sudo systemctl restart eph-broker', SECRETS_COMMAND = 'sudoedit /etc/eph-broker/eph-broker.env';     // the usual names, docs/configuration.md
 const WHY = {secret: 'A secret', path: 'A file or folder on the host', run: 'A program the broker starts', net: 'How the broker itself is started', guard: 'Limits what a worker or a caller can do', sign: 'Who may sign in and do what', auto: 'Not a setting of the broker itself'};
 // Two names of one list. Only one is changed here: the second, which wins, once it is there or when the service sets the first.
@@ -29,7 +30,7 @@ const PLACE = {repos: 'Repos', any: 'Repos', limits: 'Work, limits', kinds: 'Wor
 const LABEL = {all: 'most runs at the same time', order: 'reviews first', time: 'minutes per run', turns: 'turns per run', ctime: 'minutes per code run', cturns: 'turns per code run', first: 'collecting changes', warm: 'keeping a worker ready', hold: 'labels that hold a ticket', tries: 'failed runs', r1: 'first new try', r2: 'second new try', r3: 'third new try',
   save: 'saving commits', again: 'continuing a run', kinds: 'who may work here', aka: 'other names', test: 'how work is checked', merge: 'merging', pin: 'model for the work', rpin: 'model for reviews', find: 'finding the repo', home: 'repo for general work', deny: 'never touch',
   named: 'only when named', name: 'name', replies: 'quick replies', think: 'thinking', on: 'on', streams: 'open connections',
-  about: 'what it does', go: 'start new runs', label: 'label it starts on', who: 'user it starts on', both: 'both at once', may: 'what it may do', prompt: 'instructions', model: 'model', ask: 'tickets may ask for a model', cap: 'runs at once', git: 'name on its commits', mail: 'email on its commits', fixers: 'who may ask for changes', fixes: 'changes per merge request',
+  about: 'what it does', go: 'start new runs', label: 'label it starts on', who: 'user it starts on', both: 'both at once', may: 'what it may do', prompt: 'instructions', text: 'what the worker should do', model: 'model', ask: 'tickets may ask for a model', cap: 'runs at once', git: 'name on its commits', mail: 'email on its commits', fixers: 'who may ask for changes', fixes: 'changes per merge request',
   small: 'model for small changes', normal: 'model for everything else', big: 'model for big changes', smallMax: 'small changes', bigMin: 'big changes', care: 'files that count as big', skip: 'files without review',
   by: 'whose tickets may ask', code: 'may change code', dflt: 'default model', full: 'use a fallback', chain: 'fallback models', claude5: 'Claude 5-hour limit', claude7: 'Claude weekly limit', codex5: 'Codex 5-hour limit', codex7: 'Codex weekly limit'};
 const SLOW = {limits: ['hold'], modules: ['on', 'name', 'streams'], display: ['replies'], any: ['home']};      // counts after a restart
@@ -46,7 +47,7 @@ const loading = '<div class="card"><p class="empty">Loading the settings…</p><
 /* hooks: may(permission), access() whether the Access tab is there, modules() [{name, label, child, state}], models(),
    kinds() whether Work > Kinds can be drawn, reload(name) a module, theme(value) and mark(value) read or set */
 export function mount(host, hooks){
-  const S ={tab: 'repos', part: 'kinds', full: null, fault: '', all: new Map(), file: {}, revision: '', undo: [], lists: {}, noList: {}, pick: {}, ds: {}, bases: {}, errs: [], open: '', add: null, seen: {}, q: '', rq: '', at: 'here', sec: 'Repos', openVar: '', evv: undefined, evErr: '', hit: '', busy: '', old: null, first: false, below: false, links: null, view: NOTHING, found: {}, res: null};
+  const S ={tab: 'repos', part: 'kinds', full: null, fault: '', all: new Map(), file: {}, revision: '', undo: [], texts: {}, lists: {}, noList: {}, pick: {}, ds: {}, bases: {}, errs: [], open: '', add: null, seen: {}, q: '', rq: '', at: 'here', sec: 'Repos', openVar: '', evv: undefined, evErr: '', hit: '', busy: '', old: null, first: false, below: false, links: null, view: NOTHING, found: {}, res: null, restart: null, chk: '', chkd: null, chkl: null};
   let C = read(S.all, [], []), started = false;
   const $ = (id) => document.getElementById(id), seen = () => !!host.offsetParent;       // nothing is drawn while another view is open
 
@@ -60,7 +61,7 @@ export function mount(host, hooks){
   const put = (k, fn) => { if(!S.ds[k]){ S.bases[k] = clone(stored(k)); S.ds[k] = clone(stored(k)); } fn(S.ds[k]); S.res = null; };
   const forget = (k) => { delete S.ds[k]; delete S.bases[k]; S.errs = S.errs.filter((e) => e[0] !== k); };
   const nameOf = (x) => x.name || x.id, formName = (k) => k === 'add' ? 'the new ' + {work: 'kind of work', models: 'model', links: 'connection', repos: 'repo'}[typeOf(k)] : {limits: 'the limits', any: 'the rules for all repos', pick: 'the rules for all models', display: 'the display'}[k] || nameOf(stored(k));
-  const keysOf = (k, f) => settingsOf(typeOf(k), f, val(k)), held = (k, f) => keysOf(k, f).filter((n) => S.all.get(n)?.service && (n !== SEEDS || val(k).seed)), slow = (k, f) => typeOf(k) === 'work' ? k === 'add' ? ['label', 'who', 'may', 'prompt'].includes(f) : f !== 'repos' && keysOf(k, f).some((n) => !(S.all.get(n) || S.all.get(n.replace(/^.*(?=_GIT_)/, '<ROW>')) || {live: true}).live)
+  const keysOf = (k, f) => settingsOf(typeOf(k), f, val(k)), held = (k, f) => keysOf(k, f).filter((n) => S.all.get(n)?.service && (n !== SEEDS || val(k).seed)), slow = (k, f) => typeOf(k) === 'work' ? k === 'add' ? ['label', 'who', 'may', 'prompt', 'text'].includes(f) : f !== 'repos' && keysOf(k, f).some((n) => !(S.all.get(n) || S.all.get(n.replace(/^.*(?=_GIT_)/, '<ROW>')) || {live: true}).live)
     : typeOf(k) === 'links' ? keysOf(k, f).some((n) => S.all.get(n)?.live === false) : (SLOW[typeOf(k)] || []).includes(f);
   const items = (n) => S.lists[n] || [], usable = () => S.full && S.file.writable && S.file.state !== 'broken';
   // The forms from what is saved now. A draft keeps the fields that were changed in it and takes the others along.
@@ -77,11 +78,19 @@ export function mount(host, hooks){
   async function load(){
     const {code, data} = await post('/actions/setup');
     if(code === 200){
-      Object.assign(S, {full: true, fault: '', file: data.file, revision: data.revision, undo: data.undo, links: data.connections, view: {...NOTHING, ...data.models}, all: new Map(data.settings.map((e) => [e.name, e]))});
+      Object.assign(S, {full: true, fault: '', file: data.file, revision: data.revision, undo: data.undo, texts: data.instructions || {}, links: data.connections, view: {...NOTHING, ...data.models}, all: new Map(data.settings.map((e) => [e.name, e]))});
       if(data.file.state === 'missing'){ const p = await post('/actions/setup-import'); S.old = p.code === 200 && (p.data.items.length ? p.data : null); if(p.code === 409) S.fault = p.data.error + '.'; } else S.old = null;
-      take(); if(!started){ started = true; S.first = !C.repos.length; }
+      take(); if(!started){ started = true; S.first = !C.repos.length; } await askRestart();
     } else if([401, 403, 404].includes(code)){ S.full = false; take(); } else S.fault = data.error;
     render();
+  }
+  // How a restart would go, or goes. Asked again while the bar is there: quickly while one waits, for its end is the point.
+  let next = 0;
+  async function askRestart(){
+    const {code, data} = await post('/actions/setup-restart'), was = S.restart; S.restart = code === 200 ? data : was?.going ? {...was, leaving: true, quiet: was.quiet || Date.now()} : null;
+    if(S.restart?.quiet) S.restart.gone = Date.now() - S.restart.quiet > GONE_MS;
+    clearTimeout(next); if(S.restart && (S.restart.going || waiting().length)) next = setTimeout(async () => { const before = JSON.stringify(S.restart); await askRestart(); if(JSON.stringify(S.restart) !== before) render(); }, S.restart.going ? 2000 : 10000);
+    if(code === 200 && was && was.boot !== data.boot){ await start(); if(was.going) F.toast('Restarted. All changes count now.'); }
   }
   async function lists(names, more = ''){
     const {code, data} = await post('/actions/setup-lists?lists=' + names + more);
@@ -110,17 +119,26 @@ export function mount(host, hooks){
     render(); if(left.length) $('set-fault')?.scrollIntoView({block: 'center'}); else toErr();
   }
   // `routes` and `rows` hold many fields each, so the words of the reason tell which one it is about.
-  const workField = (n, why) => (n === 'routes' ? [['label', /match|label|assignee/], ['prompt', /prompt/], ['repos', /repo|ALLOWLIST/], ['may', /capability/], ['model', /model/], ['name', /\bid\b/]] : n === 'rows' ? [['name', /name/], ['about', /about/], ['turns', /max_turns/], ['time', /wall_clock/], ['model', /model|backend|harness/]] : []).find((x) => x[1].test(why))?.[0];
+  const workField = (n, why) => n === 'text' ? n : (n === 'routes' ? [['label', /match|label|assignee/], ['prompt', /prompt/], ['repos', /repo|ALLOWLIST/], ['may', /capability/], ['model', /model/], ['name', /\bid\b/]] : n === 'rows' ? [['name', /name/], ['about', /about/], ['turns', /max_turns/], ['time', /wall_clock/], ['model', /model|backend|harness/]] : []).find((x) => x[1].test(why))?.[0];
+  // The broker can leave right after a start, even before its answer is out. So the page keeps what it knows before it asks again.
+  // `was` is what the button showed. Its boot stays, so askRestart sees that the broker came back.
+  async function setRestart(what, was){
+    const {code, data} = await post('/actions/setup-restart', {do: what}), silent = !code || [502, 503, 504].includes(code);      // a proxy says it like that
+    if(what === 'start' && (code === 200 || silent)){ was = S.restart || was; S.restart = silent ? {...was, going: true, leaving: true, quiet: Date.now()} : {...data, boot: was.boot}; }
+    else if(code !== 200) F.toast('That did not work: ' + String(data.error || 'the broker does not answer') + '.');
+    await askRestart(); render(); find1(S.restart?.going ? 'nogo' : 'restart', '')?.focus({preventScroll: true});
+  }
   const waits = (names) => names.length ? '. It counts after a restart.' : '.';
   const saveAll = (l, then) => l.length ? saveForm(l[0], () => saveAll(l.slice(1), then)) : then();
   function saveForm(k, then = () => {}){
-    const t = typeOf(k), v = k === 'add' && t === 'work' ? {...val(k), id: freeId(val(k).name, C.work, items('kinds'))} : k === 'add' && t === 'models' ? {...val(k), nick: val(k).nick.trim() || val(k).real.trim()} : val(k), bad = problems(k, v); S.errs = S.errs.filter((e) => e[0] !== k).concat(bad); if(bad.length){ render(); toErr(); return; }
+    const t = typeOf(k); let v = k === 'add' && t === 'work' ? {...val(k), id: freeId(val(k).name, C.work, items('kinds'))} : k === 'add' && t === 'models' ? {...val(k), nick: val(k).nick.trim() || val(k).real.trim()} : val(k); const bad = problems(k, v); S.errs = S.errs.filter((e) => e[0] !== k).concat(bad); if(bad.length){ render(); toErr(); return; }
+    const texts = {}; if(t === 'work' && v.prompt === NEWTEXT){ v = {...v, prompt: freeText(v.id, items('prompts'))}; texts[v.prompt] = {text: v.text, may: v.base}; }
     if(k === 'add' && t === 'links') v.id = idFor(v);
     const {set, reset} = write(t, v, k === 'add' ? null : S.bases[k], S.all, C, S.view), what = formName(k), name = ((t === 'models' ? v.nick : v.name) || '').trim();
     if(!Object.keys(set).length && !reset.length && k !== 'add'){ forget(k); render(); return then(); }
-    send('/actions/setup', {set, reset}, k, (d) => { forget(k); S.res = null; if(t === 'models') S.pick.models = name; if(k === 'add'){ if(t !== 'models') S.pick[t] = v.id; S.add = null; S.open = ''; F.close(); scrollTo(0, 0); if(t === 'links' && !wide.matches) S.open = 'set'; }
-      for(const l of ['work', 'models', 'pick'].includes(t) ? ['kinds'] : t === 'repos' && k === 'add' ? ['repos'] : t === 'links' && jobOf(v).id === 'code' ? ['repos', 'groups,account', 'hosts'] : []) lists(l);
-      F.toast('Saved: ' + (k !== 'add' ? 'changed ' + what : {work: 'made the kind of work ', models: 'added the model ', links: 'added the connection ', repos: 'added the repo '}[t] + name) + waits(d.restart || []), true); hooks.saved(); then(); });
+    send('/actions/setup', {set, reset, ...(Object.keys(texts).length && {texts})}, k, (d) => { forget(k); S.res = null; if(S.lists.prompts) S.lists.prompts = [...S.lists.prompts, ...Object.entries(texts).map(([name1, x]) => ({name: name1, may: x.may, state: 'new', own: true, text: x.text}))]; if(t === 'models') S.pick.models = name; if(k === 'add'){ if(t !== 'models') S.pick[t] = v.id; S.add = null; S.open = ''; F.close(); scrollTo(0, 0); if(t === 'links' && !wide.matches) S.open = 'set'; }
+      for(const l of t === 'work' ? ['kinds,prompts'] : ['models', 'pick'].includes(t) ? ['kinds'] : t === 'repos' && k === 'add' ? ['repos'] : t === 'links' && jobOf(v).id === 'code' ? ['repos', 'groups,account', 'hosts'] : []) lists(l);
+      F.toast('Saved: ' + (k !== 'add' ? 'changed ' + what : {work: 'made the kind of work ', models: 'added the model ', links: 'added the connection ', repos: 'added the repo '}[t] + name) + (t === 'work' && (Object.keys(texts).length || unsigned(v)) ? '. It waits for your signature.' : waits(d.restart || [])), true); hooks.saved(); then(); });
   }
 
   /* ---- the page's own question */
@@ -157,17 +175,18 @@ export function mount(host, hooks){
   const actsX = {}, late = (k) => k !== 'add' && mine(k) && (k === 'repos' && (!!val(k).seed && !val(k).test || C.work.some((w) => !w.built && val(k).kinds.includes(w.id) !== S.bases[k].kinds.includes(w.id))) || Object.keys(val(k)).some((f) => slow(k, f) && !same(val(k)[f], S.bases[k][f])));
   const acts = (k, x = '') => { actsX[k] = x; return '<div class="acts" data-acts="' + k + '">' + actsIn(k) + '</div>'; };
   const saver = (k, label, on) => btn('setsave', S.busy === k ? '<span class="spin"></span>Checking…' : label, 'pri', k, on && !S.busy && usable() ? '' : 'disabled');
-  const actsIn = (k) => (late(k) ? '<p class="sub lt">' + clock + 'This counts after a restart.</p>' : '') + saver(k, 'Save', mine(k)) + actsX[k] + (mine(k) && S.busy !== k ? btn('setback', 'Undo changes', '', k) : '');
+  const actsIn = (k) => (willWait(k) ? '<p class="sub lt">' + st('ask') + 'From this save on it waits, and starts again once you signed the text. New tickets stay in the queue.</p>' : late(k) ? '<p class="sub lt">' + clock + 'This counts after a restart.</p>' : '') + saver(k, 'Save', mine(k)) + actsX[k] + (mine(k) && S.busy !== k ? btn('setback', 'Undo changes', '', k) : '');
   const note = (k, head, body, x = '') => '<div class="note ' + {fail: 'bad', ask: 'wait', wait: 'wait', off: 'calm'}[k] + '">' + (k === 'wait' ? '<span class="rst"></span>' : st(k)) + '<div><b>' + head + '</b><span>' + body + '</span>' + x + '</div></div>';
-  const inSheet = () => S.open === 'add' || S.open === 'set' && !wide.matches, sheetNote = () => S.fault ? '<div class="side">' + badNote() + '</div>' : '';
+  const inSheet = () => S.open === 'add' || S.open === 'check' || S.open === 'set' && !wide.matches, sheetNote = () => S.fault ? '<div class="side">' + badNote() + '</div>' : '';
   const badNote = () => S.fault ? '<div id="set-fault" role="alert">' + note('fail', S.full === null ? 'The settings did not load' : 'That did not work', esc(S.fault), S.full === null ? btn('again', 'Try again') : '') + '</div>' : '';
 
   /* ---- what the dropdowns offer. A list that isn't there leaves what can be typed. */
   const models = (first) => { const l = S.view.saved ? C.models.filter((m) => m.on).map((m) => m.id) : hooks.models(), have = [...new Set([...l, ...C.repos.flatMap((r) => [r.pin, r.rpin]), ...C.work.flatMap((w) => [w.model, w.small, w.normal, w.big])].filter(Boolean))]; return [first, ...have.map((m) => [m, m, l.includes(m) ? '' : 'Not in the list of models'])]; };
   const usual = () => { const d = String(S.all.get('CODE_TEST_RUNNER')?.value || 'pytest'); return ['', 'The usual one', 'npm test with a package.json, else ' + words1(TESTS, d)]; };
   const mayOf = (w) => MAY.some((m) => m[0] === w.may) ? MAY : [...MAY, [w.may, w.may, 'From this site']];
-  // Instructions, under what they were written for. Only the signed ones, and of the built-in ones only what a kind of your own may use.
-  const promptName = (id) => TEXTS[id] || id, promptsFor = () => { const l = items('prompts').filter((p) => p.own), head = (t, some) => some.length ? [{head: t}, ...some.map((p) => [p.name, promptName(p.name), TEXTS[p.name] ? p.name : ''])] : []; return [...MAY.flatMap(([m, t]) => head('Written for ' + t, l.filter((p) => p.may === m))), ...head('Others', l.filter((p) => !MAY.some((m) => m[0] === p.may)))]; };
+  // Instructions, under what they were written for. Of the built-in ones only what a kind of your own may use. Those from this page are called like the kind that has them.
+  const promptOf = (w) => items('prompts').find((p) => p.name === w.prompt), unsigned = (w) => { const p = promptOf(w); return !!p && p.state !== 'ok'; };
+  const promptName = (id) => TEXTS[id] || id.startsWith(OWN) && C.work.find((w) => w.prompt === id)?.name || id, promptsFor = () => { const l = items('prompts').filter((p) => p.own), head = (t, some) => some.length ? [{head: t}, ...some.map((p) => [p.name, promptName(p.name), [promptName(p.name) !== p.name && p.name, p.state !== 'ok' && 'not signed yet'].filter(Boolean).join(', ').replace(/^n/, 'N')])] : []; return [...MAY.flatMap(([m, t]) => head('Written for ' + t, l.filter((p) => p.may === m))), ...head('Others', l.filter((p) => !MAY.some((m) => m[0] === p.may))), ...(S.texts.write ? [{head: 'None of these'}, [NEWTEXT, 'Write new ones', 'They need your signature']] : [])]; };
   const dflt = (now) => ['', 'The default model', now ? now + ' today' : ''];
   const optionsOf = (k, f) => ({may: mayOf(val(k)), prompt: promptsFor(), model: val(k)?.id === REVIEW ? models(['', 'Depends on the change', 'Small, normal and big changes have their own']) : models(dflt(val(k)?.usual)), small: models(dflt()), normal: models(dflt()), big: models(dflt()), merge: MERGE, test: [usual(), ...TESTS], home: [['', 'No repo', ''], ...C.repos.filter((r) => r.kinds.includes('general') || r.id === val('any').home).map((r) => [r.id, r.name, r.forge]), ...(val('any').home && !C.repos.some((r) => r.id === val('any').home) ? [[val('any').home, base(val('any').home), val('any').home]] : [])],
     pin: models(['', 'Same as the kind of work', '']), rpin: models(['', 'Depends on the change', 'Small, normal and big changes have their own']),
@@ -277,11 +296,12 @@ export function mount(host, hooks){
   const modelText = (w) => w.model ? esc(w.model) : w.id === REVIEW ? allReviews() ? esc(valueIn(allReviews())) : 'Depends on the change' : (w.usual ? esc(w.usual) : '') + dim(S.lists.kinds || w.usual ? 'The default' : '…');
   // Why a kind can't start right now, in one line
   function stopped(w){
+    if(unsigned(w)) return ['ask', promptOf(w).state === 'new' ? 'Waits for your signature' : 'Its instructions changed, sign them again'];
     if(!w.go) return ['wait', 'Paused'];
     if(!w.event && !w.label && !w.who) return ['off', 'Nothing starts it, so it is off'];
     if(w.id === 'code/ui' && !valueIn('CODE_BROWSER_MCP_CONFIG')) return ['ask', 'No browser is set up on the host'];
     if(w.id === ISSUE && !askers().length) return ['off', 'Nobody may start it, so it is off'];
-    if(S.lists.prompts && w.prompt && !items('prompts').some((p) => p.name === w.prompt)) return ['ask', 'Its instructions are not signed'];
+    if(S.lists.prompts && w.prompt && !promptOf(w)) return ['ask', 'Its instructions are not on the host'];
     if(['code', 'general'].includes(w.base) && !w.site && !reposOf(w.id).length && (!w.built || w.narrowed || w.id === ISSUE || !C.any.find && !(w.base === 'general' && C.any.home))) return ['ask', 'No repo yet, so it can’t start'];
   }
   const within = (w) => (w.id === 'code/ui' || w.id === ISSUE) && C.work.find((x) => x.id === 'code').cap;       // these two count in the limit of Code changes as well
@@ -300,10 +320,15 @@ export function mount(host, hooks){
   }
   const builtList = (f) => { const l = val('work').always[f] || []; return l.length ? '<div class="blt">' + lnk('blt', S.seen[f] ? 'Hide the built-in ones' : 'Always in the list: ' + l.length + ' more', f, '', 'aria-expanded="' + !!S.seen[f] + '"') + (S.seen[f] ? '<ul>' + l.map((x) => '<li>' + esc(x) + '</li>').join('') + '</ul>' : '') + '</div>' : ''; };
   function promptField(k){
-    const w = val(k), p = items('prompts').find((x) => x.name === w.prompt), wrong = p && !w.built && p.may !== w.base && MAY.some((m) => m[0] === p.may);
-    const hint = p ? '<span class="pst">' + okWord('ok', 'Signed') + lnk('read', 'Read them', p.name) + '</span>' + (wrong ? '<span class="warn">These were written for ' + words1(MAY, p.may) + '.</span>' : '') : w.prompt && S.lists.prompts ? '<span class="pst">' + okWord('ask', 'Not signed, or changed since') + '</span>' : S.noList.prompts ? 'The list could not be loaded: ' + esc(S.noList.prompts) + '.' : '';
-    return w.built ? w.prompt ? field('Instructions', '<p class="ro">' + esc(promptName(w.prompt)) + '</p>', {hint}) : '' : pickOne(k, 'prompt', 'Instructions', {hint, shown: w.prompt ? promptName(w.prompt) : 'Pick one'});
+    const w = val(k), p = promptOf(w), fresh = w.prompt === NEWTEXT, wrong = p && !w.built && p.may !== w.base && MAY.some((m) => m[0] === p.may);
+    const hint = p ? '<span class="pst">' + signWord(p.state) + lnk('read', 'Read them', p.name) + '</span>' + (wrong ? '<span class="warn">These were written for ' + words1(MAY, p.may) + '.</span>' : '') : w.prompt && !fresh && S.lists.prompts ? '<span class="pst">' + okWord('ask', 'Not on the host') + '</span>' : S.noList.prompts ? 'The list could not be loaded: ' + esc(S.noList.prompts) + '.' : '';
+    return w.built ? w.prompt ? field('Instructions', '<p class="ro">' + esc(promptName(w.prompt)) + '</p>', {hint}) : '' : pickOne(k, 'prompt', 'Instructions', {hint, shown: fresh ? 'Write new ones' : w.prompt ? promptName(w.prompt) : 'Pick one'})
+      + (fresh ? text(k, 'text', 'What the worker should do', {area: 6, ph: 'Write a short report of what changed this week.', hint: 'New text needs your signature on the host before a worker follows it. The page shows the command.'}) : '');
   }
+  const signWord = (s) => okWord(s === 'ok' ? 'ok' : 'ask', {ok: 'Signed', new: 'Not signed yet', changed: 'Changed after you signed them'}[s]);
+  const signNote = (w) => note('ask', promptOf(w).state === 'new' ? 'Not in use yet, its instructions need your signature' : 'Its instructions changed after you signed them', 'Workers only follow text you signed, and a web page can’t sign for you. Run this on the host, it shows the text and asks:', cmd((S.texts.sign || 'eph-broker sign') + ' ' + w.prompt) + btn('signed', 'I signed it, look again', '', w.prompt));
+  // Another text than the saved one that nobody signed: this kind stops with the save, and the page says so first.
+  const willWait = (k) => typeOf(k) === 'work' && k !== 'add' && !same(val(k).prompt, S.bases[k]?.prompt ?? val(k).prompt) && (val(k).prompt === NEWTEXT || unsigned(val(k)));
   const CODEX = 'Codex doesn’t count turns, only minutes stop it there.';
   function workPanel(){
     const k = 'work', w = val(k); if(!w) return ''; const rev = w.id === REVIEW, issue = w.id === ISSUE, repos = reposOf(w.id), pf = rev ? 'rpin' : 'pin', up = (rev ? C.repos : repos).filter((r) => r[pf]), rest = C.repos.filter((r) => !r.kinds.includes(tickOf(w.id))), no = stopped(w), sum = within(w);
@@ -320,7 +345,7 @@ export function mount(host, hooks){
     const where = rev || w.site ? '' : w.folder ? field('Works in', '<p class="ro"><code>' + esc(w.folder) + '</code></p>', {hint: 'A folder of its own instead of a repo. Change it in <code>routes</code> in settings.json.'}) : field('Works in', '<div class="via">' + (repos.map((r) => '<div><span>' + esc(r.name) + '</span><span></span>' + lnk('jump', 'Open', 'repos|' + r.id + '|kinds', '', 'aria-label="Open ' + esc(r.name) + '"') + '</div>').join('') || '<div><span class="sub">' + (w.base === 'read' ? 'No repo, it only sees the ticket' : no?.[1].startsWith('No repo') ? 'No repo yet, so it can’t start' : 'No repo is ticked. A ticket can still name one.') + '</span></div>') + '</div>',
       {fk: [k, 'repos'], hint: 'Set on each repo, under Who may work here. ' + (!usable() ? '' : rest.length ? lnk('kindrepo', 'Add a repo', w.id, '', 'aria-haspopup="listbox"') : C.repos.length ? '' : lnk('goadd', 'Add a repo'))});
     const may = !w.built ? pickOne(k, 'may', 'May do', {hint: (sub1(MAY, w.may) || 'A permission of this site') + '.'}) : MAY.some((m) => m[0] === w.may) ? field('May do', '<p class="ro">' + words1(MAY, w.may) + '</p>', {hint: sub1(MAY, w.may) + '. Part of the broker, so it stays as it is.'}) : '';
-    return side(w.built ? 'Built in' : 'Yours', stored(k).name, '', (w.id === 'code/ui' && no?.[0] === 'ask' ? note('ask', 'No browser is set up on the host', 'Tickets for it can’t start. Give the broker the file that starts one, <code>CODE_BROWSER_MCP_CONFIG</code>, then restart.') : '')
+    return side(w.built ? 'Built in' : 'Yours', stored(k).name, '', (unsigned(stored(k)) ? signNote(stored(k)) : w.id === 'code/ui' && no?.[0] === 'ask' ? note('ask', 'No browser is set up on the host', 'Tickets for it can’t start. Give the broker the file that starts one, <code>CODE_BROWSER_MCP_CONFIG</code>, then restart.') : '')
       + group(text(k, 'name', 'Name') + text(k, 'about', 'What it does', {area: 1, ph: 'One line for the table'}) + (w.queued ? flip(k, 'go', 'Start new runs', w.go ? '' : 'Paused. New ones wait in the queue.') : '')) + group(start) + group(model) + files
       + (w.queued ? group('<div class="three">' + text(k, 'cap', 'Runs at once', {num: 1, ph: 'No limit'}) + text(k, 'time', 'Minutes per run', {num: 1, ph: limitOf(w, 'time')}) + text(k, 'turns', 'Turns per run', {num: 1, ph: limitOf(w, 'turns')}) + '</div><p class="sub hint">Empty: the grey number counts, from ' + lnk('jump', 'Limits for all', 'limits||time') + '. Without a limit of its own, only the most runs for all kinds counts. ' + CODEX
         + (w.id === 'code' ? ' Issue fixes and Code changes with a browser count in these runs too.' : sum ? ' Together with Code changes it is ' + esc(sum) + ' at most.' : '') + '</p>') : '')
@@ -350,7 +375,7 @@ export function mount(host, hooks){
     const lim = ([id, name], part, when) => { const f = id + (part === 'week' ? 7 : 5), now = Math.max(0, Math.min(100, Math.round(u[id][part]))), at = Math.min(100, number(v[f]) ?? 100); return line(name + ' login, ' + when, '<span class="meter"><span class="track"><i class="fill" style="width:' + now + '%"></i><i class="tick" style="left:' + (v[f] === '' ? 100 : at) + '%"></i></span><span class="mval">Now at ' + now + '%</span></span>', num(k, f, 'Switch when the ' + when + ' of the ' + name + ' login is at', '%', '100'), [k, f]); };
     return '<div class="stack">' + table('t-models', ['Model', 'Allowed', 'Used by', 'Ticket label'], C.models.map((m) => row(m.id, [esc(m.id), words1(VIA, m.via), m.on ? okWord('ok', 'Yes') : okWord('off', 'No'), esc(andList(usedBy(m.id))) || dim('Nothing'), m.by === 'none' ? dim('Not in tickets') : tag(labelFor(m))])), '', ['No models yet', 'Workers need at least one: a login on the host, your own server, or an API key.'])
       + (C.models.length ? formCard([['Choosing', '', [line('Default model', 'For every kind of work without a model of its own' + noCode(v.dflt), lock(drop('setpick', words1(optionsOf(k, 'dflt'), v.dflt), k + '|dflt', 'Default model', v.dflt ? '' : 'un'), k, 'dflt'), [k, 'dflt'])]],
-        ['When a model is used up', '', [line('Use a fallback model', v.full ? 'New runs go on with another model' : 'Off: runs fail until the limit resets' + (+tries ? ', and a ticket stops after ' + esc(tries) + ' failed runs. ' + lnk('jump', 'Change that', 'limits||tries') : ''), onoff(k, 'full', 'Use a fallback model'), [k, 'full'])].concat(v.full ? [line('Fallback models', 'The first one that isn’t used up. Models on the same login run out together. A repo with its own model never switches.', chips(k, 'chain', 'Fallback models'), [k, 'chain'])] : [])],
+        ['When a model is used up', '', [line('Use a fallback model', v.full ? 'New runs go on with another model' : S.all.get('USAGE_CAP_RETRY_DELAYS_S')?.value !== '' ? 'Off: new runs wait for the reset' : 'Off: runs fail until the limit resets' + (+tries ? ', and a ticket stops after ' + esc(tries) + ' failed runs. ' + lnk('jump', 'Change that', 'limits||tries') : ''), onoff(k, 'full', 'Use a fallback model'), [k, 'full'])].concat(v.full ? [line('Fallback models', 'The first one that isn’t used up. Models on the same login run out together. A repo with its own model never switches.', chips(k, 'chain', 'Fallback models'), [k, 'chain'])] : [])],
         ...(v.full && logins.length ? [['Switch before a login runs out', 'A model on your own server or an API key has no such limit. It switches when the other side says no.', logins.flatMap((l) => { const now = u[l[0]] || {}, two = [['five_hour', '5-hour limit'], ['week', 'weekly limit']].filter(([p]) => typeof now[p] === 'number');
           return two.length ? two.map(([p, when]) => lim(l, p, when)) : [line(l[1] + ' login', 'The broker can’t read its limits right now. It switches when a run is refused.', '', null, 'nolim')]; })]] : [])], acts(k)) : '') + '</div>';
   }
@@ -534,9 +559,15 @@ export function mount(host, hooks){
   const waiting = () => { const out = []; for(const e of S.all.values()) if(e.restart){ const [k, id, f] = tabOf(e).split('|');
     if(k === 'links'){ const l = linkBy(id), wait1 = C.links.filter((x) => infoOf(x).waits).map((x) => x.name); if(!f) out.push(...(wait1.length ? wait1 : ['Connections'])); else { const d = l && fieldOf(l, f); out.push((l?.name || 'Connections') + ': ' + (d ? d.label.toLowerCase() : about(e.name).says.replace(/\.$/, ''))); } continue; }
     out.push(e.name === 'routes' ? 'Kinds of work: what starts them' : !k || k === 'kinds' ? e.name : ({limits: 'Limits', any: 'Repos', display: 'Display'}[k] || C[k === 'work' ? k : 'modules'].find((m) => m.id === id)?.name || PLACE[k]) + ': ' + LABEL[f]); } return [...new Set(out)]; };
+  // Without something on the host that starts the broker again there is only the command.
+  const longest = (r) => r.minutes ? ', the longest can take ' + plural(r.minutes, 'more minute') : '', lost = (r) => r.saved ? '' : ' The queue is not saved on this broker, so ' + (r.waiting ? (r.waiting === 1 ? 'the waiting ticket is' : 'the ' + r.waiting + ' waiting tickets are') : 'tickets that wait then are') + ' lost in a restart.';
   function restartBar(){
-    const l = waiting(); if(!l.length) return '';
-    return '<div class="note wait slim"><span class="rst"></span><div><b>' + (l.length === 1 ? '1 change waits' : l.length + ' changes wait') + ' for a restart</b><span>' + esc(l.join('; ')) + '. A restart stops the runs that are working, so look at Now first. Then run this on the host:</span></div><div class="na rcmd">' + cmd(RESTART_COMMAND) + '</div></div>';
+    const l = waiting(), r = S.restart;
+    if(r?.gone) return '<div class="note wait slim"><span class="rst"></span><div><b>The broker is not back yet</b><span>It has not answered for a minute. Start it again on the host:</span></div><div class="na rcmd">' + cmd(RESTART_COMMAND) + '</div></div>';
+    if(r?.going) return '<div class="note wait slim"><span class="spin"></span><div><b>' + (r.leaving ? 'The broker restarts now' : 'Restarts when the running work is done') + '</b><span>' + (r.leaving ? 'It is back in a moment.' : (r.runs ? plural(r.runs, 'run') + (r.runs === 1 ? ' is' : ' are') + ' left' + longest(r) : 'No run is left') + '. ' + (r.saved ? 'New tickets wait in the queue.' : lost(r).trim())) + '</span></div>' + (r.leaving ? '' : '<div class="na">' + btn('nogo', 'Cancel the restart') + '</div>') + '</div>';
+    if(!l.length) return ''; const head = '<div class="note wait slim"><span class="rst"></span><div><b>' + (l.length === 1 ? '1 change waits' : l.length + ' changes wait') + ' for a restart</b><span>' + esc(l.join('; ')) + '. ';
+    if(r?.possible) return head + (r.runs ? plural(r.runs, 'run') + (r.runs === 1 ? ' is' : ' are') + ' working' + longest(r) + '.' : 'No run is working.') + lost(r) + '</span></div><div class="na">' + btn('restart', r.runs ? 'Restart when they are done' : 'Restart now', 'pri') + '</div></div>';
+    return head + 'A restart stops the runs that are working, so look at Now first. Then run this on the host:</span></div><div class="na rcmd">' + cmd(RESTART_COMMAND) + '</div></div>';
   }
   function fileBar(){
     const f = S.file; if(f.state === 'broken') return note('fail', 'settings.json has a mistake', esc(f.problem) + '. The settings from before still count, and nothing can be saved until it is repaired.', btn('undo', 'Back to the last good one', 'pri'));
@@ -566,7 +597,7 @@ export function mount(host, hooks){
   const VIEW = {repos: [reposTable, reposPanel], work: [workTable, workPanel], models: [modelsTable, modelsPanel], links: [linksTable, linksPanel], modules: [modulesTable, modulesPanel]}, tabs = () => TABS.filter(([t]) => t === 'access' ? hooks.access() : S.full !== false || ['work', 'modules', 'display'].includes(t));
   const topRow = () => S.tab === 'repos' ? '<div class="bar at one"><p class="sub">Where workers may work, and what happens with what they make.</p><div class="atr">' + btn('add', 'Add a repo', 'pri', 'repo', usable() ? '' : 'disabled') + '</div></div>' : S.tab === 'links' ? '<div class="bar at one"><p class="sub">What the broker talks to.</p><div class="atr">' + btn('add', 'Add a connection', 'pri', 'conn', usable() ? '' : 'disabled') + '</div></div>' : S.tab === 'modules' ? '<div class="bar at one"><p class="sub">Programs that add a page to this dashboard.</p></div>'
     : S.tab === 'models' ? '<div class="bar at one"><p class="sub">What workers may run on.</p><div class="atr">' + btn('add', 'Add a model', 'pri', 'models', usable() ? '' : 'disabled') + '</div></div>'
-    : S.tab === 'work' && S.full ? '<div class="bar at">' + seg('worktab', [['kinds', 'Kinds' + (S.old ? '' : ' <b>' + C.work.length + '</b>')], ['limits', 'Limits for all']], S.part, 'Work sections') + (S.part === 'kinds' && !S.old ? '<div class="atr">' + btn('add', 'New kind of work', 'pri', 'kind', usable() ? '' : 'disabled') + '</div>' : '') + '</div>' : '';
+    : S.tab === 'work' && S.full ? '<div class="bar at">' + seg('worktab', [['kinds', 'Kinds' + (S.old ? '' : ' <b>' + C.work.length + '</b>')], ['limits', 'Limits for all']], S.part, 'Work sections') + (S.part === 'kinds' && !S.old ? '<div class="atr">' + btn('check', 'Check a ticket') + btn('add', 'New kind of work', 'pri', 'kind', usable() ? '' : 'disabled') + '</div>' : '') + '</div>' : '';
   // Without the right for this page, or without a settings.json, the kinds are the tables below this page's part.
   const below = () => S.tab === 'work' && S.part === 'kinds' && (S.full === false || !!S.old);
   function body(){
@@ -589,7 +620,7 @@ export function mount(host, hooks){
     const lost = out.length ? ' <span class="warn">Comments on a merge request always go to ' + codeName() + ', also when another kind opened it. That kind may not work in ' + esc(andList(out.map((r) => r.name))) + ', so such a comment starts no run there.</span>' : '';
     return '<div class="side ac">' + group(text(k, 'name', 'Name', {ph: 'Weekly report'}) + text(k, 'about', 'What it does', {area: 1, ph: 'Writes down what changed this week'})) + group(startFields(k)) + group(pickOne(k, 'may', 'May do', {hint: sub1(MAY, a.may) + '.'}) + promptField(k))
       + group(pickOne(k, 'model', 'Model') + tokens(k, 'repos', 'Works in', {hint: a.may === 'read' ? 'Without a repo it only sees the ticket.' : 'To change code it needs at least one repo.' + lost}))
-      + '<div class="acts"><p class="sub lt">' + clock + 'It starts counting after a restart.</p>' + saver(k, 'Make this kind', true) + '</div></div>';
+      + '<div class="acts"><p class="sub lt">' + clock + 'It starts counting after a restart' + (a.prompt === NEWTEXT || unsigned(a) ? ', once you signed its instructions' : '') + '.</p>' + saver(k, 'Make this kind', true) + '</div></div>';
   }
   function addBody(){
     if(adding('conn')) return connAdd(); if(adding('models')) return addModel(); const k = 'add', a = val(k), q = S.rq.trim(), all = items('repos').filter((r) => !r.named), hits = all.filter((r) => (r.path + ' ' + r.folder).toLowerCase().includes(q.toLowerCase())).slice(0, 60), r = a.forge || a.id ? a.fact : null, here = r && r.here, name = r ? base(a.forge || a.id) : '', wait = !S.lists.repos && !S.noList.repos;
@@ -629,7 +660,7 @@ export function mount(host, hooks){
         if(!L('label') && !L('who')) no('label', 'Pick a label or a person.' + (k === 'add' ? '' : ' To stop it for a while, turn off Start new runs.')); if(L('label') && parts(C.limits.hold).includes(L('label'))) no('label', L('label') + ' holds tickets back, so this would never start.');
       }
       if(v.id === REVIEW && ch('smallMax', 'bigMin') && (number(L('smallMax')) || 20) >= (number(L('bigMin')) || 400)) no('smallMax', 'Small has to stay under big.');
-      if(ch('mail') && L('mail') && !/^[^@\s]+@[^@\s]+$/.test(L('mail'))) no('mail', 'An email address has an @.'); if(!v.built && !v.prompt) no('prompt', 'Pick the instructions.');
+      if(ch('mail') && L('mail') && !/^[^@\s]+@[^@\s]+$/.test(L('mail'))) no('mail', 'An email address has an @.'); if(!v.built && !v.prompt) no('prompt', 'Pick the instructions.'); if(v.prompt === NEWTEXT && !L('text')) no('text', 'Write what the worker should do.');
       if(k === 'add'){ const x = parts(v.repos).find((r) => !C.repos.some((y) => y.id === r)); if(x) no('repos', '“' + x + '” is not under Repos yet. Add it there first.'); else if(v.may !== 'read' && !L('repos')) no('repos', 'To change code it needs a repo.'); }
     }
     if(typeOf(k) === 'links') connProblems(v, L, no);
@@ -650,6 +681,46 @@ export function mount(host, hooks){
   // A mistake shows when you leave the field, and goes away as soon as it is right.
   function recheck(k, leaving){ const had = S.errs.filter((e) => e[0] === k).map((e) => e[1]), more = leaving && String(val(k)[leaving] ?? '') !== '' ? [leaving[0] === 'r' && /^r\d$/.test(leaving) ? 'r1' : leaving] : []; S.errs = S.errs.filter((e) => e[0] !== k).concat(problems(k, val(k)).filter((e) => had.includes(e[1]) || more.includes(e[1]))); }
   function toHit(){ const e = S.hit && fieldEl(...S.hit.split('|')); if(!e) return; e.classList.add('hit'); e.scrollIntoView({block: 'center'}); e.querySelector('input,textarea,.dd,.ck,.sw,.lnk')?.focus({preventScroll: true}); tkShut(); }
+
+  /* ---- Work: why does this ticket not start? The broker answers, by the rules of a real start (ticket_check.py). The words are here. */
+  let chkSoon = 0, chkAsk = 0;
+  async function checkNow(){
+    clearTimeout(chkSoon); const ask = ++chkAsk, q = S.chk.trim(); S.chkd = null; if(q) render();
+    const {code, data} = await post('/actions/setup-check', {ticket: q}); if(ask !== chkAsk || S.open !== 'check') return;
+    S.chkd = code === 200 ? data : {why: data.error}; if(code === 200 && !data.ticket && data.list.length + !q) S.chkl = data.list; render();
+  }
+  function answer(a){
+    const no = (text1, label, to) => ({st: 'fail', text: text1, label, to}), w = C.work.find((x) => x.id === a.kind), kind = esc(w?.name || a.kind), r = C.repos.find((x) => x.id === a.repo || a.repo && x.forge === a.repo), named = r ? esc(r.name) : tag(a.repo || a.detail), open = w ? ['Open ' + kind, 'work|' + a.kind + '|'] : ['', ''];
+    const cant = (why) => no(kind + ' would take it, but can’t start: ' + why + '.', ...open), all = C.limits.all || S.all.get('CONCURRENCY')?.default || 1;
+    switch(a.stop){
+      case 'held': return no('It has the label ' + tag(a.detail) + ', which holds tickets back.', 'Labels that hold a ticket', 'limits||hold');
+      case 'done': return no('It is closed, and a closed ticket starts nothing.');
+      case 'unread': return no('The broker can’t trust what it reads about its labels and people: ' + esc(a.detail) + '.');
+      case 'nokind': return no('It has no label that starts a kind of work, and it is assigned to nobody who does.', 'Kinds of work', 'work|general|label');
+      case 'live': return {st: 'ok', text: 'A worker is on it now.'};
+      case 'finished': return no('A worker finished it already. It starts again when a person changes the ticket, or with Run again on its page.');
+      case 'tries': return no('It failed ' + esc(a.detail) + ' times in a row, so the broker gave up. Press Run again on the ticket’s page to start over.', 'When it gives up', 'limits||tries');
+      case 'unsigned': return cant(w && unsigned(w) ? (promptOf(w).state === 'new' ? 'it waits for your signature' : 'its instructions changed, sign them again') : 'its instructions are not signed');
+      case 'paused': return cant('paused');
+      case 'draining': return no('New runs are paused. Turn off Pause new runs, on Now.');
+      case 'recovery': return no('The broker waits for you to decide about another run first, under Needs you on Now.');
+      case 'journal': return no('The broker can’t write its journal on the host, so nothing starts. Its log says why.');
+      case 'norepo': return no('It doesn’t say which repo. Add a line like <code>repo:' + esc((reposOf(a.kind)[0] || C.repos[0] || {name: 'name'}).name) + '</code> to the ticket' + (C.any.find ? ', or a name you gave a repo.' : '.'), 'How a repo is found', 'any||find');
+      case 'deny': return no(named + ' is under Never touch, as ' + tag(a.detail) + '.', 'Never touch', 'any||deny');
+      case 'repo': { const have = C.repos.find((x) => [x.id, x.forge, x.name].includes(a.detail)); return have ? no(kind + ' may not work in ' + esc(have.name) + '.', 'Open ' + esc(have.name), 'repos|' + have.id + '|kinds') : no('The repo ' + tag(a.detail) + ' is not in the list.', 'Repos', 'repos||'); }
+      case 'kind': { const have = C.repos.find((x) => [x.id, x.forge, x.name].includes(a.detail)); return have ? no(kind + ' may not work in ' + esc(have.name) + '.', 'Open ' + esc(have.name), 'repos|' + have.id + '|kinds') : no(kind + ' may not work in ' + tag(a.detail) + '.', ...open); }
+      case '': if(!a.model && w?.queued) return no('There is no model yet.', 'Models', 'models||');
+        return {st: 'ok', text: 'It starts ' + kind + (a.repo ? ' in ' + (r ? named : tag(a.repo)) : '') + (a.model ? ' with ' + esc(a.model) : '') + (w && !w.queued ? '.' : +all === 1 ? ', as soon as no other run is at work.' : ', as soon as one of the ' + esc(all) + ' runs is free.')};
+    }
+    return cant(esc(a.detail.replace(/\.$/, '') || 'its log on the host says why'));
+  }
+  function checkBody(){
+    const d = S.chkd, one = d?.ticket, a = one && answer(d), l = S.chkl || [], q = S.chk.trim(), hits = !one ? (d?.list && q ? d.list : l) : l.some((t) => t.id === one.id) ? l : [one, ...l];
+    const none = d?.why ? esc(d.why.replace(/^./, (c) => c.toUpperCase()).replace(/\.?$/, '.')) + (d.ticket === null ? ' A number or a link still works.' : '') : !d ? 'Looking…' : d.limited && !q ? 'Type the number of a ticket or its link.' : d.limited ? 'The tracker has no ticket like that, or your role doesn’t show it.' : 'The tracker has no ticket like that.';
+    return '<div class="side ac">' + field('Ticket', '<input class="inp" id="chk" value="' + esc(S.chk) + '" placeholder="Number, link or words from the title" autocomplete="off" spellcheck="false">', {id: 'chk'})
+      + '<div role="status">' + (a ? '<div class="ans"><b>#' + esc(one.id) + ' ' + esc(one.title) + '</b><p>' + st(a.st) + '<span>' + a.text + (a.to ? ' ' + lnk('jump', a.label, a.to) : '') + (waiting().length ? ' <span class="s2">Changes that wait for a restart don’t count yet.</span>' : '') + '</span></p></div>' : '') + '</div>'
+      + '<div class="via pickl" role="group" aria-label="Tickets">' + (q && d && !one && !d.list?.length ? '' : hits.map((t) => '<button type="button" data-a="chk" data-v="' + esc(t.id) + '"' + (t.id === one?.id ? ' aria-current="true"' : '') + '><b>#' + esc(t.id) + ' ' + esc(t.title) + '</b><span class="sub">' + esc(t.labels.join(', ')) + '</span></button>').join('')).replace(/^$/, '<p class="sub">' + none + '</p>') + '</div></div>';
+  }
 
   /* ---- what the buttons do */
   const setIn = (d, path, v) => { const p = path.split('.'), l = p.pop(); p.reduce((o, x) => o[x], d)[l] = v; }, where = (t, p) => '#settings/' + t + (p ? '/' + p : ''), to = (hash) => { if(location.hash === hash) show1(); else location.hash = hash; };
@@ -672,7 +743,7 @@ export function mount(host, hooks){
     },
     modeldrop(v){ const u = usedBy(v); if(u.length) return question(v + ' is still in use', 'Used by ' + andList(u) + '. Pick another model there first.', [['Close', 'pri']]);
       question('Remove ' + v + '?', C.models.find((m) => m.id === v)?.secret ? 'Its secret stays on the host.' : 'Runs that work with it now finish.', [['Keep it', ''], ['Remove ' + esc(v), 'bad', () => { S.open = ''; F.close(); forget('models'); send('/actions/setup', withoutModel(v, S.view), 'models', () => { F.toast('Saved: removed the model ' + v + '.', true); hooks.saved(); }); }]]); },
-    setpick(v, b){ const [k, f] = v.split('|'), l = optionsOf(k, f).map((o) => o.head ? o : {v: o[0], t: o[1], s: o[2] || '', off: !!o[3]}); F.menu(b, f === 'pin' || f === 'rpin' ? [l[0], {head: 'Always this one, a ticket can’t change it'}, ...l.slice(1)] : l, val(k)[f], (x) => { put(k, (d) => { if(f === 'via' && d.via !== x) d.real = ''; d[f] = x; if(f === 'may' && !d.built){ d.base = MAY.some((m) => m[0] === x) ? x : d.base; const p = items('prompts').find((y) => y.name === d.prompt); if(p?.may !== x) d.prompt = textFor(x); } }); recheck(k); render(); }, l.length > 9); },
+    setpick(v, b){ const [k, f] = v.split('|'), l = optionsOf(k, f).map((o) => o.head ? o : {v: o[0], t: o[1], s: o[2] || '', off: !!o[3]}); F.menu(b, f === 'pin' || f === 'rpin' ? [l[0], {head: 'Always this one, a ticket can’t change it'}, ...l.slice(1)] : l, val(k)[f], (x) => { put(k, (d) => { if(f === 'via' && d.via !== x) d.real = ''; if(f === 'prompt') d.text = x === NEWTEXT ? promptOf(d)?.text || d.text : ''; d[f] = x; if(f === 'may' && !d.built){ d.base = MAY.some((m) => m[0] === x) ? x : d.base; const p = items('prompts').find((y) => y.name === d.prompt); if(p?.may !== x && d.prompt !== NEWTEXT) d.prompt = textFor(x); } }); recheck(k); render(); }, l.length > 9); },
     // A pick from what the broker already knows, that also takes a new value typed into the search
     combo(v, b){
       const [k, f] = v.split('|'), c = pickOf(k, f), cur = val(k)[f], none = c.none(k, f), src = c.src ? c.src(k) : !c.list || val(k).at ? [] : c.own ? items(c.list).map((x) => [x.name, x.name]) : names(c.list), own = cur && !src.some((o) => o[0] === cur) ? [[cur, cur]] : [];
@@ -683,10 +754,13 @@ export function mount(host, hooks){
     kindrepo(v, b){ const x = tickOf(v); F.menu(b, C.repos.filter((r) => !r.kinds.includes(x)).map((r) => ({v: r.id, t: r.name, s: r.forge})), null, (id) => jump('repos|' + id + '|kinds', () => { put('repos', (d) => tick(d, x)); })); },
     kinddrop(v){ const w = C.work.find((x) => x.id === v); question('Delete ' + w.name + '?', 'Its running work finishes. Tickets that wait for it don’t start any more. Old runs stay in the list.', [['Keep it', ''], ['Delete it', 'bad', () => { S.open = ''; F.close(); forget('work'); send('/actions/setup', dropWork(w, C, S.all), 'work', (d) => { S.pick.work = 'code'; F.toast('Saved: deleted the kind of work ' + w.name + waits(d.restart || []), true); hooks.saved(); lists('kinds'); render(); }); }]]); },
     async read(v){ await lists('prompt', '&prompt=' + encodeURIComponent(v)); const p = items('prompt')[0]; if(!p) return F.toast('That did not work: ' + (S.noList.prompt || 'the broker does not answer') + '.');
-      question(promptName(v), '', [['Close', 'pri']], '<p class="sub">' + okWord('ok', 'Signed') + ' <code>prompts/' + esc(v) + '.md</code></p><pre tabindex="0">' + esc(p.text) + '</pre>'); },
+      question(promptName(v), '', [['Close', 'pri']], '<p class="sub">' + signWord(p.state) + ' <code>' + (p.at || 'prompts/') + esc(v) + '.md</code></p><pre tabindex="0">' + esc(p.text) + '</pre>'); },
+    async signed(v){ await lists('kinds,prompts'); const l = C.work.filter((w) => w.prompt === v), w = items('prompts').find((p) => p.name === v); if(w?.state !== 'ok') return F.toast(S.noList.prompts ? 'That did not work: ' + S.noList.prompts + '.' : 'Not signed yet. Run the command on the host first.');
+      const now = l.every((x) => items('kinds').some((y) => y.id === x.id && y.prompt === v)), many = l.length > 1; F.toast('Signed. ' + andList(l.map((x) => x.name)) + (now ? ' can start.' : (many ? ' count' : ' counts') + ' after a restart.')); },
     repokind(v){ const [k, id] = v.split('|'); put(k, (d) => tick(d, id)); recheck(k); render(); },
     repodrop(v){ const r = C.repos.find((x) => x.id === v); question('Remove ' + r.name + '?', 'Runs that work in it now finish. Tickets that wait for it don’t start any more. The repo itself stays as it is.', [['Keep it', ''], ['Remove ' + esc(r.name), 'bad', () => { S.open = ''; F.close(); forget('repos'); send('/actions/setup', without(r, S.all, C), 'repos', (d) => { F.toast('Saved: removed the repo ' + r.name + waits(d.restart || []), true); hooks.saved(); }); }]]); },
     // v: repo, kind, models or conn, and for a connection what it is for. `pick`: the provider that is picked already.
+    check(){ leave(() => { F.hush(); Object.assign(S, {chk: '', chkd: null, chkl: null, add: null, res: null, hit: '', open: 'check'}); render(); checkNow(); }); }, chk(v){ S.chk = v; F.dialog.scrollTop = 0; checkNow(); },
     add(v, b, pick){ const [t, job = ''] = (v || 'repo').split(' '); leave(() => { F.hush(); S.rq = ''; S.hit = ''; S.fault = ''; S.res = null; S.add = {t, job}; S.open = 'add'; put('add', () => {}); render(); if(pick) actions.addprov(pick); }); },
     goadd(v, b, pick){ const tab = v?.startsWith('conn') ? 'links' : 'repos', go = () => actions.add(v, b, pick); if(S.tab === tab) return go(); leave(() => { F.hush(); S.open = ''; F.close(); location.hash = where(tab); setTimeout(go, 0); }); },
     addprov(v){ const p = PROVIDERS().find((x) => x.id === v), {job} = val('add'); S.errs = []; put('add', (d) => { for(const f of Object.keys(d)) delete d[f]; Object.assign(d, p ? {...newLink(p, p.starts ? freeName(p.name) : p.name, S.all), job} : {id: '', p: '', job, name: ''}); }); render(); F.dialog.scrollTop = 0; F.dialog.querySelector(p ? '.inp' : '.pickl button:not(:disabled)')?.focus(); },
@@ -699,6 +773,9 @@ export function mount(host, hooks){
     linkdrop(id){ const l = linkBy(id); question('Remove ' + l.name + '?', 'Nothing from there starts work any more. Running work finishes. The secrets stay on the host.', [['Keep it', ''], ['Remove it', 'bad', () => { S.open = ''; F.close(); forget('links'); send('/actions/setup', dropLink(l, S.all), 'links', (d) => { F.toast('Saved: removed the connection ' + l.name + waits(d.restart || []), true); hooks.saved(); }); }]]); },
     addrepo(v){ choose(items('repos').find((r) => r.path === v)); }, addfolder(v){ look(v); }, cloned(){ look(val('add').id); },
     tkx(v){ const i = v.indexOf('|', v.indexOf('|') + 1), id = v.slice(0, i); tkSet(id, tkHave(id).filter((x) => x !== v.slice(i + 1))); tkShut(); },
+    restart(){ const r = S.restart, go = () => setRestart('start', r); if(r.saved || !r.waiting) return go();
+      question('Restart and lose the queue?', 'This broker doesn’t save its queue, so ' + (r.waiting === 1 ? '1 waiting ticket is' : r.waiting + ' waiting tickets are') + ' lost. Running work finishes first.', [['Don’t restart', ''], ['Restart and lose ' + (r.waiting === 1 ? 'it' : 'them'), 'bad', go]]); },
+    nogo(){ setRestart('cancel'); },
     async reload(v){ await hooks.reload(v); render(); }, rpadd(){ put('display', (d) => { d.replies.push({b: '', t: ''}); }); render(); $(fid('display', 'replies.' + (val('display').replies.length - 1) + '.b')).focus(); }, rpx(i){ put('display', (d) => { d.replies.splice(i, 1); }); recheck('display'); render(); },
     mark(v){ hooks.mark(v); render(); }, theme(v){ hooks.theme(v); render(); },
     allat(v, b){ F.menu(b, FILTERS.map(([k, t]) => ({v: k, t, s: plural([...S.all.values()].filter((e) => k === 'all' || (k === 'changed' ? isChanged(e) : group3(e) === k)).length, 'setting')})), S.at, (k) => { Object.assign(S, {at: k, q: ''}); openVar(''); render(); }); },
@@ -721,7 +798,7 @@ export function mount(host, hooks){
     move(){ send('/actions/setup-import', {hash: S.old.hash, choices: {}}, 'move', () => { S.old = null; F.toast('Done. From now on this page and settings.json are the same thing.'); hooks.saved(); lists('repos'); }); },
     stays(){ const by = new Map(); for(const s of S.old.skipped){ const e = S.all.get(s.name), w = e ? e.service ? 'The service on the host sets them' : WHY[e.where] || s.why : s.why; by.set(w, [...(by.get(w) || []), s.name]); }
       question(plural(S.old.skipped.length, 'setting') + (S.old.skipped.length > 1 ? ' stay' : ' stays') + ' on the host', '', [['Close', 'pri']], '<ul class="words">' + [...by].map(([w, l]) => '<li>' + st('off') + '<span><b>' + esc(w) + '.</b> ' + l.map((n) => '<code>' + esc(n) + '</code>').join(', ') + '</span></li>').join('') + '</ul><p class="sub">They keep working from there. All of them are listed under All settings, Only on the host.</p>'); },
-    undo(){ send('/actions/setup-undo', {}, 'undo', () => { F.toast('Undone.'); hooks.saved(); lists('repos'); }); },
+    undo(){ send('/actions/setup-undo', {}, 'undo', () => { F.toast('Undone.'); hooks.saved(); lists('repos'); lists('kinds,prompts'); }); },
     close(){ const shut = () => { S.open = ''; S.hit = ''; F.close(); S.add = null; render(); }; leave(shut, [S.add ? 'add' : S.tab]); }
   };
   const find1 = (a, v) => [...host.querySelectorAll('[data-a="' + a + '"]')].find((e) => e.dataset.v === v), again1 = (a, v) => find1(a, v)?.focus({preventScroll: true});
@@ -729,7 +806,7 @@ export function mount(host, hooks){
   /* ---- drawing. The panel is beside the list on a wide screen, and a sheet on every other one. */
   function drawn(){
     const add = S.open === 'add', set = S.open === 'set' && !wide.matches && VIEW[S.tab] && stored(S.tab);
-    if(add) F.sheet(F.head(adding('kind') ? 'New kind of work' : adding('conn') ? 'Add a connection' : adding('models') ? 'Add a model' : 'Add a repo') + sheetNote() + (adding('kind') ? addKind() : addBody())); else if(set) F.sheet(F.head(nameOf(stored(S.tab))) + sheetNote() + VIEW[S.tab][1]()); else { S.open = ''; F.close(); }
+    if(add) F.sheet(F.head(adding('kind') ? 'New kind of work' : adding('conn') ? 'Add a connection' : adding('models') ? 'Add a model' : 'Add a repo') + sheetNote() + (adding('kind') ? addKind() : addBody())); else if(S.open === 'check') F.sheet(F.head('Check a ticket') + checkBody()); else if(set) F.sheet(F.head(nameOf(stored(S.tab))) + sheetNote() + VIEW[S.tab][1]()); else { S.open = ''; F.close(); }
     paintErrs();
   }
   const F = frame(host, {draw, acts: actions, drawn}), paint = F.render;
@@ -742,7 +819,7 @@ export function mount(host, hooks){
   F.render = render;
 
   const typing = (e) => { const t = e.target;
-    if(t.id === 'evq'){ S.q = t.value; paintAll(); return; } if(t.id === 'evi'){ if(S.evErr){ S.evErr = ''; t.closest('.eve').querySelector('.err')?.remove(); } S.evv = t.value; return; } if(t.id === 'rq'){ S.rq = t.value; render(); return; } if(isTk(e)) return tkOpen(t);
+    if(t.id === 'evq'){ S.q = t.value; paintAll(); return; } if(t.id === 'evi'){ if(S.evErr){ S.evErr = ''; t.closest('.eve').querySelector('.err')?.remove(); } S.evv = t.value; return; } if(t.id === 'rq'){ S.rq = t.value; render(); return; } if(t.id === 'chk'){ S.chk = t.value; clearTimeout(chkSoon); chkSoon = setTimeout(checkNow, 400); return; } if(isTk(e)) return tkOpen(t);
     if(!t.dataset.k) return; const {k, f} = t.dataset, was = val(k)[f]; if(t.matches('[rows="1"]') && /\n/.test(t.value)) t.value = t.value.replace(/\s*\n\s*/g, ' '); put(k, (d) => setIn(d, f, t.value)); if(f === 'url' && typeOf(k) === 'links') follow(k, was);
     // The label follows the name until somebody picks one.
     if(k === 'add' && adding('kind') && f === 'name' && !val(k).own){ put(k, (d) => { d.label = slug(d.name) ? 'eph:' + slug(d.name) : ''; }); recheck(k); return render(); } if(S.errs.some((x) => x[0] === k)){ recheck(k); paintErrs(); } const b = t.closest('dialog') || host, a = b.querySelector('[data-acts="' + k + '"]'); if(a) a.innerHTML = actsIn(k); };

@@ -41,7 +41,7 @@ export const FIELDS = {
   pick: {dflt: ['NATIVE_FALLBACK_MODEL'], full: ['USAGE_CAP_FALLBACK_ENABLED'], chain: ['USAGE_CAP_FALLBACK_CHAIN'], ...Object.fromEntries(Object.entries(LIMIT).map(([f, n]) => [f, [n]]))}};
 // What said the same for all models before each model had it. A table of models has taken these over.
 const IN_THE_TABLE = {MODEL_LABEL_ALIASES: 'aka', CODE_NONCLAUDE_OK: 'code'};
-export {ISSUE, REVIEW, NEW as NEWWORK, tickOf, freeId, slug, dropWork} from './settings-work.js';
+export {ISSUE, REVIEW, NEW as NEWWORK, tickOf, freeId, freeText, OWN, NEWTEXT, slug, dropWork} from './settings-work.js';
 const MODULE = /^BROKER_MODULE_([A-Z][A-Z0-9_]*?)_(CMD|UPSTREAM|LABEL|MAX_STREAMS)$/;
 export const envOf = (id) => 'BROKER_MODULE_' + id.toUpperCase();
 export const settingsOf = (k, f, v) => k === 'work' ? workKeys(f, v?.id) : k === 'links' ? linkSettings(v, f) : f.startsWith('from_') ? ['ISSUE_REPO_MAP'] : (FIELDS[k]?.[f.replace(/\..*/, '')] || []).map((n) => n[0] === '_' ? envOf(v?.id) + n : n);

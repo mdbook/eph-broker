@@ -31,7 +31,10 @@ import time
 
 POLL_S = 0.3
 DETAIL_CHARS = 12000   # more than this cannot be judged on the page, so it is left to the pane
-BLANK = '\u115f\u1160\u2800\u3164\uffa0'   # letters that look like a space
+# Printable, but nobody sees them. The same list as UNSEEN in the broker's prompts.py: this hook is installed without the
+# broker and runs isolated, so it can't import it. tests/test_viewer_ask.py compares the two.
+BLANK = frozenset('\u034f\u115f\u1160\u17b4\u17b5\u180b\u180c\u180d\u180f\u2800\u3164\uffa0').union(
+    map(chr, range(0xFE00, 0xFE10)), (chr(ord('\N{VARIATION SELECTOR-17}') + i) for i in range(240)))
 TEXT_CHARS = 4000
 OPTIONS = 9            # one key each
 _FLAGS = os.O_NOFOLLOW | os.O_CLOEXEC

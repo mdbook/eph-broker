@@ -14,7 +14,7 @@ its reason and the others still come. The page never needs a list to save a valu
   labels    the labels of the ticket tracker
   people    who is in its projects
   kinds     the kinds of work that this broker has loaded: what starts them, the model they get, their instructions
-  prompts   the signed instructions, by name, and prompt has the text of one (&prompt=code/change-proposer)
+  prompts   the instructions, by name, and whether they are signed. prompt has the text of one (&prompt=code/change-proposer)
 
 A new list is one more function with @offer.
 """
@@ -251,7 +251,12 @@ def secrets(query):
 
 # ---------------------------------------------------------------- tickets
 
-def _tracker(path):
+def tracker_tickets(path, words):
+    """The first tickets that Vikunja finds with these words, the ones that changed last come first."""
+    return _tracker(path, 50, sort_by="updated", order_by="desc", **({"s": words} if words else {}))
+
+
+def _tracker(path, most=MOST, **query):
     """A list from Vikunja, page by page until one brings nothing new."""
     url, token = os.getenv("VIKUNJA_URL", "").strip().rstrip("/"), os.getenv("VIKUNJA_TOKEN", "")
     if not url:
@@ -259,9 +264,9 @@ def _tracker(path):
     if not token:
         raise NoList("the token for Vikunja, VIKUNJA_TOKEN, is not set on the host")
     found, page = {}, 0
-    while len(found) < MOST:
+    while len(found) < most:
         page += 1
-        asked = urllib.request.Request("%s/api/v1/%s?per_page=50&page=%d" % (url, path, page),
+        asked = urllib.request.Request("%s/api/v1/%s?%s" % (url, path, urllib.parse.urlencode({"per_page": 50, "page": page, **query})),
                                        headers={"Authorization": "Bearer " + token})
         try:
             with urllib.request.urlopen(asked, timeout=repo_catalog.HTTP_TIMEOUT_S) as r:
@@ -357,37 +362,50 @@ def kinds(query):
     return list(out.values()) + [{"id": n, "off": True} for n in sorted(routing._builtin_row_keys() - set(out))]
 
 
-def _signed():
-    """{name: text} of the instructions that are signed and not changed since."""
+def _instructions():
+    """{"<domain>/<class>": the loader that reads it} for every prompt on this host."""
     import config_paths
-    from prompts import PromptLoader, PromptNotApproved
-    loader, out = PromptLoader(config_paths.prompts_dir(), config_paths.approved_path()), {}
-    for name in sorted(loader._read_approved()):
-        domain, slash, prompt_class = name.partition("/")
-        if slash and not name.startswith("_"):
-            try:
-                out[name] = loader.load(prompt_class, domain)
-            except (PromptNotApproved, OSError, UnicodeDecodeError):
-                pass                            # no run could start with it either
-    return out
+    import routing
+    from prompts import OWN, PromptLoader
+    loader, names = PromptLoader(config_paths.prompts_dir(), config_paths.approved_path()), set()
+    for root, only in ((config_paths.prompts_dir(), None), (config_paths.own_prompts_dir(), OWN)):
+        for domain in [only] if only else sorted(os.listdir(root)) if os.path.isdir(root) else []:
+            folder = os.path.join(root, domain)
+            names |= {"%s/%s" % (domain, f[:-3]) for f in (os.listdir(folder) if os.path.isdir(folder) else []) if f.endswith(".md")}
+    return {n: loader for n in sorted(names) if routing._CONFIG_ROUTE_PROMPT_RE.fullmatch(n)}
 
 
 @offer
 def prompts(query):
-    """The signed instructions, with what the rows that use them may do. `own`: whether a kind of the owner's may have them."""
+    """Every prompt with its `state`: "ok" is signed, "new" never was, "changed" since. With what the rows that use it may do.
+    `own`: whether a kind of the owner's may have it. `text`: what was written on the page, without what is built around it."""
+    import instructions
     import routing
+    from prompts import OWN
     from routing_overrides import templates
-    used = {}
+    used, out = {}, []
     for row in templates().values():
         used.setdefault("%s/%s" % (row.domain, row.prompt_class), row.capability)
-    return [{"name": n, "may": used.get(n, ""), "own": n.partition("/")[0] not in routing.CONFIG_ROUTE_RESERVED_DOMAINS
-             and bool(routing._CONFIG_ROUTE_PROMPT_RE.fullmatch(n))} for n in _signed()]
+    for name, loader in _instructions().items():
+        domain, _, prompt_class = name.partition("/")
+        try:
+            state = loader.read(prompt_class, domain)[0]
+        except OSError:
+            continue                            # no run could start with it either
+        entry = {"name": name, "may": used.get(name, ""), "state": state, "own": domain not in routing.CONFIG_ROUTE_RESERVED_DOMAINS}
+        out.append({**entry, **instructions.about(name)} if domain == OWN else entry)
+    return out
 
 
 @offer
 def prompt(query):
-    """The text of one of them (&prompt=code/change-proposer)."""
-    found = _signed()
-    if query.get("prompt") not in found:
-        raise NoList("there are no signed instructions with that name")
-    return [{"name": query["prompt"], "text": found[query["prompt"]]}]
+    """The text of one of them (&prompt=code/change-proposer), as a worker would get it."""
+    import config_paths
+    name = query.get("prompt", "")
+    loader = _instructions().get(name)
+    if not loader:
+        raise NoList("there are no instructions with that name")
+    domain, _, prompt_class = name.partition("/")
+    state, raw = loader.read(prompt_class, domain)
+    own = os.path.dirname(loader.place(prompt_class, domain)[0]).startswith(config_paths.own_prompts_dir() + os.sep)
+    return [{"name": name, "state": state, "at": "instructions/" if own else "prompts/", "text": raw.decode("utf-8", "replace")}]

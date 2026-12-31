@@ -39,6 +39,7 @@ BROKER_CONFIG_DIR | text | - | restart | path
 CONFIG_DIR | text | ~ BROKER_CONFIG_DIR, else config/ next to app.py | restart | path
 PROMPTS_DIR | text | ~ prompts/ next to app.py | restart | path
 APPROVED_PROMPTS | text | ~ approved-prompts.json next to app.py | restart | path
+APPROVED_OWN_PROMPTS | text | ~ approved-own-prompts.json beside APPROVED_PROMPTS | restart | path
 BROKER_CONFIG | text | ~ broker.yaml or broker.json in CONFIG_DIR | restart | path
 BROKER_SITE_ENV | text | ~ site.conf in CONFIG_DIR | restart | path
 BROKER_PROVENANCE_PATH | text | ~ provenance.json in CONFIG_DIR | restart | path
@@ -52,6 +53,7 @@ EVENTS_LOG_MAX_BYTES | int 0.. | 52428800 | live | all
 COMPLETED_PATH | text | ~ completed.json next to EVENTS_LOG | restart | path
 BROKER_STATE_PATH | text | ~ broker-state.sqlite3 beside an explicit COMPLETED_PATH | restart | path
 BROKER_DRAIN_ON_NEW_JOURNAL | flag | off | restart | path
+BROKER_RESTART_BUTTON | one of auto on off | auto | restart | run
 MAX_COMPLETED | int 1.. | 2000 | live | all
 PENDING_MAX_AGE | num 0.. | 3600 | restart | path
 WORKTREES_ROOT | text | ~ eph-broker-worktrees in TMPDIR | restart | path
@@ -247,6 +249,7 @@ VLLM_CC_ENV | text | - | restart | path
 CC_PRELOAD_MCP_TOOLS_NONANTHROPIC | flag | on | restart | all
 USAGE_CAP_FALLBACK_ENABLED | flag | off | live | pick
 USAGE_CAP_FALLBACK_CHAIN | text | - | live | pick
+USAGE_CAP_RETRY_DELAYS_S | text | 300,900,1800,3600 | live | all
 FLEET_USAGE_FILE | text | - | restart | path
 USAGE_CAP_FIVE_HOUR_THRESHOLD, USAGE_CAP_SEVEN_DAY_THRESHOLD | num 0..100 | 100 | live | pick
 CODEX_USAGE_CAP_FIVE_HOUR_THRESHOLD, CODEX_USAGE_CAP_SEVEN_DAY_THRESHOLD | num 0..100 | 100 | live | pick

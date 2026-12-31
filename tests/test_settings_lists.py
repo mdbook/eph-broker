@@ -183,13 +183,18 @@ def test_kinds_and_their_signed_instructions():
         assert all(k["model"] for k in found.values() if not k.get("off"))
         assert found["mr-review"]["always"]["care"] and found["mr-review"]["always"]["skip"]
         texts = {p["name"]: p for p in ask("prompts")["prompts"]["items"]}
-        assert texts["code/change-proposer"] == {"name": "code/change-proposer", "may": "code", "own": True}
+        assert texts["code/change-proposer"] == {"name": "code/change-proposer", "may": "code", "state": "ok", "own": True}
         text, = ask("prompt", prompt="code/change-proposer")["prompt"]["items"]
         assert text["text"] == (REPO / "prompts/code/change-proposer.md").read_text(encoding="utf-8")
         for name in ("../approved-prompts", "code/none", ""):
-            assert "no signed instructions" in ask("prompt", prompt=name)["prompt"]["error"]
-        with patch.object(lists, "_signed", return_value={}):
-            assert ask("prompts")["prompts"]["items"] == []
+            assert "no instructions with that name" in ask("prompt", prompt=name)["prompt"]["error"]
+        # without a signature it is still in the list, and says so
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as f, patch.dict(os.environ, {"APPROVED_PROMPTS": f.name}):
+            f.write(json.dumps({"code/change-proposer": "0" * 64}))
+            f.flush()
+            states = {p["name"]: p["state"] for p in ask("prompts")["prompts"]["items"]}
+            assert states["code/change-proposer"] == "changed" and states["general/agent"] == "new", states
+            assert ask("prompt", prompt="general/agent")["prompt"]["items"][0]["state"] == "new"
 
 
 if __name__ == "__main__":

@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **Restart from the Settings page.** The bar about waiting changes has a button now. The broker takes no new work, waits for the
+  running work, saves the queue and lets the service manager start it again. It shows how many runs are left and can be
+  cancelled. Without a saved queue it says how many tickets would be lost. The button needs a systemd unit that restarts, or
+  `BROKER_RESTART_BUTTON=on`; otherwise the page shows the command, as before. See
+  [docs/operations.md](docs/operations.md#restarting-from-the-settings-page).
+- **A used-up login no longer fails new runs.** Without a fallback they wait for the reset, and the queue says for which login and
+  until when. Waiting doesn't count as a failed try and survives a restart. When the time of the reset is unknown, the broker
+  tries again at growing intervals, `USAGE_CAP_RETRY_DELAYS_S`; set it to nothing for the old behaviour. `run.finished` has the
+  new `outcome` `waiting` for it. See [docs/configuration.md](docs/configuration.md#when-no-model-is-left).
+- **Write new ones** under Settings > Work > Kinds: instructions for a kind of work of your own are written on the page. They are
+  built like every other prompt, with the hard constraints around them, and wait until you sign them. See
+  [docs/prompts.md](docs/prompts.md#instructions-written-on-the-page).
+- `eph-broker sign <kind>` on the host shows the instructions, asks, and writes the signature. Nothing over HTTP can sign, and no
+  option skips the question. Signatures of texts from the page are in `APPROVED_OWN_PROMPTS`. Characters that nobody would see
+  are written out as escapes, and the page refuses them.
+- What an agent asks on the Agents tab spells out more characters that nobody would see, among them variation selectors.
+- A row in `routes.json` with unsigned or changed instructions waits, and the other rows work on. Before, the broker did not start.
+- **Check a ticket** under Settings > Work > Kinds says why a ticket does not start, by the rules of a real start, with a link to
+  the field. It starts nothing.
 - **Changed default:** with `CD_ENABLED` on, a passed review merges a change whichever program the review ran in. Before, one in
   Codex never did, and one in Hermes only with `CD_ACCEPT_HERMES=1`. The reviewed commit, the pipelines and the sensitive files
   are checked the same way for all. `CD_ACCEPT_HERMES=0` keeps the old rule (Claude Code only), and the new

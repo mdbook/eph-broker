@@ -357,6 +357,29 @@ def test_packaged_prompts_match_approved_hashes():
     ok("every packaged prompt matches its package approval digest")
 
 
+def test_the_text_that_runs_is_the_text_that_was_hashed():
+    """The file is opened once, so nobody can put other text in between the check and the run."""
+    import builtins
+    from prompts import PromptLoader
+    with tempfile.TemporaryDirectory() as d:
+        os.makedirs(os.path.join(d, "code"))
+        path = _write(os.path.join(d, "code"), "agent.md", "signed\r\ntext\n")
+        with open(path, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        approved, opened, real = _write(d, "approved.json", json.dumps({"code/agent": digest})), [], builtins.open
+
+        def swap(name, *a, **kw):
+            f = real(name, *a, **kw)
+            if name == path:
+                opened.append(name)
+                os.rename(_write(d, "next", "somebody else's text"), path)      # right after it was opened
+            return f
+        with patch.object(builtins, "open", swap):
+            assert PromptLoader(d, approved).load("agent", "code") in ("signed\ntext\n", "signed\n\ntext\n")
+        assert opened == [path], opened
+    ok("a prompt file is read once: what was hashed is what runs")
+
+
 def test_missing_explicit_prompt_paths_refuse_without_package_fallback():
     import config_paths
     from prompts import PromptLoader, PromptNotApproved

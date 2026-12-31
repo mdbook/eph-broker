@@ -114,6 +114,8 @@ DEFAULT_FULL_REPOS = {
 }
 
 _lock = threading.Lock()
+_threads = []                                # what in_background started and has not ended, guarded by _lock
+
 _BY_MR = {}        # (project, mr_iid) -> task_id  (MRs the broker merged / armed)
 _BY_SHA = {}       # merge_commit_sha -> task_id
 _DM_SENT = set()     # (project, sha) whose ansible hand-off DM went out (a retry re-posts only the comment)
@@ -705,6 +707,20 @@ def auto_merge_repo(project):
     return str(project or "").lower() in allow
 
 
+def in_background(work, *args, name, **kwargs):
+    """Run a merge decision or a hand-off in its own thread. Nothing saves it, so busy() counts it and a restart waits."""
+    thread = threading.Thread(target=work, args=args, kwargs=kwargs, name=name, daemon=True)
+    with _lock:
+        thread.start()
+        _threads[:] = [t for t in _threads if t.is_alive()] + [thread]
+
+
+def busy():
+    """Whether a merge is being decided or a pipeline handed on right now."""
+    with _lock:
+        return any(t.is_alive() for t in _threads)
+
+
 def on_mr_opened(opened, branch, task_id=None, run_id=None, *, comment, dm_ops, api=None, sleep=None,
                  background=True):
     """Called by the CC adapter right after a worker MR opens. Returns None when the repo is not in
@@ -715,7 +731,7 @@ def on_mr_opened(opened, branch, task_id=None, run_id=None, *, comment, dm_ops, 
         return None
     args = (opened, branch, task_id, run_id, comment, dm_ops, api or gitlab_mr._api, sleep or time.sleep)
     if background:
-        threading.Thread(target=_auto_merge_safe, args=args, name="cd-auto-merge", daemon=True).start()
+        in_background(_auto_merge_safe, *args, name="cd-auto-merge")
         return "started"
     return _auto_merge_safe(*args)
 

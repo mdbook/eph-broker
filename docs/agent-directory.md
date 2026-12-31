@@ -941,6 +941,8 @@ UI routes are `/healthz`, the page's own files (`/ui.js`, `/pane.js`, `/transcri
 returned function unmounts it. All agent text
 is rendered with textContent. Hermes agents with a view add the routes in
 [Hermes agent view](#hermes-agent-view).
+The broker shows its own runs with the same file, as `/web/agent-view.js` (`mountRun(el, ctx)`), and has a copy of it, so
+that works without this package. `ui.js` therefore imports nothing by itself.
 The host can label this module's mount point **Agents**. This package does not change the
 broker dashboard or install a second service; a module supervisor can watch `viewer/VERSION`.
 

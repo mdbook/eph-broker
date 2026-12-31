@@ -2,20 +2,31 @@
 
 Only the names below are ever served. The browser asks again every time and gets a 304 while nothing changed. A name under
 vendor/ has its version in it, so the browser keeps that one.
+
+agent-view.js is viewer/ui.js: the view of a run is the one of an agent. The viewer is a package of its own, so an
+installed broker has its own copy in web/ (packaging/eph-broker.spec, Dockerfile). A checkout serves the original.
 """
 import hashlib, os
 
-FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+HERE = os.path.dirname(os.path.abspath(__file__))
+FOLDER = os.path.join(HERE, "web")
+ORIGINALS = {"agent-view.js": os.path.join(HERE, "viewer", "ui.js")}
 KINDS = {"js": "text/javascript; charset=utf-8", "css": "text/css; charset=utf-8"}
 NAMES = ("frame.js", "frame.css", "access-rules.js", "access.js", "access.css", "access-file.js", "view-as.js",
-         "settings.js", "settings.css", "settings-data.js", "settings-names.js", "vendor/access-editor-1.js")
+         "settings.js", "settings.css", "settings-data.js", "settings-names.js", "agent-view.js",
+         "vendor/access-editor-1.js")
+
+
+def path_of(name):
+    path = os.path.join(FOLDER, name)
+    return path if name not in ORIGINALS or os.path.exists(path) else ORIGINALS[name]
 
 
 def serve(handler, name):
     if name not in NAMES:
         return handler._reply(404, {"error": "not found"})
     try:
-        with open(os.path.join(FOLDER, name), "rb") as f:
+        with open(path_of(name), "rb") as f:
             body = f.read()
     except OSError:                             # not installed with the broker
         return handler._reply(404, {"error": "not found"})

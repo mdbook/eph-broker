@@ -459,108 +459,7 @@ def test_dash_message_width():
     assert re.search(r"max-width:([^;]+)", rule).group(1) == re.search(r"max-width:([^;]+)", tool).group(1)
     assert ".ev.you.pending{border-style:dashed}" in dash.PAGE
     assert "Read mid-turn" in dash.PAGE and "Queued:" in dash.PAGE
-    assert "Enter to send, Shift+Enter for newline" in dash.PAGE
     ok("dash: operator messages share tool-row width and keep queued/read status styling")
-
-
-def test_dash_message_keys():
-    """Execute the composer's shipped listener: Enter submits, Shift+Enter and IME keep native editing."""
-    node = shutil.which("node")
-    if not node:
-        SKIPPED.append("dash_message_keys")
-        print("  SKIP  dash_message_keys: node unavailable")
-        return
-    start = "$('d-msg-t').addEventListener('keydown', "
-    listener = start + dash.PAGE.split(start, 1)[1].split("// ---- end actions", 1)[0]
-    js = r'''
-const assert = require('assert');
-let handler, sends = 0;
-const form = {requestSubmit(){ sends++; }};
-const input = {addEventListener(type, fn){ assert.strictEqual(type, 'keydown'); handler = fn; }};
-const $ = id => ({'d-msg': form, 'd-msg-t': input})[id];
-'''
-    js += listener
-    js += r'''
-for(const [event, send] of [
-  [{key: 'Enter'}, true],
-  [{key: 'Enter', shiftKey: true}, false],
-  [{key: 'Enter', isComposing: true}, false],
-  [{key: 'Enter', shiftKey: true, isComposing: true}, false],
-  [{key: 'Enter', ctrlKey: true}, true],
-  [{key: 'Enter', metaKey: true}, true],
-  [{key: 'Enter', ctrlKey: true, shiftKey: true}, false],
-  [{key: 'Enter', ctrlKey: true, isComposing: true}, false],
-  [{key: 'a'}, false]
-]){
-  sends = 0;
-  let prevented = 0;
-  handler({...event, preventDefault(){ prevented++; }});
-  assert.strictEqual(sends, Number(send), JSON.stringify(event));
-  assert.strictEqual(prevented, Number(send), JSON.stringify(event));
-}
-'''
-    out = subprocess.run([node, "-e", js], capture_output=True, text=True, timeout=10)
-    assert out.returncode == 0, out.stderr
-    ok("dash: Enter sends; Shift+Enter, composition and other keys do not submit or prevent native editing")
-
-
-def test_dash_message_draft_and_send_belong_to_one_run():
-    """Run the shipped select() and composer: a draft stays with its run, and a second Enter does not send twice."""
-    node = shutil.which("node")
-    if not node:
-        SKIPPED.append("dash_message_draft: node unavailable")
-        return
-    page = dash.PAGE
-    js = r'''
-const assert = require('node:assert/strict');
-class Node {
-  constructor(){ this.events = {}; this.value = ''; this.disabled = false; }
-  addEventListener(name, fn){ this.events[name] = fn; }
-  appendChild(){}
-  requestSubmit(){ return this.events.submit({preventDefault(){}, submitter: null}); }
-}
-const dom = {}, $ = id => dom[id] ||= new Node();
-const location = {hash: ''}, lastState = null, detailRoute = null;
-let selected = null, selectedPast = null, es = null;
-const el = () => new Node(), showTab = () => {}, paintDetail = () => {}, focusDetailRoute = () => {},
-  closeStream = () => {}, resetLog = () => {}, svStatus = () => {}, openStream = () => {};
-const posts = [];
-const act = (verb, body) => new Promise(done => posts.push({verb, ...body, done}));
-'''
-    js += "function select(key, past){" + page.split("function select(key, past){", 1)[1].split("// ---- live transcript", 1)[0]
-    js += page[page.index("toast('Failed: ' + e.message, true); return false; }\n}\n"):page.index("// ---- end actions")].split(
-        "}\n}\n", 1)[1]
-    js += r'''
-const box = $('d-msg-t'), one = 'vikunja:task:9001', two = 'vikunja:task:9002';
-const type = text => { box.value = text; box.events.input && box.events.input({target: box}); };
-const enter = () => box.events.keydown({key: 'Enter', preventDefault(){}});
-const settle = async (post, ok) => { post.done(ok); await new Promise(r => setImmediate(r)); };
-(async () => {
-  select(one); type('for one');
-  select(two); assert.equal(box.value, '', 'a draft must not follow to another run');
-  type('for two');
-  select(one); assert.equal(box.value, 'for one');
-  enter(); enter(); enter();
-  assert.deepEqual(posts.map(p => [p.subject_key, p.text]), [[one, 'for one']], 'one send, however often Enter is hit');
-  assert($('d-msg-b').disabled);
-  // A send under way blocks its own run only, and its end leaves the other run's text alone.
-  select(two); assert.equal(box.value, 'for two'); assert(!$('d-msg-b').disabled);
-  await settle(posts[0], true);
-  assert.equal(box.value, 'for two');
-  select(one); assert.equal(box.value, ''); assert(!$('d-msg-b').disabled);
-  // A failed send keeps the text and may be tried again.
-  type('again'); enter(); await settle(posts[1], false);
-  assert.equal(box.value, 'again'); assert(!$('d-msg-b').disabled);
-  // Text changed during the send was not sent, so it stays.
-  enter(); assert.equal(posts.length, 3);
-  type('again, longer'); enter(); assert.equal(posts.length, 3);
-  await settle(posts[2], true); assert.equal(box.value, 'again, longer');
-  enter(); await settle(posts[3], true); assert.equal(box.value, '');
-})().catch(e => { console.error(e); process.exit(1); });
-'''
-    out = subprocess.run([node, "-e", js], capture_output=True, text=True, timeout=10)
-    assert out.returncode == 0, out.stderr
-    ok("dash: each run keeps its own message draft, and Enter during a send does not send again")
 
 
 def test_dash_worker_replies_render_as_text_and_preserve_old_messages():
@@ -640,7 +539,7 @@ def test_dash_detail_surfaces():
     for needle in ("openDetailSheet(name, button", "openDetailSheet('Run details', p",
                    "dialog.showModal()", "dialog.addEventListener('cancel'", "aria-labelledby",
                    "max-height:calc(100dvh - 32px)", "body.detail-open{overflow:hidden}",
-                   "#r-side{position:sticky", "focusDetailRoute($('d-title'))", "focusDetailRoute(content)",
+                   "#r-side{position:sticky", "focusDetailRoute(host)", "focusDetailRoute(content)",
                    "pendingDetailPlace = rememberPlace(p)", "syncDetailRoute();"):
         assert needle in page, needle
     viewer = pathlib.Path(ROOT, "viewer/ui.js").read_text()
@@ -884,16 +783,14 @@ def test_dash_scroll_layout():
 
     assert style("html")["overflow-y"] == "auto"
     for selector in ("html", "body", "main", "section", ".page", ".cols",
-                     "#v-now", "#v-runs", "#v-run", "#v-queue", "#fleet-view", ".card", ".conv"):
+                     "#v-now", "#v-runs", "#v-run", "#v-queue", "#fleet-view", ".card"):
         s = style(selector)
         assert s.get("height", "auto") == "auto", selector
         assert s.get("max-height", "none") == "none", selector
         assert s.get("position", "static") not in ("fixed", "absolute"), selector
         # The auto-height card clips its rounded corners, never the height of the page or log.
-        if selector != ".conv":
-            assert s.get("overflow", "visible") in ("visible", "auto", "scroll"), selector
-            assert s.get("overflow-y", "visible") in ("visible", "auto", "scroll"), selector
-    assert style(".conv")["min-height"] == "0"
+        assert s.get("overflow", "visible") in ("visible", "auto", "scroll"), selector
+        assert s.get("overflow-y", "visible") in ("visible", "auto", "scroll"), selector
     log = style(".tl")
     assert log["overflow"] == "auto" and log["max-height"] == "60vh"
     assert log["min-height"] == "0" and log["flex"] == "none"
@@ -15617,15 +15514,15 @@ def test_history_endpoint_replays_previous_session():
 def test_dash_previous_sessions_ui():
     page = dash.PAGE
     for needle in ('id="h-card"', 'id="h-list"', "function previous(d)", "data-past=",
-                   "new EventSource('/history/' + encodeURIComponent(key)", "select(b.dataset.key, b.dataset.past)",
+                   "'/history/' + encodeURIComponent(key)", "select(b.dataset.key, b.dataset.past)",
                    "$('h-card').hidden = !d.stream_enabled", "selectedPast = null"):
         assert needle in page, needle
     ok("dash.PAGE has a Previous sessions list (stream-gated) that replays via /history/")
 
 
-def test_stream_status_probe_and_dash_close_labels():
+def test_stream_status_probe():
     """GET /stream-status/<key> says what /stream/<key> would answer (403 / 404 / 503) without taking a
-    slot; the dash uses it to label a closed stream; BROKER_STREAM_MAX defaults to CONCURRENCY."""
+    slot; the dash asks it why a stream was refused; BROKER_STREAM_MAX defaults to CONCURRENCY."""
     import http.client, urllib.parse, stream
 
     def probe(S, key, groups="ops", user="alice"):
@@ -15668,13 +15565,8 @@ def test_stream_status_probe_and_dash_close_labels():
             if o is not None:
                 os.environ["CONCURRENCY"] = o
     page = dash.PAGE
-    assert "closed (denied / gone / busy)" not in page
-    for needle in ("fetch('/stream-status/' + encodeURIComponent(key)", "'not authorized'",
-                   "'stream limit reached (' + j.max + ')'", "'worker ended: open previous session'",
-                   "b.onclick = () => select(key, h.session)"):
-        assert needle in page, needle
-    ok("/stream-status probe reports 403/404/503 (no slot taken); dash labels a closed stream "
-       "(not authorized / limit reached (N) / worker ended -> previous session); BROKER_STREAM_MAX = CONCURRENCY")
+    assert "fetch('/stream-status/' + encodeURIComponent(key)" in page    # what it then says: test_run_view.py
+    ok("/stream-status probe reports 403/404/503 (no slot taken), and the dash asks it; BROKER_STREAM_MAX = CONCURRENCY")
 
 
 def test_dash_favicon_reuses_brand_mark():
@@ -16704,7 +16596,7 @@ def test_dash_rerun_options_use_current_ticket_row():
 def test_dash_rerun_model_controls():
     page = dash.PAGE
     for text in ('Run again on:', 'This row (', '#settings/work"','class="rerun-controls"',
-                 '<span class="control-label">Search runs</span>', '<span class="control-label">Message this run</span>',
+                 '<span class="control-label">Search runs</span>',
                  '<span class="control-label">Max at once</span>'):
         assert text in page, text
     controls = re.search(r'\.rerun-controls\{([^}]+)\}', page).group(1)
@@ -16731,7 +16623,7 @@ const paint = () => paints++;
 """
     js += section('function rerunBlocked(key)', 'function paintSettings()')
     js += section('function actAttrs(', 'async function act(')
-    js += section('function runCard(r, inView)', 'function drainHead(')
+    js += section('function runCard(r)', 'function drainHead(')
     js += """
 let click, sent;
 const document = {addEventListener: (name, f) => {click = f;}};
@@ -16746,10 +16638,10 @@ const act = (verb, body) => {sent = body; return Promise.resolve(false);};
   assert(html.includes('Run again on:') && html.includes(' disabled'));
   assert(html.includes('Row default (sol)') && !html.includes('>sonnet</option>'));
   assert(rerunHint(key).includes('pinned to sol') && rerunHint(key).includes('Settings'));
-  html = runCard({key, grp: 'finished', model: 'gpt-example'}, true);
+  html = runCard({key, grp: 'finished', model: 'gpt-example'});
   assert(html.includes('rerun-controls') && html.includes('Run again</button>'));
   assert(html.includes('class="btn pri" data-act="rerun"'), 'rerun is the primary action');
-  assert(!runCard({key, grp: 'waiting'}, true).includes('data-rr'));
+  assert(!runCard({key, grp: 'waiting'}).includes('data-rr'));
   current({model: 'gpt-example', pinned: false, row: 'code'});
   html = modelPick(key);
   assert(html.includes('Row default (gpt-example)') && !html.includes(' disabled'));
@@ -16849,7 +16741,7 @@ def test_dash_navigation_settings_and_hash_tabs():
     if not node:
         SKIPPED.append('dash navigation execution: node unavailable')
         return
-    js = dash.PAGE[dash.PAGE.index('const VIEWS ='):dash.PAGE.index('function paintDetail()')]
+    js = dash.PAGE[dash.PAGE.index('const VIEWS ='):dash.PAGE.index("PHONE.addEventListener('change'")]
     harness = r'''
 const assert = require('node:assert/strict');
 const dom = {}, $ = id => dom[id] ||= {hidden: true, attrs: {}, setAttribute(k,v){this.attrs[k]=v;},
@@ -16862,7 +16754,7 @@ const looksAs = null, brokerSees = null;    // the viewer's own page, without ac
 let settingsShown = 0;
 function showSettings(){ settingsShown++; }      // The Settings page has its own tabs, see test_settings_page.
 function select(key,past){ selected = [key,past]; }
-function closeStream(){}
+function closeRun(){}
 function syncDetailRoute(){}  // Detail focus/scroll is exercised separately in test_dash_detail_surfaces.
 '''
     cases = r'''
@@ -19164,7 +19056,7 @@ def test_dash_harness_collapse_page_contains_grouping():
     assert "if(kind === 'harness'){ addHarness(o, ty); return; }" in page
     # hidden by default, one toggle shows them, the count stays visible
     assert "details.harness{font-size:12px;color:var(--muted);padding:0 4px;display:none}" in page
-    assert ".show-harness details.harness{display:block}" in page and 'id="hr-n"' in page
+    assert ".show-harness details.harness{display:block}" in page
     node = shutil.which("node")
     if node:
         js = page[page.index("const TURN_TYPES"):page.index("let harnessGroup = null;")]
@@ -19211,11 +19103,10 @@ def test_dash_human_timeline_page():
     page = dash.PAGE
 
     # layout: four views + a run view (hash routed), still fed by the same /state poll and /stream SSE endpoints
-    for needle in ('id="v-now"', 'id="v-runs"', 'id="v-queue"', 'id="v-run"', 'id="d-stats"', "fetch('/state'",
-                   "new EventSource('/stream/'", "window.addEventListener('hashchange', route)"):
+    for needle in ('id="v-now"', 'id="v-runs"', 'id="v-queue"', 'id="v-run"', "fetch('/state'",
+                   "'/stream/' + encodeURIComponent(key)", "window.addEventListener('hashchange', route)"):
         assert needle in page, needle
     # status badges + timestamps
-    assert "function stateBadge" in page and "open_running: ['Running'" in page
     assert "function timeEl" in page and "o.timestamp" in page
 
     # markdown renderer: escape FIRST (esc() before any tag), links http(s)-only, fences escaped
@@ -19238,7 +19129,6 @@ def test_dash_human_timeline_page():
 
     # no raw JSONL pane for humans; behind-the-scenes rows live behind the "Everything" toggle, off by default
     assert 'id="raw"' not in page and 'id="sv-raw"' not in page and "function setRaw" not in page
-    assert 'id="hr" aria-pressed="false"' in page and "function setHarness" in page
     # dark / light / auto
     assert "prefers-color-scheme:dark" in page and ":root[data-theme=dark]" in page
     assert "THEMES = ['auto', 'light', 'dark']" in page
@@ -19249,8 +19139,8 @@ def test_dash_human_timeline_page():
     for m in sinks:
         rhs = m.group(2)
         assert rhs == "''" or rhs.startswith("md(") or "esc(" in rhs or "tiles.map" in rhs or "].map" in rhs \
-            or "stateBadge(" in rhs or "ss.length" in rhs or "d.pending.length" in rhs \
-            or rhs.startswith("badge(") or "hs.length" in rhs or "agentRow(" in rhs \
+            or "ss.length" in rhs or "d.pending.length" in rhs \
+            or "hs.length" in rhs or "agentRow(" in rhs \
             or rhs.startswith("sanitizeHtml(") or "needCard(" in rhs or "runwayRow(" in rhs \
             or "modelChip(" in rhs \
             or re.match(r"(sel \? )?(cell|segHtml|runCard|drainHead|bars)\(", rhs) \
@@ -19344,10 +19234,6 @@ def test_dash_tool_cards_human_readable():
     # code-tool output / errors stay verbatim (red for errors); checked BEFORE the JSON->table path
     rr = page.index("function renderResult(")
     assert rr < page.index("if(code || bad) return pre(s", rr) < page.index("const j = tryJSON(s)", rr)
-    # a finished stream nulls `es`, so re-clicking the still-selected session re-opens it
-    assert "s.close(); if(es === s) es = null;" in page
-    # same on the onerror->CLOSED path (denied / gone / busy), identity-checked
-    assert "if(s.readyState === EventSource.CLOSED){ if(es === s) es = null; explainClose(key, past); }" in page
 
     # harness records + unknown blocks: field table behind a collapsed toggle, never raw objects
     assert "more.appendChild(structured(nested))" in page and "u.body.appendChild(structured(p))" in page
@@ -32241,8 +32127,7 @@ def test_repo_lock_cut_excludes_publish_and_dash_reports_waiting():
             assert view["live"][0]["waiting"] == "repo_lock"
             code, status = dash.run_status(broker, "lock:one")
             assert code == 200 and status["status"] == "waiting", status
-            assert "badge('Waiting', 'idle')" in dash.PAGE
-            assert "badge('Starting', 'idle')" in dash.PAGE
+            assert "word: 'Waiting', why: x.why" in dash.PAGE and "'Starting up'" in dash.PAGE
         finally:
             finish_edit.set()
             finish_cut.set()

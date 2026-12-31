@@ -493,8 +493,7 @@ def test_page():
         assert "'%s'" % permission in page, permission
     for permission in ("broker.pause", "broker.settings"):
         assert "allowedHere('%s')" % permission in page
-    explain = page[page.index("async function explainClose("):]
-    assert explain.index("signed out: reload") < explain.index("previous session unavailable"), "said for old sessions too"
+    explain = page[page.index("async function runRefused("):]
     node = shutil.which("node")
     if node:
         helpers = page[page.index("let brokerMay = null;"):page.index("function drainHead(")]
@@ -505,16 +504,13 @@ brokerMay = ['broker.pause'];
 assert(allowed({may: ['work.cancel']}, 'work.cancel') && !allowed({may: []}, 'work.cancel') && !allowed(undefined, 'work.cancel'));
 assert(allowedHere('broker.pause') && !allowedHere('broker.settings'));
 can = false; assert(!allowed({may: ['work.cancel']}, 'work.cancel'));
-let said, selected = 'k', selectedPast = null, es = null, lastState = null, answer;
-const svStatus = t => { said = t; }, fetch = async () => answer;
+let answer, aborted = false;
+const lastState = {history: []}, fetch = async () => answer, runNow = () => ({live: false}), said = async past => (await runRefused('k', past, {aborted})).text;
 (async () => {
-  for(const past of [null, 'abc12345']){
-    selectedPast = past; answer = {ok: false, status: 401};
-    await explainClose('k', past); assert.match(said, /^signed out/);
-  }
+  for(const past of [null, 'abc12345']){ answer = {ok: false, status: 401}; assert.match(await said(past), /signed out/, 'said for old sessions too'); }
   answer = {ok: true, status: 200, json: async () => ({status: 404})};
-  await explainClose('k', 'abc12345'); assert.equal(said, 'previous session unavailable');
-  selectedPast = null; await explainClose('k', null); assert.equal(said, 'worker ended');
+  assert.match(await said('abc12345'), /no longer there/); assert.match(await said(null), /has ended/);
+  aborted = true; assert.equal(await runRefused('k', null, {aborted}), null);
 })().catch(e => { console.error(e); process.exit(1); });
 """
         r = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=20)

@@ -184,13 +184,15 @@ the selected sub-tab, then Left/Right or Home/End to change it.
   from intake metadata or known sessions; missing titles and legacy ages are not guessed. Broker counters
   sit behind **Details**; the raw JSON is at `/state`.
 - **Runs** lists running, waiting and finished runs, with search and a details panel. A run opens at
-  `#run/<key>` with its live transcript (needs `BROKER_STREAM_ENABLED`), or a past session's replay. An ended
-  run keeps its title, model, token total and how long it ran.
-  The transcript shows the conversation by default. **Everything** adds the behind-the-scenes steps
-  (session and turn bookkeeping, harness events) and the run's technical fields (backend, step count,
-  session id). Nothing on the page shows raw JSON: structured values render as tables or an indented outline,
-  and a Codex run reads as an activity feed: its messages, each command it ran (a failed one flagged with its
-  exit code), the files it edited, and "Turn finished · 12k tokens read" between turns.
+  `#run/<key>` in the same view as an [agent](agent-directory.md), also without the Agents module: the live transcript
+  (needs `BROKER_STREAM_ENABLED`) with a message box and **Cancel run**, or the recording of a run that has ended with
+  **Run again** and the model for it. Without a session in the address a run that has ended opens its newest recording.
+  Each step is one line, opened it has the arguments and the whole result. **Run details** has the
+  ticket, the merge request the worker opened, status, times, tokens, the model and why it was picked, and the other
+  sessions of the ticket. **Everything** adds session and turn bookkeeping, the backend, step count and session id. The page
+  shows no raw JSON: values are fields, tables or an indented outline.
+  An ended run says **Ended**, whether the work succeeded or not: the worker's comment on the ticket says which. A merge
+  request shows only if it was opened after the update to this version.
   **Running** only ever means a real worker. A subject queued on a repo lock or turn slot shows **Waiting** with
   the reason, and setup before a worker is registered shows **Starting up**. Repo lock scope is
   [configurable per route](routing-overrides.md).

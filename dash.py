@@ -1110,9 +1110,6 @@ PAGE = r"""<!DOCTYPE html>
   .sw::after{content:"";position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;background:#fff;box-shadow:var(--shadow);
              transition:transform .25s cubic-bezier(.3,1.4,.5,1)}
   .sw[aria-checked=true]{background:var(--wait)} .sw[aria-checked=true]::after{transform:translateX(18px)}
-  .msg{display:flex;gap:8px;align-items:flex-end;padding:12px 16px;border-top:1px solid var(--line)}
-  .msg textarea{flex:1;min-height:var(--ctl);max-height:160px;resize:vertical;border:1px solid var(--line);border-radius:8px;background:var(--s1);
-                color:var(--t1);padding:8px 12px;font:inherit;font-size:14px}
   .pick-sel{height:var(--ctl);border:1px solid var(--line);border-radius:8px;background:var(--s1);color:var(--t1);font:inherit;
             font-size:14px;padding:0 8px;max-width:100%}
   .pick-sel.num{width:84px;appearance:textfield}
@@ -1143,8 +1140,6 @@ PAGE = r"""<!DOCTYPE html>
   .rerun-controls .btn{flex:none}
   .rerun .sub{margin-top:6px}
   .run-search{margin-left:auto}
-  .msg label{flex:1;min-width:0}
-  .msg textarea{display:block;width:100%}
   .toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);z-index:50;max-width:min(520px,90vw);padding:10px 16px;border-radius:10px;
          background:var(--t1);color:var(--s1);font-size:14px;font-weight:600;box-shadow:var(--shadow)}
   .toast.bad{background:var(--red);color:#fff}
@@ -1171,7 +1166,6 @@ PAGE = r"""<!DOCTYPE html>
   .upd{margin-left:auto;display:inline-flex;align-items:center;gap:8px;font-size:13px;color:var(--t2);white-space:nowrap}
   .upd::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--run)}
   .upd.bad::before{background:var(--block)}
-  .crumb{font-size:13px;color:var(--t2);margin-bottom:4px} .crumb a{color:var(--brand);font-weight:600;text-decoration:none}
   .card{background:var(--s1);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow);min-width:0}
   .sec{margin-top:32px;min-width:0}
   .sec h2{display:flex;align-items:center;gap:8px;margin:0 0 12px;font-size:17px;font-weight:650;letter-spacing:-.01em}
@@ -1286,13 +1280,6 @@ PAGE = r"""<!DOCTYPE html>
   .tile{background:var(--s1);border:1px solid var(--line);border-radius:10px;padding:12px 16px;display:flex;flex-direction:column}
   .tile span{font-size:13px;color:var(--t2)} .tile b{font-size:20px;font-variant-numeric:tabular-nums}
 
-  /* ---- worker view */
-  .conv{display:flex;flex-direction:column;min-height:0;overflow:hidden}
-  .conv-h{display:flex;align-items:center;gap:12px;padding:12px 16px 12px 24px;border-bottom:1px solid var(--line);flex-wrap:wrap}
-  .conv-h .sp{flex:1}
-  .conn{font-size:13px;color:var(--t2);display:inline-flex;align-items:center;gap:6px}
-  .conn::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--t3)}
-  .conn.live::before{background:var(--run)} .conn.warn::before{background:var(--wait)} .conn.bad::before{background:var(--block)}
   .seg b{font-weight:600;color:var(--t3);margin-left:4px;font-variant-numeric:tabular-nums}
   .qhead .sub{display:block}
   .capv{display:flex;align-items:baseline;gap:8px;margin:4px 0 12px} .capv b{font-size:26px;font-weight:650;font-variant-numeric:tabular-nums}
@@ -1385,8 +1372,6 @@ PAGE = r"""<!DOCTYPE html>
     .qhead,.qrow,.qmore,.side{padding-left:16px;padding-right:16px}
     .bars > div{padding:10px 16px;grid-template-columns:90px minmax(0,1fr) 32px}
     .run-search,.bar .search{width:100%;margin-left:0}
-    .conv-h{padding:10px 12px}
-    .tl{padding:12px 12px 20px}
     .err-banner{margin:12px 12px 0}
   }
   /* Phone-only pieces stay out of the desktop layout entirely. */
@@ -1477,15 +1462,7 @@ PAGE = r"""<!DOCTYPE html>
     .ag td.m-sub .meter{flex-direction:row-reverse;align-items:center;gap:8px}
     .ag td.m-sub .led{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;-webkit-line-clamp:unset}
     #fleet-view .legend{padding:10px 16px 12px;font-size:12.5px}
-    /* Run detail: a readable title, the transcript gets the screen. */
-    #d-title{font-size:19px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;cursor:pointer}
-    #d-title.open{display:block}
-    #v-run .ph{margin-bottom:10px}
-    .conv-h{padding:8px 12px;gap:8px}
-    #v-run .tl{max-height:calc(100dvh - 240px)}
-    .msg textarea{min-height:44px} .msg textarea::placeholder{white-space:nowrap}
-    #v-run .cols{row-gap:12px}
-    .pick-sel,.search{height:44px} .pick-sel,.search,.msg textarea{font-size:16px}   /* any smaller and iPhones zoom in on it */
+    .pick-sel,.search{height:44px} .pick-sel,.search{font-size:16px}   /* any smaller and iPhones zoom in on it */
     .sw::before{content:"";position:absolute;inset:-9px 0}
     .sec h2 + .sub{margin-left:4px;margin-right:4px}
     .drawer > summary{list-style-position:inside}
@@ -1493,7 +1470,7 @@ PAGE = r"""<!DOCTYPE html>
     .tbl td .btn,.rows .acts .btn{min-height:40px}
   }
   @media (prefers-reduced-motion:reduce){ *{transition:none !important;animation:none !important} }
-</style>
+/* FILL_CSS */</style>
 </head>
 <body>
 <header class="top"><div class="top-in">
@@ -1605,25 +1582,7 @@ PAGE = r"""<!DOCTYPE html>
 <section id="v-nothing" class="nothing" hidden><h1>Nothing here for you yet</h1>
   <p class="sub">You are signed in. Ask whoever runs this broker for access.</p></section>
 
-<section id="v-run" hidden>
-  <nav class="crumb"><a href="#runs" id="sv-x">Runs</a> › <span id="d-ref"></span></nav>
-  <div class="ph"><h1 id="d-title"></h1><span class="upd"></span></div>
-  <div class="cols">
-    <div class="card conv">
-      <div class="conv-h"><span id="d-badge"></span><span class="conn" id="sv-st"></span><span class="sp"></span>
-        <div class="seg" role="group" aria-label="Transcript detail"><button id="cv" aria-pressed="true">Conversation</button><button id="hr" aria-pressed="false"
-          title="Also show behind-the-scenes steps and technical run details">Everything<b id="hr-n">0</b></button></div></div>
-      <div class="tl" id="sv-log"></div>
-      <form class="msg" id="d-msg" hidden><label><span class="control-label">Message this run</span>
-        <textarea id="d-msg-t" rows="1" maxlength="4000" aria-label="Message this run"
-        placeholder="Message this run. Enter to send, Shift+Enter for newline."></textarea></label><button class="btn pri" id="d-msg-b">Send</button></form>
-    </div>
-    <aside>
-      <div class="card side" id="d-stats"></div>
-      <div class="sec" id="d-prev-w" hidden><h2>Sessions</h2><div class="card rows" id="d-prev"></div></div>
-    </aside>
-  </div>
-</section>
+<section id="v-run" hidden></section>
 </main>
 <!-- Phone navigation (display:none above 720px): every view one tap away, no hamburger. -->
 <nav class="tabbar" id="tabbar" aria-label="Views">
@@ -1688,16 +1647,6 @@ $('theme').onclick = () => {
 
 /* TRANSCRIPT_MARKDOWN */
 // ---- state view
-const STATES = {open_running: ['Running', 'run'], open_idle: ['Idle', 'idle'],
-                closing: ['Closing', 'close'], closed: ['Closed', 'close']};
-function badge(label, cls){ return '<span class="pill ' + cls + '">' + esc(label) + '</span>'; }
-function stateBadge(s){
-  if(s.live && ['open_running', 'open_idle'].includes(s.live.state) && s.live.waiting) return badge('Waiting', 'idle');
-  if(s.live && s.live.state === 'open_running' && !s.worker) return badge('Starting', 'idle');
-  if(s.live){ const st = STATES[s.live.state] || [s.live.state || 'unknown', '']; return badge(st[0], st[1]); }
-  if(s.worker) return s.worker.in_turn ? badge('In turn', 'run') : badge('Idle', 'idle');
-  return badge('Ended', 'done');
-}
 function title(key){
   const p = String(key).split(':');
   if(p.length < 2) return {src: '', name: String(key)};
@@ -1705,12 +1654,6 @@ function title(key){
   return /^\d+$/.test(last) && p.length >= 3
     ? {src: p[0], name: p.slice(1, -1).join(' ') + ' #' + last}
     : {src: p[0], name: p.slice(1).join(':')};
-}
-function sessions(d){
-  const m = new Map();
-  for(const l of d.live) m.set(l.key, {key: l.key, live: l, worker: null});
-  for(const w of d.workers){ const s = m.get(w.key) || {key: w.key, live: null, worker: null}; s.worker = w; m.set(w.key, s); }
-  return [...m.values()].sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
 }
 // Recorded stream sessions (newest first) minus each live key's newest one, since that one IS the live row.
 function previous(d){
@@ -2031,10 +1974,9 @@ function allRuns(d, D){
     model: h.model, harness: h.harness, tokens: h.tokens, ended: h.ended, time: h.ended != null ? h.ended - h.ts : null});
   return rows;
 }
-function runCard(r, inView){
+function runCard(r){
   const w = r.w || {}, nm = runName(r.key, r.w), url = ticketUrl(r.key);
   const now = lastState ? lastState.now : Date.now() / 1000;
-  // Technical fields (backend, step count, session id) only with "Everything" on
   const kv = [['Status', r.word + (r.why ? ': ' + r.why : '')], ['Model', w.model_label || w.model || r.model],
     ['Model reason', w.model_reason],
     ['Harness', HARNESS[w.harness || r.harness] || w.harness || r.harness], ['Kind of work', w.route || r.route], ['Turns', w.turns],
@@ -2042,10 +1984,9 @@ function runCard(r, inView){
     ['Started', r.started != null ? stamp(r.started) + ' (' + agoT(now - r.started) + ')' : null],
     ['Ran for', r.ended != null && r.started != null ? dur(r.ended - r.started) : null],
     ['Last activity', w.last_activity ? agoT(now - w.last_activity) : null]]
-    .concat(showHarness ? [['Backend', w.backend], ['Steps', w.items], ['Session', r.past || w.session]] : [])
     .filter(p => p[1] !== null && p[1] !== undefined && p[1] !== '');
   const model = !brokerMay || (settings && allowed(r, 'work.model'));    // the list of models comes with the settings
-  const open = !inView && r.grp !== 'waiting'
+  const open = r.grp !== 'waiting'
     ? '<button class="btn' + (r.past ? '' : ' pri') + '" data-key="' + esc(r.key) + '"' + (r.past ? ' data-past="' + esc(r.past) + '"' : '') + '>'
       + (r.past ? 'Open transcript' : 'Watch live') + '</button>' : '';
   const ctl = !allowed(r, r.live ? 'work.cancel' : 'work.rerun') ? '' : r.live ? actBtn('Cancel run', 'cancel', {subject_key: r.key}, {bad: true, done: 'Cancelled ' + nm.ref,
@@ -2054,7 +1995,7 @@ function runCard(r, inView){
       ? '<div class="rerun"><div class="rerun-controls">' + (model ? modelPick(r.key) : '')
         + actBtn('Run again', 'rerun', {task_id: Number(tid(r.key))}, {done: 'Queued ' + nm.ref + ' to run again', pickFor: r.key})
         + '</div>' + (model ? rerunHint(r.key) : '') + '</div>' : '';
-  return (inView ? '<h3>Run</h3>' : '<div class="ref">' + esc(nm.ref) + '</div><h3>' + esc(nm.title || nm.ref) + '</h3>')
+  return '<div class="ref">' + esc(nm.ref) + '</div><h3>' + esc(nm.title || nm.ref) + '</h3>'
     + '<dl class="kv">' + kv.map(([k, v]) => '<dt>' + esc(k) + '</dt><dd>' + esc(v) + '</dd>').join('') + '</dl>'
     + (open || url || ctl ? '<div class="acts">' + open + (url ? '<a class="btn" href="' + esc(url) + '" target="_blank" rel="noopener">Open ticket</a>' : '') + ctl + '</div>' : '');
 }
@@ -2192,7 +2133,6 @@ function paint(d){
   paintRuns(d, D);
   paintQueue(d, D);
   paintFleet(d.fleet);
-  paintDetail();
 }
 
 function paintRuns(d, D){
@@ -2217,10 +2157,10 @@ function paintRuns(d, D){
   $('r-foot').innerHTML = '<span>' + esc('Showing ' + rows.length + ' runs' + (d.stream_enabled ? ', ' + (d.history || []).length + ' of '
       + (d.history_total || 0) + ' recorded sessions' : '')) + '</span>'
     + (more ? '<button class="lnk" id="h-more">Load ' + esc(Math.min(HIST_PAGE, d.history_total - d.history.length)) + ' more</button>' : '');
-  if(!picking('r-side')) $('r-side').innerHTML = sel ? runCard(sel, false) : '<p class="sub">Pick a run to see its details.</p>';
+  if(!picking('r-side')) $('r-side').innerHTML = sel ? runCard(sel) : '<p class="sub">Pick a run to see its details.</p>';
   if(runSheet && !picking('run-sheet')){
     const sel = all.find(r => r.key === runSheet.key && (r.past || null) === runSheet.past);
-    runSheet.sheet.content.innerHTML = sel ? runCard(sel, false) : '<p class="sub">This run is no longer listed.</p>';
+    runSheet.sheet.content.innerHTML = sel ? runCard(sel) : '<p class="sub">This run is no longer listed.</p>';
   }
 }
 
@@ -2279,7 +2219,7 @@ function showTab(v){
   $('vt').textContent = v === 'run' ? 'Run' : v === 'settings' ? 'Settings' : v === 'nothing' ? 'eph-broker' : navLink ? navLink.textContent.trim() : '';
   const nav = v === 'run' ? 'runs' : v;
   document.querySelectorAll('[data-view]').forEach(a => a.setAttribute('aria-current', a.dataset.view === nav ? 'page' : 'false'));
-  if(v !== 'run' && selected){ closeStream(); selected = null; selectedPast = null; }
+  if(v !== 'run') closeRun();
 }
 // With access rules a tab where somebody can never see anything is gone. Without any tab the page says so.
 function opens(v){
@@ -2304,96 +2244,107 @@ function route(){
 }
 window.addEventListener('hashchange', route);
 // Phone: an open agent transcript takes the whole screen (no tab bar under its composer).
-function detailFlag(){ document.body.toggleAttribute('data-detail', /^module\/[^/]+\/./.test(location.hash.slice(1))); }
+function detailFlag(){ document.body.toggleAttribute('data-detail', /^(module\/[^/]+|run)\/./.test(location.hash.slice(1))); }
 window.addEventListener('hashchange', detailFlag);
 detailFlag();
-$('d-title').addEventListener('click', e => e.currentTarget.classList.toggle('open'));
 $('n-strip').addEventListener('click', e => { const c = e.target.closest('[data-go]'); if(c && PHONE.matches) location.hash = c.dataset.go; });
 PHONE.addEventListener('change', () => { if(lastState) paint(lastState); });
 
-function paintDetail(){
-  if(!selected || !lastState) return;
-  const d = lastState;
-  const row = allRuns(d, lastDerived).find(r => r.key === selected && (r.past || null) === selectedPast)
-    || {key: selected, past: selectedPast, k: 'off', word: 'Ended', grp: 'finished'};
-  const nm = runName(selected, row.w);
-  $('d-ref').textContent = nm.ref;
-  $('d-title').textContent = nm.title || nm.ref;
-  $('d-badge').innerHTML = selectedPast ? badge('Previous session', 'done')
-    : stateBadge(sessions(d).find(x => x.key === selected) || {key: selected, live: null, worker: null});
-  if(!picking('d-stats')) $('d-stats').innerHTML = runCard(row, true);
-  $('d-msg').hidden = selectedPast || !d.live.some(l => l.key === selected && allowed(l, 'work.message'));
-  const prev = (d.history || []).filter(h => h.key === selected);
-  $('d-prev-w').hidden = prev.length < 2;   // one session is just this run
-  $('d-prev').innerHTML = prev.map(h => '<button class="row" data-key="' + esc(h.key) + '" data-past="' + esc(h.session) + '"'
-    + (h.session === selectedPast ? ' aria-current="true"' : '') + '>' + stIcon(h.session === selectedPast ? 'run' : 'off')
-    + '<div><div class="h">' + esc('Started ' + stamp(h.ts)) + '</div><div class="s">' + esc(agoT(d.now - h.ts)
-      + (showHarness ? ' · session ' + h.session : '')) + '</div></div></button>').join('');
+/* TRANSCRIPT_RENDERER */
+// ---- one run, live or finished, in the same view as an agent (viewer/ui.js, which the broker has as /web/agent-view.js).
+let runView = null, runCode = null;    // the open one: its AbortController
+function closeRun(){
+  if(runView) runView.abort();
+  runView = null; selected = null; selectedPast = null; $('v-run').replaceChildren();
 }
-
+const runHash = (key, past) => '#run/' + encodeURIComponent(key) + (past ? '/' + past : '');
 function select(key, past){
   past = past || null;
-  const h = '#run/' + encodeURIComponent(key) + (past ? '/' + past : '');
+  const h = runHash(key, past);
   if(location.hash !== h) location.hash = h;   // the hashchange re-enters here and returns below
   showTab('run');
-  if(key === selected && past === selectedPast && es) return;
+  if(key === selected && past === selectedPast && runView) return;
+  closeRun();
   selected = key; selectedPast = past;
-  paintMessage();
-  paintDetail();
-  $('sv-x').href = detailRoute && detailRoute.place ? detailRoute.place.hash : '#runs';
-  focusDetailRoute($('d-title'));
-  if(lastState && lastState.stream_enabled) openStream(key, past);
-  else {
-    closeStream(); resetLog();
-    $('sv-log').appendChild(el('div', 'notice',
-      'Live transcripts are turned off on this broker (BROKER_STREAM_ENABLED), so only state is shown.'));
-    svStatus('stream off', '');
+  openRun(key, past);
+}
+async function openRun(key, past){
+  const open = runView = new AbortController(), host = el('div');
+  host.setAttribute('role', 'region'); host.setAttribute('aria-label', 'Run: ' + runName(key).ref);
+  $('v-run').replaceChildren(host);
+  try{
+    runCode = runCode || pageCode('agent-view.js', []);
+    const js = await runCode;
+    if(open.signal.aborted) return;
+    js.mountRun(host, runContext(key, past, open.signal));
+    focusDetailRoute(host);
+  }catch(e){
+    runCode = null;
+    if(open.signal.aborted) return;
+    const card = el('div', 'card side'), again = el('button', 'btn', 'Try again');
+    again.onclick = () => openRun(key, past);
+    card.append(el('p', null, 'This run did not load.'), again); host.replaceChildren(card);
   }
 }
-
-// ---- live transcript (only reachable when /state says stream_enabled; the server enforces auth itself).
-// Rendered as a chat/timeline; bookkeeping records fold away unless "Everything" is on.
-let es = null, showHarness = false;
-function svStatus(t, cls){ $('sv-st').textContent = t; $('sv-st').className = 'conn ' + (cls || ''); }
-/* TRANSCRIPT_RENDERER */
-const {addLine, resetLog, settleTools} = createTranscript($);
-function closeStream(){ if(es){ es.close(); es = null; } }
-function openStream(key, past){
-  closeStream();
-  resetLog(); svStatus('connecting', 'warn');
-  // A previous session replays its recorded transcript once from /history/, then the server sends `end`
-  const s = es = past ? new EventSource('/history/' + encodeURIComponent(key) + '/' + encodeURIComponent(past))
-                      : new EventSource('/stream/' + encodeURIComponent(key));
-  s.onopen = () => { resetLog(); svStatus(past ? 'loading' : 'live', past ? 'warn' : 'live'); };  // reconnect re-sends the backfill
-  s.onmessage = e => addLine(e.data);
-  s.addEventListener('end', () => { svStatus(past ? 'previous session' : 'worker ended', ''); settleTools(); s.close(); if(es === s) es = null; });
-  s.onerror = () => {
-    if(s.readyState === EventSource.CLOSED){ if(es === s) es = null; explainClose(key, past); }
-    else svStatus('reconnecting', 'warn');
-  };
+// The run as the lists know it. Without a session in the address it is the live one, or else the newest that has ended.
+function runNow(key, past){
+  const d = lastState, rows = allRuns(d, lastDerived).filter(r => r.key === key);
+  const r = rows.find(x => (x.past || null) === past) || (!past && rows[0]) || {key, past, k: 'off', word: 'Ended', grp: 'finished'};
+  const w = r.w || {}, live = r.grp !== 'finished', nm = runName(key, r.w), had = (d.history || []).filter(h => h.key === key), ms = t => t ? t * 1000 : null;
+  const session = r.past || w.session || (live && had.length ? had[0].session : null), me = had.find(h => h.session === session) || {}, code = w.harness || r.harness;
+  const mr = me.mr || (had.find(h => h.mr) || {}).mr;
+  return {ref: nm.ref, title: nm.title && nm.title !== nm.ref ? nm.title : '', ticket: ticketUrl(key), live, state: live ? r.k : 'idle', word: r.word, why: r.why,
+    mr: mr && /^https?:\/\//.test(mr.url) ? mr : null, work: w.route || r.route, started: ms(r.started), ended: ms(r.ended), last: ms(w.last_activity), turns: w.turns,
+    tokens: w.tokens != null ? w.tokens : r.tokens, model: w.model_label || w.model || r.model, reason: w.model_reason, harness: HARNESS[code] || code,
+    backend: w.backend, steps: w.items, session, may: {message: allowed(r, 'work.message'), cancel: allowed(r, 'work.cancel')},
+    others: had.filter(h => h.session !== session).map(h => ({session: h.session, started: h.ts * 1000, model: h.model, live: h === had[0] && d.live.some(l => l.key === key)}))};
 }
-// EventSource can't see the HTTP status of a refused connect, so ask /stream-status WHY and say it plainly
-// (401 signed out / 403 not authorized / 503 over BROKER_STREAM_MAX / 404 worker already ended) instead of a red catch-all.
-async function explainClose(key, past){
+function runContext(key, past, signal){
+  const ref = runName(key).ref, from = (detailRoute && detailRoute.place && detailRoute.place.hash) || '#runs', view = from.slice(1).split('/')[0];
+  return {key, signal, back: from, backTo: {now: 'Now', queue: 'Queue', fleet: 'Fleet'}[view] || 'Runs', run: () => runNow(key, past), ticketUrl: n => ticketUrl('vikunja:task:' + n),
+    url: !lastState.stream_enabled ? null : past ? '/history/' + encodeURIComponent(key) + '/' + encodeURIComponent(past) : '/stream/' + encodeURIComponent(key),
+    onSession: s => select(key, s.live ? null : s.session), refused: () => runRefused(key, past, signal),
+    send: async text => {
+      const wrong = await post('message', {subject_key: key, text});
+      if(wrong) throw new Error(wrong);
+      if(!lastState.stream_enabled) toast('Sent');
+    },
+    cancel: () => act('cancel', {subject_key: key}, 'Cancelled ' + ref),
+    rerun: {pick: m => { if(m) rerunModel[key] = m; else delete rerunModel[key]; },
+      state: () => {
+        const row = allRuns(lastState, lastDerived).find(r => r.key === key);
+        if(!tid(key) || !row || row.grp !== 'finished' || lastState.live.some(l => l.key === key) || !allowed(row, 'work.rerun')) return null;
+        const choose = !!settings && (!brokerMay || allowed(row, 'work.model')), o = choose ? rerunOption(key) : {}, pick = rerunModel[key] || null;
+        return {choose, pick, blocked: rerunBlocked(key), loading: !!o.loading, model: o.model, models: choose && !o.loading && !o.error && !o.pinned ? settings.models : [],
+          why: o.loading ? 'Checking which model this ticket gets.' : o.error || (o.pinned ? 'This row (' + o.row + ') always uses ' + o.model + '. Settings, Workers changes that.' : '')};
+      },
+      go: async () => {
+        const pick = rerunModel[key];
+        if(rerunBlocked(key)) return false;
+        const ok = await act('rerun', {task_id: Number(tid(key)), ...(pick && {model: pick})}, 'Queued ' + ref + ' to run again' + (pick ? ' on ' + pick : ''));
+        if(ok) delete rerunModel[key];
+        return ok;
+      }}};
+}
+// An EventSource can't see the HTTP status of a refused connect, so ask /stream-status why and say it plainly.
+async function runRefused(key, past, signal){
   let j = null, out = false;
-  try{ const r = await fetch('/stream-status/' + encodeURIComponent(key), {cache:'no-store'});
+  try{ const r = await fetch('/stream-status/' + encodeURIComponent(key), {cache: 'no-store'});
     out = r.status === 401; if(r.ok) j = await r.json(); }catch(e){}
-  if(key !== selected || selectedPast !== past || es) return;   // the operator moved on while we asked
+  if(signal.aborted) return null;   // somebody moved on while we asked
   const st = j ? j.status : null;
-  if(out || st === 401) svStatus('signed out: reload the page to sign in', 'bad');
-  else if(past) svStatus('previous session unavailable', '');
-  else if(st === 403) svStatus('not authorized', 'bad');
-  else if(st === 503) svStatus('stream limit reached (' + j.max + ')', 'warn');
-  else if(st === 404){
-    const h = ((lastState && lastState.history) || []).find(x => x.key === key);
-    svStatus(h ? 'worker ended: open previous session' : 'worker ended', '');
-    if(h){
-      const b = el('button', 'notice', 'This worker has already ended. Open its previous session (' + h.session + ') →');
-      b.onclick = () => select(key, h.session);
-      $('sv-log').appendChild(b);
-    }
+  if(out || st === 401) return {text: 'You are signed out. Reload the page to sign in.'};
+  if(st === 503) return {text: 'Too many transcripts are open right now (' + j.max + '). This one opens as soon as there is room.', retry: true};
+  if(past) return {text: 'The transcript of this session is no longer there.'};
+  if(st === 403) return {text: 'You are not allowed to read this run.'};
+  if(st === 404){
+    if(runNow(key, null).live) return {text: 'This run has not started yet.', retry: true};
+    const h = (lastState.history || []).find(x => x.key === key);
+    if(!h) return {text: 'This run has ended, and there is no transcript of it.'};
+    location.replace(runHash(key, h.session));   // it ended: its recording has everything
+    return null;
   }
-  else svStatus('stream closed', '');
+  return {text: 'The connection to this run was lost. Trying again.', retry: true};
 }
 // ---- actions: POST /actions/<verb> (actions.py). Drawn only when GET /actions says this viewer may act.
 let can = false, settings = null;
@@ -2484,14 +2435,17 @@ function rerunBlocked(key){
   const o = rerunOptions.get(key), pick = rerunModel[key];
   return !!(pick && (!o || o.loading || o.error || o.pinned || !settings || !settings.models.includes(pick)));
 }
-function modelPick(key){
-  if(!settings) return '';
+function rerunOption(key){
   let o = rerunOptions.get(key);
   if(!o || (!o.loading && Date.now() - o.at > 15000)){
     o = {loading: true, at: Date.now()}; rerunOptions.set(key, o);
     loadRerunOptions(key, o);
   }
-  const ready = !o.loading && !o.error, disabled = !ready || o.pinned;
+  return o;
+}
+function modelPick(key){
+  if(!settings) return '';
+  const o = rerunOption(key), ready = !o.loading && !o.error, disabled = !ready || o.pinned;
   return '<label><span class="control-label">Run again on:</span><select class="pick-sel' + (rerunModel[key] ? ' set' : '')
     + '" data-rr="' + esc(key) + '" aria-label="Run again on"' + (disabled ? ' disabled' : '') + '>'
     + '<option value="">' + esc(ready ? 'Row default (' + o.model + ')' : o.loading ? 'Loading current row…' : 'Model unavailable') + '</option>'
@@ -2596,42 +2550,23 @@ function actBtn(label, verb, body, o){
     + (o.pickFor && rerunBlocked(o.pickFor) ? ' disabled' : '')
     + '>' + esc(label) + '</button>';
 }
-async function act(verb, body, done){
+// What went wrong in plain words, or '' when it was done.
+async function post(verb, body){
   try{
     const r = await fetch('/actions/' + verb, {method: 'POST', cache: 'no-store', body: JSON.stringify(body),
       headers: {'Content-Type': 'application/json', 'X-Broker-Action': '1'}});
     const j = await r.json().catch(() => ({}));
-    if(!r.ok){
-      if(!brokerMay && (r.status === 403 || r.status === 404)){ can = false; paintSettings(); if(lastState) paint(lastState); }
-      toast(j.error || 'Failed: HTTP ' + r.status, true);
-      return false;
-    }
-    toast(done);
-    tick();
-    return true;
-  }catch(e){ toast('Failed: ' + e.message, true); return false; }
+    if(r.ok) return '';
+    if(!brokerMay && (r.status === 403 || r.status === 404)){ can = false; paintSettings(); if(lastState) paint(lastState); }
+    return j.error || 'HTTP ' + r.status;
+  }catch(e){ return e.message; }
 }
-// The message box is shared by every run page, so its text and its send belong to a subject key, not to the box.
-const msgDrafts = new Map(), msgSending = new Set();
-function paintMessage(){
-  $('d-msg-t').value = msgDrafts.get(selected) || '';
-  $('d-msg-b').disabled = msgSending.has(selected);
+async function act(verb, body, done){
+  const wrong = await post(verb, body);
+  toast(wrong ? 'Failed: ' + wrong : done, !!wrong);
+  if(!wrong) tick();
+  return !wrong;
 }
-$('d-msg-t').addEventListener('input', e => { if(selected) msgDrafts.set(selected, e.target.value); });
-$('d-msg').addEventListener('submit', async e => {
-  e.preventDefault();
-  const key = selected, text = $('d-msg-t').value.trim();
-  if(!text || !key || msgSending.has(key)) return;
-  msgSending.add(key); paintMessage();
-  const sent = await act('message', {subject_key: key, text}, 'Sent. It shows in the conversation until the run reads it.');
-  msgSending.delete(key);
-  // Another run may be open by now, and text changed during the send has not been sent.
-  if(sent && (msgDrafts.get(key) || '').trim() === text) msgDrafts.delete(key);
-  paintMessage();
-});
-$('d-msg-t').addEventListener('keydown', e => {
-  if(e.key === 'Enter' && !e.shiftKey && !e.isComposing){ e.preventDefault(); $('d-msg').requestSubmit(); }
-});
 // ---- end actions
 
 document.addEventListener('click', e => {
@@ -2688,16 +2623,6 @@ document.addEventListener('click', e => {
   if(e.target.closest('#q-all')){ qAll = true; paint(lastState); }
 });
 $('r-q').addEventListener('input', e => { runsQ = e.target.value.trim().toLowerCase(); if(lastState) paint(lastState); });
-function setHarness(on){
-  showHarness = on;
-  paintDetail();
-  $('sv-log').classList.toggle('show-harness', on);
-  $('hr').setAttribute('aria-pressed', on);
-  $('cv').setAttribute('aria-pressed', !on);
-}
-$('hr').onclick = () => setHarness(true);
-$('cv').onclick = () => setHarness(false);
-
 // Shared detail surfaces: keep the list's place even when a poll replaces its rows.
 let detailSheet = null, detailRoute = null, pendingDetailPlace = null;
 function rememberPlace(target){
@@ -2798,18 +2723,7 @@ setInterval(tick, 5000);
 """
 
 
-# Optional module UI is inserted only for authorized modules. With none configured
-# the returned HTML is exactly PAGE, including the original navigation and script.
-PAGE = (PAGE.replace('/* TRANSCRIPT_TEXT_HELPERS */', transcript_basic())
-        .replace('/* TRANSCRIPT_FORMAT */', transcript_format())
-        .replace('/* TRANSCRIPT_MARKDOWN */', transcript_text())
-        .replace('/* TRANSCRIPT_RENDERER */', transcript_renderer())
-        .replace('/* TRANSCRIPT_CSS */', transcript_css())
-        .replace('__FAVICON__', icon_svg.data_uri(icon_svg.FAVICON))
-        .replace('__HEADER_ICON__', icon_svg.data_uri(icon_svg.SMALL)))
-
-
-# A module view whose root carries data-fill (the Agents tab) gets exactly the viewport: the page itself never
+# A view whose root carries data-fill (the Agents tab, an open run) gets exactly the viewport: the page itself never
 # scrolls, only the view's own panes do, so its card header and composer stay on screen. The page top
 # padding drops to 16px; the tab names the view, so there is no page title. Other views keep normal document flow.
 FILL = "section:not([hidden]) [data-fill]"
@@ -2824,6 +2738,18 @@ FILL_CSS = (
     # Phones: the view's card goes edge to edge, so the transcript gets the height.
     "@media (max-width:720px){main.page:has(> %(f)s){padding:0 0 env(safe-area-inset-bottom)}}\n"
 ) % {"f": FILL}
+
+
+# Optional module UI is inserted only for authorized modules. With none configured
+# the returned HTML is exactly PAGE, including the original navigation and script.
+PAGE = (PAGE.replace('/* TRANSCRIPT_TEXT_HELPERS */', transcript_basic())
+        .replace('/* TRANSCRIPT_FORMAT */', transcript_format())
+        .replace('/* TRANSCRIPT_MARKDOWN */', transcript_text())
+        .replace('/* TRANSCRIPT_RENDERER */', transcript_renderer())
+        .replace('/* FILL_CSS */', FILL_CSS)
+        .replace('/* TRANSCRIPT_CSS */', transcript_css())
+        .replace('__FAVICON__', icon_svg.data_uri(icon_svg.FAVICON))
+        .replace('__HEADER_ICON__', icon_svg.data_uri(icon_svg.SMALL)))
 
 
 SIGN_OUT = '\n  <a class="lnk signout" href="/auth/logout">Sign out</a>'
@@ -2922,7 +2848,7 @@ def module_page(modules, sign_out=False):
                         ".ag .an [data-quick-module]::before{content:\"\";position:absolute;inset:0 -14px -10px 0}"
                         # Phone: the quick view rises from the bottom edge, where the thumb already is.
                         ".detail-sheet.quick{width:100%;max-width:100%;margin:auto 0 0;border-radius:16px 16px 0 0;"
-                        "border-bottom:0;max-height:calc(100dvh - 48px)}}\n" + FILL_CSS + "</style>")
+                        "border-bottom:0;max-height:calc(100dvh - 48px)}}\n</style>")
     page = page.replace("function toggleAgent(e){\n",
                         "function toggleAgent(e){\n  if(e.target.closest('[data-quick-module]')) return;\n")
     # Only the end of the Fleet row's name cell, so the name's own markup can change.

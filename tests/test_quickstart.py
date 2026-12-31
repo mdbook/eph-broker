@@ -190,6 +190,7 @@ def _check_image(tmp_path):
               if line.startswith("COPY ")]
     assert copies == [["*.py", "./"], ["adapters/", "./adapters/"],
                       ["trackers/", "./trackers/"], ["fleetctl/", "./fleetctl/"], ["web/", "./web/"],
+                      ["viewer/ui.js", "./web/agent-view.js"],
                       ["config/demo/broker.example.json", "./config/demo/broker.example.json"]]
     for source, dest in copies:
         target = image / dest

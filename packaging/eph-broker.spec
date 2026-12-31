@@ -60,6 +60,8 @@ cp -a tools %{buildroot}/opt/eph-broker/
 cp -a hooks %{buildroot}/opt/eph-broker/
 cp -a viewer %{buildroot}/opt/eph-broker/
 cp -a web %{buildroot}/opt/eph-broker/
+# The broker shows its runs with this file, also without the viewer package.
+install -m 0644 viewer/ui.js %{buildroot}/opt/eph-broker/web/agent-view.js
 cp -a approved-prompts.json %{buildroot}/opt/eph-broker/
 
 install -d -m 0755 %{buildroot}%{_unitdir}

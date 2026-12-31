@@ -10,6 +10,7 @@
 !fleetctl/**
 !web/
 !web/**
+!viewer/ui.js
 !config/
 !config/demo/
 !config/demo/broker.example.json

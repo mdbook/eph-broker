@@ -71,6 +71,7 @@ PAST_BYTES = 4 << 20
 
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _SID8_RE = re.compile(r"^[0-9a-f]{8}$")
+_WEB_RE = re.compile(r"^https?://[^\s\"<>]+$")
 _CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
                 socket.timeout)   # a stalled reader hit the handler timeout (not TimeoutError on 3.9)
 
@@ -184,7 +185,8 @@ def _title(t):
 
 
 def _end_fields(r):
-    """The end-of-run fields finish() adds (model, harness, tokens, ended), validated; absent ones are omitted."""
+    """The fields finish() adds (model, harness, tokens, ended) and the merge request of opened(), validated; absent ones
+    are omitted."""
     out = {}
     for k, cap in (("model", 80), ("harness", 20)):
         if isinstance(r.get(k), str) and r[k].strip():
@@ -193,6 +195,9 @@ def _end_fields(r):
         out["tokens"] = r["tokens"]
     if isinstance(r.get("ended"), (int, float)) and not isinstance(r["ended"], bool):
         out["ended"] = r["ended"]
+    mr = r.get("mr")
+    if isinstance(mr, dict) and isinstance(mr.get("url"), str) and _WEB_RE.match(mr["url"]) and isinstance(mr.get("label"), str):
+        out["mr"] = {"label": mr["label"][:80], "url": mr["url"][:500]}
     return out
 
 
@@ -236,6 +241,19 @@ def finish(key, sid, model=None, harness=None, tokens=None, now=None):
     with _hist_lock:
         h = _load()
         if _merge_end(h, rec):
+            _persist(h, rec)
+
+
+def opened(key, sid, mr):
+    """Record the merge request a run opened or pushed to, for the link in its details. mr: {web_url, iid, project}.
+    Written like finish(), and never raises."""
+    if not (isinstance(key, str) and valid_uuid(sid) and isinstance(mr, dict)):
+        return
+    name = str(mr.get("project") or "").rpartition("/")[2]
+    rec = {"key": key, "sid": sid, **_end_fields({"mr": {"label": f"{name} !{mr.get('iid')}".strip(), "url": mr.get("web_url")}})}
+    with _hist_lock:
+        h = _load()
+        if "mr" in rec and _merge_end(h, rec):
             _persist(h, rec)
 
 

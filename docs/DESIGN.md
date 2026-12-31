@@ -169,7 +169,7 @@ status color for chips and pills, 8% `--block` for the error banner, 16% for sta
 - **Transcript** (`.tl`, `.ev`, `details.tool`): message cards (14px radius) and collapsible tool cards (12px
   radius) with a 20px tinted tool icon, monospace argument summary and a rotating `›` chevron. Errors get a
   `--block` border and tint.
-- **Agent view** (`viewer/ui.js`, `ov-` classes): the Agents tab detail and the Fleet quick view, ported from
+- **Agent view** (`viewer/ui.js`, `ov-` classes): the Agents tab detail, the Fleet quick view and a run, ported from
   the approved mockup `docs/mockups/agent-view.html`, which is the reference for every value. A transcript,
   not a chat: every turn, user and agent alike, is a full-width left-aligned row with a right-aligned 5.4rem
   gutter (sender in `--brand` for people and `--run` for the agent, source, time), a 2px rule in the sender's
@@ -187,6 +187,8 @@ status color for chips and pills, 8% `--block` for the error banner, 16% for sta
   name, status dot, `⋯`) over one truncated line, and the header tools move into `⋯`. On a phone the card
   goes edge to edge and the composer is one row with the quick replies behind a `···` control. Menus are
   a 10px-radius `--s1` popover. No gradients or per-view theme switch.
+  A run is the same view with other words: the senders are "ticket" and "worker", the live line ends with **Cancel run** or,
+  once it has ended, the model and **Run again**, and the panel is "Run details" with one list, open from the start where the view is wider than 1000px.
 - **No bar on one side of something rounded**: an element with a border radius has the same border on all four sides, or
   none. A picked item is filled instead. `ONE_SIDED` in `tests/viewer_support.py` finds offenders.
 - **Focus**: every interactive element shows a 2px `--brand` outline, offset 2px (`:focus-visible`).

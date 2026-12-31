@@ -5961,6 +5961,7 @@ class CCAdapter(Adapter):
                                             "head_sha": self.worktree_mgr.head_sha(key)}
                             if not re.fullmatch(r"[0-9a-fA-F]{40}", review_event["head_sha"] or ""):
                                 raise RuntimeError("MR iteration pushed but its head SHA is unavailable for re-review")
+                            stream.opened(key, worker.stream_session, {**mr_iteration, "iid": mr_iteration["mr_iid"]})
                             events.emit("mr.opened", key, run_id=run_id, web_url=mr_iteration.get("web_url"),
                                         iid=mr_iteration["mr_iid"], project=mr_iteration["project"], branch=branch,
                                         target=publish["mr_target_ref"])
@@ -5988,6 +5989,7 @@ class CCAdapter(Adapter):
                                              publish["mr_target_ref"], key=key)
                             if not opened:
                                 raise RuntimeError("continue-mr pushed but MR lookup failed; re-review not queued")
+                            stream.opened(key, worker.stream_session, opened)
                             head = self.worktree_mgr.head_sha(key)
                             if not re.fullmatch(r"[0-9a-fA-F]{40}", head or ""):
                                 raise RuntimeError("continue-mr pushed but its head SHA is unavailable for re-review")
@@ -6033,6 +6035,7 @@ class CCAdapter(Adapter):
                                 # synthetic mr.opened event below so the reviewer's own brief can post its
                                 # verdict back onto the SAME ticket (collapse() threads "mr".task_id through).
                                 _mr_task_id = tickets.vikunja_id(key)
+                                stream.opened(key, worker.stream_session, opened)
                                 events.emit("mr.opened", key, run_id=run_id, web_url=opened.get("web_url"),
                                             iid=opened.get("iid"), project=opened.get("project"), branch=branch,
                                             target=publish["mr_target_ref"])

@@ -380,7 +380,7 @@ class UI(ViewerTest):
         assert '--ctl:36px;' in dash.PAGE and 'height:var(--ctl);padding:0 16px' in dash.PAGE
         # Steps start as one line each; while the agent works Stop is on the live line, and Interrupt only on a message that waits.
         assert "let open = allOpen !== openKeys.has(g.key)" in script and ".ov-row.ov-f{display:none}" in script
-        assert "el('button', 'ov-hb ov-lstop', 'Stop')" in script and "el('button', 'ov-do ov-now', 'Interrupt')" in script and 'ov-force' not in script
+        assert "liveRow(onStop, stopWord = 'Stop')" in script and "el('button', 'ov-do ov-now', 'Interrupt')" in script and 'ov-force' not in script
         # The mockup's demo strip does not ship.
         assert 'Mockup' not in script and 'Agent state' not in script
         assert (root / 'docs' / 'mockups' / 'agent-view.html').is_file()
@@ -904,7 +904,7 @@ class Pages(BrowserTest):
               d.className = 'detail-sheet quick'; side.className = 'side'; d.append(side);
               document.body.append(d); d.showModal();
               quickView(side, 'atlas', {canAct: true});
-              await new Promise((r) => setTimeout(r, 300));
+              for (let n = 0; n < 200 && !d.querySelector('.ov-tally'); n++) await new Promise((r) => setTimeout(r, 50));
               const h = (s) => d.querySelector(s).getBoundingClientRect();
               return {box: h('.ov-msg').height, send: h('.ov-send').height,
                 edges: new Set(['.ov-msg', '.ov-send'].map((s) => h(s).top)).size,
@@ -1384,6 +1384,7 @@ class Pages(BrowserTest):
             page.evaluate("""async (quick) => { const ui = await import('/ui.js'), box = document.querySelector('main');
               if (quick) ui.quickView(box, 'kestrel', {canAct: true}); else ui.mount(box, {canAct: true}); }""", quick)
             page.wait_for_selector('.ov-live.run')
+            page.clock.pause_at(page.evaluate('Date.now()') / 1000 + 5)   # else the seconds depend on how fast the machine is
             page.evaluate("""() => { const at = (s) => new Date(Date.now() + s * 1000).toISOString();
               [{type: 'user', timestamp: at(-30), message: {content: 'Fix the tests'}},
                {type: 'assistant', timestamp: at(-12), message: {content: [{type: 'tool_use', id: 'c', name: 'Bash', input: {command: 'pytest -q'}}]}},
@@ -1391,6 +1392,7 @@ class Pages(BrowserTest):
             page.clock.run_for(100)
             words, stop = page.locator('.ov-ltx'), page.locator('.ov-lstop')
             assert re.sub(r'\s+', ' ', words.inner_text()) in ('Working… Running pytest -q 0:12', 'Working… 0:12 Running pytest -q'), words.inner_text()
+            page.clock.resume()
             assert page.locator('.ov-live [role=status]').inner_text() == 'Working'
             right = page.locator('.ov-send').bounding_box()
             box = stop.bounding_box()
@@ -1459,10 +1461,12 @@ class Pages(BrowserTest):
             assert stop.is_hidden()
             tell(last_beat=104, status='busy', pane='dialog')
             assert words.inner_text().startswith('Waiting for you at the pane') and stop.is_hidden()
+            page.clock.pause_at(page.evaluate('Date.now()') / 1000 + 5)
             tell(last_beat=104, compacting=12)
             page.clock.run_for(3000)
             assert re.sub(r'\s+', ' ', words.inner_text()) in ('Compacting… Summing up earlier turns to free context 0:15',
                                                                'Compacting… 0:15 Summing up earlier turns to free context'), words.inner_text()
+            page.clock.resume()
             assert page.locator('.ov-live [role=status]').inner_text() == 'Compacting…' and stop.is_hidden()
             shot(page, 'compacting-%dx%d%s.png' % (width, height, '-quick' * quick))
             tell(last_beat=104)

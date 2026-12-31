@@ -171,12 +171,13 @@ const BASE_CSS = `
 .ov-th b{flex:0 1 auto;min-width:0;max-width:60%;overflow:hidden;text-overflow:ellipsis;font-weight:600;white-space:nowrap}
 .ov-th .srv{color:var(--dim);font-weight:500}
 .ov-ln{flex:1 1 0;min-width:0;display:flex;align-items:baseline;gap:10px;white-space:nowrap;color:var(--dim);font-size:13px}
-.ov-ln > *{flex:none}
-.ov-ln .arg{flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis;font:12.5px/1.35 var(--mono)}
+.ov-ln > *{flex:none}.ov-ln > .arg + *,.ov-ln > :first-child:not(.arg){margin-left:auto}
+.ov-ln .arg{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;font:12.5px/1.35 var(--mono)}
 .ov-ln .arg.soft{font:13px/1.35 var(--sans)}
-.ov-ln .fact{flex:0 1 auto;min-width:0;max-width:46%;overflow:hidden;text-overflow:ellipsis}.ov-ln .fact:first-child{max-width:none;margin-left:auto}
-.ov-ln .fact.ok{color:var(--agent)}.ov-tc.bad > .ov-th .fact{color:var(--bad);font-weight:600}
-.ov-ln .going{color:var(--amber);font-weight:600;animation:ov-pulse 1.6s ease-in-out infinite}.ov-ln .going:first-child{margin-left:auto}
+/* The result gets 46% of the row when it needs that (why a call failed: 70%), and what the argument leaves free. */
+.ov-ln .fact{flex:1 0 46%;min-width:0;max-width:max-content;overflow:hidden;text-overflow:ellipsis}
+.ov-ln .fact.ok{color:var(--agent)}.ov-tc.bad > .ov-th .fact{color:var(--bad);font-weight:600;flex-basis:70%}
+.ov-ln .going{color:var(--amber);font-weight:600;animation:ov-pulse 1.6s ease-in-out infinite}
 .ov-th time{flex:none;min-width:80px;margin-left:auto;text-align:right;color:var(--faint);font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}
 .ov-th svg.chev{width:14px;height:14px;color:var(--faint);transition:transform var(--q) var(--ease)}.ov-th[aria-expanded=true] > .chev{transform:rotate(180deg)}
 .ov-tb{padding:6px 14px 14px 38px;font:13.5px/1.5 var(--sans)}.ov-tb[hidden]{display:none}
@@ -216,7 +217,7 @@ const BASE_CSS = `
   .ov-th:not(.one){min-height:52px}
   .ov-th > svg:first-child{grid-row:1/3}.ov-th b{grid-column:2;grid-row:1;max-width:none}.ov-th time{grid-column:3;grid-row:1;min-width:0}
   .ov-ln{grid-column:2/4;grid-row:2}.ov-th .chev{grid-column:4;grid-row:1/3;align-self:center}
-  .ov-ln .fact{max-width:58%}
+  .ov-ln .fact{flex-basis:58%}
   .ov-th.one > svg.ov-i{grid-row:1}.ov-th.one .ov-ln{grid-column:2;grid-row:1}
   .ov-tb{padding:6px 12px 12px}
   .ov-fl{gap:4px 14px;grid-template-columns:fit-content(48%) minmax(0,1fr)}
@@ -650,7 +651,25 @@ const CSS = BASE_CSS + `
   .adir-detail.full{height:calc(100dvh - 80px - env(safe-area-inset-bottom))}
   .adir[data-fill]{gap:0}
   .adir[data-fill] .adir-card{border-radius:0;border-left:0;border-right:0;box-shadow:none}
-}`;
+}
+/* One worker run: no list beside it, the ticket's title in the header, Run again in the live line. */
+.adir.run{grid-template-columns:minmax(0,1fr)}.adir.run .ov-back{display:inline-flex}.adir.run .ov-attach{display:none}.adir.run .ov-box{padding-left:10px}
+.adir.run .ov-idn{flex:0 1 auto}.adir.run .ov-nm{flex:none}
+.ov-ti{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.95rem;color:var(--ink)}
+.ov-dt h3{margin:0;padding-left:8px;font:600 14px/32px var(--sans)}
+.ov-rt{display:none;margin:0 0 8px;font:600 1.05rem/1.4 var(--serif)}.ov-rt.on{display:block}
+.ov-again{display:flex;align-items:center;gap:8px;flex:none}.ov-again[hidden]{display:none}
+.ov-pick{border-color:var(--rule2);color:var(--ink);font-size:.84rem}
+.ov-pick::after{content:"";width:5px;height:5px;margin-top:-4px;border:solid var(--dim);border-width:0 1.5px 1.5px 0;transform:rotate(45deg)}
+.ov-again .ad-menu{top:auto;bottom:calc(100% + 8px)}
+.adir.run .ov-lin:has(.ov-again:not([hidden])){padding-top:10px;padding-bottom:10px}
+.ov-cb.ov-yes{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 45%,var(--rule2));background:color-mix(in srgb,var(--bad) 10%,var(--ground))}
+@container ov (max-width:720px){.ov-ti{flex:1;font-size:.9rem;color:var(--dim)}.ov-rt{display:block}.adir.run .ov-idn{flex:1 1 0}}
+@container ovcol (max-width:620px){
+  .ov-lin:has(.ov-again:not([hidden])){flex-wrap:wrap}.ov-again{width:100%}.ov-again .ad-menu-w{flex:1}
+  .ov-pick{width:100%;justify-content:space-between}.ov-again .ad-menu{left:0;right:auto}
+}
+`;
 
 
 function ago(seconds) {
@@ -1066,7 +1085,7 @@ function composer(opts) {
   let busy = false, canSend = false, replies = [], why = '', working = false, list = [];
   const mine = new Map();   // id -> {text, state, li}
   const held = [];          // {id, text, li, ...}: queued here until the turn ends
-  const store = composeStore(opts.name);
+  const store = composeStore(opts.key || opts.name);
   function paint() {
     for (const b of [input, send, ...qr.children]) b.disabled = !canSend || busy;
     attach.disabled = !opts.attach || !canSend || busy;
@@ -1209,8 +1228,9 @@ function composer(opts) {
     const text = input.value, pictures = files;
     if (await track(store.key, submit(text, null, null, pictures))) {
       files = files.filter((f) => !pictures.includes(f)); paintFiles();
-      sentDraft(text); input.focus();
+      sentDraft(text);
     }
+    input.focus();   // it was disabled meanwhile, also when the send failed
   }
   // What an earlier page left here comes back unsent: the turn it waited for may be long over, so somebody decides.
   function restore() {
@@ -1685,9 +1705,9 @@ function hermesRuns(work, since, last) {
   return {what: what[0].toUpperCase() + what.slice(1), since, turn: since, last};
 }
 // set({state: run | wait | idle | off, label, what, since, turn, stop, stopping, todo}); label replaces the changing word.
-function liveRow(onStop) {
+function liveRow(onStop, stopWord = 'Stop') {
   const row = el('div', 'ov-live idle'), inner = el('div', 'ov-lin'), bars = el('span', 'ov-bars'), text = el('span', 'ov-ltx');
-  const word = el('b'), what = el('span', 'ov-what'), time = el('span', 'ov-for'), heard = el('span', 'ov-sr'), stop = el('button', 'ov-hb ov-lstop', 'Stop');
+  const word = el('b'), what = el('span', 'ov-what'), time = el('span', 'ov-for'), heard = el('span', 'ov-sr'), stop = el('button', 'ov-hb ov-lstop', stopWord);
   bars.append(el('i'), el('i'), el('i'), el('i')); bars.setAttribute('aria-hidden', 'true');
   // A screen reader hears a change of state, not every word and second.
   text.append(word, what, time); text.setAttribute('aria-hidden', 'true'); heard.setAttribute('role', 'status');
@@ -2311,10 +2331,10 @@ function dialog(root, label) {
   root.append(d);
   return d;
 }
-// Before something that cannot be undone. Cancel has the focus.
-function confirmBox(root, title, text, go, run) {
+// Before something that cannot be undone. The way back has the focus. keep: its words where Cancel would be unclear.
+function confirmBox(root, title, text, go, run, keep = 'Cancel') {
   const d = dialog(root, title), row = el('div', 'ov-btns end');
-  row.append(press('ov-cb ov-sec', 'Cancel', () => d.close()), press('ov-cb ov-pri', go, () => { d.close(); run(); }));
+  row.append(press('ov-cb ov-sec', keep, () => d.close()), press('ov-cb ' + (keep === 'Cancel' ? 'ov-pri' : 'ov-sec ov-yes'), go, () => { d.close(); run(); }));
   d.append(el('h3', null, title), el('p', null, text), row); d.showModal();
 }
 
@@ -3050,6 +3070,7 @@ function stepsRows(g, prev, openKeys, allOpen, o, last) {
   return [tally, steps];
 }
 
+const waits = (it) => !!(it.web && it.sent && it.sent.state === 'queued');   // the agent has not read it, so what it did before goes on
 // Grouped items as transcript rows, with a day separator wherever the day changes. System records in a row share one
 // list of lines. o: {name, working, open, cards}.
 function turnNodes(groups, openKeys, allOpen, o = {}) {
@@ -3068,7 +3089,7 @@ function turnNodes(groups, openKeys, allOpen, o = {}) {
       if (label !== day) { day = label; out.push(rowEl('ov-day', null, el('div', 'ov-bd', label))); }
     }
     if (g.type === 'events') { const bd = el('div', 'ov-bd'); bd.append(cardList(g.list, o.cards)); out.push(rowEl('ov-sys', gutter('system', null, g.ts), bd)); }
-    else if (g.type === 'steps') out.push(...stepsRows(g, prev, openKeys, allOpen, o, all.slice(i + 1).every((x) => x.type === 'events')));
+    else if (g.type === 'steps') out.push(...stepsRows(g, prev, openKeys, allOpen, o, all.slice(i + 1).every((x) => x.type === 'events' || waits(x))));
     else out.push(...messageRows(g, o));
     prev = g;
   });
@@ -3210,7 +3231,8 @@ export function inTime(items) {
 // instead of doubling. System events (hooks, compaction, harness records) and to-do calls, whose list is in the live
 // line, show only under Everything; errors always.
 // o: {name, url, limit, scroll, empty, onNote(text), onPaint(), onCount(hidden), onNow(id), onRetry(id)}.
-const TAIL_CAP = 1000;
+const TAIL_CAP = 1000, RUN_CAP = 4000;   // a finished run comes as up to 1,000 lines, each with several items
+// run: {onEnd(), onRefused()} for the transcript of one worker run, which ends and is not asked for again.
 function tailView(log, o) {
   const items = new Map(), twins = new Map(), notes = new Map(), openKeys = new Set(), openText = new Set(), cards = cardStore();
   let es = null, retry = null, stopped = false, follow = true, allOpen = !!o.stepsOn, every = false, seq = 0, frame = 0;
@@ -3225,7 +3247,7 @@ function tailView(log, o) {
       // a web message moves through states (queued, delivered, reply) under one key; keep what earlier states said
       items.set(it.key, old && it.web ? {...old, ...it, text: it.text || old.text} : old && it.kind === 'channel' ? old : it);
     }
-    while (items.size > TAIL_CAP) items.delete(items.keys().next().value);
+    while (items.size > (o.run ? RUN_CAP : TAIL_CAP)) items.delete(items.keys().next().value);
   }
   function paint() {
     frame = 0;
@@ -3244,24 +3266,31 @@ function tailView(log, o) {
   }
   // Records arrive in bursts on connect: paint once per animation frame, not once per record.
   const schedule = () => { if (!frame) frame = requestAnimationFrame(paint); };
+  let briefed = false;   // a run's first prompt is its ticket, a later one what came in meanwhile. Nobody types there.
+  function again() {
+    items.clear(); twins.clear(); briefed = false;
+    for (const rec of notes.values()) put(recordItems(rec, o.name));   // the stream does not bring these back
+    schedule();
+  }
   function connect() {
     if (stopped) return;
     if (es) es.close();
     const current = es = new EventSource(o.url);
-    current.onopen = () => o.onNote && o.onNote('');
+    current.onopen = () => {
+      if (o.onNote) o.onNote('');
+      if (o.run) { sends = true; again(); }   // a run's stream has no positions: it sends everything again
+    };
     const position = (m) => { if (m.lastEventId && !sends) { sends = true; schedule(); } };
     current.addEventListener('cursor', position);
     current.onmessage = (m) => {
       position(m);
       let r; try { r = JSON.parse(m.data); } catch (e) { return; }
-      put(recordItems(r, o.name, 'k' + (m.lastEventId || 'n' + seq++)));
+      const got = recordItems(r, o.name, 'k' + (m.lastEventId || 'n' + seq++));
+      if (o.run) for (const it of got) if (it.kind === 'user' && it.who === TYPED.who) { Object.assign(it, {who: 'ticket', source: briefed ? 'update' : 'kickoff'}); briefed = true; }
+      put(got);
       schedule();
     };
-    current.addEventListener('reset', () => {
-      items.clear(); twins.clear();
-      for (const rec of notes.values()) put(recordItems(rec, o.name));   // the stream does not bring these back
-      schedule();
-    });
+    current.addEventListener('reset', again);
     // The list is polled every few seconds; a turn that starts or ends here shows at once.
     current.addEventListener('presence', (m) => {
       let agent; try { agent = JSON.parse(m.data); } catch (e) { return; }
@@ -3269,11 +3298,13 @@ function tailView(log, o) {
     });
     current.addEventListener('end', () => {
       current.close();
+      if (o.run) { o.run.onEnd(); return; }
       if (o.onNote) o.onNote(o.name + ' is not sharing its transcript right now. Retrying…');
       if (retry === null) retry = setTimeout(() => { retry = null; connect(); }, 2000);
     });
     current.onerror = () => {
       if (stopped) return;
+      if (o.run && current.readyState === EventSource.CLOSED) { o.run.onRefused(); return; }
       if (o.onNote) o.onNote('Reconnecting to ' + o.name + '…');
       // An HTTP error closes an EventSource for good; retry it.
       if (current.readyState === EventSource.CLOSED && retry === null) retry = setTimeout(() => { retry = null; connect(); }, 2000);
@@ -3286,7 +3317,7 @@ function tailView(log, o) {
   connect();
   return {
     destroy() { stopped = true; clearTimeout(retry); clearTimeout(wait); cancelAnimationFrame(frame); if (es) es.close(); },
-    seek() {},
+    seek() {}, connect,
     // A web message this page just sent (the composer's receipt), shown at once and updated by the stream.
     note(rec) { if (!notes.has(rec.id)) follow = true; notes.set(rec.id, rec); put(recordItems(rec, o.name)); schedule(); },
     toggleSteps() { allOpen = !allOpen; openKeys.clear(); paint(); return allOpen; },
@@ -3322,11 +3353,13 @@ export function channelMark() {
 function viewShell(o) {
   const ov = el('div', 'ov mark-' + channelMark()), bar = el('header', 'ov-bar'), idn = el('div', 'ov-idn'), status = el('span');
   if (o.back != null) {
-    const back = el('a', 'ov-back', '‹ Agents');
-    back.href = o.back; back.setAttribute('aria-label', 'Back to agents');
+    const to = o.backTo || 'Agents', back = el('a', 'ov-back', '‹ ' + to);
+    back.href = o.back; back.setAttribute('aria-label', 'Back to ' + to.toLowerCase());
     bar.append(back);
   }
+  const title = el('span', 'ov-ti');
   if (!o.quick) idn.append(el('h2', 'ov-nm', o.name));
+  if (o.panel) idn.append(title);
   idn.append(status);
   const sub = el('div', 'ov-sub'), hz = el('span', 'ov-hz'), sessName = el('span', 'ov-sessname');
   const sessBtn = el('button', 'ov-sess'), sess = popMenu(sessBtn, []);
@@ -3371,23 +3404,25 @@ function viewShell(o) {
   col.append(log); mid.append(col); ov.append(bar, search, qnow, note, mid);
 
   // The Details panel, once the agent's client can fill it (offerDetails). Until then the model and context are a menu.
-  const det = o.details ? detailsPanel({...o.details, name: o.name, onClose: () => openDetails(null), confirm: (...all) => confirmBox(ov, ...all)}) : null;
-  const tabButtons = [[stats, 'session'], [changes, 'changes'], [keeps, 'memory']], cx = press('ov-cx', null, () => openDetails('session'));
+  const det = o.panel ? o.panel(() => openDetails(null)) : o.details ? detailsPanel({...o.details, name: o.name, onClose: () => openDetails(null), confirm: (...all) => confirmBox(ov, ...all)}) : null;
+  const first = o.panel ? 'run' : 'session', tabButtons = [[stats, first], [changes, 'changes'], [keeps, 'memory']], cx = press('ov-cx', null, () => openDetails(first));
   let detOn = false, from = null;
   changes.hidden = keeps.hidden = cx.hidden = true;
   if (det) { mid.append(det.root); sub.append(cx); }
-  function openDetails(tab) {
+  // quiet: opened with the page, so the focus stays where it is.
+  function openDetails(tab, quiet) {
     if (!det || tab && !detOn) return;
     const was = det.tab, back = !tab && det.root.contains(document.activeElement);
     if (tab && !was) from = document.activeElement;
     det.show(tab);
     for (const [b, k] of tabButtons) if (detOn) b.setAttribute('aria-pressed', String(k === tab));
-    if (tab && !was) { det.focus(); o.details.onOpen(); }
+    if (tab && !was && !quiet) det.focus();
+    if (tab && !was && o.details) o.details.onOpen();
     if (back) (from && from.isConnected && from !== document.body && from.getClientRects().length ? from : log).focus();
   }
   for (const [b, k] of tabButtons.slice(1)) b.onclick = () => openDetails(det.tab === k ? null : k);
   // Before popMenu's own listener, which would open the menu.
-  stats.addEventListener('click', (e) => { if (detOn) { e.stopImmediatePropagation(); openDetails(det.tab === 'session' ? null : 'session'); } }, true);
+  stats.addEventListener('click', (e) => { if (detOn) { e.stopImmediatePropagation(); openDetails(det.tab === first ? null : first); } }, true);
 
   // Shown under the transcript while the agent waits on something only its pane can answer.
   const ask = el('div', 'ov-ask'), askText = el('span'), askGo = el('button', 'ov-cb ov-pri', 'Open the pane');
@@ -3454,7 +3489,7 @@ function viewShell(o) {
       return;
     }
     if (sessions.length > 1) items.push({heading: 'Session', cls: c}, ...sessionItems(c), {hr: c});
-    if (detOn) items.push(...TABS.map(([k, label]) => ({label, cls: 'ov-m', note: k === 'session' ? shareOf : '', run: () => openDetails(k)})), {hr: c});
+    if (detOn) items.push(...(o.panel ? [[first, 'Run details']] : TABS).map(([k, label]) => ({label, cls: 'ov-m', note: k === first ? shareOf : '', run: () => openDetails(k)})), {hr: c});
     else if (ctxItems.length) items.push(...ctxItems.map((it) => ({...it, cls: c})));
     items.push({label: 'Search', cls: c, run: openFind});
     if (o.onEvery && !every.hidden) items.push({label: everyOn ? 'Hide system events' : 'Show system events', cls: 'ov-m', run: toggleEvery});
@@ -3465,6 +3500,7 @@ function viewShell(o) {
   paintActions();
   return {ov, log, col, details: det, openDetails,
     setStatus(st, label) { status.replaceChildren(chip(st, label)); },
+    setTitle(text) { if (title.textContent !== text) title.textContent = title.title = text; },
     // m: {detail, host, model, tokens, limit, read, session, sessions}
     setMeta(m) {
       hz.textContent = [m.detail, m.host].filter(Boolean).join(' · '); hz.hidden = !hz.textContent;
@@ -3486,7 +3522,7 @@ function viewShell(o) {
       if (m.tokens != null && m.read != null) ctxItems.push({text: 'Measured ' + ago(m.read)});
       if (det && m.details !== detOn) {
         if (!m.details) openDetails(null);
-        detOn = m.details; changes.hidden = keeps.hidden = !detOn;
+        detOn = m.details; changes.hidden = keeps.hidden = !detOn || !!o.panel;
         for (const [b, k] of tabButtons) if (detOn) b.setAttribute('aria-pressed', String(k === det.tab)); else b.removeAttribute('aria-pressed');
       }
       statsMenu.set(detOn ? [] : ctxItems);
@@ -3794,6 +3830,109 @@ export function mount(el0, ctx = {}) {
     closePane();
     if (view) { view.destroy(); view = null; }
   };
+  if (ctx.signal) ctx.signal.addEventListener('abort', cleanup);
+  return cleanup;
+}
+
+// ---- one worker run, live or finished, in the same view as an agent
+// What the page knows about the run. o: {onClose(), onSession(session)}. set(run, every): every also shows what helps to
+// find a fault: backend, steps and session.
+function runPanel(o) {
+  const root = el('aside', 'ov-det'), head = el('div', 'ov-dt'), body = el('div', 'ov-db'), shut = iconButton('ov-hb ov-ic', 'x', 'Close run details');
+  root.setAttribute('aria-label', 'Run details'); root.hidden = true; body.tabIndex = 0; shut.onclick = () => o.onClose();
+  head.append(el('h3', null, 'Run'), shut); root.append(head, body);
+  root.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); o.onClose(); } });
+  let tab = null, was = '';
+  const day = (ms) => new Date(ms).toLocaleString([], {month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'});
+  const line = (k, v) => v == null || v === '' ? null : kv(k, v);
+  const keyed = (k, node) => { node.dataset.k = k; return node; };
+  function set(r, every) {
+    const quiet = r.last ? (Date.now() - r.last) / 1000 : 0, last = !r.live || !r.last ? '' : quiet < 60 ? 'just now' : ago(quiet);
+    const key = JSON.stringify([{...r, last}, every]);
+    if (key === was) return;   // what somebody reads, or has marked to copy, stays as it is
+    was = key;
+    const top = body.scrollTop, at = document.activeElement, held = at && body.contains(at) && at.dataset.k;
+    body.replaceChildren(...[
+      part(null, r.title ? el('p', 'ov-rt' + (r.ticket || r.mr ? '' : ' on'), r.title) : null, r.ticket ? line('Ticket', keyed('ticket', link(r.ref, r.ticket))) : null, r.mr ? line('Merge request', keyed('mr', link(r.mr.label, r.mr.url))) : null),
+      part('This run', line('Status', r.word + (r.why ? ': ' + r.why : '')), line('Kind of work', r.work), line('Started', r.started && day(r.started)),
+        r.started && r.ended ? line('Ran for', dur(r.ended - r.started)) : null, line('Last activity', last), line('Turns', r.turns && String(r.turns)), line('Tokens', r.tokens && kTok(r.tokens))),
+      part('Model', line('Model', r.model && shortModel(r.model)), line('Why this one', r.reason), line('Runs in', r.harness),
+        ...(every ? [line('Backend', r.backend), line('Steps', r.steps && String(r.steps)), r.session ? line('Session', el('code', null, r.session)) : null] : [])),
+      part(r.others.every((s) => s.started < r.started) ? 'Earlier sessions' : 'Other sessions', ...r.others.map((s) => {
+        const b = keyed('s' + s.session, press('ov-lr', null, () => o.onSession(s))), w = el('span', 'gr');
+        w.append('Started ' + day(s.started), el('small', null, [s.live ? 'Running now' : '', s.model && shortModel(s.model)].filter(Boolean).join(', '))); b.append(w);
+        return b;
+      }))].filter((n) => n.querySelector('.ov-kv,.ov-lr,.ov-rt.on')));
+    body.scrollTop = top;
+    const again = held && [...body.querySelectorAll('[data-k]')].find((n) => n.dataset.k === held);
+    if (again) again.focus({preventScroll: true});
+  }
+  return {root, set, show(k) { tab = k; root.hidden = !k; }, get tab() { return tab; }, focus() { shut.focus(); }, now() {}};
+}
+const REFUSED_MS = 5000;
+// ctx: {run(): the run as the page knows it now, key, url (null: no transcripts here), back, backTo, ticketUrl, signal, onSession(session),
+// refused(): why there is no stream, {text, retry}, or null when the page moves on, send(text), cancel(): whether it was
+// done, rerun: {state(): what running it again would do, or null, pick(model), go(): whether it was done}}.
+export function mountRun(el0, ctx) {
+  const wrap = el('div', 'adir run picked'), detail = el('section', 'adir-card adir-detail full');
+  wrap.dataset.fill = ''; site.ticket = ctx.ticketUrl || null;
+  let run = ctx.run(), view = null, doing = {}, every = false, ending = false, queued = false, over = null, retry = null, stopped = false;
+  const shell = viewShell({name: run.ref, back: ctx.back, backTo: ctx.backTo, stepsOn: true, panel: (close) => runPanel({onClose: close, onSession: ctx.onSession}),
+    onSteps: ctx.url ? () => !!(view && view.toggleSteps()) : null, onEvery: () => { every = !!(view && view.toggleEvery()); paint(); return every; }});
+  const line = liveRow(() => confirmBox(shell.ov, 'Cancel ' + run.ref + '?', 'The worker stops now, and the ticket does not start again on its own.', 'Cancel run', async () => {
+    ending = true; paint();
+    if (!(await ctx.cancel())) { ending = false; paint(); }
+  }, 'Keep it running'), 'Cancel run');
+  const more = el('span', 'ov-again'), pickB = el('button', 'ov-hb ov-pick'), pick = popMenu(pickB, []);
+  const go = press('ov-cb ov-pri', 'Run again', async () => { queued = true; paint(); if (!(await ctx.rerun.go())) { queued = false; paint(); } });
+  more.append(pick.wrap, go); line.row.firstChild.append(more);
+  const comp = composer({name: 'this run', key: 'run ' + ctx.key, signal: ctx.signal, sink: () => view && view.note, send: ctx.send, midTurn: true});
+  shell.setLive(line.row); shell.col.append(comp.form);
+  shell.setActions([{label: 'Copy link', run: () => { if (navigator.clipboard) navigator.clipboard.writeText(location.href).catch(() => {}); }}]);
+  detail.setAttribute('aria-label', run.ref); detail.append(shell.ov); wrap.append(detail);
+  el0.replaceChildren(el('style', null, CSS), wrap);
+  function paintAgain() {
+    const s = run.live ? null : ctx.rerun.state();
+    if (run.live) queued = false;
+    more.hidden = !s;
+    if (!s) return;
+    const model = s.model && shortModel(s.model);
+    pickB.textContent = s.pick || (model ? 'Default, ' + model : s.loading ? 'Checking the model…' : 'Default model');
+    pick.set(!s.choose ? [] : s.models.length ? [{heading: 'Model for this one run'}, {label: 'Default', note: model, run: () => { ctx.rerun.pick(null); paint(); }},
+      ...s.models.map((m) => ({label: m, note: m === s.pick ? 'picked' : '', run: () => { ctx.rerun.pick(m); paint(); }}))]
+      : [{text: s.why}, ...(s.pick ? [{label: 'Use the default', run: () => { ctx.rerun.pick(null); paint(); }}] : [])]);
+    go.disabled = queued || s.blocked; go.textContent = queued ? 'Queued' : 'Run again';
+  }
+  function paint() {
+    run = ctx.run();
+    if (over && run.live && run.session !== over.session) { over = null; if (view) view.connect(); }   // the same ticket runs again
+    shell.setTitle(run.title || ''); shell.setStatus(run.state, run.word);
+    shell.setMeta({detail: run.harness, host: run.work, model: run.model && shortModel(run.model), tokens: run.tokens, details: true, commands: {}});
+    shell.details.set(run, every);
+    const stop = run.live && run.may.cancel, ran = run.started && run.ended ? 'after ' + dur(run.ended - run.started) : '';
+    line.set({todo: doing.todo, ...(!run.live ? {state: 'idle', label: run.word + (run.ended ? ' at ' + clock(run.ended) : ''), what: ran}
+      : ending ? {state: 'run', label: 'Cancelling…', stop, stopping: true}
+      : run.state === 'run' ? {state: 'run', what: doing.what, since: doing.since || doing.turn, turn: doing.turn, stop}
+      : {state: run.state, label: run.word, what: run.why, stop})});
+    paintAgain();
+    comp.form.hidden = !(run.live && run.may.message);
+    comp.update(!comp.form.hidden, '', [], [], 'Enter sends. The run reads it when it gets to its next step.');
+  }
+  async function refused() {
+    const why = await ctx.refused();
+    if (stopped || !why) return;
+    shell.setNote(why.text);
+    if (why.retry) retry = setTimeout(() => view.connect(), REFUSED_MS);
+  }
+  if (ctx.url) {
+    view = tailView(shell.log, {name: 'worker', url: ctx.url, stepsOn: true, working: () => run.live, onAgent() {}, onDoing: (d) => { doing = d; paint(); },
+      onNote: (t) => shell.setNote(t), onPaint: () => shell.refind(), onCount: (n) => shell.setHidden(n),
+      run: {onRefused: refused, onEnd: () => { over = {session: run.session}; }}});
+  } else shell.log.append(el('p', 'adir-note', 'Transcripts are turned off on this broker (BROKER_STREAM_ENABLED), so only the details show.'));
+  paint();
+  if (detail.clientWidth > 1000) shell.openDetails('run', true);
+  const tick = setInterval(paint, 1000);
+  const cleanup = () => { stopped = true; clearInterval(tick); clearTimeout(retry); if (view) view.destroy(); };
   if (ctx.signal) ctx.signal.addEventListener('abort', cleanup);
   return cleanup;
 }

@@ -150,8 +150,6 @@ const BASE_CSS = `
 .ov-empty{margin:24px 0;color:var(--dim);font-size:.9rem}
 
 /* the agent's prose */
-.ov-think{color:var(--dim);font-size:.85rem;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;max-width:76ch;margin:.05rem 0 .4rem;
-  padding-left:.7rem;border-left:1px solid var(--rule2);font-style:italic}
 .ov-reply{font:1.06rem/1.62 var(--serif);max-width:68ch;overflow-wrap:anywhere;margin:.1rem 0;color:var(--ink)}
 .ov-md>:first-child{margin-top:0}.ov-md>:last-child{margin-bottom:0}
 .ov-md p{margin:.5em 0}.ov-md ul,.ov-md ol{margin:.45em 0;padding-left:1.4em}.ov-md li{margin:.2em 0}
@@ -162,19 +160,76 @@ const BASE_CSS = `
   white-space:pre-wrap;overflow-wrap:anywhere;margin:.6em 0}
 .ov-md pre code{font:inherit;background:none;border:0;padding:0;color:inherit}
 
+/* tool cards: one line per call, opened in place. Name, then the argument and what came of it, time, arrow. Argument and
+   result share one flex row: they keep their gap at every width and get cut with "…", the state (running, +3 -1) never. */
+.ov-tl{border:1px solid var(--rule);border-radius:10px;background:var(--ground);overflow:hidden;margin:.15rem 0 .35rem;white-space:normal}
+.ov-tc + .ov-tc{border-top:1px solid var(--rule)}
+.ov-th{display:flex;align-items:center;gap:10px;width:100%;min-height:36px;padding:0 10px 0 12px;border:0;background:none;color:var(--ink);font:13.5px/1.35 var(--sans);text-align:left;cursor:pointer;transition:background-color var(--q) var(--ease)}
+.ov-th:hover,.ov-tc.open > .ov-th{background:color-mix(in srgb,var(--panel) 70%,var(--ground))}
+.ov-th:focus-visible{outline-offset:-2px;border-radius:9px}
+.ov-th > svg{flex:none;color:var(--dim)}.ov-tc.think > .ov-th > svg:first-child{color:var(--amber)}.ov-tc.bad > .ov-th > svg:first-child{color:var(--bad)}
+.ov-th b{flex:0 1 auto;min-width:0;max-width:60%;overflow:hidden;text-overflow:ellipsis;font-weight:600;white-space:nowrap}
+.ov-th .srv{color:var(--dim);font-weight:500}
+.ov-ln{flex:1 1 0;min-width:0;display:flex;align-items:baseline;gap:10px;white-space:nowrap;color:var(--dim);font-size:13px}
+.ov-ln > *{flex:none}
+.ov-ln .arg{flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis;font:12.5px/1.35 var(--mono)}
+.ov-ln .arg.soft{font:13px/1.35 var(--sans)}
+.ov-ln .fact{flex:0 1 auto;min-width:0;max-width:46%;overflow:hidden;text-overflow:ellipsis}.ov-ln .fact:first-child{max-width:none;margin-left:auto}
+.ov-ln .fact.ok{color:var(--agent)}.ov-tc.bad > .ov-th .fact{color:var(--bad);font-weight:600}
+.ov-ln .going{color:var(--amber);font-weight:600;animation:ov-pulse 1.6s ease-in-out infinite}.ov-ln .going:first-child{margin-left:auto}
+.ov-th time{flex:none;min-width:80px;margin-left:auto;text-align:right;color:var(--faint);font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.ov-th svg.chev{width:14px;height:14px;color:var(--faint);transition:transform var(--q) var(--ease)}.ov-th[aria-expanded=true] > .chev{transform:rotate(180deg)}
+.ov-tb{padding:6px 14px 14px 38px;font:13.5px/1.5 var(--sans)}.ov-tb[hidden]{display:none}
+.ov-tb:has(> .ov-tc){padding:0}
+.ov-tc.deep > .ov-th{padding-left:38px;min-height:32px}.ov-tc.deep > .ov-tb{padding-top:4px}.ov-tc.deep b{font-weight:500}
+.ov-tc.open > .ov-tb > .ov-tc.deep:first-child{border-top:1px solid var(--rule)}
+.ov-tb > * + *{margin-top:10px}.ov-tb > .ov-tc{margin-top:0}
+.ov-full{display:none;margin:0;color:var(--dim)}
+.ov-lab{display:flex;align-items:center;gap:10px;min-height:26px;font-weight:600;color:var(--ink);overflow-wrap:anywhere}.ov-lab small{font-size:12px;font-weight:400;color:var(--dim);flex:1}
+.ov-tb > .ov-lab{margin-top:12px}.ov-tb > .ov-lab + *{margin-top:2px}.ov-tb > .ov-lab:first-child{margin-top:0}
+.ov-lab .ov-cp{margin-right:-8px;margin-left:auto;color:var(--dim)}.ov-lab .ov-cp:hover{color:var(--ink);background:var(--panel)}
+.ov-fl{display:grid;grid-template-columns:fit-content(38%) minmax(0,1fr);gap:6px 20px;margin:0;align-items:baseline}
+.ov-fl dt{color:var(--dim);overflow-wrap:anywhere}.ov-fl dd{margin:0;min-width:0;color:var(--ink);overflow-wrap:anywhere}
+.ov-fl dd.all,.ov-fl dd.wide:has(> pre){grid-column:1/-1}.ov-fl a{color:var(--iris)}
+.ov-num{font-variant-numeric:tabular-nums}
+.ov-fold > summary{cursor:pointer;color:var(--dim);list-style:none;display:inline-flex;align-items:center;gap:6px}.ov-fold > summary::-webkit-details-marker{display:none}
+.ov-fold > summary::before{content:"";width:5px;height:5px;border:solid var(--faint);border-width:0 1.5px 1.5px 0;transform:rotate(-45deg);transition:transform var(--q) var(--ease)}.ov-fold[open] > summary::before{transform:rotate(45deg)}
+.ov-fold.ent > summary{color:var(--ink)}.ov-fold > :not(summary){margin:6px 0 6px 12px}
+.ov-ents{display:flex;flex-wrap:wrap;gap:2px 18px}
+.ov-tbx{margin:0;box-sizing:border-box;max-height:340px;overflow:auto;overscroll-behavior:contain;padding:10px 12px;border:1px solid var(--w-edge);border-radius:8px;background:var(--well);color:var(--w-term);font:12.5px/1.6 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.ov-tbx a{color:var(--w-hunk)}.ov-tbx.bad{color:var(--w-bad);border-color:color-mix(in srgb,var(--w-bad) 45%,var(--w-edge))}
+.ov-tbx.diff{padding:8px 0}.ov-tbx.diff > span{display:block;padding:0 12px}.ov-tbx.diff .ov-add{background:color-mix(in srgb,var(--w-add) 9%,transparent)}.ov-tbx.diff .ov-del{background:color-mix(in srgb,var(--w-del) 9%,transparent)}
+.ov-tbx.ov-prose{font:14px/1.55 var(--sans);white-space:normal;color:var(--w-ink)}
+.ov-prose{max-width:76ch}
+.ov-tc.think .ov-prose{color:var(--dim)}
+.ov-say,.ov-none{margin:0;color:var(--dim)}
+.ov-tb .ov-meta{margin-top:8px;color:var(--dim)}.ov-tb .ov-meta .bad{color:var(--bad)}
+.ov-tb .ov-todos{margin:2px 0}
+/* a message that is a result */
+.ov-card{border:1px solid var(--rule);border-radius:10px;padding:12px 14px;font:14px/1.5 var(--sans);max-width:76ch;margin:.15rem 0;white-space:normal}.ov-card .ov-prose{font:1rem/1.6 var(--serif)}
+.ov-card .ov-fl dd.wide:has(> .ov-prose){grid-column:1/-1}
+@media (pointer:coarse){.ov-th,.ov-tc.deep > .ov-th{min-height:44px}}
+/* narrow: the name and the time on the first line, the argument and what came of it on the second */
+@container ovcol (max-width:620px){
+  .ov-th .srv{display:none}.ov-full{display:block}
+  .ov-th{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;gap:0 10px;padding:7px 10px 7px 12px}
+  .ov-th:not(.one){min-height:52px}
+  .ov-th > svg:first-child{grid-row:1/3}.ov-th b{grid-column:2;grid-row:1;max-width:none}.ov-th time{grid-column:3;grid-row:1;min-width:0}
+  .ov-ln{grid-column:2/4;grid-row:2}.ov-th .chev{grid-column:4;grid-row:1/3;align-self:center}
+  .ov-ln .fact{max-width:58%}
+  .ov-th.one > svg.ov-i{grid-row:1}.ov-th.one .ov-ln{grid-column:2;grid-row:1}
+  .ov-tb{padding:6px 12px 12px}
+  .ov-fl{gap:4px 14px;grid-template-columns:fit-content(48%) minmax(0,1fr)}
+}
+@container ovcol (max-width:340px){.ov-fl{grid-template-columns:minmax(0,1fr);gap:0}.ov-fl dd{margin-bottom:6px}}
+
 /* tool wells: terminal blocks with the command, its output, exit code and duration */
 .ov-term{position:relative;background:var(--well);border-radius:4px;padding:.55rem .8rem;margin:.35rem 0 .5rem;
   font:12.5px/1.55 var(--mono);color:var(--w-term);overflow-wrap:anywhere;border:1px solid var(--w-edge)}
-.ov-term.failed{border-color:var(--w-bad)}
 .ov-term pre{margin:0;font:inherit;white-space:pre-wrap;overflow-wrap:anywhere}
 .ov-cmd{color:var(--w-ink)}
 .ov-ps{color:var(--w-amber);user-select:none}
-.ov-tool{color:var(--w-amber);font-weight:600}
-.ov-dpath{color:var(--w-dim);margin:.1rem 0 .3rem}
 .ov-add{color:var(--w-add)}.ov-del{color:var(--w-del)}.ov-hunk{color:var(--w-hunk)}
-.ov-out{margin-top:.45rem;padding-top:.45rem;border-top:1px dashed color-mix(in srgb,var(--w-dim) 35%,transparent)}
-.ov-term dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:.05rem 1rem;margin:.2rem 0 0}
-.ov-term dt{color:var(--w-dim)}.ov-term dd{margin:0;color:var(--w-ink);min-width:0}
 .ov-meta{display:flex;flex-wrap:wrap;gap:.2rem 1.2rem;margin-top:.45rem;color:var(--w-dim);font:11.5px var(--sans);font-variant-numeric:tabular-nums}
 .ov-meta .bad{color:var(--w-bad);font-weight:600}
 @keyframes ov-pulse{50%{opacity:.3}}
@@ -634,6 +689,16 @@ function el(tag, cls, text) {
 
 // Line icons from the mockup, drawn with DOM calls (no markup strings).
 const ICONS = {
+  tool: [['path', {d: 'M9.8 2.6a3.4 3.4 0 0 0-3.9 4.6L2.7 10.4a1.5 1.5 0 0 0 0 2.1l.8.8a1.5 1.5 0 0 0 2.1 0l3.2-3.2a3.4 3.4 0 0 0 4.6-3.9l-2 2-2-.6-.6-2Z'}]],
+  run: [['path', {d: 'm3 4.5 3.5 3.5L3 11.5M8 12h5'}]],
+  look: [['circle', {cx: '7', cy: '7', r: '4.2'}], ['path', {d: 'M10.2 10.2 13.5 13.5'}]],
+  edit: [['path', {d: 'M3 13h2.4l7.3-7.3-2.4-2.4L3 10.6Z'}]],
+  think: [['path', {d: 'M8 2.2 9.3 6.7 13.8 8 9.3 9.3 8 13.8 6.7 9.3 2.2 8 6.7 6.7Z'}]],
+  list: [['path', {d: 'm2.6 4.4 1.1 1.1 1.9-2M2.6 10.4l1.1 1.1 1.9-2M8.2 4.8h5.2M8.2 10.8h5.2'}]],
+  web: [['circle', {cx: '8', cy: '8', r: '5.4'}], ['path', {d: 'M2.6 8h10.8M8 2.6c3.4 3.4 3.4 7.4 0 10.8M8 2.6c-3.4 3.4-3.4 7.4 0 10.8'}]],
+  helper: [['circle', {cx: '8', cy: '5.4', r: '2.6'}], ['path', {d: 'M3 13.2c.5-2.6 2.4-4 5-4s4.5 1.4 5 4'}]],
+  down: [['path', {d: 'm4.5 6.5 3.5 3.5 3.5-3.5'}]],
+  event: [['circle', {cx: '8', cy: '8', r: '2'}]],
   wait: [['circle', {cx: '8', cy: '8', r: '5.6'}], ['path', {d: 'M8 4.9V8l2.1 1.5'}]],
   spin: [['path', {d: 'M8 2.4a5.6 5.6 0 1 1-5.6 5.6'}]],
   check: [['path', {d: 'M3.4 8.4l3 3 6.2-6.6'}]],
@@ -1344,6 +1409,8 @@ async function pictureData(file) {
 // Where the page gets a picture of an agent's transcript, or null while its client cannot bring one.
 const pictureFrom = (base, name, current) => (ref) => (current() || {}).can_show
   ? base + 'api/agents/' + encodeURIComponent(name) + '/picture?of=' + encodeURIComponent(ref) : null;
+// Whether its last call may still run. An idle or offline agent left it without a result.
+const maybeBusy = (agent) => !!agent && !/^(idle|grey)$/.test(agent.status);
 const interruptible = (agent) => mayCut(agent) && agent.status === 'busy';
 
 function nowButton(run) {
@@ -1394,14 +1461,6 @@ function callInput(c) {
 const callName = (c) => String((c && (c.name || (c.function && c.function.name))) || 'tool');
 const text0 = (v) => typeof v === 'string' && v.trim() ? v.trim() : '';
 
-// The few short arguments a tool well lists (never file contents or patches).
-const ARG_KEYS = ['path', 'file_path', 'notebook_path', 'pattern', 'glob', 'url', 'query', 'offset', 'limit', 'lines'];
-export function stepArgs(input) {
-  const i = input && typeof input === 'object' ? input : {};
-  return ARG_KEYS.filter((k) => (typeof i[k] === 'string' && i[k]) || typeof i[k] === 'number').slice(0, 4)
-    .map((k) => [k === 'file_path' || k === 'notebook_path' ? 'path' : k, String(i[k]).slice(0, 200)]);
-}
-
 // One hermes row as items: reasoning and tool calls become steps, content a reply. Tool results give none here
 // (attachResults joins them to their calls). source is where a message came from (zulip, web), when the row says.
 export function rowItems(row, agentName) {
@@ -1426,20 +1485,29 @@ export function rowItems(row, agentName) {
     const name = callName(c), input = callInput(c);
     const [verb, code] = toolLine(name, input);
     out.push({kind: 'step', key: key + 'c' + i, verb, code, ts, rowId: row.id, callId: c.id != null ? String(c.id) : null,
-      tool: name, cmd: typeof input.command === 'string' ? input.command.slice(0, 2000) : '', args: stepArgs(input), todo: todoCall(name, input)});
+      tool: name, name, input,
+      cmd: typeof input.command === 'string' ? input.command.slice(0, 2000) : '', todo: todoCall(name, input), ...editOf(name, input)});
   });
   return out;
 }
 
-// What a tool result row says: its output (clipped), exit code and whether it failed.
+// The text an edit or a new file changed, as {diff}.
+function editOf(name, i) {
+  const s = (v) => typeof v === 'string' ? v : '';
+  if (typeof i.old_string === 'string' || typeof i.new_string === 'string') return {diff: {old: s(i.old_string), new: s(i.new_string)}};
+  return typeof i.content === 'string' && /^(Write|write_file)$/.test(name) ? {diff: {old: '', new: i.content}} : {};
+}
+
+// What a tool result row says: its output (clipped, and `raw` whole), exit code and whether it failed.
 function clip(s) {
-  let t = String(s).replace(/\s+$/, '');
+  let t = String(s).trimEnd();
   const lines = t.split('\n');
   if (lines.length > 20) t = lines.slice(0, 20).join('\n') + '\n…';
   return t.length > 1500 ? t.slice(0, 1500) + '…' : t;
 }
+const RAW = 200000, ENVELOPE = new Set(['output', 'stdout', 'stderr', 'result', 'content', 'exit_code', 'returncode', 'exitCode', 'error', 'success']);
 export function toolResult(row) {
-  let v = row && row.content, out = '', exit = null, failed = row && row.is_error === true;
+  let v = row && row.content, out = '', exit = null, failed = row && row.is_error === true, whole = null;
   if (typeof v === 'string' && /^\s*\{/.test(v)) { try { v = JSON.parse(v); } catch (e) { /* plain text */ } }
   if (Array.isArray(v)) out = v.map((x) => x && typeof x === 'object' ? String(x.text || '') : String(x)).join('\n');
   else if (v && typeof v === 'object') {
@@ -1448,13 +1516,23 @@ export function toolResult(row) {
     const code = v.exit_code != null ? v.exit_code : v.returncode != null ? v.returncode : v.exitCode;
     exit = Number.isInteger(code) ? code : null;
     if (typeof v.error === 'string' && v.error) { out = out ? out + '\n' + v.error : v.error; failed = true; }
+    else if (v.error && typeof v.error === 'object') out = (out ? out + '\n' : '') + JSON.stringify(v.error);
     if (v.success === false) failed = true;
-    // JSON that is not a result envelope (a command that printed a JSON file) is the output itself.
-    if (!out && o == null && exit == null && !('success' in v)) out = typeof row.content === 'string' ? row.content : JSON.stringify(v);
-  } else out = v == null ? '' : String(v);
-  return {out: clip(out), exit, failed: failed || !!exit};
+    if (typeof v.stderr === 'string' && v.stderr.trim()) out = out ? out.trimEnd() + '\n' + v.stderr : v.stderr;
+    // Around a command's output it is an envelope. Anything else is the result, and every field of it counts: so does an
+    // object without any output, such as {"success": false, "message": "disk is full"}.
+    const more = Object.keys(v).some((k) => !ENVELOPE.has(k) && !isBlank(v[k]));
+    if (more && exit == null && !v.error || !out.trim() && (more || o == null && exit == null)) whole = typeof row.content === 'string' ? row.content : JSON.stringify(v);
+    if (!out.trim() && more) out = whole;    // {"success": true} alone is no output, opened it is still there
+  } else {
+    out = v == null ? '' : String(v);
+    const code = failed && /^Exit code (\d+)(?:\n|$)/.exec(out);     // how Claude Code reports a command that failed
+    if (code) { exit = Number(code[1]); out = out.slice(code[0].length); }
+  }
+  return {out: clip(out), raw: clipText(whole || out, RAW), exit, failed: failed || !!exit};
 }
 
+const readRows = new WeakMap();     // a view joins all its rows again at every paint
 // Join tool result rows to their calls: by tool_call_id when both carry one, else the next unused result after the
 // call's row. Adds out, exit, failed and ms (call to result) to each step.
 export function attachResults(items, toolRows) {
@@ -1473,7 +1551,9 @@ export function attachResults(items, toolRows) {
     }
     if (!r) continue;
     if (it.todo) it.todo = todoResult(r.content) || it.todo;
-    Object.assign(it, toolResult(r), {ms: Number.isFinite(r.ts) && Number.isFinite(it.ts) ? Math.max(0, Math.round(r.ts * 1000 - it.ts)) : null});
+    let got = readRows.get(r);
+    if (!got) readRows.set(r, got = toolResult(r));
+    Object.assign(it, got, {got, ms: Number.isFinite(r.ts) && Number.isFinite(it.ts) ? Math.max(0, Math.round(r.ts * 1000 - it.ts)) : null});
   }
   return items;
 }
@@ -1926,7 +2006,7 @@ function askCard(o) {
       else text.split('\n').forEach((l, i) => pre.append(i ? '\n' : '', el('span', l[0] === '+' ? 'ov-add' : l[0] === '-' ? 'ov-del' : null, l)));
       box.append(pre); inner.append(box);
     }
-    if (ask.plan) inner.append(replyNode(ask.plan));
+    if (ask.plan) { const plan = el('div', 'ov-reply ov-md'); plan.append(...mdNodes(ask.plan)); inner.append(plan); }   // every character of it, so never as fields
     if (!can) {
       const row = el('div', 'ov-qp'), go = el('button', 'ov-cb ov-pri', 'Open the pane');
       row.append(el('p', null, (ask.pane ? ask.pane + ' ' : '') + (ask.options.length ? 'You can read this, but not answer it here.' : 'It has to be answered in the pane.')));
@@ -2270,7 +2350,7 @@ function rowEl(cls, gut, body) {
 // Long text folds behind "Show N more lines", with a table, code or headings later than plain text. open holds the keys opened by hand, across repaints.
 const CLAMP = 8;
 function clamped(node, text, bd, key, open = new Set()) {
-  const rich = !!node.querySelector('table,pre,h3,h4,h5,blockquote'), cap = rich ? 26 : CLAMP;
+  const rich = !!node.querySelector('table,pre,h3,h4,h5,blockquote,dl'), cap = rich ? 26 : CLAMP;
   const lines = String(text || '').split('\n').length, long = lines > cap || String(text || '').length > (rich ? 2400 : 1200);
   node.classList.toggle('ov-rich', rich);
   bd.append(node);
@@ -2287,13 +2367,27 @@ function clamped(node, text, bd, key, open = new Set()) {
   bd.append(b);
 }
 
+// A message that is a result: its fields, not its JSON.
+function resultNode(text) {
+  const j = splitJSON(text);
+  if (!j) return null;
+  const all = el('div'), card = el('div', 'ov-card');
+  if (j[0]) all.append(replyNode(j[0]));
+  card.append(fields(j[1])); all.append(card);
+  return all;
+}
+
 function wordsNode(text) {
+  const result = resultNode(text);
+  if (result) return result;
   const words = el('div', 'ov-tx ov-md');
   words.append(...mdNodes(text));
   return words;
 }
 
 function replyNode(text) {
+  const result = resultNode(text);
+  if (result) return result;
   const reply = el('div', 'ov-reply ov-md');
   reply.append(...mdNodes(text));
   return reply;
@@ -2327,7 +2421,7 @@ function messageRows(g, o = {}) {
   if (g.kind === 'sys') {
     const bd = el('div', 'ov-bd');
     bd.append(el('b', null, g.label || 'system'), g.text ? ' · ' + g.text : '');
-    return [rowEl('ov-sys' + (g.err ? ' ov-err' : ''), gutter('system', null, g.ts), bd)];
+    return [rowEl('ov-sys ov-err', gutter('system', null, g.ts), bd)];
   }
   const bd = el('div', 'ov-bd'), rows = [];
   if (g.kind === 'channel') {
@@ -2364,83 +2458,576 @@ function messageRows(g, o = {}) {
   return rows;
 }
 
-// One step in its expanded form: thinking as a quiet aside, a tool call as a dark well with its command (or name and
-// arguments), output, exit code and run time.
-function stepNode(s) {
-  if (s.verb === 'Thought') return el('div', 'ov-think', s.text || '');
-  const t = el('div', 'ov-term' + (s.failed ? ' failed' : ''));
-  if (s.cmd) {
-    const pre = el('pre', 'ov-cmd');
-    pre.append(el('span', 'ov-ps', '$ '), s.cmd);
-    t.append(pre);
-  } else if (s.patches) {
-    // Codex edits: a unified diff per file.
-    t.append(el('div', 'ov-tool', s.verb || 'Edited'));
-    for (const f of s.patches) {
-      const dp = el('div', 'ov-dpath', String(f.path || ''));
-      dp.append(' ', el('span', null, '+' + (f.added || 0) + ' −' + (f.removed || 0)));
-      const pre = el('pre'), lines = f.diff.split('\n'), cap = 80;
-      lines.slice(0, cap).forEach((l, i) => {
-        const cls = l[0] === '+' ? 'ov-add' : l[0] === '-' ? 'ov-del' : l.startsWith('@@') ? 'ov-hunk' : null;
-        pre.append(i ? '\n' : '', cls ? el('span', cls, l) : l);
-      });
-      const cut = Math.max(0, lines.length - cap) + (f.cut || 0);
-      if (cut) pre.append('\n', el('span', 'ov-hunk', '… ' + cut + ' more lines'));
-      t.append(dp, pre);
+// ---- tool cards: one line per call that says what it did and what came back; opened, its fields and the result.
+// First what a call says about itself: the shell command in words, the main argument, a result as fields.
+let root = '', short = [];     // the folder the agent works in: on a closed line, paths under it are shown without it
+function setRoot(s) {
+  if (root === (s.cwd || '')) return;
+  root = s.cwd || '';
+  const home = /^\/home\/[^/]+/.exec(root);
+  short = [[root, '.', ''], ...(home ? [[home[0], '~', '~/']] : [])].filter(([dir]) => dir).flatMap(([dir, whole, start]) => {
+    const at = '(^|[\\s\'"=(<>])' + dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');     // a path starts here, and the folder ends at a path border
+    return [[new RegExp(at + '\\/?(?=[\\s\'";&|<>()]|$)', 'g'), whole, dir === root], [new RegExp(at + '\\/(?=[^\\s\'"\\/;&|<>()$~-])', 'g'), start, dir === root]];
+  });
+}
+const SEARCH_VALUE_FLAGS = new Set(['-g', '--glob', '-t', '--type', '-T', '--type-not', '-A', '-B', '-C', '-m',
+  '--max-count', '-e', '-f', '--context', '--after-context', '--before-context', '--max-depth', '-d']);
+const HEAD_VALUE_FLAGS = new Set(['-n', '-c', '--lines', '--bytes']);
+const HELPERS = new Set(['wc', 'tr', 'cut', 'sort', 'uniq', 'echo', 'true', 'column', 'fmt', 'pwd']);
+// The arguments with which a program that looks around writes, deletes or runs something. Unsure: the line shows the command.
+const ACTS = {find: /^-(delete|exec|ok|fprint|fls)/, fd: /^(-[a-zA-Z]*[xX]|--exec)/, sort: /^(-[a-zA-Z]*o|--(o|co))/, tree: /^-[a-zA-Z]*[oR]/,
+  less: /^(-[a-zA-Z]*[oOkt]|--|\+)/, bat: /^(--pager|cache$)/, rg: /^--(pre(=|$)|hostname-bin)/, ag: /^--pager/, ack: /^--(pager|output)/, git: /^(-[a-zA-Z]*O|--(ou|ext|open|text))/};
+const SED_LOOK = /^(?:(?:\d+|\$|\/(?:[^\/\\]|\\.)*\/)(?:,(?:\+?\d+|\$|\/(?:[^\/\\]|\\.)*\/))?[p=];?\s*)+$/;
+const BRANCH_LOOK = /^(-[arv]+|--(all|remotes|verbose|show-current|list|contains|no-contains|merged|no-merged|(sort|format|contains|merged|no-merged)=.*))$/;
+const GIT_PEEK = new Set(['status', 'diff', 'log', 'show', 'branch', 'rev-parse', 'blame', 'ls-files', 'grep', 'remote']);
+const MAIN_ARGS = ['command', 'file_path', 'path', 'pattern', 'query', 'url', 'title', 'description', 'prompt', 'name'];
+const OP_KEYS = ['operation', 'action', 'subcommand', 'method', 'op'];
+const ID_KEY = /^(id|ids|identifier|index|number|[a-z]+_id|[a-z]+Id)$/;
+const ZERO_TIME = /^0001-01-01([T ]00:00:00(\.0+)?(Z|[+-]00:?00)?)?$/;
+const MD_FIELD = /^\s*\*\*([^*\n]{1,60}?):\*\*[ \t]*(.*)$/;
+function rel(s, away){   // away === true: said in another folder, so the agent's own one stays (map() passes an index here)
+  s = String(s ?? '');
+  for(const [dir, as, own] of short) if(away !== true || !own) s = s.replace(dir, (m, before) => before + as);
+  return s;
+}
+// The parts of a shell command. odd: it writes to a file, runs a command inside or has something else that is not read here.
+function shSplit(s){
+  const segs = [];
+  let words = [], w = null, q = '', start = 0, i = 0, odd = false, here = false;
+  const endWord = () => { if(w !== null){ words.push(w); w = null; } };
+  const endSeg = at => { endWord(); if(words.length) segs.push({words, start, odd}); words = []; start = at; odd = false; };
+  for(; i < s.length; i++){
+    const c = s[i], next = s[i + 1] || '';
+    if(q === "'"){ if(c === "'") q = ''; else w += c; continue; }
+    if(c === '`' || c === '$' && (/[\w{(@*!?#$-]/.test(next) || !q && /['"]/.test(next))) odd = true;
+    if(q === '"'){
+      if(c === '"') q = '';
+      else if(c === '\\' && next && '$`"\\\n'.includes(next)){ i++; if(next !== '\n') w += next; }
+      else w += c;
+      continue;
     }
-  } else if (s.diff) {
-    const path = (s.args && s.args.find((a) => a[0] === 'path') || [])[1] || s.code || '';
-    const del = s.diff.old ? s.diff.old.split('\n') : [], add = s.diff.new ? s.diff.new.split('\n') : [];
-    const dp = el('div', 'ov-dpath', path);
-    dp.append(' ', el('span', null, '+' + add.length + ' −' + del.length));
-    t.append(el('div', 'ov-tool', s.verb || 'Edited'), dp);
-    const pre = el('pre'), cap = 40;
-    del.slice(0, cap).forEach((l) => pre.append(el('span', 'ov-del', '- ' + l), '\n'));
-    add.slice(0, cap).forEach((l) => pre.append(el('span', 'ov-add', '+ ' + l), '\n'));
-    const cut = Math.max(0, del.length - cap) + Math.max(0, add.length - cap);
-    if (cut) pre.append(el('span', 'ov-hunk', '… ' + cut + ' more lines'));
-    else if (pre.lastChild) pre.lastChild.remove();
-    t.append(pre);
-  } else {
-    t.append(el('div', 'ov-tool', s.tool || s.verb));
-    const args = s.args && s.args.length ? s.args : s.code ? [['', s.code]] : [];
-    if (args.length) {
-      const dl = el('dl');
-      for (const [k, v] of args) dl.append(el('dt', null, k), el('dd', null, v));
-      t.append(dl);
+    if(c === "'" || c === '"'){ q = c; w = w ?? ''; continue; }
+    if(c === '\\' && next){ i++; if(next !== '\n') w = (w ?? '') + next; continue; }
+    if(c === '\n'){ endSeg(i + 1); if(here) break; continue; }     // what follows is the text of a here-document
+    if(/\s/.test(c)){ endWord(); continue; }
+    if(c === '#' && w === null){ const end = s.indexOf('\n', i); i = (end < 0 ? s.length : end) - 1; continue; }
+    if(c === '>' || c === '<' || c === '&' && next === '>'){
+      const quiet = /^(?:<\s*\/dev\/null|&?>>?\s*(?:\/dev\/null|&\d))(?=[\s;|&)]|$)/.exec(s.slice(i, i + 40));     // 2>/dev/null, 2>&1
+      if(quiet){ if(/^\d$/.test(w ?? '')) w = null; else endWord(); i += quiet[0].length - 1; continue; }
+      odd = true;
+      if(s.startsWith('<<<', i)) i += 2; else if(s.startsWith('<<', i)){ i++; here = true; }
+      w = (w ?? '') + c;
+      continue;
+    }
+    if(c === ';' || c === '|' || c === '&'){
+      const two = s.slice(i, i + 2) === '&&' || s.slice(i, i + 2) === '||';
+      if(two) i++;
+      endSeg(i + 1);
+      continue;
+    }
+    if('(){}'.includes(c)) odd = true;
+    w = (w ?? '') + c;
+  }
+  if(q) odd = true;
+  endSeg(s.length);
+  return segs;
+}
+// For the closed line: without the shell around it and without the way into the agent's own folder. Opened, it is shown as it ran.
+function unwrapCmd(cmd){
+  let c = String(cmd ?? '').trim();
+  const m = c.match(/^(?:\S*\/)?(?:ba|z)?sh\s+-l?c\s+([\s\S]+)$/);
+  if(m){ const w = shSplit(m[1]); if(w.length === 1 && w[0].words.length === 1) c = w[0].words[0]; }
+  let segs = shSplit(c);
+  if(root && segs.length > 1 && !segs[0].odd && segs[0].words.length === 2 && segs[0].words[0] === 'cd' && segs[0].words[1].replace(/\/+$/, '') === root){
+    const upTo = n => c.slice(0, segs[n].start), n = segs.length > 2 && segs[1].words.join(' ') === 'exit 1' && upTo(1).endsWith('||') ? 2 : 1;
+    const before = upTo(n).trimEnd();     // only where the rest runs in that folder: not after `||` or `&`
+    if(/(&&|;)$/.test(before) || upTo(n).endsWith('\n') && !/[|&]$/.test(before)){ c = c.slice(segs[n].start).trim(); segs = segs.slice(n); }
+  }
+  return {text: rel(c, /(^|[^\w./-])(cd|pushd|popd)(?![\w./-])/.test(c)), segs};
+}
+function plainArgs(a, valued){   // non-flag arguments, skipping the values of flags that take one
+  const out = [];
+  for(let i = 0; i < a.length; i++){
+    if(a[i] === '--'){ out.push(...a.slice(i + 1)); break; }
+    if(a[i].startsWith('-')){ if(valued.has(a[i])) i++; continue; }
+    out.push(a[i]);
+  }
+  return out;
+}
+function segAction(words, piped){   // piped: not the first part, so it may be reading the previous one's output
+  const cmd = String(words[0] || '').replace(/^(\/usr(\/local)?)?\/bin\//, ''), args = words.slice(1);
+  if(ACTS[cmd] && args.some(x => ACTS[cmd].test(x))) return null;
+  const pa = plainArgs(args, cmd === 'head' || cmd === 'tail' ? HEAD_VALUE_FLAGS : SEARCH_VALUE_FLAGS);
+  const q = s => '"' + clipText(s, 60) + '"';
+  if(cmd === 'uniq' && pa.length > 1) return null;     // its second file is the one it writes
+  if(HELPERS.has(cmd)) return 'skip';
+  if(['cat', 'bat', 'less', 'nl', 'head', 'tail'].includes(cmd)) return pa.length ? {verb: 'Read', what: pa.map(rel)} : 'skip';
+  if(cmd === 'sed'){   // only sed -n '1,80p' file
+    const [script, ...f] = args.filter(x => !/^-[nEr]$/.test(x));
+    if(!args.includes('-n') || !SED_LOOK.test(script || '') || f.some(x => x.startsWith('-'))) return null;
+    return f.length ? {verb: 'Read', what: f.map(rel)} : 'skip';
+  }
+  if((cmd === 'rg' || cmd === 'grep' || cmd === 'ag' || cmd === 'ack')){
+    if(args.includes('--files')) return {verb: 'List', what: [rel(pa[0] || '.')]};
+    if(args.some(x => /^(-[a-zA-Z]*[ef]|--(regexp|file)(=.*)?)$/.test(x)) || cmd === 'rg' && args.includes('-r')) return null;     // the pattern is not the first word
+    if(!pa.length || (piped && pa.length === 1)) return 'skip';   // grep on a pipe: a filter, not a search
+    return {verb: 'Search', what: [q(pa[0]) + (pa.length > 1 ? ' in ' + pa.slice(1).map(rel).join(', ') : '')]};
+  }
+  if(['ls', 'tree', 'eza', 'du'].includes(cmd)) return {verb: 'List', what: pa.length ? pa.map(rel) : ['.']};
+  if(cmd === 'fd') return pa.length === 1 && args.length === 1 ? {verb: 'Search', what: ['files named ' + q(pa[0])]} : null;
+  if(cmd === 'find'){
+    const names = args.filter((x, i) => /^-i?name$/.test(args[i - 1] || ''));
+    if(names.length > 1 || args.some(x => /^(!|-not|-o|-or)$/.test(x))) return null;
+    return names.length ? {verb: 'Search', what: ['files named ' + q(names[0])]} : {verb: 'List', what: [rel(pa[0] || '.')]};
+  }
+  if(cmd === 'git'){
+    const a = [...args];
+    while(a[0] === '-C' || a[0] === '--no-pager') a.splice(0, a[0] === '-C' ? 2 : 1);
+    const sub = a.shift(), lists = a.some(x => /^--(list|contains|no-contains|merged|no-merged)/.test(x));
+    if(!GIT_PEEK.has(sub) || sub === 'remote' && !/^(-v|--verbose|(show|get-url)( .*)?)?$/.test(a.join(' '))) return null;
+    if(sub === 'branch' && !a.every(x => BRANCH_LOOK.test(x) || lists && !x.startsWith('-'))) return null;
+    return {verb: 'Git', what: ['git ' + rel(args.join(' '))]};
+  }
+  return null;
+}
+function exploreActions(segs){
+  const acts = [];
+  for(const [i, s] of segs.entries()){
+    const a = s.odd ? null : segAction(s.words, i > 0);
+    if(a === null) return null;
+    if(a !== 'skip') acts.push(a);
+  }
+  return acts.length ? acts : null;
+}
+function isTest(segs){   // judged by the program each part runs, never by its arguments (`git add tests/x.py`)
+  return segs.some(({words: w}) => {
+    const c = String(w[0] || '').split('/').pop(), a = w.slice(1);
+    if(/^(pytest|tox|jest|vitest|nox)$/.test(c) || c !== 'test' && /test|^check\.sh$/.test(c)) return true;
+    if(/^python[\d.]*$/.test(c)) return a.includes('pytest') || a.includes('unittest') || /(^|\/)test[^/]*\.py$/.test(a[0] || '');
+    if(c === 'go' || c === 'cargo') return a[0] === 'test';
+    if(['npm', 'yarn', 'pnpm', 'bun'].includes(c)) return a[0] === 'test' || (a[0] === 'run' && /test/.test(a[1] || ''));
+    return c === 'make' && /test|check/.test(a[0] || '');
+  });
+}
+function isScalar(v){ return v === null || ['string', 'number', 'boolean'].includes(typeof v); }
+function scalar(v){ return v === null ? '-' : v === undefined ? '' : String(v); }
+function shape(v){
+  if(Array.isArray(v)) return v.length + (v.length === 1 ? ' item' : ' items');
+  if(v && typeof v === 'object'){ const n = Object.keys(v).length; return n + (n === 1 ? ' field' : ' fields'); }
+  return typeof v;
+}
+function outline(v, ind, out, depth){
+  out = out || []; ind = ind || ''; depth = depth || 0;
+  if(out.length > 400){ if(out[out.length - 1] !== '…') out.push('…'); return out; }
+  const ents = Array.isArray(v) ? v.map((x, i) => [String(i + 1) + '.', x]) : Object.entries(v);
+  if(!ents.length) out.push(ind + '(empty)');
+  for(const [k, x] of ents){
+    if(x && typeof x === 'object' && depth < 8){ out.push(ind + k + (Array.isArray(v) ? '' : ':')); outline(x, ind + '  ', out, depth + 1); }
+    else out.push(ind + k + (Array.isArray(v) ? ' ' : ': ') + (x && typeof x === 'object' ? shape(x) : x === null ? '-' : String(x)).replace(/\s+/g, ' '));
+  }
+  return out;
+}
+function argSummary(inp){
+  if(!inp || typeof inp !== 'object' || Array.isArray(inp)) return '';
+  const out = [], used = new Set();
+  const op = OP_KEYS.find(k => typeof inp[k] === 'string' && inp[k]);
+  if(op){ out.push(inp[op]); used.add(op); }
+  for(const [k, v] of Object.entries(inp)){
+    if(out.length >= 3) break;
+    if(ID_KEY.test(k) && (typeof v === 'number' || (typeof v === 'string' && v && v.length < 40))){
+      out.push(k.replace(/_id$|Id$/, '') + ' ' + v); used.add(k);
     }
   }
-  if (s.out) {
-    const out = el('div', 'ov-out');
-    out.append(el('pre', null, s.out));
-    t.append(out);
+  const main = MAIN_ARGS.find(k => !used.has(k) && typeof inp[k] === 'string' && inp[k]);
+  if(main) out.push(inp[main].replace(/\s+/g, ' '));
+  if(!out.length)
+    for(const [k, v] of Object.entries(inp)){
+      if(out.length >= 3) break;
+      if(!isBlank(v)) out.push(k + ': ' + (isScalar(v) ? scalar(v).replace(/\s+/g, ' ') : peek(v)));
+    }
+  return clipText(out.join(' · '), 120);
+}
+function tryJSON(s){
+  const t = String(s ?? '').trim();
+  if(!/^[\[{]/.test(t)) return undefined;
+  const exact = (k, v, from) => typeof v === 'number' && !Number.isSafeInteger(v) && from && /^-?\d+$/.test(from.source) ? from.source : v;     // no rounded ids
+  try{ return /\d{16}/.test(t) ? JSON.parse(t, exact) : JSON.parse(t); }catch(e){ return undefined; }
+}
+function isBlank(v){
+  if(v === null || v === undefined || v === '') return true;
+  if(typeof v === 'string') return ZERO_TIME.test(v.trim()) || !v.trim();
+  if(Array.isArray(v)) return !v.length;
+  if(typeof v === 'object') return !Object.keys(v).length;
+  return false;
+}
+function entity(v){   // {id, title|name|username} -> {name, id} (labels, users, tasks); null when it isn't one
+  if(!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const n = ['title', 'name', 'username', 'login', 'label'].map(k => v[k]).find(x => typeof x === 'string' && x.trim());
+  if(!n) return null;
+  const id = (typeof v.id === 'number' || (typeof v.id === 'string' && v.id && v.id.length < 24)) ? '#' + v.id
+           : typeof v.identifier === 'string' && v.identifier.length < 24 ? v.identifier : '';
+  return {name: clipText(n.replace(/\s+/g, ' '), 80), id};
+}
+function entityLabel(v){ const e = entity(v); return e ? e.name + (e.id ? ' ' + e.id : '') : ''; }   // "opus #20"
+function peek(v){   // one-line gist of a nested value: entity label, else its first meaningful scalars, else its shape
+  if(isScalar(v)) return clipText(scalar(v).replace(/\s+/g, ' '), 60);
+  const lab = entityLabel(v);
+  if(lab) return lab;
+  if(Array.isArray(v)){
+    const labs = v.slice(0, 3).map(x => isScalar(x) ? scalar(x) : entityLabel(x));
+    return labs.length && labs.every(Boolean) ? clipText(labs.join(', '), 60) + (v.length > 3 ? ' +' + (v.length - 3) : '') : shape(v);
   }
-  const meta = el('div', 'ov-meta');
-  if (s.exit != null) meta.append(el('span', s.exit ? 'bad' : null, 'exit ' + s.exit));
-  else if (s.failed) meta.append(el('span', 'bad', 'failed'));
-  else if (s.stopped) meta.append(el('span', null, 'interrupted'));
-  if (s.ms != null) meta.append(el('span', null, secs(s.ms)));
-  if (meta.children.length) t.append(meta);
-  return t;
+  const sc = Object.values(v || {}).filter(x => isScalar(x) && !isBlank(x)).slice(0, 2);
+  return sc.length ? clipText(sc.map(x => scalar(x).replace(/\s+/g, ' ')).join(' · '), 60) : shape(v);
+}
+function jsonSpanEnd(lines, i, first){   // index of the line closing the JSON value opened on line i ({ or [), else -1
+  let depth = 0, str = false, bs = false;
+  for(let j = i; j < lines.length && j < i + 5000; j++){
+    for(const ch of j === i ? first : lines[j]){
+      if(str){ if(bs) bs = false; else if(ch === '\\') bs = true; else if(ch === '"') str = false; }
+      else if(ch === '"') str = true;
+      else if(ch === '{' || ch === '[') depth++;
+      else if((ch === '}' || ch === ']') && --depth === 0) return j;
+    }
+  }
+  return -1;
+}
+function mdRecord(s){
+  const lines = String(s ?? '').split('\n'), prose = [], obj = {};
+  let n = 0;
+  for(let i = 0; i < lines.length; i++){
+    const m = lines[i].match(MD_FIELD);
+    if(!m){ prose.push(lines[i]); continue; }
+    const k = m[1].trim(), raw = m[2].trim();
+    let v = raw;
+    if(/^[\[{]/.test(raw)){
+      const end = jsonSpanEnd(lines, i, raw);
+      const j = end < 0 ? undefined : tryJSON([raw].concat(lines.slice(i + 1, end + 1)).join('\n'));
+      if(j !== undefined){ v = j; i = end; }
+    }else if(/^-?\d+(\.\d+)?$/.test(raw) && raw.length < 16) v = Number(raw);
+    else if(raw === 'true' || raw === 'false') v = raw === 'true';
+    if(!(k in obj)) n++;
+    obj[k] = v;
+  }
+  return n >= 4 ? {prose: prose.join('\n').replace(/\n{3,}/g, '\n\n').trim(), obj} : null;
+}
+function resultFact(v){   // the key fact of a parsed result for the card header: "#42 Some task title" / "12 items"
+  if(Array.isArray(v)) return v.length + (v.length === 1 ? ' item' : ' items');
+  if(!v || typeof v !== 'object') return '';
+  const e = entity(v);
+  if(e) return e.id ? e.id + ' ' + e.name : e.name;
+  for(const k of ['message', 'status', 'result']) if(typeof v[k] === 'string' && v[k].trim()) return clipText(v[k].replace(/\s+/g, ' '), 80);
+  return '';
 }
 
-// A turn's steps: the tally row (ticks, "N tool calls, Ns, K failed", Show N steps), then the steps row, folded
-// unless open. Toggling flips the row in place; openKeys keeps the choice across repaints.
+const clockS = (ms) => new Date(ms).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit', second: '2-digit'});
+const lineCount = (s) => String(s).trimEnd().split('\n').length;
+// The lines of a step's result, counted once: a view paints all its lines again whenever one is new.
+const counted = new WeakMap();
+function linesOf(s) {
+  const at = s.got || s;
+  let r = counted.get(at);
+  if (!r || r.raw !== s.raw) {
+    const all = String(s.raw || '').trimEnd().split('\n'), full = all.filter((l) => l.trim());
+    counted.set(at, r = {raw: s.raw, n: all.length, full: full.length, first: full[0] || '', last: full[full.length - 1] || ''});
+  }
+  return r;
+}
+const sizeOf = (s) => { const b = String(s).length, l = lineCount(s); return (l > 1 ? l + ' lines, ' : '') + (b < 1024 ? b + ' B' : (b / 1024).toFixed(b < 10240 ? 1 : 0) + ' KB'); };
+const oneLine = (s, n = 160) => clipText(String(s == null ? '' : s).replace(/\s+/g, ' ').trim(), n);
+
+// Text as it is, in a box of its own that scrolls. Links work, everything else stays plain text.
+const BOX = 20000;
+function textBox(text, cls) {
+  const box = el('pre', 'ov-tbx' + (cls ? ' ' + cls : '')), s = String(text).trimEnd(), shown = s.slice(0, BOX);
+  let last = 0;
+  for (const m of shown.matchAll(/https?:\/\/[^\s<>()"']*[^\s<>().,;:!?'"*]/g)) { box.append(shown.slice(last, m.index), link(m[0], m[0])); last = m.index + m[0].length; }
+  box.append(shown.slice(last));
+  if (s.length > BOX) box.append('\n', el('span', 'ov-hunk', '… ' + (s.length - BOX).toLocaleString() + ' more characters'));
+  return scrolls(box, 'Text');
+}
+function scrolls(box, label) { box.dataset.sc = ''; box.tabIndex = 0; box.setAttribute('role', 'group'); box.setAttribute('aria-label', label); return box; }
+// HTML a worker wrote (a summary, a ticket): parsed without running it, and only these tags are built again.
+const TAGS = new Set(['P', 'UL', 'OL', 'LI', 'B', 'I', 'STRONG', 'EM', 'CODE', 'PRE', 'BR', 'A', 'BLOCKQUOTE']), GONE = new Set(['SCRIPT', 'STYLE', 'TEMPLATE', 'TITLE', 'TEXTAREA', 'NOSCRIPT', 'IFRAME', 'OBJECT', 'SVG', 'MATH']);
+const ROWS = new Set(['DIV', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER', 'MAIN', 'NAV', 'ASIDE', 'TABLE', 'TR', 'CAPTION', 'FIGURE', 'FIGCAPTION', 'DL', 'DT', 'DD', 'HR', 'ADDRESS', 'DETAILS', 'SUMMARY']);
+const FLAT = new Set(['HTML', 'HEAD', 'BODY', 'THEAD', 'TBODY', 'TFOOT', 'SPAN', 'U', 'S', 'DEL', 'INS', 'SMALL', 'FONT', 'LABEL', 'SUB', 'SUP', 'MARK', 'KBD', 'VAR', 'SAMP', 'CITE', 'Q', 'TIME', 'ABBR']);
+const LOOKS = /^(class|id|style|target|rel|width|height|colspan|rowspan|align|valign|scope|lang|dir|role|aria-.*|data-.*)$/;     // attributes that say nothing to a reader
+const isHtml = (s) => /^\s*<([a-z][a-z0-9]*)\b[^>]*>[\s\S]*<\/[a-z][a-z0-9]*\s*>/i.test(s);
+function htmlNodes(s) {
+  let gone = 0;
+  const walk = (from, to, deep) => { for (const n of from.childNodes) {
+    if (n.nodeType === 3) to.append(n.data);
+    if (n.nodeType === 8) gone++;
+    if (n.nodeType !== 1) continue;
+    const tag = n.tagName.toUpperCase(), href = tag === 'A' && /^https?:\/\//.test(n.getAttribute('href') || '') ? n.getAttribute('href') : null;
+    if (GONE.has(tag)) { gone++; continue; }
+    const cell = tag === 'TD' || tag === 'TH', name = /^H[1-6]$/.test(tag) ? 'h4' : ROWS.has(tag) ? 'div' : TAGS.has(tag) && tag !== 'A' ? tag.toLowerCase() : null, other = !name && !cell && tag !== 'A' && !FLAT.has(tag);
+    gone += other ? 1 : [...n.attributes].filter((a) => !LOOKS.test(a.name) && !(a.name === 'href' && href)).length;
+    const out = href ? link('', href) : name && deep < 20 ? el(name) : to;
+    if (out !== to) to.append(out);
+    walk(n, out, deep + 1);
+    if (cell || other) to.append(' ');
+  } };
+  const box = el('div', 'ov-md ov-prose'); walk(new DOMParser().parseFromString(s, 'text/html'), box, 0);
+  if (gone) box.append(fold(n1(gone, 'part of this HTML is', 'parts of this HTML are') + ' left out. Show the source', () => textBox(s)));
+  return box;
+}
+function prose(s) { if (isHtml(s)) return htmlNodes(s); const box = el('div', 'ov-md ov-prose'); box.append(...mdNodes(s)); return box; }
+
+// A value the way somebody reads it: never JSON.
+function fold(label, inside, cls) {
+  const d = el('details', 'ov-fold' + (cls ? ' ' + cls : '')); d.append(el('summary', null, label));
+  d.addEventListener('toggle', () => { if (d.open && d.children.length === 1) d.append(inside()); });
+  return d;
+}
+function valueNode(v, depth) {
+  if (typeof v === 'string') {
+    if (/^https?:\/\/\S+$/.test(v)) return link(v, v);
+    if (isHtml(v)) return htmlNodes(v);
+    return v.includes('\n') || v.length > 220 ? textBox(v) : el('span', null, v);
+  }
+  if (isScalar(v)) return el('span', 'ov-num', v === true ? 'yes' : v === false ? 'no' : scalar(v));
+  if (Array.isArray(v) && v.length <= 12 && v.every((x) => isScalar(x) && String(x).length < 60)) return el('span', null, v.length ? v.join(', ') : 'none');
+  if (entity(v) && depth < 4) return fold(entityLabel(v), () => fields(v, depth + 1), 'ent');
+  if (Array.isArray(v) && v.length <= 50 && depth < 4 && v.every((x) => entity(x))) { const box = el('div', 'ov-ents'); box.append(...v.map((x) => valueNode(x, depth))); return box; }
+  if (!Array.isArray(v) && depth < 2 && Object.keys(v).length <= 12) return fields(v, depth + 1);
+  return fold(peek(v), () => textBox(outline(v).join('\n')));
+}
+function fields(obj, depth = 0) {
+  const dl = el('dl', 'ov-fl'), all = Object.entries(obj), none = all.length > 3 ? all.filter(([, v]) => isBlank(v)) : [];
+  const add = (list) => { for (const [k, v] of list) { const dd = el('dd'); dd.append(valueNode(v, depth)); if (dd.querySelector('pre,.ov-prose,dl')) dd.className = 'wide'; dl.append(el('dt', null, k), dd); } };
+  add(all.filter((e) => !none.includes(e)));
+  if (none.length) { const dd = el('dd', 'all'); dd.append(fold(none.length + ' empty: ' + clipText(none.map(([k]) => k).join(', '), 120), () => { const b = el('dl', 'ov-fl'); for (const [k, v] of none) b.append(el('dt', null, k), el('dd', null, Array.isArray(v) || v && typeof v === 'object' ? 'none' : scalar(v) || 'none')); return b; })); dl.append(dd); }
+  return dl.children.length ? dl : el('p', 'ov-none', 'Empty');
+}
+// A result as [nodes, a short fact for the closed line].
+const single = (j) => { const k = j && typeof j === 'object' && !Array.isArray(j) ? Object.keys(j) : []; return k.length === 1 && typeof j[k[0]] === 'string' ? j[k[0]] : null; };
+function resultOf(raw, plain) {
+  let s = String(raw == null ? '' : raw);
+  if (!s.trim()) return {none: true, fact: ''};
+  if (!plain) {
+    const j = tryJSON(s), one = single(j);
+    if (one != null) s = one;
+    else if (j && typeof j === 'object') return {text: s, fact: resultFact(j), node: () => Array.isArray(j) && !j.every((x) => entity(x)) ? textBox(outline(j).join('\n')) : Array.isArray(j) ? valueNode(j, 0) : fields(j)};
+    const r = mdRecord(s);
+    if (r) return {text: s, fact: resultFact(r.obj), node: () => { const box = el('div'); if (r.prose) box.append(prose(r.prose)); box.append(fields(r.obj)); return box; }};
+    if (isHtml(s) || /^#{1,6} |\*\*[^*\n]+\*\*|^```/m.test(s)) return {text: s, fact: oneLine(s.replace(/[#*`]|<[^<>]*>/g, '')), node: () => { const b = prose(s); b.classList.add('ov-tbx'); return scrolls(b, 'Text'); }};
+  }
+  return {text: s, fact: lineCount(s) > 1 && plain ? '' : oneLine(s.trim().split('\n')[0].replace(/:$/, '')), node: () => textBox(s)};
+}
+// The same for a step, worked out once: a view paints all its lines again whenever one is new.
+const results = new WeakMap();
+function resultFor(s, plain) {
+  const at = s.got || s;
+  let r = results.get(at);
+  if (!r || r.raw !== s.raw || r.plain !== !!plain) {
+    results.set(at, r = {raw: s.raw, plain: !!plain, ...resultOf(s.raw, plain)});
+    if (s.failed) r.why = resultFact(tryJSON(s.raw)) || String(s.raw || '').trim().split('\n')[0].replace(/^Error calling tool '[^']*': /, '');
+  }
+  return r;
+}
+// A message that is a JSON object, or words that end in one (a worker's result), as [words, object].
+function splitJSON(text) {
+  const s = String(text || ''), full = (v) => v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length;
+  const all = tryJSON(s); if (full(all)) return ['', all];
+  // only the first 50 lines that start with a brace, more only in text that is no result
+  if (s.trimEnd().endsWith('}')) for (const m of [...s.matchAll(/\n[ \t]*\{/g)].slice(0, 50)) { const j = tryJSON(s.slice(m.index + 1)); if (full(j)) return [s.slice(0, m.index).trim(), j]; }
+  return null;
+}
+
+// ---- which line a step gets
+function lookOf(s) {
+  const i = s.input || {}, f = i.file_path || i.notebook_path || i.path;
+  setRoot(s);
+  if (/^(Read|read_file)$/.test(s.name) && f) return [{verb: 'Read', what: [rel(f)]}];
+  if (/^(Grep|search_files)$/.test(s.name) && i.pattern) return [{verb: 'Search', what: ['"' + i.pattern + '"' + (i.path ? ' in ' + rel(i.path) : '')]}];
+  if (/^(Glob|LS)$/.test(s.name)) return [{verb: 'List', what: [rel(i.pattern || i.path || '.')]}];
+  return s.cmd ? exploreActions(unwrapCmd(cmdOf(s)).segs) : null;
+}
+const VERBS = {Read: 'Read', Search: 'Searched for', List: 'Listed', Git: 'Looked at'};
+const doLine = (acts) => acts.map((a) => VERBS[a.verb] + ' ' + a.what.join(', ')).join(', then ');
+const cmdOf = (s) => s.input && typeof s.input.command === 'string' ? s.input.command : s.cmd;
+const isEdit = (s) => s.verb === 'Edited' || !!s.diff || !!s.patches;
+function editCount(s) {
+  if (s.patches) return s.patches.reduce((n, f) => ({plus: n.plus + (f.added || 0), minus: n.minus + (f.removed || 0)}), {plus: 0, minus: 0});
+  return s.diff ? {plus: s.diff.new ? s.diff.new.split('\n').length : 0, minus: s.diff.old ? s.diff.old.split('\n').length : 0} : null;
+}
+const editPath = (s) => { const i = s.input || {}; return i.file_path || i.notebook_path || i.path || s.code; };
+const n1 = (n, one, many) => n + ' ' + (n === 1 ? one : many);
+// Neighbours that belong together become one line: a run of looking around, a run of edits.
+function cardsOf(steps) {
+  const out = [];
+  for (const s of steps) {
+    if (s.verb === 'Thought' && !String(s.text || '').trim()) continue;   // nothing was recorded
+    const acts = s.kind === 'step' && !s.todo && s.verb !== 'Thought' ? lookOf(s) : null, kind = acts ? 'look' : s.kind === 'step' && isEdit(s) ? 'edit' : 'one', last = out[out.length - 1];
+    if (kind !== 'one' && last && last.kind === kind) last.list.push({s, acts}); else out.push({kind, key: s.key, list: [{s, acts}]});
+  }
+  return out;
+}
+function headOf(c, going) {
+  setRoot(c.list[0].s);
+  const {s, acts} = c.list[0], many = c.list.length > 1, tail = c.list[c.list.length - 1].s;
+  const bad = c.list.filter((x) => x.s.failed && !missed(x)).length, h = {ts: tail.ts, bad: bad > 0, going: !!going && c.list.some((x) => runs(x.s)), fact: many && bad ? bad + ' failed' : ''};
+  if (s.kind === 'sys') return {...h, icon: 'event', name: s.label, arg: s.text};
+  if (s.verb === 'Thought') return {...h, icon: 'think', name: 'Thinking', arg: oneLine(String(s.text).replace(/[*`#]/g, '')), soft: true, going: false};
+  if (c.kind === 'look') {
+    if (!many) return {...h, icon: 'look', name: VERBS[acts[0].verb], arg: acts[0].what.join(', ') + (acts.length > 1 ? ', then ' + doLine(acts.slice(1)).replace(/^./, (x) => x.toLowerCase()) : ''), fact: missed(c.list[0]) ? 'no matches' : s.failed ? failWord(s) : s.raw ? n1(linesOf(s).n, 'line', 'lines') : ''};
+    const files = new Set(), n = {Search: 0, List: 0, Git: 0};
+    for (const x of c.list) for (const a of x.acts) if (a.verb === 'Read') a.what.forEach((f) => files.add(f)); else n[a.verb]++;
+    const bits = [files.size && n1(files.size, 'file', 'files'), n.Search && n1(n.Search, 'search', 'searches'), n.List && n1(n.List, 'listing', 'listings'), n.Git && n1(n.Git, 'git check', 'git checks')].filter(Boolean);
+    return {...h, icon: 'look', name: 'Looked around', arg: bits.join(', '), soft: true};
+  }
+  if (c.kind === 'edit') {
+    const names = new Set(c.list.flatMap((x) => x.s.patches ? x.s.patches.map((f) => f.path) : [editPath(x.s)])), sum = c.list.reduce((t, x) => { const e = !x.s.failed && editCount(x.s) || {plus: 0, minus: 0}; return {plus: t.plus + e.plus, minus: t.minus + e.minus}; }, {plus: 0, minus: 0});
+    return {...h, icon: 'edit', name: names.size > 1 ? 'Edited ' + names.size + ' files' : /^(Write|write_file)$/.test(s.name) ? 'Wrote' : 'Edited', arg: [...names].map(base0).join(', '), pm: sum.plus || sum.minus ? sum : null, fact: s.failed && !many ? failWord(s) : h.fact};
+  }
+  if (s.todo) return {...h, icon: 'list', name: 'To-do list', arg: s.code || (s.todo.list ? s.todo.list.filter((t) => t.state === 'done').length + ' of ' + s.todo.list.length + ' done' : s.todo.add || s.todo.text || ''), soft: true};
+  if (s.cmd) {
+    const u = unwrapCmd(cmdOf(s)), test = isTest(u.segs), out = linesOf(s), first = u.text.split('\n')[0], last = out.last.replace(/^=+ | =+$/g, '');
+    return {...h, icon: 'run', name: test ? 'Ran tests' : 'Ran', arg: first + (first.length < u.text.length ? ' …' : ''), ok: test && !s.failed && s.raw != null,
+      fact: s.failed ? [s.exit || !test || !out.full ? failWord(s) : '', test && out.full ? oneLine(last, 60) : ''].filter(Boolean).join(', ') : s.stopped ? 'interrupted' : test && out.full ? oneLine(last, 80) : out.full === 1 ? oneLine(out.first) : out.full ? out.full + ' lines' : ''};
+  }
+  const r = s.raw != null ? resultFor(s, s.failed) : null, t = s.tool || s.verb;
+  return {...h, icon: /^(Agent|Task)$/.test(s.name) ? 'helper' : /^Web|Searched the web/.test(t) ? 'web' : 'tool', name: /^(Agent|Task)$/.test(s.name) ? 'Helper' : s.verb === 'Used' && s.code ? s.code : t, arg: s.input ? argSummary(s.input) : s.verb === 'Used' ? '' : s.code,
+    fact: s.failed ? oneLine(r && r.why || 'failed') : s.stopped ? 'interrupted' : r ? r.fact || (r.text && s.out ? sizeOf(r.text) : '') : ''};
+}
+const missed = (x) => x.s.failed && x.s.exit === 1 && !!x.acts && x.acts.every((a) => a.verb === 'Search');   // rg and grep say 1 for "no match"
+const runs = (s) => s.kind === 'step' && s.verb !== 'Thought' && s.raw == null && !s.stopped && !s.done;     // no answer yet
+const failWord = (s) => s.exit ? 'exit ' + s.exit : 'failed';
+
+// ---- what is under the line
+function lab(text, note, copy) {
+  const h = el('div', 'ov-lab'); h.append(el('span', null, text));
+  if (note) h.append(el('small', null, note));
+  if (copy) {
+    const b = press('ov-cp', 'Copy', () => navigator.clipboard && navigator.clipboard.writeText(copy).then(() => { b.textContent = 'Copied'; setTimeout(() => { b.textContent = 'Copy'; }, 1200); }).catch(() => {}));
+    b.setAttribute('aria-label', 'Copy: ' + text); h.append(b);
+  }
+  return h;
+}
+function diffBox(lines) {
+  const pre = el('pre', 'ov-tbx diff');
+  for (const l of lines.slice(0, 400)) pre.append(el('span', l[0] === '+' ? 'ov-add' : l[0] === '-' ? 'ov-del' : l.startsWith('@@') ? 'ov-hunk' : null, l || ' '));
+  if (lines.length > 400) pre.append(el('span', 'ov-hunk', '… ' + (lines.length - 400) + ' more lines'));
+  return scrolls(pre, 'Changes');
+}
+function metaRow(s, ...more) {
+  const m = el('div', 'ov-meta');
+  m.append(...(s.stopped ? [el('span', null, 'interrupted')] : []), ...(s.ms != null ? [el('span', null, 'took ' + secs(s.ms))] : []), ...more);
+  return m.children.length ? [m] : [];
+}
+// After the changes of an edit: what the tool said about it, and how long it took.
+const editEnd = (s) => [...(s.failed ? [lab('Error'), textBox(s.raw || 'failed', 'bad')] : String(s.raw || '').trim() ? [fold('Result, ' + sizeOf(s.raw), () => textBox(s.raw))] : []), ...metaRow(s)];
+function bodyOf(s, inGroup) {
+  const out = [], i = s.input || {}, rest = (skip) => { const r = Object.fromEntries(Object.entries(i).filter(([k]) => !skip.includes(k))); if (Object.keys(r).length) out.push(fields(r)); };
+  setRoot(s);
+  if (s.kind === 'sys') return [s.rec ? fields(s.rec) : el('p', 'ov-none', s.text || 'Nothing more recorded.')];
+  if (s.verb === 'Thought') return [prose(s.text)];
+  if (s.patches) { for (const f of s.patches) out.push(lab(rel(f.path), f.cut ? f.cut + ' more lines are not here' : ''), diffBox(f.diff.split('\n'))); return [...out, ...editEnd(s)]; }
+  if (s.diff) {
+    if (!inGroup) out.push(lab(rel(editPath(s)), i.replace_all ? 'every place it occurs' : ''));
+    out.push(diffBox([...(s.diff.old ? s.diff.old.split('\n').map((l) => '-' + l) : []), ...(s.diff.new ? s.diff.new.split('\n').map((l) => '+' + l) : [])]));
+    return [...out, ...editEnd(s)];
+  }
+  if (s.todo && s.todo.list) return [todoRows(s.todo.list)];
+  if (s.cmd) {
+    const pre = el('pre', 'ov-tbx cmd'), n = linesOf(s).n, bad = s.failed && !missed({s, acts: lookOf(s)});
+    if (i.description) out.push(el('p', 'ov-say', i.description));
+    pre.append(el('span', 'ov-ps', '$ '), cmdOf(s));     // as it ran: the closed line is the short one
+    if (String(s.raw || '').trim()) { pre.append('\n'); pre.append(...textBox(s.raw).childNodes); }
+    out.push(scrolls(pre, 'Command and output')); rest(['command', 'description']);
+    const ended = s.exit != null ? [el('span', bad ? 'bad' : null, 'exit ' + s.exit)] : s.failed ? [el('span', 'bad', 'failed')] : [];
+    const size = s.raw ? [el('span', null, s.outLines > n ? 'last ' + n + ' of ' + s.outLines + ' lines' : sizeOf(s.raw))] : [];
+    return [...out, ...metaRow(s, ...ended, ...size)];
+  }
+  if (/ › /.test(s.tool || '')) out.push(el('p', 'ov-full', s.tool));
+  if (Object.keys(i).length) out.push(fields(i));
+  if (s.raw == null) { if (!Object.keys(i).length) out.push(el('p', 'ov-none', s.code || 'Nothing more recorded.')); return out; }
+  const r = resultFor(s, s.failed || /^(Read|Grep|Glob|LS|NotebookEdit|read_file|search_files)$/.test(s.name));
+  if (r.none) out.push(lab('Result', 'empty'));
+  else out.push(lab(s.failed ? 'Error' : 'Result', [sizeOf(r.text), s.ms != null ? 'took ' + secs(s.ms) : ''].filter(Boolean).join(', '), r.text), s.failed ? textBox(r.text, 'bad') : r.node());
+  return out;
+}
+// One line and, once it is opened, what is under it. `store` keeps which lines are open and the lines themselves.
+function cardNode(key, h, body, store, deep) {
+  const box = el('div', 'ov-tc' + (h.bad ? ' bad' : '') + (h.icon === 'think' ? ' think' : '') + (deep ? ' deep' : '')), b = el('button', 'ov-th');
+  const words = String(h.name || ''), at = words.lastIndexOf(' › '), ln = el('span', 'ov-ln'), open = store.open;
+  b.type = 'button'; b.dataset.k = key;
+  if (!deep) b.append(icon(h.icon));
+  if (words) { const name = el('b'); if (at > 0) name.append(el('span', 'srv', words.slice(0, at + 3))); name.append(at > 0 ? words.slice(at + 3) : words); name.title = words; b.append(name); }
+  if (h.arg) { const arg = el('span', 'arg' + (h.soft ? ' soft' : ''), h.arg); arg.title = h.arg; ln.append(arg); }
+  if (h.pm) ln.append(plusMinus(h.pm));
+  if (h.fact) { const f = el('span', 'fact' + (h.ok ? ' ok' : ''), h.fact); f.title = h.fact; ln.append(f); }
+  if (h.going) ln.append(el('span', 'going', 'running'));
+  if (ln.firstChild) b.append(ln);
+  b.classList.toggle('one', !words || !ln.firstChild);
+  b.append(el('time', null, Number.isFinite(h.ts) ? clockS(h.ts) : ''), icon('down', 'ov-i chev'));
+  box.append(b);
+  let inside = null;
+  const paint = () => {
+    const on = open.has(key);
+    b.setAttribute('aria-expanded', String(on)); box.classList.toggle('open', on);
+    if (on && !inside) { inside = el('div', 'ov-tb'); inside.append(...body()); box.append(inside); }
+    if (inside) inside.hidden = !on;
+  };
+  b.onclick = () => { if (!open.delete(key)) open.add(key); paint(); };
+  paint();
+  return box;
+}
+const cardStore = () => ({open: new Set(), kept: new Map()});
+// The line from the last paint as long as it says the same: what is open, unfolded or scrolled in it stays that way.
+function keptCard(store, key, h, list, body, deep) {
+  const same = JSON.stringify([h, list.map(({s}) => [s.key, s.raw == null ? -1 : s.raw.length, s.exit, s.ms, s.stopped])]), had = store.kept.get(key);
+  if (had && had.same === same) return had.node;
+  const node = cardNode(key, h, body, store, deep);
+  store.kept.set(key, {same, node});
+  return node;
+}
+function cardList(steps, store, going) {
+  const list = el('div', 'ov-tl'), cards = cardsOf(steps);
+  for (const c of cards) {
+    const key = 'c' + c.key;
+    const inner = (x) => {
+      const h = headOf({kind: c.kind, list: [x]}, going);
+      return keptCard(store, key + '/' + x.s.key, c.kind === 'look' ? h : {...h, name: '', arg: rel(editPath(x.s))}, [x], () => bodyOf(x.s, true), true);
+    };
+    list.append(keptCard(store, key, headOf(c, going), c.list, () => c.list.length === 1 ? bodyOf(c.list[0].s) : c.list.map(inner)));
+  }
+  return list;
+}
+// Call it before the new rows are built, which takes the kept lines out of the old ones, and the answer with the new rows.
+// Lines that stay keep their scroll position, and the keyboard stays where it was.
+function holdRows(lw, store) {
+  const at = lw.contains(document.activeElement) ? document.activeElement : null, line = at && at.closest('.ov-tc'), key = line && line.firstChild.dataset.k;
+  const spots = [lw.parentElement, ...lw.querySelectorAll('[data-sc]')].filter((b) => b.scrollTop).map((b) => [b, b.scrollTop]);
+  return (...rows) => {
+    lw.replaceChildren(...rows);
+    for (const [b, top] of spots) b.scrollTop = top;
+    for (const [k, {node}] of store.kept) if (!lw.contains(node)) store.kept.delete(k);
+    if (!at || document.activeElement === at) return;
+    const to = at.isConnected ? at : [...lw.querySelectorAll('[data-now],.ov-th')].find((b) => at.dataset.now ? b.dataset.now === at.dataset.now : key && b.dataset.k === key);
+    if (to) to.focus({preventScroll: true});
+  };
+}
+
+// A turn's steps: the tally row (ticks, "N tool calls, Ns, K failed", Hide steps), then one line per step. The header's
+// button shows or folds them all (allOpen), the one in the tally row this turn: openKeys has the turns that differ.
 function stepsRows(g, prev, openKeys, allOpen, o, last) {
-  let open = allOpen || openKeys.has(g.key);
-  const n = g.steps.length, bd = el('div', 'ov-bd'), tally = rowEl('ov-tally', null, bd);
+  const n = cardsOf(g.steps).length;
+  if (!n) return [];
+  let open = allOpen !== openKeys.has(g.key);
+  const bd = el('div', 'ov-bd'), tally = rowEl('ov-tally', null, bd), going = !!o.working && last;
   tally.style.setProperty('--rail', prev && (prev.kind === 'user' || prev.kind === 'channel') ? 'var(--you)' : 'color-mix(in srgb,var(--agent) 45%,var(--rule))');
   const calls = g.steps.filter((s) => s.verb !== 'Thought');
   if (calls.length) {
     const tape = el('div', 'ov-tape'), longest = Math.max(1, ...calls.map((s) => s.ms || 0));
     tape.setAttribute('aria-hidden', 'true');
-    calls.forEach((s, j) => {
-      const going = o.working && last && j === calls.length - 1 && s.ms == null;
-      const tick = el('i', 'ov-tick' + (s.failed ? ' fail' : going ? ' go' : ''));
+    for (const s of calls) {
+      const tick = el('i', 'ov-tick' + (s.failed ? ' fail' : going && runs(s) ? ' go' : ''));
       tick.style.setProperty('--d', String(s.ms != null ? Math.max(.1, s.ms / longest) : .3));
       tick.title = [s.verb, s.code, s.ms != null ? secs(s.ms) : ''].filter(Boolean).join(' · ');
       tape.append(tick);
-    });
+    }
     bd.append(tape);
   }
   const sum = el('span', 'ov-sum', partsText(g.parts, false));
@@ -2449,30 +3036,39 @@ function stepsRows(g, prev, openKeys, allOpen, o, last) {
   sep.setAttribute('aria-hidden', 'true'); toggle.type = 'button';
   bd.append(sum, sep, toggle);
   const body = el('div', 'ov-bd');
-  for (const s of g.steps) body.append(stepNode(s));
+  body.append(cardList(g.steps, o.cards, going));
   const steps = rowEl('ov-ag ov-stepsrow', gutter(o.name, null, g.steps[0] && g.steps[0].ts), body);
+  // For the search: a closed line does not have its text on the page.
+  steps.words = () => [body.textContent, ...g.steps.map((s) => [s.text, s.input && JSON.stringify(s.input), s.raw && s.raw.slice(0, BOX), s.patches && s.patches.map((f) => f.diff).join('\n')].filter(Boolean).join('\n'))].join('\n');
   const paint = () => {
     steps.classList.toggle('ov-f', !open);
-    toggle.textContent = open ? 'Hide steps' : 'Show ' + n + (n === 1 ? ' step' : ' steps');
+    toggle.textContent = open ? n === 1 ? 'Hide step' : 'Hide steps' : 'Show ' + n + (n === 1 ? ' step' : ' steps');
     toggle.setAttribute('aria-expanded', String(open));
   };
-  toggle.onclick = () => { open = !open; if (open) openKeys.add(g.key); else openKeys.delete(g.key); paint(); };
+  toggle.onclick = () => { open = !open; if (open !== allOpen) openKeys.add(g.key); else openKeys.delete(g.key); paint(); };
   paint();
   return [tally, steps];
 }
 
-// Grouped items as transcript rows, with a day separator wherever the day changes. Steps start folded unless
-// allOpen or openKeys says otherwise. o: {name, working, open}.
+// Grouped items as transcript rows, with a day separator wherever the day changes. System records in a row share one
+// list of lines. o: {name, working, open, cards}.
 function turnNodes(groups, openKeys, allOpen, o = {}) {
-  const out = [], now = Date.now();
+  const out = [], now = Date.now(), all = [];
+  for (const g of groups) {
+    const before = all[all.length - 1];
+    if (g.kind !== 'sys' || g.err) all.push(g);
+    else if (before && before.type === 'events') before.list.push(g);
+    else all.push({type: 'events', ts: g.ts, list: [g]});
+  }
   let day = null, prev = null;
-  groups.forEach((g, i) => {
+  all.forEach((g, i) => {
     const ts = g.type === 'steps' ? g.steps[0] && g.steps[0].ts : g.ts;
     if (Number.isFinite(ts)) {
       const label = dayLabel(ts, now);
       if (label !== day) { day = label; out.push(rowEl('ov-day', null, el('div', 'ov-bd', label))); }
     }
-    if (g.type === 'steps') out.push(...stepsRows(g, prev, openKeys, allOpen, o, i === groups.length - 1));
+    if (g.type === 'events') { const bd = el('div', 'ov-bd'); bd.append(cardList(g.list, o.cards)); out.push(rowEl('ov-sys', gutter('system', null, g.ts), bd)); }
+    else if (g.type === 'steps') out.push(...stepsRows(g, prev, openKeys, allOpen, o, all.slice(i + 1).every((x) => x.type === 'events')));
     else out.push(...messageRows(g, o));
     prev = g;
   });
@@ -2483,8 +3079,9 @@ function turnNodes(groups, openKeys, allOpen, o = {}) {
 // rows, with the live tail line at the end and Load earlier at the top. limit keeps only the newest rows (the quick
 // view) until Load earlier asks for more.
 function liveView(log, o) {
+  const cards = cardStore();
   let rows = [], es = null, retry = null, work = null, workSince = null, first = true, stopped = false;
-  let follow = true, allOpen = false, more = false, max = o.limit || 300, todo = [];
+  let follow = true, allOpen = !!o.stepsOn, more = false, max = o.limit || 300, todo = [];
   const page = o.limit || 100, tools = new Map(), openKeys = new Set(), openText = new Set(), controller = new AbortController();
   const lw = el('div', 'ov-lw'), earlier = el('div', 'ov-earlier'), loadBtn = el('button', 'ov-tgl', 'Load earlier');
   loadBtn.type = 'button'; earlier.append(loadBtn);
@@ -2503,11 +3100,11 @@ function liveView(log, o) {
   }
   function paint() {
     const items = attachResults(rows.flatMap((r) => rowItems(r, o.name)), tools.values());
-    const nodes = turnNodes(groupTurns(items), openKeys, allOpen, {name: o.name, working: !!work, open: openText});
+    const put = holdRows(lw, cards), nodes = turnNodes(groupTurns(items), openKeys, allOpen, {name: o.name, working: !!work, open: openText, cards});
     if (!nodes.length && !work) nodes.push(el('p', 'ov-empty', o.empty || 'No messages in this session yet.'));
     earlier.hidden = !more; todo = todoOf(items);
     paintWork();
-    lw.replaceChildren(earlier, ...nodes, latest);
+    put(earlier, ...nodes, latest);
     if (follow && o.scroll) log.scrollTop = log.scrollHeight;
     if (o.onPaint) o.onPaint();
   }
@@ -2579,6 +3176,8 @@ function latestButton(log, onJump) {
   b.type = 'button'; b.hidden = true;
   b.onclick = () => { log.scrollTop = log.scrollHeight; b.hidden = true; if (onJump) onJump(); };
   log.addEventListener('scroll', () => { b.hidden = log.scrollHeight - log.scrollTop - log.clientHeight < 200; }, {passive: true});
+  // Opening something moves the end away without a scroll event: do not jump there with the next line.
+  log.addEventListener('click', (e) => { if (e.target.closest('.ov-th,.ov-tgl,summary')) requestAnimationFrame(() => log.dispatchEvent(new Event('scroll'))); });
   return b;
 }
 
@@ -2613,8 +3212,8 @@ export function inTime(items) {
 // o: {name, url, limit, scroll, empty, onNote(text), onPaint(), onCount(hidden), onNow(id), onRetry(id)}.
 const TAIL_CAP = 1000;
 function tailView(log, o) {
-  const items = new Map(), twins = new Map(), notes = new Map(), openKeys = new Set(), openText = new Set();
-  let es = null, retry = null, stopped = false, follow = true, allOpen = false, every = false, seq = 0, frame = 0;
+  const items = new Map(), twins = new Map(), notes = new Map(), openKeys = new Set(), openText = new Set(), cards = cardStore();
+  let es = null, retry = null, stopped = false, follow = true, allOpen = !!o.stepsOn, every = false, seq = 0, frame = 0;
   // Whether the agent's reporter has ever sent a transcript: only then does the stream have a position.
   let sends = false, late = false;
   const lw = el('div', 'ov-lw'), latest = latestButton(log, () => { follow = true; });
@@ -2635,12 +3234,9 @@ function tailView(log, o) {
     const extra = (it) => it.kind === 'sys' && !it.err || !!it.todo && !it.failed, hidden = list.filter(extra).length;
     if (!every) list = list.filter((it) => !extra(it));
     if (o.limit) list = newest(list, o.limit);
-    const nodes = turnNodes(groupTurns(list), openKeys, allOpen, {name: o.name, open: openText, onNow: o.onNow, onRetry: o.onRetry, picture: o.picture, changed: schedule});
+    const put = holdRows(lw, cards), nodes = turnNodes(groupTurns(list), openKeys, allOpen, {name: o.name, working: !o.working || o.working(), open: openText, cards, onNow: o.onNow, onRetry: o.onRetry, picture: o.picture, changed: schedule});
     if (!nodes.length) nodes.push(el('p', 'ov-empty', sends ? o.empty || 'Nothing said yet.' : late ? silent(o.name) : 'Loading…'));
-    const at = document.activeElement, held = at && at.dataset.now;
-    lw.replaceChildren(...nodes, latest);
-    // New rows replace the old ones: a focused button keeps the keyboard.
-    if (held) for (const b of lw.querySelectorAll('[data-now]')) if (b.dataset.now === held) b.focus({preventScroll: true});
+    put(...nodes, latest);
     if (follow && o.scroll !== false) log.scrollTop = log.scrollHeight;
     if (o.onCount) o.onCount(hidden);
     o.onDoing(whatRuns(all));
@@ -2669,7 +3265,7 @@ function tailView(log, o) {
     // The list is polled every few seconds; a turn that starts or ends here shows at once.
     current.addEventListener('presence', (m) => {
       let agent; try { agent = JSON.parse(m.data); } catch (e) { return; }
-      o.onAgent(agent);
+      o.onAgent(agent); schedule();
     });
     current.addEventListener('end', () => {
       current.close();
@@ -2740,8 +3336,8 @@ function viewShell(o) {
   stats.title = 'Model and context';
   const changes = iconButton('ov-hb ov-ic ov-tool2', 'changes', 'Changed files'), keeps = iconButton('ov-hb ov-ic ov-tool2', 'folder', 'Memory and skills');
   const find = iconButton('ov-hb ov-ic', 'search', 'Search this session');
-  const steps = el('button', 'ov-hb ov-steps', 'Show steps');
-  steps.type = 'button'; steps.setAttribute('aria-pressed', 'false'); steps.title = 'Show or hide the tool steps in every turn';
+  const steps = el('button', 'ov-hb ov-steps', o.stepsOn ? 'Hide steps' : 'Show steps');
+  steps.type = 'button'; steps.setAttribute('aria-pressed', String(!!o.stepsOn)); steps.title = 'Show or hide the tool steps in every turn';
   steps.hidden = !o.onSteps;
   const every = el('button', 'ov-hb ov-every', 'Everything'), hn = el('span', 'ov-hn');
   every.type = 'button'; every.setAttribute('aria-pressed', 'false'); every.hidden = true;
@@ -2799,7 +3395,7 @@ function viewShell(o) {
   askText.append(el('b', null, 'Needs you at the pane.'), ' ' + o.name + ' waits for an answer there.');
   ask.append(askText, askGo); col.append(ask);
 
-  let shareOf = '', extra = [], sessions = [], session = null, ctxItems = [], stepsOn = false, asking = false, hasPane = false, pane = null, paneOn = false;
+  let shareOf = '', extra = [], sessions = [], session = null, ctxItems = [], stepsOn = !!o.stepsOn, asking = false, hasPane = false, pane = null, paneOn = false;
   function setPane(on) {
     paneOn = on && hasPane;
     ov.classList.toggle('v-pane', paneOn);
@@ -2821,7 +3417,7 @@ function viewShell(o) {
     const t = q.value.trim().toLowerCase();
     let n = 0;
     for (const r of log.querySelectorAll('.ov-row.ov-in, .ov-row.ov-ag')) {
-      const hit = !!t && r.textContent.toLowerCase().includes(t);
+      const hit = !!t && (r.words ? r.words() : r.textContent).toLowerCase().includes(t);
       r.classList.toggle('hit', hit); n += hit;
     }
     qn.textContent = t ? n + (n === 1 ? ' match' : ' matches') : '';
@@ -3054,7 +3650,7 @@ export function mount(el0, ctx = {}) {
     comp = null; viewStatus = null; session = route.session || null; working = hermesComp = gone = false; sessions = []; cfgInfo = {};
     const live = agent.can_tail || agent.can_view;
     closePane();
-    const mine = shell = viewShell({name: agent.name, back: standalone ? '#' : location.hash.split('/').slice(0, 2).join('/'),
+    const mine = shell = viewShell({name: agent.name, stepsOn: true, back: standalone ? '#' : location.hash.split('/').slice(0, 2).join('/'),
       onSteps: live ? () => !!(view && view.toggleSteps()) : null,
       onEvery: agent.can_tail ? () => !!(view && view.toggleEvery()) : null,
       onSession: (id) => navigate(makeRoute(agent.name, id)), onView: (on) => showPane(agent, mine, on),
@@ -3082,7 +3678,7 @@ export function mount(el0, ctx = {}) {
     if (agent.can_tail) {
       updateHead(agent);
       if (comp) shell.col.append(comp.form);
-      view = tailView(shell.log, {name: agent.name, from: agent.pane_from,
+      view = tailView(shell.log, {name: agent.name, stepsOn: true, from: agent.pane_from, working: () => maybeBusy(agents.find((a) => a.name === agent.name)),
         picture: pictureFrom(base, agent.name, () => agents.find((a) => a.name === agent.name) || agent),
         url: base + 'api/agents/' + encodeURIComponent(agent.name) + '/transcript', onNow: (id) => comp && comp.now(id), onRetry: (id) => comp && comp.retry(id),
         onAgent: heard, onDoing: (d) => { nowLine.doing(d); if (mine.details) mine.details.now({todo: d.todo || []}); },
@@ -3117,7 +3713,7 @@ export function mount(el0, ctx = {}) {
       cfgInfo = {host: text0(cfg.host), model: text0(cfg.model)};
       if (!session) { shell.setNote(agent.name + ' has no session yet.'); return; }
       shell.setNote('');
-      view = liveView(shell.log, {name: agent.name, api, session, scroll: true, seek: route.id,
+      view = liveView(shell.log, {name: agent.name, stepsOn: true, api, session, scroll: true, seek: route.id,
         onNote: (text) => shell.setNote(text),
         onDoing: (d) => nowLine.doing(d),
         onPaint: () => shell.refind(),
@@ -3399,21 +3995,17 @@ const toolTitle = (n) => {
 const clipText = (s, n) => { s = String(s == null ? '' : s); return s.length > n ? s.slice(0, n) + '…' : s; };
 
 // A Claude Code tool_use block as a step.
-function useStep(b, key, ts) {
+function useStep(b, key, ts, cwd) {
   const input = b.input && typeof b.input === 'object' ? b.input : {}, name = String(b.name || 'tool');
   const [verb, code] = toolLine(toolTitle(name), input);
-  const step = {kind: 'step', key, verb, code, ts, callId: b.id != null ? String(b.id) : null, tool: toolTitle(name),
-    cmd: typeof input.command === 'string' ? input.command.slice(0, 2000) : '', args: stepArgs(input), todo: todoCall(name, input)};
-  if (typeof input.old_string === 'string' || typeof input.new_string === 'string') {
-    step.diff = {old: clipText(input.old_string, 4000), new: clipText(input.new_string, 4000)};
-  } else if (typeof input.content === 'string' && /^(Write|write_file)$/.test(name)) step.diff = {old: '', new: clipText(input.content, 4000)};
-  return step;
+  return {kind: 'step', key, verb, code, ts, callId: b.id != null ? String(b.id) : null, tool: toolTitle(name), name, input, cwd,
+    cmd: typeof input.command === 'string' ? input.command.slice(0, 2000) : '', todo: todoCall(name, input), ...editOf(name, input)};
 }
 
 function blockText(c) {
   if (typeof c === 'string') return c;
   if (!Array.isArray(c)) return '';
-  return c.map((x) => x && x.type === 'text' ? String(x.text || '') : x && x.type === 'image' ? '[image]' : '').filter(Boolean).join('\n');
+  return c.map((x) => !x || !x.type ? '' : x.type === 'text' ? String(x.text || '') : x.type === 'tool_reference' && x.tool_name ? String(x.tool_name) : '[' + x.type + ']').filter(Boolean).join('\n');
 }
 
 // Codex events (adapters/codex.py writes {"type":"system","subtype":"codex","content":"<event json>"}).
@@ -3436,16 +4028,15 @@ function codexItems(ev, key, ts, agentName) {
   if (ev.type !== 'item.completed') return [{kind: 'sys', key, label: 'codex', text: String(ev.type), ts}];
   const t = String(ev.item_type || ''), s = (v) => typeof v === 'string' && v.trim() ? v.trim() : '';
   if (t === 'agent_message' && s(ev.text)) return [{kind: 'agent', key, who: agentName || 'agent', text: s(ev.text), ts}];
-  const step = {kind: 'step', key, ts, verb: CODEX_VERB[t] || 'Finished a step', code: '', callId: s(ev.id) || null};
+  const step = {kind: 'step', key, ts, verb: CODEX_VERB[t] || 'Finished a step', code: '', callId: s(ev.id) || null, done: true};
   if (t === 'reasoning') step.text = s(ev.text);
   else if (t === 'command_execution') {
-    Object.assign(step, {cmd: s(ev.command).slice(0, 2000), code: s(ev.command).split('\n')[0].slice(0, 120),
-      out: clip(s(ev.output)), exit: Number.isInteger(ev.exit_code) ? ev.exit_code : null});
+    Object.assign(step, {cmd: s(ev.command).slice(0, 2000), code: s(ev.command).split('\n')[0].slice(0, 120), input: {command: s(ev.command)},
+      out: clip(s(ev.output)), raw: s(ev.output), outLines: ev.output_lines || 0, exit: Number.isInteger(ev.exit_code) ? ev.exit_code : null});
     step.failed = !!step.exit || ev.failed === true;
   } else if (t === 'file_change') {
     const files = (Array.isArray(ev.files) ? ev.files.map((f) => f && (f.path || f.file)) : ev.paths || []).filter(Boolean);
     step.code = files.map((f) => base0(f)).join(', ');
-    step.args = files.slice(0, 4).map((f) => ['path', String(f).slice(0, 200)]);
     const patches = (Array.isArray(ev.files) ? ev.files : []).filter((f) => f && typeof f.diff === 'string' && f.diff);
     if (patches.length) step.patches = patches;
   } else if (t === 'todo_list' && Array.isArray(ev.todo)) {
@@ -3455,7 +4046,7 @@ function codexItems(ev, key, ts, agentName) {
   } else if (t === 'mcp_tool_call') step.code = s(ev.tool);
   else if (t === 'web_search') step.code = s(ev.query);
   else if (t === 'image_view') step.code = base0((ev.paths || [])[0] || '');
-  if (ev.failed === true && t !== 'command_execution') Object.assign(step, {failed: true, out: clip(s(ev.output))});
+  if (ev.failed === true && t !== 'command_execution') Object.assign(step, {failed: true, out: clip(s(ev.output)), raw: s(ev.output)});
   return [step];
 }
 
@@ -3499,7 +4090,7 @@ export function recordItems(o, agentName, key = 'k') {
   if (type === 'user' || type === 'assistant') {
     const m = o.message && typeof o.message === 'object' ? o.message : {};
     const blocks = typeof m.content === 'string' ? [{type: 'text', text: m.content}] : Array.isArray(m.content) ? m.content : [];
-    const err = !!(o.isApiErrorMessage || o.error), out = [];
+    const err = !!(o.isApiErrorMessage || o.error), out = [], cwd = text0(o.cwd).replace(/\/+$/, '');
     blocks.forEach((b, i) => {
       if (!b || typeof b !== 'object') return;
       const k = key + '.' + i, text = typeof b.text === 'string' ? b.text.trim() : '';
@@ -3507,7 +4098,7 @@ export function recordItems(o, agentName, key = 'k') {
         if (type === 'assistant') out.push({kind: 'agent', key: k, who: agentName || 'agent', text, ts, err});
         else if (/^<channel\s/.test(text) || (o.origin && o.origin.kind === 'channel')) out.push(...channelItems(text, ts, k));
         else out.push(madeUp(o, text, k, ts) || {kind: 'user', key: k, ...TYPED, text, ts});
-      } else if (b.type === 'tool_use') out.push(useStep(b, k, ts));
+      } else if (b.type === 'tool_use') out.push(useStep(b, k, ts, cwd));
       else if (b.type === 'tool_result') {
         out.push({kind: 'result', key: k, callId: b.tool_use_id != null ? String(b.tool_use_id) : null, ts,
           ...toolResult({content: blockText(b.content), is_error: b.is_error === true}),
@@ -3520,11 +4111,11 @@ export function recordItems(o, agentName, key = 'k') {
   }
   if (type === 'system' || type === 'summary') {
     const text = typeof o.content === 'string' ? o.content : String(o.summary || o.subtype || '');
-    return [{kind: 'sys', key, label: o.subtype ? type + ' · ' + o.subtype : type, text: clipText(text, 400), ts,
+    return [{kind: 'sys', key, label: o.subtype ? type + ' · ' + o.subtype : type, text: clipText(text, 400), ts, rec: o,
       err: o.level === 'error' || /error/i.test(String(o.subtype || ''))}];
   }
   const nested = o[type] && typeof o[type] === 'object' && typeof o[type].type === 'string' ? ' · ' + o[type].type : '';
-  return [{kind: 'sys', key, label: (type || 'record') + nested, text: '', ts}];
+  return [{kind: 'sys', key, label: (type || 'record') + nested, text: '', ts, rec: o[type] && typeof o[type] === 'object' ? o[type] : o}];
 }
 
 // Fold result items into the step whose call they answer (adds out, exit, failed and ms), and drop them. A result
@@ -3536,7 +4127,7 @@ export function foldResults(items) {
     if (it.kind === 'step' && it.callId) calls.set(it.callId, it);
     if (it.kind !== 'result') { out.push(it); continue; }
     const step = it.callId && calls.get(it.callId);
-    const res = {out: it.out, exit: it.exit, failed: it.failed, stopped: it.stopped};
+    const res = {out: it.out, raw: it.raw, exit: it.exit, failed: it.failed, stopped: it.stopped};
     if (step) Object.assign(step, res, {ms: Number.isFinite(it.ts) && Number.isFinite(step.ts) ? Math.max(0, it.ts - step.ts) : null});
     else out.push({kind: 'step', key: it.key, verb: 'Tool result', code: '', ts: it.ts, ...res});
   }
@@ -3597,7 +4188,7 @@ export function quickView(el0, agentName, ctx = {}) {
   // Claude Code / Codex: the tail stream, the newest few turns.
   function startTail() {
     mode = 'tail';
-    feed = tailView(shell.log, {name: agentName, from: agent.pane_from, picture: pictureFrom(base, agentName, () => agent),
+    feed = tailView(shell.log, {name: agentName, from: agent.pane_from, working: () => maybeBusy(agent), picture: pictureFrom(base, agentName, () => agent),
       url: base + 'api/agents/' + encodeURIComponent(agentName) + '/transcript',
       onAgent: (a) => { if (a && !stopped) { agent = a; show(); } }, onDoing: (d) => nowLine.doing(d),
       limit: QUICK_ROWS, onNow: (id) => comp && comp.now(id), onRetry: (id) => comp && comp.retry(id),

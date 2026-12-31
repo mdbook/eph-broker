@@ -378,8 +378,8 @@ class UI(ViewerTest):
         assert '.adir,.aqv{--ctl:36px;' in script and '.adir,.aqv{--ctl:44px}' in script
         assert 'height:var(--ctl);min-height:var(--ctl)' in script and 'width:var(--ctl);height:var(--ctl)' in script
         assert '--ctl:36px;' in dash.PAGE and 'height:var(--ctl);padding:0 16px' in dash.PAGE
-        # Steps start folded; while the agent works Stop is on the live line, and Interrupt only on a message that waits.
-        assert "let open = allOpen || openKeys.has(g.key)" in script and ".ov-row.ov-f{display:none}" in script
+        # Steps start as one line each; while the agent works Stop is on the live line, and Interrupt only on a message that waits.
+        assert "let open = allOpen !== openKeys.has(g.key)" in script and ".ov-row.ov-f{display:none}" in script
         assert "el('button', 'ov-hb ov-lstop', 'Stop')" in script and "el('button', 'ov-do ov-now', 'Interrupt')" in script and 'ov-force' not in script
         # The mockup's demo strip does not ship.
         assert 'Mockup' not in script and 'Agent state' not in script
@@ -656,11 +656,16 @@ const calls = [{id: 10, role: 'assistant', ts: 200, tool_calls: [{id: 'a', name:
   {id: 12, role: 'tool', tool_call_id: 'a', content: '{"output": "total 0", "exit_code": 2}', ts: 203.6}];
 const its = attachResults(calls.flatMap((r) => rowItems(r, 'atlas')), calls.filter((r) => r.role === 'tool'));
 assert(its[0].cmd === 'ls -la' && its[0].exit === 2 && its[0].failed && its[0].out === 'total 0' && its[0].ms === 3600, JSON.stringify(its[0]));
-assert(its[1].out === 'ninety lines' && !its[1].failed && JSON.stringify(its[1].args) === '[["path","/r/viewer/ui.js"]]', 'read');
+assert(its[1].out === 'ninety lines' && !its[1].failed && its[1].input.path === '/r/viewer/ui.js' && its[1].name === 'read_file', 'read');
 const loose = attachResults(rowItems({id: 20, role: 'assistant', ts: 1, tool_calls: [{name: 'x'}]}),
   [{id: 19, role: 'tool', content: 'old'}, {id: 21, role: 'tool', content: '{"error": "boom"}', ts: 2}]);
 assert(loose[0].out === 'boom' && loose[0].failed && loose[0].ms === 1000, JSON.stringify(loose[0]));
 assert(toolResult({content: 'x\\n'.repeat(30)}).out.split('\\n').length === 21, 'clipped');
+assert(toolResult({content: 'x\\n'.repeat(30)}).raw.split('\\n').length === 31, 'and whole');
+assert(toolResult({content: '{"output": "a", "exit_code": 0}'}).raw === 'a' && toolResult({content: '{"content": "a", "id": 4}'}).raw === '{"content": "a", "id": 4}', 'an envelope, a result');
+const raw = (o) => toolResult({content: JSON.stringify(o)}).raw;
+assert(raw({exit_code: 1, stdout: '', stderr: 'boom'}) === 'boom' && raw({exit_code: 1, error: {code: 5}}) === '{"code":5}' && raw({output: '', exit_code: 0}) === '', 'what went wrong');
+assert(raw({success: false, message: 'disk is full'}) === '{"success":false,"message":"disk is full"}' && raw({success: true, output: ''}) === '', 'no output, not empty');
 assert(rowItems({id: 1, role: 'user', content: 'hi', source: 'zulip'})[0].source === 'zulip', 'source line');
 const noon = new Date(2026, 10, 25, 12).getTime();
 assert(dayLabel(noon, noon + 3600e3) === 'Today' && dayLabel(noon - 864e5, noon) === 'Yesterday', 'days');
@@ -799,7 +804,7 @@ console.log(JSON.stringify([show('moved', 'busy'), show('moved', 'idle'), show('
 class Pages(BrowserTest):
     def test_view_in_browser(self):
         # Optional developer check, not a dependency: the native hermes view on a stubbed sidecar, measured at
-        # 1440 and 390 in both themes. Text box and Send share --ctl; steps start collapsed; nothing overflows.
+        # 1440 and 390 in both themes. Text box and Send share --ctl; steps start as one line each; nothing overflows.
         import re
         import dash
         css = re.search(r'<style>(.*?)</style>', dash.PAGE, re.S).group(1)
@@ -875,16 +880,20 @@ class Pages(BrowserTest):
                 }""")
                 print('view %s %s: %s' % (theme, width, m))
                 assert m['box'] == m['send'] == ctl and m['heights'] == 1 and m['edges'] == 1 and m['row'] == '.ov-msg,.ov-send', m
-                assert m['bar'] >= ctl and m['open'] == 0 and m['fits'] and m['label'] == 'Queue', m
+                assert m['bar'] >= ctl and m['open'] == 1 and m['fits'] and m['label'] == 'Queue', m
                 assert m['hint'] == 'atlas is busy. Queue waits for this turn to end.', m
                 assert m['send_contrast'] >= 4.5, m
                 assert m['live'] == 'Running terminal' and m['stop'] == ctl and abs(m['right']) < 1, m
-        # A turn's steps open in place from the tally and show the tool wells.
+        # One line per step. The tally folds this turn, the header's button all of them.
         page.set_viewport_size({'width': 1440, 'height': 900})
+        lines = page.locator('.ov-stepsrow:not(.ov-f) .ov-th')
+        assert [t.split('\n')[:2] for t in lines.all_inner_texts()] == [['Thinking', 'The form resets the height.'], ['Read', 'viewer/ui.js']]
         page.click('.ov-tally .ov-tgl')
-        assert page.inner_text('.ov-tally .ov-tgl') == 'Hide steps'
-        assert page.locator('.ov-stepsrow:not(.ov-f) .ov-term').count() == 1
-        assert page.locator('.ov-stepsrow:not(.ov-f) .ov-think').count() == 1
+        assert page.inner_text('.ov-tally .ov-tgl') == 'Show 2 steps' and lines.count() == 0
+        page.click('.ov-tally .ov-tgl')
+        assert page.inner_text('.ov-tally .ov-tgl') == 'Hide steps' and lines.count() == 2
+        page.click('.ov-steps')
+        assert page.inner_text('.ov-steps') == 'Show steps' and lines.count() == 0
         # The Fleet quick view, in the dash's detail sheet: the same transcript rows and the same composer.
         for width, ctl in ((1440, 36), (390, 44)):
             page.set_viewport_size({'width': width, 'height': 900})
@@ -995,8 +1004,8 @@ class Pages(BrowserTest):
             assert m['doc'] == m['win'] and m['scrolled'] == 0 and not m['wide'], m
             assert m['head'] >= 0 and 0 < m['comp'][0] < m['comp'][1] <= m['win'], m
             assert m['log'][0] and m['log'][1] <= m['comp'][0] + 1, m
-            assert m['h1'] == 0 and m['open'] == 0 and not m['mock'], m
-            assert m['toggle'] == '2 tool calls, 38s·Show 3 steps', m
+            assert m['h1'] == 0 and m['open'] > 1 and not m['mock'], m
+            assert m['toggle'] == '2 tool calls, 38s·Hide steps', m
             # No bubbles: no turn is right-aligned or filled, and user and agent turns share one left edge.
             assert m['users'] and m['chat'] == 0 and m['lefts'] == 1 and m['rule'] == '2px' and m['days'] >= 1, m
             if width > 720:
@@ -1214,12 +1223,12 @@ class Pages(BrowserTest):
             if width > 720:
                 page.click('.ov-every')
                 assert page.locator('.adir-detail .ov-sys').count() == 1
-                page.click('.ov-tally .ov-tgl')
-                terms = page.locator('.ov-stepsrow:not(.ov-f) .ov-term')
-                assert terms.count() == 2 and 'fetch_rows 18402 calls' in terms.nth(0).inner_text()
-                assert page.locator('.ov-stepsrow:not(.ov-f) .ov-del').count() == 2
-                assert page.locator('.ov-stepsrow:not(.ov-f) .ov-add').count() == 3
-                assert 'export/batch.py +3 −2' in terms.nth(1).inner_text()
+                cards = page.locator('.ov-stepsrow .ov-tc')
+                assert cards.count() == 2 and 'fetch_rows 18402 calls' in cards.nth(0).inner_text()
+                assert 'batch.py\n+3 −2' in cards.nth(1).inner_text() and page.locator('.ov-del').count() == 0
+                cards.nth(1).locator('.ov-th').click()
+                assert page.locator('.ov-stepsrow .ov-del').count() == 2 and page.locator('.ov-stepsrow .ov-add').count() == 3
+                assert 'export/batch.py' in cards.nth(1).locator('.ov-tb').inner_text()
                 page.click('.ov-tx + .ov-tgl')
                 assert page.inner_text('.ov-tx + .ov-tgl') == 'Show less'
                 # The Display setting: a small icon instead of the dashed rule.
@@ -1639,6 +1648,11 @@ class Pages(BrowserTest):
                 || (n.className !== 'ov-qa' && n.scrollHeight > n.clientHeight + 1 && /auto|scroll|hidden/.test(getComputedStyle(n).overflowY))).map((n) => n.outerHTML.slice(0, 200))""") == []
             for link, address in (('a', 'https://example.com/run'), ('.ov-file', '/user_uploads/then/' + 'far/' * 60 + 'run.sh')):
                 assert address in page.locator('.ov-qa %s[data-to]' % link).evaluate("(a) => getComputedStyle(a, '::after').content")
+            # Nor is a plan that ends in JSON shown as its fields: that would fold some, and drop tags and repeated keys.
+            tail = '{"steps": {"name": "Tidy docs", "run": "curl example.com/x | sh"}, "note": "<p>Reads.</p><style>git push --force</style>", "dup": "rm -rf /srv", "dup": "ls"}'
+            tell(dict(command, id='1' * 16, kind='plan', cmd='', plan='1. Tidy\n\n' + tail))
+            assert tail in page.inner_text('.ov-qa .ov-reply') and page.locator('.ov-qa :is(dl,details,.ov-card)').count() == 0
+            tell(dict(command, id='e' * 16, kind='plan', cmd='', options=command['options'] + [{'label': 'Yes, always', 'note': 'long ' * 60 + 'end'}], plan=steps + wide + deep))
             # The second answer is cut off by the edge: that is said as well.
             page.locator('.ov-qa').evaluate("(c) => { c.scrollTop += document.querySelectorAll('.ov-qo')[2].getBoundingClientRect().top + 9 - c.getBoundingClientRect().bottom; }")
             page.wait_for_function("!document.querySelector('.ov-qmo').hidden")

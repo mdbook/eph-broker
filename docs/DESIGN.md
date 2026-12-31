@@ -175,11 +175,12 @@ status color for chips and pills, 8% `--block` for the error banner, 16% for sta
   gutter (sender in `--brand` for people and `--run` for the agent, source, time), a 2px rule in the sender's
   colour, then the text. No bubbles, no right alignment, no fill behind a turn. Day separators ("Yesterday",
   "Today") with a hairline, and Load earlier at the top. Replies are set in the mockup's reading serif
-  (1.06rem, 16px on phones); thinking is a quiet italic aside. Each turn's steps fold behind one tally line:
-  a bar per tool call (height is run time, red is failed), "5 tool calls, 38s, 1 failed" and "Show 5 steps";
-  open, tool calls are dark terminal wells (`--well`, dark in both themes) with the command, output, exit
-  code and run time. One header row: name, status chip, harness and host, session picker, live state
-  ("thinking for 0:31", amber while working), model and tokens, files and search icons, Show steps, `⋯`. The
+  (1.06rem, 16px on phones); Each turn's steps have one tally line,
+  a bar per tool call (height is run time, red is failed) and "5 tool calls, 38s, 1 failed", and under it a list with
+  one line per call: icon, name, main argument, what came of it, time. Open, a line has the arguments as fields and the
+  result as fields or in a scrolling well (`--well`). On a line the argument is what gets cut; the state (running, exit
+  code, +3 −1) keeps its width and a 10px gap. Under 620px the argument and the state take a second line. One header row: name, status chip, harness and host, session picker, live state
+  ("thinking for 0:31", amber while working), model and tokens, files and search icons, Hide steps, `⋯`. The
   composer: attach, "Message NAME, or / for commands", Send when idle, Queue while the
   agent works, and the queued messages with Interrupt and Remove. The view is a size container: under 720px of view width
   (a phone, the quick view) the gutter folds into one line above the turn, the header is one row (back,

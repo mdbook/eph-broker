@@ -80,7 +80,7 @@ first, then the agent with a back link). The address bar follows the pick
 a message work. A `hermes` agent with a view shows its live view, below.
 
 An agent's page opens with one header row: name, status, harness, model and tokens, for a Hermes
-view also the host and the session picker, files and search icons, **Show steps**, and a `⋯` menu
+view also the host and the session picker, files and search icons, **Hide steps**, and a `⋯` menu
 (**Copy link**). Hovering the status shows what the agent says it is doing now. On a phone or in the
 quick view the header is one compact row (back, name, status dot, `⋯`) over one line with harness and
 session; the header tools and the session list move into `⋯`. Status
@@ -121,8 +121,20 @@ message and open at full size; other files show their name.
 A channel message is marked with a dashed rule by default;
 **Settings › Display** switches that to a small icon or nothing, per browser. For a tailing agent,
 **Everything** in the header also shows harness records and routine system events (hooks,
-compaction) and says how many are hidden; errors always show. File edits show as a diff in their
-tool well. The log follows the newest line until you scroll up; **Latest** jumps back. A message
+compaction) and says how many are hidden; errors always show. Each opens to its fields.
+
+Every tool call is one line: what was called, its main argument, what came of it and when. A click opens it: the arguments as
+fields, then the result, as fields when it is JSON and in a box of its own that scrolls when it is text (the first 20,000
+characters). Reads, searches and listings in a row share one line ("Looked around: 3 files, 1 search"), and so do edits, with a
+diff per file. A test run says its result on the line, a failed call says why in red, and every call without an answer yet says
+"running". The line shortens a command (no `cd` into the agent's own folder, no folder in front of its files); opened, it is the
+exact command that ran. A command counts as looking around only when nothing in it can write, delete or run something else, and
+otherwise the line shows the command. **Hide steps** in the header, or on one turn,
+folds the lines away. What is open or scrolled stays that way when the agent goes on. A message or a result that is HTML is
+never shown as such: its text, lists, code and `http(s)` links are built again as plain elements, and when a tag or an attribute
+is left out, a line says so and opens the source. A plan that waits for a yes is always shown as it was written, never as fields.
+
+The log follows the newest line until you scroll up; **Latest** jumps back. A message
 box is docked at the bottom for a Hermes view and for agents that take messages at their next tool call
 ([below](#mid-turn-steering-posttooluse)); sent messages appear in the
 transcript as queued, then delivered. They stay there after a reload in the same browser tab, for as long as the directory
@@ -1026,18 +1038,16 @@ The tab draws the view itself, in the broker's own DOM and dashboard styles, fro
 `events` and `earlier` routes as a transcript, the way the mockup draws it: every turn is a
 left-aligned row with a gutter (sender, source when the row reports one, time) and a thin rule
 in the sender's colour, with day separators and **Load earlier** at the top. Each run of thinking
-and tool calls folds into one tally line (a bar per tool call, "5 tool calls, 38s, 1 failed",
-timed from the message before the steps to the reply after them, and "Show 5 steps") that opens
-to the steps: thinking, and each tool call as a terminal well with its command, output, exit code
-and run time (joined from the tool result rows). **Show steps** in the header opens or closes them
-all. The session list from `cfg`
+and tool calls has a tally line (a bar per tool call, "5 tool calls, 38s, 1 failed", timed from the message before the steps
+to the reply after them) over one line per step, joined with its tool result row. **Hide steps** there folds this turn, the one
+in the header all of them; the Fleet quick view starts folded. The session list from `cfg`
 is the header's session picker, and the address bar follows the session and a linked message.
 The composer sends with `say`; while the agent works there are **Stop** (`stop`) on the live line, **Queue**
 (held in the page, sent when the turn ends) and, on a queued message, **Interrupt** (`stop`, then `say`). The attach button
 is drawn but disabled: image sends are not wired through the view yet.
 Viewers without the broker actions permission, or agents without the `steer` cap, get the same
 view with the composer disabled and a hint. The browser never loads script or styles from an
-agent or its sidecar, and every piece of agent text is set with `textContent`.
+agent or its sidecar, and agent text only becomes text nodes and elements that the page makes itself.
 
 The sidecar page's other panels (search, memory and skills browsers, approvals, slash commands)
 are not part of this view; their read routes stay available through the proxy.
@@ -1045,7 +1055,7 @@ are not part of this view; their read routes stay available through the proxy.
 The optional Playwright test in `tests/test_viewer_ui.py` mounts the view and the Fleet quick view
 on a stubbed sidecar at 1440 and 390 pixels in light, dark and system themes. It checks that the
 text box and both halves of Send share one height and top edge (36px on desktop, 44px on
-phones), that steps start collapsed, that nothing is italic or overflows sideways, and that
+phones), that steps start as one line each, that nothing is italic or overflows sideways, and that
 Send clears 4.5:1 contrast. A second check loads the real dashboard page with the module at
 1440x900, 1366x650 and 390x844 and checks that the page height equals the window height, that
 only the transcript scrolls, that the card header and composer stay on screen, that there is no

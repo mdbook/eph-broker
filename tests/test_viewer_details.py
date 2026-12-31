@@ -424,9 +424,8 @@ class Page(BrowserTest):
             page = self.open(width)
             page.evaluate("""() => { stream.tell('message', 'e:1', {type: 'assistant', message: {content: [{type: 'tool_use', id: 't', name: 'Bash', input: {command: 'make'}}]}});
               stream.tell('message', 'e:2', {type: 'user', message: {content: [{type: 'tool_result', tool_use_id: 't', is_error: true, content: 'Exit code 2'}]}}); }""")
-            page.locator('.ov-tally').first.wait_for()
-            page.locator('.ov-tally button').first.click()
-            page.locator('.ov-term.failed').wait_for()
+            page.locator('.ov-tc.bad .ov-th').click()
+            page.get_by_text('exit 2').last.wait_for()
             assert page.evaluate(ONE_SIDED) == []
             page.locator('.ov-stats' if width > 720 else '.ov-cx').click()
             page.get_by_text('Working time').wait_for()

@@ -7,9 +7,12 @@ It asks the rules that a start goes through, in the order of a start, and never 
   2. adapters/cc.py, _run_worker: the code of a start itself, up to the line before it cuts a worktree. Rehearsal is that
      adapter with none of its ways out: it has no queue, no journal, no poster, no notifier and no list of runs, and where
      the real one would do something to this host (CCAdapter._reached and its neighbours) it stops or skips it.
+  3. adapters/cc.py, used_up_login, asked of the real adapter: what a start asks right before its first turn
 
 The answer names the first thing that stops the ticket: {"ticket": {id, title, url}, "stop": a word of STOPS or "" when it
-starts, "kind", "repo", "model", "detail"}. The page makes the sentence and the link to the field (web/settings.js).
+starts, "kind", "repo", "model", "detail"}. For "login", `detail` is the login, `until` the time it waits for, and `known`
+says whether the login gave that time or the broker guessed when to try again. The page makes the sentence and the link to
+the field (web/settings.js).
 
 Somebody whose rules don't reach all work gets the same answer for a ticket they may not see as for one that is not there.
 For them the place of the ticket has to be known first, so a ticket without a kind or a repo is not shown either.
@@ -17,6 +20,7 @@ For them the place of the ticket has to be known first, so a ticket without a ki
 import logging
 import re
 import threading
+import types
 
 import places
 import repo_catalog
@@ -31,7 +35,7 @@ from prompts import PromptNotApproved
 log = logging.getLogger("eph-broker.ticket-check")
 
 STOPS = ("held", "done", "unread", "nokind", "draining", "recovery", "journal", "unsigned", "paused", "tries", "live",
-         "finished", "norepo", "deny", "repo", "kind", "other")
+         "finished", "norepo", "deny", "repo", "kind", "login", "other")
 LAUNCHER = "tfa"                        # starts an agent of its own, outside the queue and the adapter
 MOST = 20                               # tickets in the list to pick from
 _LINK = re.compile(r"(?:.*/tasks/|#)?(\d{1,18})/?(?:[?#].*)?", re.DOTALL)
@@ -62,7 +66,7 @@ class Rehearsal(CCAdapter):
         super().__init__(router=routing.Router(rows=real.router.rows, stamps={key: row}), worktree_mgr=_NoWorktrees(),
                          prompt_loader=real.prompt_loader, envelope_parser=None, ticket_fetch_sleep=lambda s: None,
                          alert_ops=self._refused)
-        self.ticket, self.repo, self.route = ticket, None, None
+        self.ticket, self.repo, self.route, self.granted = ticket, None, None, False
 
     def answer(self):
         """(the word of STOPS, its detail)"""
@@ -112,9 +116,10 @@ class Rehearsal(CCAdapter):
         raise _Over("kind", named or "")
 
     # ---- what a start does to this host
-    def _reached(self, step, route, repo=None):
+    def _reached(self, step, route, repo=None, granted=False):
         self.route = route
         if step == "place":
+            self.granted = granted
             if getattr(route, "capability", "read") in ("read", "code", "general"):
                 return                                  # these cut a worktree or need none: go on until then
         # the others get their folder by a fetch or a clone, so for them it ends here, with the last gate asked first
@@ -186,6 +191,17 @@ def _queue_stops(queue, row):
     return (stop, "") if stop else None
 
 
+def _login(adapter, run):
+    """What a run that got through the rehearsal waits for: ("login", the login, {until, known}), or None. The real adapter
+    says it, for only that one knows the queue."""
+    worker = types.SimpleNamespace(key=run.ticket.ref, write_grant_path=run.granted or None)     # all that it asks of a worker
+    login = adapter.used_up_login(worker, run.route)
+    if not login:
+        return None
+    until, known = adapter.coalescer.login_reset(login)
+    return ("login", login, {"until": round(until), "known": known}) if until else None         # it ended just now
+
+
 def _search(text):
     """The tickets to pick from: (list, why there is none)."""
     try:
@@ -236,8 +252,10 @@ def _answer(broker, ref, asked, everything):
     repo = run.repo if run else None
     if not everything and not asked.can("work.see", work=places.place(row, repo)):
         return None
-    stop, detail = first or last
+    stop, detail, *more = first or last
+    if run is not None and not stop:
+        stop, detail, *more = _login(broker.adapter, run) or ("", "")
     route = run.route if run else None
     model = "" if route is None or stop else route.backend if route.backend not in ("", "claude") else route.model
     return {"ticket": {"id": str(tickets.vikunja_id(ref)), "title": ticket.title, "url": ticket.url, "labels": ticket.labels},
-            "stop": stop, "detail": detail, "kind": row or "", "repo": repo or "", "model": model or ""}
+            "stop": stop, "detail": detail, "kind": row or "", "repo": repo or "", "model": model or "", **(more[0] if more else {})}

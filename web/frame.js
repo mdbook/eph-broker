@@ -118,6 +118,8 @@ export function frame(host, {draw, acts, drawn = () => {}}){
     drawn();
     if(inMenu && find(from)){ top().append(pop); inMenu.focus({preventScroll: true}); } else if(inMenu) shut(); else if(keep) find(keep)?.focus({preventScroll: true});
   }
-  wide.addEventListener('change', () => render()); phone.addEventListener('change', () => render());
-  return {render, menu, shut, toast, hush, sheet, head, dialog, close: () => { if(dialog.open) dialog.close(); }};
+  // A page may put its own render() in place of this one, to keep what is typed. Another width draws with that one too.
+  const made = {render, menu, shut, toast, hush, sheet, head, dialog, close: () => { if(dialog.open) dialog.close(); }};
+  for(const m of [wide, phone]) m.addEventListener('change', () => made.render());
+  return made;
 }

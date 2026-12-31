@@ -47,7 +47,7 @@ const loading = '<div class="card"><p class="empty">Loading the settings…</p><
 /* hooks: may(permission), access() whether the Access tab is there, modules() [{name, label, child, state}], models(),
    kinds() whether Work > Kinds can be drawn, reload(name) a module, theme(value) and mark(value) read or set */
 export function mount(host, hooks){
-  const S ={tab: 'repos', part: 'kinds', full: null, fault: '', all: new Map(), file: {}, revision: '', undo: [], texts: {}, lists: {}, noList: {}, pick: {}, ds: {}, bases: {}, errs: [], open: '', add: null, seen: {}, q: '', rq: '', at: 'here', sec: 'Repos', openVar: '', evv: undefined, evErr: '', hit: '', busy: '', old: null, first: false, below: false, links: null, view: NOTHING, found: {}, res: null, restart: null, chk: '', chkd: null, chkl: null};
+  const S ={tab: 'repos', part: 'kinds', full: null, fault: '', all: new Map(), file: {}, revision: '', undo: [], texts: {}, lists: {}, noList: {}, pick: {}, ds: {}, bases: {}, errs: [], open: '', add: null, seen: {}, q: '', rq: '', at: 'here', sec: 'Repos', openVar: '', evv: undefined, evk: '', evErr: '', hit: '', busy: '', old: null, first: false, below: false, links: null, view: NOTHING, found: {}, res: null, restart: null, chk: '', chkd: null, chkl: null};
   let C = read(S.all, [], []), started = false;
   const $ = (id) => document.getElementById(id), seen = () => !!host.offsetParent;       // nothing is drawn while another view is open
 
@@ -536,7 +536,7 @@ export function mount(host, hooks){
   const asText = (e) => e.value === undefined || e.value === null ? '' : e.type === 'names' || e.type === 'labels' ? e.value.join(', ') : typeof e.value === 'object' ? JSON.stringify(e.value, null, 1) : String(e.value);
   function editor(e){
     const u = about(e.name).unit, no = usable() && !S.busy ? '' : ' disabled', v = S.evv ?? (e.type === 'flag' ? !!(e.value ?? e.default) : asText(e)), ph = e.type === 'object' ? '{"name": "value"}' : e.type === 'list' ? '["value"]' : show({note: e.note}, e.default, '') === 'empty' ? 'Empty' : show({note: e.note}, e.default, '');
-    const key = e.name.includes('<ROW>') ? '<label class="vh" for="evk">Kind of work</label><span class="unit"><input class="inp" id="evk" placeholder="The kind of work, like docs" autocomplete="off" spellcheck="false"></span>' : '';
+    const key = e.name.includes('<ROW>') ? '<label class="vh" for="evk">Kind of work</label><span class="unit"><input class="inp" id="evk" value="' + esc(S.evk) + '" placeholder="The kind of work, like docs" autocomplete="off" spellcheck="false"></span>' : '';
     if(e.type === 'flag') return key + '<button type="button" class="sw go" role="switch" id="evi" aria-label="' + esc(about(e.name).says || e.name) + '" aria-checked="' + !!v + '" data-a="varflip" data-v="' + esc(e.name) + '"' + no + '></button><span class="sub">' + (v ? 'On' : 'Off') + '</span>';
     if(e.type === 'choice') return '<div class="evp">' + drop('varpick', v || 'nothing', e.name, e.name) + '</div>';
     const id = '<label class="vh" for="evi">New value of ' + esc(e.name) + '</label>';
@@ -553,7 +553,7 @@ export function mount(host, hooks){
   }
   const allView = () => '<div class="bar at"><p class="sub">Rarely needed. Most settings are on the other tabs.</p><div class="atr"><input class="search" type="search" id="evq" placeholder="Name, meaning or value" aria-label="Find a setting" value="' + esc(S.q) + '">' + drop('allat', words1(FILTERS, S.at), '', 'Show') + '</div></div><div id="evl">' + allList() + '</div>';
   const paintAll = () => { const l = $('evl'); if(l) l.innerHTML = allList(); };
-  const saveVar = (e, body, says) => send('/actions/setup', body, 'var', (d) => { S.openVar = ''; S.evv = undefined; F.toast(says + waits(d.restart || []), true); hooks.saved(); });
+  const saveVar = (e, body, says) => send('/actions/setup', body, 'var', (d) => { openVar(''); F.toast(says + waits(d.restart || []), true); hooks.saved(); });
 
   /* ---- the bars above everything */
   const waiting = () => { const out = []; for(const e of S.all.values()) if(e.restart){ const [k, id, f] = tabOf(e).split('|');
@@ -684,6 +684,7 @@ export function mount(host, hooks){
 
   /* ---- Work: why does this ticket not start? The broker answers, by the rules of a real start (ticket_check.py). The words are here. */
   let chkSoon = 0, chkAsk = 0;
+  const stamp = (s) => { const t = new Date(s * 1000); return (t.toDateString() === new Date().toDateString() ? '' : t.toLocaleDateString('en-US', {month: 'short', day: 'numeric'}) + ', ') + t.toLocaleTimeString('en-US', {hour: 'numeric', minute: '2-digit'}); };
   async function checkNow(){
     clearTimeout(chkSoon); const ask = ++chkAsk, q = S.chk.trim(); S.chkd = null; if(q) render();
     const {code, data} = await post('/actions/setup-check', {ticket: q}); if(ask !== chkAsk || S.open !== 'check') return;
@@ -701,6 +702,8 @@ export function mount(host, hooks){
       case 'finished': return no('A worker finished it already. It starts again when a person changes the ticket, or with Run again on its page.');
       case 'tries': return no('It failed ' + esc(a.detail) + ' times in a row, so the broker gave up. Press Run again on the ticket’s page to start over.', 'When it gives up', 'limits||tries');
       case 'unsigned': return cant(w && unsigned(w) ? (promptOf(w).state === 'new' ? 'it waits for your signature' : 'its instructions changed, sign them again') : 'its instructions are not signed');
+      case 'login': { const name = 'the ' + esc(words1(LOGINS, a.detail)) + ' login is used up', t = stamp(a.until);
+        return {st: 'ask', text: kind + ' takes it, but it waits: ' + name + (a.known ? ' until ' + t + '.' : '. The broker tries again at ' + t + '.'), label: 'Fallback models', to: 'pick||chain'}; }
       case 'paused': return cant('paused');
       case 'draining': return no('New runs are paused. Turn off Pause new runs, on Now.');
       case 'recovery': return no('The broker waits for you to decide about another run first, under Needs you on Now.');
@@ -724,7 +727,7 @@ export function mount(host, hooks){
 
   /* ---- what the buttons do */
   const setIn = (d, path, v) => { const p = path.split('.'), l = p.pop(); p.reduce((o, x) => o[x], d)[l] = v; }, where = (t, p) => '#settings/' + t + (p ? '/' + p : ''), to = (hash) => { if(location.hash === hash) show1(); else location.hash = hash; };
-  const openVar = (n) => { Object.assign(S, {openVar: n, evv: undefined, evErr: ''}); };
+  const openVar = (n) => { Object.assign(S, {openVar: n, evv: undefined, evk: '', evErr: ''}); };
   const jump = (v, then) => { const [k, id, f] = v.split('|'), tab = {limits: 'work', kinds: 'work', any: 'repos', pick: 'models'}[k] || k; if(k === 'links' && id && !linkBy(id)) return actions.goadd('conn ' + (PROVIDERS().find((p) => p.id === id)?.job || ''), null, id);
     leave(() => { F.hush(); S.add = null; S.res = null; if(id || k === 'work') S.pick[k] = id || 'code'; S.hit = f ? k + '|' + (k === 'pick' && f !== 'dflt' && !C.pick.full ? 'full' : f) : '';
       // Messages have one way to be sent. A link to a field of another way picks that one, and nothing is saved by it.
@@ -783,15 +786,15 @@ export function mount(host, hooks){
     // A link from another tab opens the setting in the full list
     vargo(n){ S.q = n; openVar(n); render(); $('evi')?.focus({preventScroll: true}); },
     var1(v){ leave(() => { F.hush(); Object.assign(S, {add: null, open: '', q: '', at: isHost(S.all.get(v)) ? 'host' : 'here', sec: about(v).group, hit: 'var:' + v}); F.close(); if(!isHost(S.all.get(v))) openVar(v); to(where('all')); }); },
-    varflip(v){ const row1 = $('evk')?.value, e = S.all.get(v); S.evv = !(S.evv ?? e.value ?? e.default); paintAll(); if(row1) $('evk').value = row1; $('evi').focus({preventScroll: true}); },
+    varflip(v){ const e = S.all.get(v); S.evv = !(S.evv ?? e.value ?? e.default); paintAll(); $('evi').focus({preventScroll: true}); },
     varpick(v, b){ const e = S.all.get(v); F.menu(b, e.choices.map((x) => ({v: x, t: x || 'nothing'})), S.evv ?? e.value ?? '', (x) => { S.evv = x; paintAll(); again1('varpick', v); }); },
     varsave(n){
       const e = S.all.get(n); let v = e.type === 'flag' ? S.evv ?? !!(e.value ?? e.default) : e.type === 'choice' ? S.evv ?? e.value ?? '' : $('evi').value.trim(), bad = '', name = n;
       if(e.type === 'int' || e.type === 'num'){ if(v === '') return actions.varback(n); const read1 = number(v); if(read1 === null) bad = 'This has to be a number' + (about(n).unit ? ' of ' + (about(n).unit === '%' ? 'percent' : about(n).unit) : '') + '.'; else v = read1; }
       if(e.type === 'object' || e.type === 'list'){ S.evv = v; if(v === '') return actions.varback(n); try { v = JSON.parse(v); } catch(x){ bad = 'This isn’t valid JSON yet.'; } }
       if(e.type === 'names' || e.type === 'labels'){ S.evv = v; v = parts(v); }
-      if(n.includes('<ROW>')){ const row1 = $('evk').value.trim().toUpperCase().replace(/[^A-Z0-9]+/g, '_'); if(!/^[A-Z]/.test(row1)) bad = 'Say which kind of work it is for.'; name = n.replace('<ROW>', row1); }
-      if(bad){ S.evErr = bad; S.evv = $('evi').value; paintAll(); return $('evi').focus(); }
+      if(n.includes('<ROW>')){ const row1 = S.evk.trim().toUpperCase().replace(/[^A-Z0-9]+/g, '_'); if(!/^[A-Z]/.test(row1)) bad = 'Say which kind of work it is for.'; name = n.replace('<ROW>', row1); }
+      if(bad){ S.evErr = bad; if(e.type !== 'flag') S.evv = $('evi').value; paintAll(); return $('evi').focus(); }
       if(typeof v !== 'object' && !S.evv) S.evv = v; S.evErr = ''; saveVar(e, {set: {[name]: v}, reset: []}, 'Saved: changed ' + name);
     },
     varback(n){ const e = S.all.get(n); if(e.source !== 'settings.json'){ if(e.source === 'default'){ openVar(''); return paintAll(); } return saveVar(e, {set: {[n]: e.default ?? ''}, reset: []}, 'Saved: put ' + n + ' back to its default'); } saveVar(e, {set: {}, reset: [n]}, 'Saved: put ' + n + ' back to its default'); },
@@ -812,14 +815,14 @@ export function mount(host, hooks){
   const F = frame(host, {draw, acts: actions, drawn}), paint = F.render;
   // frame.js keeps the focus on a button. What is typed in keeps it too, with the cursor where it was.
   function render(){
-    if(!seen()) return; const f = document.activeElement, id = f?.id && (host.contains(f) || F.dialog.contains(f)) ? f.id : '', at = id && 'selectionStart' in f ? [f.selectionStart, f.selectionEnd] : null, typed = id === 'evi' || id === 'evk' || f?.matches?.('.tks input') ? f.value : null, scroll = F.dialog.scrollTop, was = F.dialog.open;
+    if(!seen()) return; const f = document.activeElement, id = f?.id && (host.contains(f) || F.dialog.contains(f)) ? f.id : '', at = id && 'selectionStart' in f ? [f.selectionStart, f.selectionEnd] : null, typed = id === 'evi' || f?.matches?.('.tks input') ? f.value : null, scroll = F.dialog.scrollTop, was = F.dialog.open;
     if(started && below() !== S.below) hooks.shown(S.tab, S.below = below());
     tkBusy = true; paint(); tkBusy = false; if(was) F.dialog.scrollTop = scroll; const e = id && $(id); if(!e) return; if(typed !== null && 'value' in e) e.value = typed; e.focus({preventScroll: true}); if(at && at[0] !== null) try { e.setSelectionRange(...at); } catch(x){ /* not a text box */ }
   }
   F.render = render;
 
   const typing = (e) => { const t = e.target;
-    if(t.id === 'evq'){ S.q = t.value; paintAll(); return; } if(t.id === 'evi'){ if(S.evErr){ S.evErr = ''; t.closest('.eve').querySelector('.err')?.remove(); } S.evv = t.value; return; } if(t.id === 'rq'){ S.rq = t.value; render(); return; } if(t.id === 'chk'){ S.chk = t.value; clearTimeout(chkSoon); chkSoon = setTimeout(checkNow, 400); return; } if(isTk(e)) return tkOpen(t);
+    if(t.id === 'evq'){ S.q = t.value; paintAll(); return; } if(t.id === 'evi' || t.id === 'evk'){ if(S.evErr){ S.evErr = ''; t.closest('.eve').querySelector('.err')?.remove(); } S[t.id === 'evi' ? 'evv' : 'evk'] = t.value; return; } if(t.id === 'rq'){ S.rq = t.value; render(); return; } if(t.id === 'chk'){ S.chk = t.value; clearTimeout(chkSoon); chkSoon = setTimeout(checkNow, 400); return; } if(isTk(e)) return tkOpen(t);
     if(!t.dataset.k) return; const {k, f} = t.dataset, was = val(k)[f]; if(t.matches('[rows="1"]') && /\n/.test(t.value)) t.value = t.value.replace(/\s*\n\s*/g, ' '); put(k, (d) => setIn(d, f, t.value)); if(f === 'url' && typeOf(k) === 'links') follow(k, was);
     // The label follows the name until somebody picks one.
     if(k === 'add' && adding('kind') && f === 'name' && !val(k).own){ put(k, (d) => { d.label = slug(d.name) ? 'eph:' + slug(d.name) : ''; }); recheck(k); return render(); } if(S.errs.some((x) => x[0] === k)){ recheck(k); paintErrs(); } const b = t.closest('dialog') || host, a = b.querySelector('[data-acts="' + k + '"]'); if(a) a.innerHTML = actsIn(k); };

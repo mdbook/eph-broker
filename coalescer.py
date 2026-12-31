@@ -563,6 +563,17 @@ class Coalescer:
                     out[p["waits_for"]] = max(p["spawn_at"], out.get(p["waits_for"], 0))
         return out if login is None else out.get(login, 0)
 
+    def _login_mates(self, login, now):
+        """What waits for this login now. Caller holds self.lock."""
+        return [p for p in self.pending.values() if p.get("waits_for") == login and p["spawn_at"] > now]
+
+    def login_reset(self, login):
+        """(until, known) for who joins the wait for this login now: `known` is False for a time that the broker guessed.
+        (0, False) when nobody waits for it."""
+        with self.lock:
+            last = max(self._login_mates(login, time.time()), key=lambda p: p["spawn_at"], default=None)
+            return (last["spawn_at"], bool(last.get("wait_known"))) if last else (0, False)
+
     def wait_for_login(self, key, login, until=None, restore=None, policy=None):
         """Put an unstarted launch, or one that its used-up login refused, back into pending until the login resets.
 
@@ -581,7 +592,7 @@ class Coalescer:
                 w["fwd_buffer"] = []                     # else settle_self arms the ticket again with these
                 log.info("LOGIN-WAIT DROP key=%s: the ticket is on hold", key)
                 return "gone"
-            mates = [p for p in self.pending.values() if p.get("waits_for") == login and p["spawn_at"] > now]
+            mates = self._login_mates(login, now)
             tries, known = int(w.get("wait_tries") or 0), until is not None and until > now
             if known:
                 tries = 0

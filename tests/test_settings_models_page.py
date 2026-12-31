@@ -82,9 +82,7 @@ class ModelsPage(BrowserTest):
         p.page.locator('.pop [data-opt="%s"]' % text).click()
 
     def open(self, p):
-        p.at("add", "models").wait_for()
-        p.page.wait_for_function("!document.querySelector('#settings-page').innerText.includes('Loading the settings')")
-        return p
+        return p.ready("add")
 
     def shows(self, p, text):
         """What the tab says, with a random port made readable for the pictures."""

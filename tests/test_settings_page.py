@@ -472,6 +472,9 @@ class SettingsPage(BrowserTest):
                 self.assertIn("No run is working.", bar.inner_text()); p.do("restart")
                 self.assertEqual(site.process.wait(20), 75)
                 page.get_by_text("The broker restarts now").wait_for(); self.assertEqual(bar.locator(".cmd").count(), 0)
+                # The minute counts from the first question without an answer. Once the page asks again it has seen that one.
+                asks = lambda r: r.url.endswith("/actions/setup-restart")
+                page.wait_for_event("requestfailed", asks, timeout=ANSWER); page.wait_for_event("request", asks)
                 # a start that fails: after a minute the page shows the command, and it still sees the broker come back
                 page.evaluate("() => { const now = Date.now; Date.now = () => now() + 61000; }")
                 page.get_by_text("The broker is not back yet").wait_for()
@@ -772,6 +775,29 @@ class SettingsPage(BrowserTest):
             p.tab("all"); p.page.locator("#evq").fill("NOTIFY_SMTP_HOST"); p.do("jump", "links|messages|host")
             p.page.wait_for_function("document.activeElement.id === 'f-links-host'")
             self.assertNotIn("NOTIFY_BACKEND", site.saved())
+            p.close()
+
+    def test_what_is_typed_stays_when_the_page_is_drawn_again(self):
+        """The page draws itself again whenever it hears something new. Another width does that here, at a known moment."""
+        with Site() as site:
+            p, name = Page(self, site, path="#settings/all").ready("sec"), "<ROW>_GIT_IDENTITY_ENABLED"
+
+            def drawn_again():
+                for width in (1000, WIDE[0]):
+                    p.page.evaluate("document.querySelector('#settings-page').firstElementChild.old = true")
+                    p.page.set_viewport_size({"width": width, "height": WIDE[1]})
+                    p.page.wait_for_function("!document.querySelector('#settings-page').firstElementChild.old")
+            kind, switch = p.page.locator("#evk"), p.page.locator("#evi")
+            p.page.locator("#evq").fill(name); p.do("var", name); p.do("varsave", name)
+            p.page.get_by_text("Say which kind of work it is for.").wait_for()
+            self.assertEqual(switch.get_attribute("aria-checked"), "true", "a mistake leaves the switch alone")
+            kind.fill("general"); p.do("varflip", name); drawn_again()
+            self.assertEqual((kind.input_value(), switch.get_attribute("aria-checked")), ("general", "false"))
+            p.do("varsave", name); p.done("GENERAL_GIT_IDENTITY_ENABLED"); self.assertIs(site.saved()["GENERAL_GIT_IDENTITY_ENABLED"], False)
+            p.do("var", name); self.assertEqual(kind.input_value(), "", "the next one starts empty")
+            # a name that is not a chip yet
+            p.tab("work"); p.do("worktab", "limits"); p.fill("limits", "hold", "on ic"); drawn_again()
+            self.assertEqual(p.value("limits", "hold"), "on ic")
             p.close()
 
     def test_a_made_up_provider_needs_no_page_code(self):
@@ -1228,7 +1254,7 @@ class SettingsPage(BrowserTest):
                         self.assertIn(words, said()); self.assertEqual(sheet.locator(".ans [data-a=jump]").get_attribute("data-v") if jump else sheet.locator(".ans [data-a=jump]").count(), jump or 0)
                         if n in ("9104", "9107", "9110"): p.look({"9104": "check-held", "9107": "check-starts", "9110": "check-unsigned"}[n])
                     box = p.page.locator("#chk"); box.fill("http://tickets.example.com/tasks/9114"); sheet.get_by_text("It is closed, and a closed ticket starts nothing.").wait_for()
-                    box.fill("tomato"); p.page.wait_for_function("document.querySelectorAll('[data-a=chk]').length === 1"); self.assertEqual(box.evaluate("e => e === document.activeElement && e.value"), "tomato")
+                    box.fill("tomato"); p.page.wait_for_function("document.querySelectorAll('[data-a=chk]').length === 1"); self.assertEqual(p.page.evaluate("[document.activeElement.id, document.activeElement.value]"), ["chk", "tomato"])     # one step: the page may draw the box again in between
                     box.fill("9999"); sheet.get_by_text("The tracker has no ticket like that.").wait_for()
                     p.do("chk", "9104") if p.at("chk", "9104").count() else (box.fill("9104"), sheet.locator(".ans").wait_for())
                     p.at("jump", "limits||hold").click(); p.page.wait_for_function("location.hash === '#settings/work/limits'")
@@ -1237,6 +1263,23 @@ class SettingsPage(BrowserTest):
             # the same ticket for real: it does what the check said
             for n in (9110, 9113): site.event(n)
             self.assertTrue(until(lambda: len(site.started()) == 1), site.log()); self.assertIn("Look it up", site.started()[0])
+
+    def test_a_ticket_that_waits_for_a_used_up_login(self):
+        """A real run was refused by its login. The next ticket would wait with it, and the check says so."""
+        look = lambda title: {"title": title, "labels": ["eph:research"], "text": ""}
+        with working_site({"9120": look("Look it up"), "9121": look("Look up the other one")}) as site:
+            research = {"id": "research", "match": {"label": "eph:research"}, "prompt": "research/read-only", "capability": "read", "repos": []}
+            site.path.write_text(json.dumps({"version": 1, "settings": site.settings(routes=[research], rows={"research": {"name": "Research"}})}))
+            site.prompts(PROMPTS); site.restart()
+            refusal = json.dumps({"type": "result", "is_error": True, "result": "You've hit your limit. Try again in 3 hours.", "usage": {"input_tokens": 0}})
+            (site.root / "bin/claude").write_text("#!%s\nprint(%r)\n" % (sys.executable, refusal))
+            site.event(9120); self.assertTrue(until(lambda: "LOGIN-WAIT key=vikunja:task:9120" in site.log()), site.log())
+            for size, scheme in ((WIDE, "light"), (NARROW, "light"), (WIDE, "dark"), (NARROW, "dark")):
+                with self.subTest(size=size, scheme=scheme):
+                    p = Page(self, site, size, path="#settings/work", scheme=scheme).ready(); p.do("check"); p.do("chk", "9121")
+                    said = p.page.locator("dialog.fr[open] .ans p"); said.wait_for()
+                    self.assertRegex(said.inner_text(), r"Research takes it, but it waits: the Claude login is used up until (\w+ \d+, )?\d+:\d\d\s[AP]M\.")
+                    p.look("check-login"); p.do("jump", "pick||chain"); p.page.wait_for_function("location.hash === '#settings/models'"); p.close()
 
     def test_the_grey_values_are_what_the_broker_takes(self):
         """Every empty field of every kind shows in grey what a run gets. The broker itself says here what that is. A grey value

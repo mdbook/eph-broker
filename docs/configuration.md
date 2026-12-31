@@ -268,7 +268,8 @@ same fields; what is part of the broker, such as the instructions of a built-in 
   until you ran `eph-broker sign` on the host, see [prompts.md](prompts.md#instructions-written-on-the-page).
 - **Check a ticket** says why a ticket does not start, with a link to the field, or which kind takes it, in which repo and on
   which model. It goes through the code of a real start up to the point where a worktree would be made, and starts, writes and
-  sends nothing. It only knows what the broker runs with now, not what waits for a restart, and it checks tickets of Vikunja.
+  sends nothing. When the login that a run needs is used up, it says which one it waits for and until when. It only knows what
+  the broker runs with now, not what waits for a restart, and it checks tickets of Vikunja.
   For a ticket that names no repo it may ask the model that infers one, if you turned that on. With access rules, a ticket
   whose kind or repo you may not see gets the same answer as one that is not there.
 - **Works in** is set on each repo, under Settings > Repos. The broker checks it against the ticket at every start, and
@@ -319,7 +320,7 @@ gets in, such as `BROKER_ACTIONS_GROUP`, need `broker.roles` too.
 | `GET /actions/setup-import` | What the older files have, where they differ (`conflict`), and what can't be taken over and why |
 | `POST /actions/setup-import` | `{"revision": "...", "hash": "...", "choices": {"CONCURRENCY": "site.conf", "TICK": null}}`. Without a choice the value that counts today is taken, `null` leaves it out |
 | `GET /actions/setup-lists?lists=repos,account` | What the page offers to pick from: `repos`, `folder` (one, `&folder=/srv/repos/x`), `branches` (`&repo=owner/name`), `groups`, `account` (whose token the broker uses), `hosts`, `secrets` (names of the ones that are set), `labels` and `people` (from Vikunja, with `VIKUNJA_URL` and `VIKUNJA_TOKEN`), `kinds` (every kind of work and what counts for it now), `prompts` (which instructions are there, and whether they are signed), `prompt` (the text of one, `&prompt=code/change-proposer`) and `files` (`&pattern=deploy/*`: how many files of each repo it hits). Each list has `items` or an `error` with the reason, so one that fails takes nothing else with it. A repo has `used`, the time of the last run in it, as long as `BROKER_STREAM_ENABLED` is on: only then the broker keeps that |
-| `POST /actions/setup-check` | `{"ticket": "31"}`, a link to a ticket, or words. `ticket`, `stop` (why it does not start, `""` when it does), `detail`, `kind`, `repo` and `model`. For words `list` has the tickets with them in the title. Nothing is saved or started |
+| `POST /actions/setup-check` | `{"ticket": "31"}`, a link to a ticket, or words. `ticket`, `stop` (why it does not start, `""` when it does), `detail`, `kind`, `repo` and `model`. When it waits for a used-up login, `stop` is `login`, `detail` the login, `until` the time in Unix seconds, and `known` is false when the broker guessed that time. For words `list` has the tickets with them in the title. Nothing is saved or started |
 | `POST /actions/setup-test` | `{"name": "github-work"}`: one real call of that connection with the token on the host, or one test message or event for `messages` and `events`. 200 has `says`, 502 an `error` in plain words, never an address, a secret or what the other side sent. It follows no redirect and gives up after some seconds. One test at a time. Only what the broker runs with now is tested: a connection that waits for a restart gets a 409 |
 
 A `POST` checks everything first and then saves all of it or nothing. A 400 has `errors` with a reason for each setting. The

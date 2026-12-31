@@ -3350,16 +3350,22 @@ class CCAdapter(Adapter):
             if n:
                 log.info("LOGIN-WAIT: the models changed, %d waiting run(s) are tried now", n)
 
-    def _wait_if_used_up(self, worker, route):
-        """Before the first turn: every model this run could use is on a login that others wait for already, so it waits
-        with them and nothing is started. Raises WorkerParked then."""
+    def used_up_login(self, worker, route):
+        """The login that a new run on this route has to wait for, "" when it can start: every model it could use is on a
+        login that others wait for already. "Check a ticket" asks this too, so it changes nothing."""
         waits = self.coalescer.login_waits() if self.coalescer is not None else {}
         if not waits:
-            return
+            return ""
         logins = {self._login_of(on) for on in self._candidates(worker, route)}
-        if logins and all(login in waits for login in logins):
-            # without a time: `waits` has guessed ones too, and the queue knows which of them the login really said
-            self._wait_for_login(worker, min(logins, key=waits.get), {})
+        return min(logins, key=waits.get) if logins and all(login in waits for login in logins) else ""
+
+    def _wait_if_used_up(self, worker, route):
+        """Before the first turn: a run whose logins are all used up waits with the others and nothing is started. Raises
+        WorkerParked then."""
+        login = self.used_up_login(worker, route)
+        if login:
+            # without a time: some are guessed, and the queue knows which of them the login really said
+            self._wait_for_login(worker, login, {})
 
     @staticmethod
     def _login_of(route):
@@ -4646,8 +4652,9 @@ class CCAdapter(Adapter):
 
     # ---- what a start does to this host before its worker is there. Each has a name of its own, so that "Check a ticket"
     # (ticket_check.py) can go through the same start without any of it.
-    def _reached(self, step, route, repo=None):
-        """A start got this far: "place", before it looks for its folder, and "cut", before the worktree of `repo`."""
+    def _reached(self, step, route, repo=None, granted=False):
+        """A start got this far: "place", before it looks for its folder, and "cut", before the worktree of `repo`.
+        `granted`, at "place": it gets a live-write grant."""
 
     def _repo_copy(self, catalog, repo):
         return repo_catalog.ensure_clone(catalog, repo)
@@ -5419,7 +5426,7 @@ class CCAdapter(Adapter):
                 or getattr(route, "capability", "") == "mr-review" or bool(
                 getattr(route, "capability", "") in ("code", "general") and _branch
                 and not routing.continue_mr_refusal(_branch, routing.parse_base_branch(routing_text))))
-            self._reached("place", route)
+            self._reached("place", route, granted=infra_grant is not None)
             if getattr(route, "domain", "") == "inbox" or getattr(route, "capability", "read") == "inbox":
                 # SPAWN-TIME fail-closed on an unknown account. Derive the account from
                 # the per-account subject key (coalescer.normalize: "gmail:<account>"); inbox_fact_block

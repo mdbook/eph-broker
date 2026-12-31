@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_drain import C, DrainTests, app, event, needs_mail_and_chat_rows, ticket
 import adapters.cc as cc
 import models
+import ticket_check
 from adapters import codex
 from envelope import EnvelopeParser
 
@@ -226,6 +227,32 @@ class UsedUpLoginTests(Bench, unittest.TestCase):
             with patch.object(cc, "USAGE_CAP_FALLBACK_ENABLED", True), patch.object(cc, "USAGE_CAP_FALLBACK_CHAIN", "x"):
                 self.settle(b2)
             assert self.started[-1][1] == "x" and "vikunja:task:9031" in b2.coalescer.completed
+
+    def test_check_a_ticket_says_what_a_real_start_does(self):
+        table = {"c": {"via": "claude", "model": "claude-sonnet-5"}, "x": {"via": "codex", "model": "gpt-test"}}
+        everybody = SimpleNamespace(rules=None, can=lambda *a, **k: True)
+        check = lambda b, tid: ticket_check.check(b, {"ticket": str(tid)}, everybody)[1]
+        b = self.broker()
+        for words, known in (("You've hit your limit. Try again in 3 hours.", True), (LIMIT, False)):
+            with self.subTest(known=known), patch.object(models, "table", lambda: table), patch.object(models, "not_ready", lambda n: ""), \
+                    patch.object(codex, "codex_model", lambda n: ("gpt-test", "")):
+                first, second = (9034, 9035) if known else (9036, 9037)
+                self.down["claude"] = words
+                assert check(b, second)["stop"] == "", "nobody knows yet that it is used up"
+                b.ingest(event(first))
+                self.settle(b)
+                before = json.dumps(b.coalescer.pending, sort_keys=True, default=str)
+                said, n = check(b, second), len(self.started)
+                assert (said["stop"], said["detail"], said["known"]) == ("login", "claude", known), said
+                assert before == json.dumps(b.coalescer.pending, sort_keys=True, default=str) and not b.coalescer.live, "it only asks"
+                with patch.object(cc, "USAGE_CAP_FALLBACK_ENABLED", True), patch.object(cc, "USAGE_CAP_FALLBACK_CHAIN", "x"):
+                    assert check(b, second)["stop"] == "", "a fallback model on another login takes it"
+                b.ingest(event(second))
+                self.settle(b)
+                p = b.coalescer.pending["vikunja:task:%d" % second]
+                assert (p["waits_for"], round(p["spawn_at"]), bool(p["wait_known"])) == (said["detail"], said["until"], known)
+                assert len(self.started) == n, "it waits without a try, as the check said"
+                b.coalescer.pending.clear()
 
     def test_a_run_that_was_cut_off_in_the_middle_does_not_wait(self):
         """It has worked already, so it ends the way it always did, and counts as a try."""

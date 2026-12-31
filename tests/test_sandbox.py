@@ -1068,6 +1068,29 @@ report["server"] = [attempt("client.env"), attempt("logins/owner.json"), attempt
             for line, path in zip(lines, (secret, folder)):
                 self.assertIn(f"{path} is in {secret.parent}, which the sandbox hides; move it out", line)
 
+    def test_startup_check_names_the_fix_for_a_folder_that_cannot_be_listed(self):
+        """Following the line's advice in its order ends in a launch, not in another refusal."""
+        self.fake_bwrap()
+        secret, folder = self.google_server()
+        row = self.default_row("_INBOX_ROW")
+        paths = json.dumps({"inbox": {"read": [str(secret)], "write": [str(folder)]}})
+        scandir = os.scandir
+        with patch.dict(inbox_accounts.ACCOUNTS, {"owner": inbox_accounts.ACCOUNTS["owner"]}, clear=True):
+            self.unlistable(secret.parent)
+            lines = self.startup_lines([row])
+            self.assertEqual(len(lines), 2)
+            for line, path in zip(lines, (secret, folder)):
+                self.assertIn(f"{path} is hidden: ", line)
+                self.assertLess(line.index(f"setfacl -m u:ACCOUNT:rx {secret.parent}"),
+                                line.index(f"then also add it to {sandbox.MCP_SERVER_PATHS}"))
+            self.assertEqual(self.refusal(row, "owner"), "; ".join(lines))
+            os.environ[sandbox.MCP_SERVER_PATHS] = paths        # the second step alone doesn't help
+            with self.assertRaisesRegex(sandbox.SandboxError, f"enter {secret.parent} but not list it"):
+                sandbox._secret_masks(None, None, None, [str(folder)], [str(secret)], ())
+            secret.parent.chmod(0o755)
+            with patch.object(os, "scandir", scandir):
+                self.assertEqual(self.startup_lines([row]), [])
+
     def test_startup_check_finds_missing_and_hidden_harness_files(self):
         self.fake_bwrap()
         code = self.default_row("_CODE_ROW")
@@ -1898,6 +1921,114 @@ print(json.dumps([[n for n in hidden if read(n)], [n for n in shown if not read(
         self.assertEqual(sandbox._secret_masks(*search, listings=listings), shallow)
         os.environ["WORKER_SANDBOX_SECRET_ROOTS"] = f"{roots}:{self.home / 'a'}"
         self.assertEqual(sandbox._secret_masks(*search, listings=listings), expected)
+
+    def unlistable(self, folder):
+        """Mode 0311: a file in it opens by its name, but nobody can list it. Root still can, so refuse it there."""
+        folder.chmod(0o311)
+        self.addCleanup(folder.chmod, 0o700)
+        if os.geteuid() == 0:
+            scandir = os.scandir
+
+            def refuse(path):
+                if str(path) == str(folder):
+                    raise PermissionError(errno.EACCES, "Permission denied", str(path))
+                return scandir(path)
+            self.patched(os, "scandir", refuse)
+
+    def test_bwrap_folder_that_cannot_be_listed_is_hidden(self):
+        """As a search root and below one. The row's own file stays, under its real name and under a link's."""
+        self.require_bwrap()
+        root, below = self.root / "bots", self.root / "more" / "team"
+        hidden = [root / "chat.env", root / "sub" / "signing-key", below / ".mail-env"]
+        granted, link = root / "row-env", below / "linked-env"
+        for path in (*hidden, granted):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("made-up")
+        link.symlink_to(granted)
+        for folder in (root, below):
+            self.unlistable(folder)
+        os.environ["WORKER_SANDBOX_SECRET_ROOTS"] = f"{root}:{root / 'sub'}:{below.parent}"
+        code = """
+import pathlib, sys
+for name in sys.argv[1:]:
+    try:
+        print(pathlib.Path(name).read_text() or "empty")
+    except OSError:
+        print("hidden")
+"""
+        paths = list(map(str, (*hidden, granted, link)))
+        for visible, last in (((), ["hidden"] * 2), ((str(granted),), ["made-up", "hidden"]),
+                              ((str(link),), ["made-up"] * 2)):
+            with self.subTest(visible=visible):
+                argv = sandbox.wrap([sys.executable, "-c", code, *paths], self.wt, self.git, visible=visible)
+                result = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.split(), ["hidden"] * 3 + last)
+
+    def test_bwrap_granted_link_does_not_get_past_a_hide(self):
+        """Only a folder that can't be listed gets granted files back, and never one whose real file is hidden."""
+        self.require_bwrap()
+        vault, closed, listed = self.root / "vault", self.root / "closed", self.root / "listed"
+        for folder in (vault, closed, listed):
+            folder.mkdir()
+        secret, other, plain = vault / "row-key", self.root / "outside", closed / "row-env"
+        for path in (secret, other, plain):
+            path.write_text("made-up")
+        links = {name: folder / name for name, folder in
+                 (("to-hidden", closed), ("to-outside", closed), ("to-listed", listed))}
+        links["to-hidden"].symlink_to(secret)
+        links["to-outside"].symlink_to(other)
+        links["to-listed"].symlink_to(other)
+        self.unlistable(closed)
+        from adapters import cc
+        self.patched(cc, "_SECRET_FILE_GLOBS", (*cc._SECRET_FILE_GLOBS, f"/{listed}/**"))
+        os.environ["WORKER_SANDBOX_SECRET_ROOTS"] = str(closed)
+        code = """
+import pathlib, sys
+for name in sys.argv[1:]:
+    try:
+        print(pathlib.Path(name).read_text() or "hidden")
+    except OSError:
+        print("hidden")
+"""
+        for hide, granted, expected in (
+                (vault, links["to-hidden"], "hidden"),          # by its folder
+                (secret, links["to-hidden"], "hidden"),         # by itself
+                (plain, plain, "hidden"),
+                (vault, links["to-listed"], "hidden"),          # in a masked folder that can be listed
+                (vault, links["to-outside"], "made-up"),
+                (vault, plain, "made-up")):
+            with self.subTest(hide=hide, granted=granted):
+                os.environ["WORKER_SANDBOX_HIDE"] = str(hide)
+                argv = sandbox.wrap([sys.executable, "-c", code, str(granted), str(secret)], self.wt, self.git,
+                                    visible=(str(granted),))
+                result = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                real = "made-up" if hide == plain else "hidden"     # nothing hides it then
+                self.assertEqual(result.stdout.split(), [expected, real])
+
+    def test_folder_that_cannot_be_listed_but_is_needed_refuses_the_launch(self):
+        self.fake_bwrap()
+        folder = self.root / "bots"
+        (folder / "tool").mkdir(parents=True)
+        self.unlistable(folder)
+        os.environ["WORKER_SANDBOX_SECRET_ROOTS"] = str(folder)
+        result = sandbox.wrap(["worker"], self.wt, None)
+        self.assertIn(("--tmpfs", str(folder)), list(zip(result, result[1:])))
+        with self.assertRaises(sandbox.SandboxError) as caught:
+            sandbox.wrap(["worker"], self.wt, None, readonly_paths=(folder / "tool",))
+        self.assertIn(f"enter {folder} but not list it", str(caught.exception))
+        self.assertIn(f"setfacl -m u:ACCOUNT:rx {folder}", str(caught.exception))
+        os.environ["WORKER_SANDBOX_EXTRA_RO"] = str(folder / "tool")
+        with self.assertRaisesRegex(sandbox.SandboxError, f"enter {folder} but not list it.* needs {folder / 'tool'}"):
+            sandbox.wrap(["worker"], self.wt, None)
+
+    def test_folder_that_is_missing_or_closed_is_not_masked(self):
+        closed = self.root / "closed"
+        closed.mkdir(mode=0)
+        self.addCleanup(closed.chmod, 0o700)
+        os.environ["WORKER_SANDBOX_SECRET_ROOTS"] = f"{closed}:{closed / 'inside'}:{self.root / 'missing'}"
+        self.assertEqual(sandbox._secret_masks(str(self.wt), None, None, [str(self.wt)], [], ()), [])
 
     def test_secret_matcher_agrees_with_the_globs(self):
         from adapters import cc

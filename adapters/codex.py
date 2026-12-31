@@ -243,13 +243,17 @@ class CodexRefused(ValueError):
     CCAdapter._run_worker's except turns it into the alert (fail-closed)."""
 
 
-def codex_sandbox(capability):
-    """Abstract Route.capability -> Codex sandbox mode, or CodexRefused."""
+def codex_sandbox(capability, backend=""):
+    """Abstract Route.capability -> Codex sandbox mode, or CodexRefused. `backend`: the model, whose own "may change code"
+    counts when there is a table of models."""
     sandbox = CODEX_SANDBOXES.get(capability)
     if sandbox is None:
         raise CodexRefused(f"codex adapter refuses capability {capability!r}: honoured are "
                            f"{', '.join(sorted(CODEX_SANDBOXES))} (fail-closed)")
-    if capability == "code" and not _cc._env_flag("CODE_NONCLAUDE_OK"):
+    if capability == "code" and not _cc.models.may_change_code(backend, False, harness="codex"):
+        named = _cc.models.running(backend, harness="codex")
+        if named:
+            raise CodexRefused(f"the model {named[0]!r} may not change code (Settings, Models) (fail-closed)")
         raise CodexRefused("codex adapter refuses capability 'code': a codex turn is non-Claude and "
                            "CODE_NONCLAUDE_OK=1 is not set (fail-closed)")
     return sandbox
@@ -678,27 +682,45 @@ def _item_detail(item, cwd=None, snaps=None):
     return item_detail(item, cwd, snaps, _file_diffs)
 
 
+def _rollout_tail(home, thread_id, tail_bytes):
+    """The last lines of the thread's rollout under the private CODEX_HOME that name a `token_count`, newest first."""
+    if not isinstance(thread_id, str) or not _SESSION_ID_RE.fullmatch(thread_id):
+        return []
+    hits = glob.glob(os.path.join(glob.escape(home), "sessions", "**", f"rollout-*{thread_id}.jsonl"), recursive=True)
+    if not hits:
+        return []
+    try:
+        with open(max(hits, key=os.path.getmtime), "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - tail_bytes))
+            return [raw for raw in reversed(f.read().splitlines()) if b"token_count" in raw]
+    except OSError:
+        return []
+
+
+def rollout_limits(home, thread_id, tail_bytes=262144):
+    """What the Codex login has used of its limits, as the newest `token_count` event of the turn says (`rate_limits`), or
+    None. Never raises, like the context reader below."""
+    try:
+        for raw in _rollout_tail(home, thread_id, tail_bytes):
+            try:
+                limits = json.loads(raw)["payload"].get("rate_limits")
+            except (ValueError, AttributeError, KeyError, TypeError):
+                continue
+            if isinstance(limits, dict):
+                return limits
+    except Exception as e:
+        log.warning("codex limit reader failed for thread %s: %s", thread_id, e)
+    return None
+
+
 def rollout_context_tokens(home, thread_id, tail_bytes=262144):
     """Context size after a codex turn: `last_token_usage` of the newest `token_count` event in the thread's
     rollout under the private CODEX_HOME (the last model request, input includes cached tokens). The `--json`
     `turn.completed` usage is a thread-cumulative sum over every request, not a context size. None when the
     rollout or the event is missing (token rotation is then skipped; the turn limit still applies)."""
     try:
-        if not isinstance(thread_id, str) or not _SESSION_ID_RE.fullmatch(thread_id):
-            return None
-        hits = glob.glob(os.path.join(glob.escape(home), "sessions", "**", f"rollout-*{thread_id}.jsonl"), recursive=True)
-        if not hits:
-            return None
-        try:
-            with open(max(hits, key=os.path.getmtime), "rb") as f:
-                f.seek(0, os.SEEK_END)
-                f.seek(max(0, f.tell() - tail_bytes))
-                lines = f.read().splitlines()
-        except OSError:
-            return None
-        for raw in reversed(lines):
-            if b"token_count" not in raw:
-                continue
+        for raw in _rollout_tail(home, thread_id, tail_bytes):
             try:
                 pl = json.loads(raw).get("payload")
                 last = pl["info"]["last_token_usage"] if pl.get("type") == "token_count" else None
@@ -1126,8 +1148,8 @@ class CodexHarness:
         portcullis = _cc.routing.code_portcullis(agent) if capability == "code" else None
         if getattr(worker, "require_portcullis", False) and portcullis is None:
             raise CodexRefused("canary requires the live code Portcullis gate armed enforce/full")
-        sandbox = codex_sandbox(capability)                                   # refuse BEFORE any launch
         backend = getattr(route, "backend", "") if backend_override is _NO_OVERRIDE else backend_override
+        sandbox = codex_sandbox(capability, backend)                          # refuse BEFORE any launch
         model, effort, model_src = codex_model(backend)
         wall_clock_s = adapter.route_wall_clock(route, capability)
         if wall_clock_override is not None:
@@ -1281,6 +1303,7 @@ class CodexHarness:
             worker.codex_gate_counts = canary_gate_counts(out)    # before the failure return: failed runs report too
         if wrapper.get("session_id") and _SESSION_ID_RE.fullmatch(str(wrapper["session_id"])):
             worker.session_id = wrapper["session_id"]     # kept even on failure: the warm re-prompt resumes it
+            _cc.models.note_codex(rollout_limits(home, worker.session_id))    # a refused turn says it too
         if killed or not wrapper.get("completed") or wrapper.get("error") or proc.returncode != 0:
             log.warning("codex turn key=%s failed (killed=%s completed=%s rc=%s error=%r) -> parse miss", worker.key,
                         killed, wrapper.get("completed"), proc.returncode, (wrapper.get("error") or "")[:200])

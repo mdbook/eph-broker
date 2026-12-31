@@ -216,7 +216,7 @@ class HermesRefused(ValueError):
     process starts; CCAdapter._run_worker's except turns it into the alert (fail-closed)."""
 
 
-def hermes_toolsets(capability):
+def hermes_toolsets(capability, backend=""):
     """Map an abstract Route.capability to a hermes -t list, or raise HermesRefused. mr-review (read-only), write
     and code (all under eph-gate) are honoured; everything else, unknown values included, is REFUSED (stricter than CC's
     fall-back-to-read). code additionally needs CODE_NONCLAUDE_OK=1 at call time (a hermes turn is never Claude;
@@ -226,7 +226,9 @@ def hermes_toolsets(capability):
         raise HermesRefused(
             f"hermes adapter refuses capability {capability!r}: honoured are {', '.join(sorted(HERMES_GRANTS))} "
             f"(inbox needs Gmail MCP)")
-    if capability == "code" and not _cc._env_flag("CODE_NONCLAUDE_OK"):   # same flag parse as the CC gate
+    if capability == "code" and not _cc.models.may_change_code(backend, False):   # the same gate as on Claude Code
+        if _cc.models.find(backend):
+            raise HermesRefused(f"the model {backend!r} may not change code (Settings, Models) (fail-closed)")
         raise HermesRefused("hermes adapter refuses capability 'code': a hermes turn is non-Claude and "
                             "CODE_NONCLAUDE_OK=1 is not set (fail-closed)")
     return list(grant)
@@ -880,11 +882,11 @@ class HermesHarness:
         if not self.hermes_bin:
             raise HermesRefused(f"hermes adapter: binary {HERMES_BIN!r} not found - refusing")
         capability = getattr(route, "capability", "read")
-        toolsets = hermes_toolsets(capability)                                    # refuse BEFORE any launch
+        backend = getattr(route, "backend", "") if backend_override is _NO_OVERRIDE else backend_override
+        toolsets = hermes_toolsets(capability, backend)                           # refuse BEFORE any launch
         if capability in _gate.READ_ONLY_CAPABILITIES and set(toolsets) - {"file", "terminal"}:
             raise HermesRefused(f"hermes adapter: read-only {capability} may only get the file toolset and gated history terminal "
                                 f"(got {toolsets!r}) - refusing (fail-closed)")
-        backend = getattr(route, "backend", "") if backend_override is _NO_OVERRIDE else backend_override
         provider, model, token, overrides = hermes_provider(backend)
         max_turns = adapter.route_max_turns(route, capability)
         wall_clock_s = adapter.route_wall_clock(route, capability)

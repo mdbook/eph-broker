@@ -17,6 +17,7 @@ import json, logging, os, re, subprocess, sys, threading
 
 import access_file
 import config_paths
+import models
 import settings_file
 import settings_table as table
 import site_env
@@ -45,6 +46,7 @@ def secret_names():
     for name, setting in table.SETTINGS.items():
         if setting.where == "secret" and name != "VIKUNJA_TOKEN":
             names |= set(_VARIABLE.findall(os.environ.get(name) or setting.default or ""))
+    names |= set(models.allowed_secrets())
     return names & set(os.environ)
 
 
@@ -135,7 +137,7 @@ class Older:
             source, found = broker, self.doc[part]
         elif part in ("model_denylist", "hold_labels", "capabilities", "trackers"):
             return "", None                     # these are only there
-        elif part in ("rows", "row_concurrency", "repo_model_pins", "trusted_creators"):
+        elif part in ("rows", "row_concurrency", "repo_model_pins", "trusted_creators", "models"):
             source, found, dot, key = os.path.basename(self.overrides), _json_file(self.overrides), ".", part
         elif part == "routes":
             source, found, dot, key = os.path.basename(self.routes), _json_file(self.routes), ".", part
@@ -218,7 +220,7 @@ def view(broker):
     refused = problems(broker, saved, older.doc) if saved and not FILE.problem else {}
     saves = [{k: s.get(k) for k in ("at", "who", "names")} for s in reversed(FILE.undoable())]
     now = {s["name"]: s.get("value") for s in settings}
-    return {"ok": True, "revision": FILE.revision, "settings": settings, "undo": saves,
+    return {"ok": True, "revision": FILE.revision, "settings": settings, "undo": saves, "models": hide(models.view(), secrets),
             "connections": hide(settings_links.view(now.get, merged.get("trackers")), secrets),
             "file": {"state": "broken" if FILE.problem else "missing" if FILE.values is None else "refused" if refused else "ok",
                      "problem": FILE.problem, "refused": hide(refused, secrets), "writable": FILE.writable()}}
@@ -275,6 +277,43 @@ def problems(broker, values, doc):
     """{setting: why} for settings that the running broker would refuse, with `doc` as the broker config below them."""
     if getattr(broker, "runtime_settings", None) is None:
         return {}
+    from routing_overrides import OVERRIDES
+    table_now = values.get("models", (_json_file(OVERRIDES.path) or {}).get("models"))
+    with models.trial(table_now):               # the other settings name models of the table that would count then
+        out = _problems(broker, values, doc)
+        return out if out else _model_problems(broker, values)
+
+
+def _model_problems(broker, values):
+    """{setting: why} for a model that something still uses, and that is switched off or not there any more. The names in
+    `rows` and `repo_model_pins` that don't exist are found by their own check."""
+    import routing
+    out, now = {}, models.table()
+    fixed = values.get("NATIVE_FALLBACK_MODEL", broker.runtime_settings.defaults["NATIVE_FALLBACK_MODEL"])
+    try:
+        routing.check_default_model(str(fixed), now is not None)
+    except ValueError as e:
+        out["NATIVE_FALLBACK_MODEL"] = str(e)
+    if now is None:
+        return out
+    chain = [n.strip() for n in str(values.get("USAGE_CAP_FALLBACK_CHAIN", "")).split(",") if n.strip()]
+    for name in chain:
+        if models.find(name) is None:
+            out["USAGE_CAP_FALLBACK_CHAIN"] = "%s is not the name of a model" % name[:80]
+    pins = [(pattern, pin) for pattern, pin in values.get("repo_model_pins", {}).items()]
+    used = [(name, "the fallback models") for name in chain]
+    used += [(name, "the repo " + pattern) for pattern, pin in pins for name in (pin.values() if isinstance(pin, dict) else [pin])]
+    used += [(fields[f], "the row " + row) for row, fields in values.get("rows", {}).items()
+             for f in ("backend", "model_pin", "model") if fields.get(f)]
+    used += [(r["model"], "the row %s" % r.get("id")) for r in values.get("routes", []) if isinstance(r, dict) and r.get("model")]
+    for name, by in used:
+        hit = models.find(name)
+        if hit and models.off_problem(hit[0]):
+            out["models"] = "%s is still in use by %s. Pick another model there first" % (name, by)
+    return out
+
+
+def _problems(broker, values, doc):
     out = {name: why for name, why in ((n, _part_problem(broker, n, v, values)) for n, v in values.items()
                                        if not table.in_environment(n)) if why}
     out.update(broker.runtime_settings.problems(site_env.with_saved(doc, values)))
@@ -442,8 +481,10 @@ def show(handler, broker, asked):
 
 
 def change(handler, broker, asked):
-    """POST /actions/setup, -undo, -import and -test. The caller is checked already (access_gate.py)."""
+    """POST /actions/setup, -undo and -import, and -test and -model-test, which save nothing. The caller is checked already
+    (access_gate.py)."""
     import actions
+    import model_test
     import settings_import
     import settings_links
     raw = handler._body()
@@ -458,7 +499,8 @@ def change(handler, broker, asked):
         actions.audit(asked.user, verb, "-", "bad-json")
         return handler._reply(400, {"ok": False, "error": "body must be a JSON object"})
     may_roles = asked.rules is None or asked.can("broker.roles")
-    do = {"setup": save, "setup-undo": undo, "setup-import": settings_import.save, "setup-test": settings_links.test}[verb]
+    do = {"setup": save, "setup-undo": undo, "setup-import": settings_import.save, "setup-test": settings_links.test,
+          "setup-model-test": model_test.answer}[verb]
     try:
         code, out = do(broker, body, asked.user, may_roles)
     except BaseException as e:

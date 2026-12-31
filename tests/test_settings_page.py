@@ -547,6 +547,11 @@ class SettingsPage(BrowserTest):
             self.assertEqual(now["windows"]["initial"]["vikunja:task"], 1000)
             p.again(); p.ready("setflip")
             self.assertEqual([p.value("limits", f) for f in ("all", "time", "r1")], ["1000", "1000", "1000"])
+            for bad in (".", "5.", ".8.1", "1.,000"):
+                p.fill("limits", "time", bad); p.do("setsave", "limits")
+                self.assertIn("This has to be a", p.page.locator('[data-fk="limits|time"] .err').inner_text(), bad)
+            p.fill("limits", "time", ".8"); p.save("limits")          # the zero in front is not needed
+            self.assertEqual((site.saved()["constraints.wall_clock_s"], p.value("limits", "time")), (48, "0.8"))
             p.tab("modules"); p.do("setsel", "usage"); p.fill("modules", "streams", "1,000"); p.save("modules")
             self.assertEqual(site.saved()["BROKER_MODULE_USAGE_MAX_STREAMS"], 1000)
             p.tab("all"); p.page.locator("#evq").fill("MAX_COMPLETED"); p.do("var", "MAX_COMPLETED")
@@ -571,7 +576,7 @@ class SettingsPage(BrowserTest):
             find = lambda name: (p.page.locator("#evq").fill(name), p.do("var", name))
             find("CD_RETRY_MAX"); p.page.locator("#evi").fill("30"); p.page.keyboard.press("Enter"); p.done("Saved: changed CD_RETRY_MAX")
             find("REPO_INFER_SHADOW"); p.do("varflip", "REPO_INFER_SHADOW"); p.do("varsave", "REPO_INFER_SHADOW"); p.done("REPO_INFER_SHADOW")
-            find("USAGE_CAP_FALLBACK_CHAIN"); p.page.locator("#evi").fill("sonnet"); p.do("varsave", "USAGE_CAP_FALLBACK_CHAIN"); p.done("USAGE_CAP_FALLBACK_CHAIN")
+            find("MODEL_BARE_LABELS"); p.page.locator("#evi").fill("sonnet"); p.do("varsave", "MODEL_BARE_LABELS"); p.done("MODEL_BARE_LABELS")
             find("model_denylist"); p.page.locator("#evi").fill("old-one, older-one"); p.do("varsave", "model_denylist"); p.done("model_denylist")
             find("deploy-paths"); p.page.locator("#evi").fill('{"a/b": '); p.do("varsave", "deploy-paths")
             p.page.get_by_text("This isn’t valid JSON yet.").wait_for()
@@ -582,7 +587,7 @@ class SettingsPage(BrowserTest):
             find("TICK"); p.page.locator("#evi").fill("0"); p.do("varsave", "TICK"); p.page.locator(".eve .err").wait_for()
             self.assertIn("more than 0", p.page.locator(".eve .err").inner_text())
             site.restart(); p.again(); p.ready("sec")
-            want = {"CD_RETRY_MAX": 30, "REPO_INFER_SHADOW": not settings_table.find("REPO_INFER_SHADOW").default, "USAGE_CAP_FALLBACK_CHAIN": "sonnet",
+            want = {"CD_RETRY_MAX": 30, "REPO_INFER_SHADOW": not settings_table.find("REPO_INFER_SHADOW").default, "MODEL_BARE_LABELS": "sonnet",
                     "model_denylist": ["old-one", "older-one"], "deploy-paths": {"a/b": {"no_deploy_paths": ["docs/*"]}}, "GENERAL_GIT_IDENTITY_ENABLED": False}
             now = site.saved()
             self.assertEqual({k: now.get(k) for k in want}, want)
@@ -1119,7 +1124,7 @@ class SettingsPage(BrowserTest):
             hosts = {n for n, s in settings_table.SETTINGS.items() if settings_table.on_host(s)}
             self.assertEqual([n for n, at in places if at and n in hosts], [], "no form for what only the host may change")
             p.close()
-        for name in ("settings.js", "settings.css", "settings-data.js", "settings-names.js", "settings-work.js"):
+        for name in ("settings.js", "settings.css", "settings-data.js", "settings-models.js", "settings-names.js", "settings-work.js"):
             self.assertIn(name, web_files.NAMES)
 
 

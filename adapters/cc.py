@@ -53,6 +53,7 @@ from worktree import KEEP_REPO_INSTRUCTIONS   # charters stay in the checkout: t
 from worktree import CutShaMismatch      # Review worktree could not be cut at the MR head
 from worktree import push_home_repo      # fast-forward push of the inbox workers' own repo
 from worktree import LeftoverWorktree    # an earlier run's folder is in the way: no fetch or branch problem
+import models           # the table of models: what a backend name means, who may use it, what is used up
 import inbox_accounts   # spawn-time fail-closed account gate (inbox_fact_block / UnknownInboxAccount)
 import places            # which kind and repo a run belongs to, for the access rules
 import routing   # general worker: spawn-time repo-allowlist gate (general_repo_allowed)
@@ -593,26 +594,43 @@ def _load_local_backend(b):
     return model, kept, b.get("effort")
 
 
-def _backend_entry(name):
-    """Raw dict entry for `name` in SPAWN_MODELS_JSON, or None if empty/unknown/unreadable. The ONE place
-    that opens the registry file; shared by load_backend and _is_local_backend so they can never
-    disagree about what a given backend name resolves to."""
-    if not name:
-        return None
+def _registry():
+    """The backends of SPAWN_MODELS_JSON, {} when unreadable. The ONE place that opens the registry file."""
     try:
         with open(SPAWN_MODELS_JSON) as f:
-            return json.load(f).get("backends", {}).get(name)
-    except (OSError, ValueError):
+            found = json.load(f).get("backends", {})
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return found if isinstance(found, dict) else {}
+
+
+def _registry_entry(name):
+    return _registry().get(name) if name else None
+
+
+def _registry_names():
+    return sorted(_registry())
+
+
+def _backend_entry(name):
+    """The dict entry for a backend name, or None if empty/unknown/unreadable: from the table of models (models.py) when
+    there is one, else as it is in the spawn registry. Shared by load_backend and _is_local_backend so they can never
+    disagree about what a given backend name resolves to. With a table, "claude" is the Claude login of the host and no
+    entry, even when an entry is also called claude in tickets: the exact model is the one of the route."""
+    if not name:
         return None
+    if models.table() is None:
+        return _registry_entry(name)
+    return models.backend(name) if name != "claude" else None
 
 
 def _is_local_backend(name):
-    """True iff `name` resolves to a `kind:"local"` registry entry
+    """True iff `name` resolves to a `kind:"local"` registry entry or a model that the table calls slow
     (today vLLM-Main, vLLM-Fast): the slow-model rung _one_turn/hermes.one_turn widen the wall-clock for.
     FAIL-SAFE: an empty/unknown/unresolvable name is never local, so a typo or an unreadable registry can
     only ever leave a turn at its UNSCALED (shorter) wall-clock, never silently stretch one that isn't local."""
     b = _backend_entry(name)
-    return bool(b) and b.get("kind") == "local"
+    return bool(b) and (b.get("kind") == "local" or b.get("slow") is True)
 
 
 def load_backend(name):
@@ -622,15 +640,22 @@ def load_backend(name):
     b = _backend_entry(name)
     if b and b.get("kind") == "local":                     # vLLM rung: recipe from the env-file
         return _load_local_backend(b)
+    if b and b.get("kind") == "claude":                    # a model of the table on the login of the host: no variables
+        return b["model"], {}, b.get("effort")
     if not b or b.get("kind") != "cloud" or not b.get("model") or not b.get("base_url"):
         return None, {}, None
     model = b["model"]
+    key = models.auth(b) if "secret" in b else {}          # a model of the table names its secret, a registry entry a file
+    if key is None:
+        log.warning("backend %r: %s", name, models.not_ready(name) or "its secret can't be used")
+        return None, {}, None
     env = {
         "ANTHROPIC_BASE_URL": b["base_url"],
         # map EVERY tier to the one pinned route so CC's small-model (title/haiku) calls hit a litellm-known id
         "ANTHROPIC_DEFAULT_OPUS_MODEL": model,
         "ANTHROPIC_DEFAULT_SONNET_MODEL": model,
         "ANTHROPIC_DEFAULT_HAIKU_MODEL": model,
+        **key,
     }
     if b.get("context_tokens"):
         env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(b["context_tokens"])
@@ -5711,6 +5736,8 @@ class CCAdapter(Adapter):
                     routing.resolve_mr_review_tier(route, diff, repo=mr_review.get("project"),
                                                    tier_cfg=self._cd_tier_cfg()))
                 if model_override is None:
+                    if models.table() is not None and _backend != route.backend:     # another model, maybe another harness
+                        route.adapter = routing.row_harness(routing._MR_REVIEW_ROW.effective_template(), _backend)
                     route.model, route.backend, route.backend_pinned = _model, _backend, _backend_pinned
                 log.info("mr-review tier key=%s run_id=%s: tier=%s (%s) model=%s backend=%s prompt_class=%s",
                          key, run_id, _tier, _tier_reason, route.model, route.backend or "native",
@@ -5887,10 +5914,10 @@ class CCAdapter(Adapter):
                 if env is None and _review_killed(worker, route):
                     review_skipped = True                 # no verdict -> re-armable
                     worker.done = True                    # nothing to follow up on: settle now
-                    self._note_review_timed_out(mr_review, run_id, worker, harness=getattr(route, "adapter", "cc"))
+                    self._note_review_timed_out(mr_review, run_id, worker, harness=self._harness_of(worker, route))
                 else:
                     self._post_mr_verdict(mr_review, run_id, env,   # MR note (reviewer is cred-free; seed only)
-                                          harness=getattr(route, "adapter", "cc"))   # From the route
+                                          harness=self._harness_of(worker, route))   # From the route
             if not worker.api_overloaded and not worker.done:  # Retiring runs settle without accepting forwards
                 self._advertise_idle(key)                # seed turn-boundary: mark open_idle
             # Warm-worker command loop (one turn at a time; a single CC session can't run two turns).
@@ -6001,7 +6028,7 @@ class CCAdapter(Adapter):
                             try:
                                 self._mr_note_poster(mr_iteration["project"], mr_iteration["mr_iid"],
                                                      gitlab_mr.break_refs(worker.last_summary or "Follow-up committed."),
-                                                     run_id, harness=getattr(route, "adapter", "cc"))
+                                                     run_id, harness=self._harness_of(worker, route))
                             except Exception as e:
                                 log.warning("MR iteration summary note failed key=%s: %s", key, e)
                             review_event = {**mr_iteration, "source": "mr", "event_name": "mr.opened",
@@ -6319,13 +6346,21 @@ class CCAdapter(Adapter):
         # disabled, this is byte-identical to the plain single-dispatch path. A codex row never takes the chain: it
         # runs on its own ChatGPT login (not the Anthropic subscription the chain protects), and its `codex`-only
         # registry entry would read as unresolvable there.
-        if USAGE_CAP_FALLBACK_ENABLED and getattr(route, "adapter", "cc") != "codex":
+        #
+        # With a table of models any model can be the first one or a fallback, a Codex one too, so all of them take the
+        # chain. A worker that moved on stays on the model that owns its session.
+        tabled = USAGE_CAP_FALLBACK_ENABLED and models.table() is not None
+        if tabled:
+            route = self._route_of_session(worker, route)
+        if tabled or USAGE_CAP_FALLBACK_ENABLED and getattr(route, "adapter", "cc") != "codex":
             result, exhausted = self._dispatch_with_fallback(
                 worker, route, system_prompt, prompt_text, resume, run_id)
             if result is None and exhausted:
                 return None
         else:
             result = self._one_turn(worker, route, system_prompt, prompt_text, resume)
+        if tabled:                                       # the run may be on a fallback now, with another harness
+            route = self._route_of_session(worker, route)
         failure = self._inbox_failure(worker, route, run_id)
         if failure is not None:
             return failure
@@ -6373,7 +6408,7 @@ class CCAdapter(Adapter):
                 if not _detect_api_overload(getattr(worker, "last_output", None)):
                     break                                # a real parse miss now -> the warm re-prompt below
             else:
-                self._api_overload_giveup(worker, run_id, len(delays))
+                self._api_overload_giveup(worker, run_id, len(delays), route)
                 return None
             if getattr(worker, "done", False):
                 return None
@@ -6467,20 +6502,25 @@ class CCAdapter(Adapter):
             "session_id": worker.session_id, "tokens": worker.inbox_input_tokens,
             "run_id": run_id, "harness": getattr(route, "adapter", "cc")}
 
-    def _api_overload_giveup(self, worker, run_id, n):
+    def _api_overload_giveup(self, worker, run_id, n, route):
         """Every 429/529 back-off retry failed. Flag the worker (so _run_worker exits WITHOUT stamping the
         subject completed), post ONE ticket comment and send the alert ONCE. Never raises into the turn."""
         worker.api_overloaded = True
+        backend = getattr(worker, "last_backend", getattr(route, "backend", ""))
+        what = "Anthropic API"
+        if self._harness_of(worker, route) != "cc" or not self._backend_first_party(backend):
+            name = getattr(worker, "model", "") if self._backend_native(backend) else backend
+            what = f"Model {name}" if name else "Model server"
         log.error("API overload: %d back-off retr%s exhausted key=%s run_id=%s -> exiting un-stamped",
                   n, "y" if n == 1 else "ies", worker.key, run_id)
         self._post_ticket_note(worker.key, (
-            "<p><b>⚠️ Anthropic API overloaded:</b> the worker could not run - every turn failed with a "
+            f"<p><b>⚠️ {html.escape(what)} overloaded:</b> the worker could not run - every turn failed with a "
             f"transient API error (HTTP 429/529) across {n} back-off retr{'y' if n == 1 else 'ies'}. "
             "No work was done. The ticket was left <b>re-armable</b>: re-trigger it (e.g. update the ticket) "
             "once the API recovers and a fresh worker will spawn.</p>"), run_id)
         link = self._ticket_link(tickets.ref_from_key(worker.key))
         try:
-            self._alert_ops(f"worker {worker.key} run_id={run_id}{link}: Anthropic API overloaded (429/529) after "
+            self._alert_ops(f"worker {worker.key} run_id={run_id}{link}: {what} overloaded (429/529) after "
                             f"{n} back-off retries - left un-stamped (re-armable)", subject=f"worker:{worker.key}")
         except Exception as e:                           # never let an alert failure wedge the worker
             log.warning("api-overload ops alert failed key=%s: %s", worker.key, e)
@@ -6501,6 +6541,8 @@ class CCAdapter(Adapter):
         if self._backend_native(be):
             return True
         b = _backend_entry(be)
+        if b and b.get("kind") == "claude":
+            return True
         if not b or b.get("kind") != "cloud":
             return False
         try:
@@ -6542,6 +6584,8 @@ class CCAdapter(Adapter):
         DETECTED, not just that a retry happened."""
         if getattr(worker, "done", False):
             return None, False
+        if models.table() is not None:
+            return self._dispatch_on_models(worker, route, system_prompt, prompt_text, resume, run_id)
         chain = self._usage_cap_chain(route)
         tried, last, ran = [], None, 0
         for be in chain:
@@ -6565,6 +6609,95 @@ class CCAdapter(Adapter):
                         label, worker.key, run_id)
         self._loud_fail_all_backends(worker, route, run_id, tried)
         return last, True
+
+    @staticmethod
+    def _route_of_session(worker, route):
+        """`route` on the fallback model that this worker moved to, the route itself while it is on its first model."""
+        backend, model, adapter = getattr(worker, "moved_to", None) or (route.backend, route.model, route.adapter)
+        return route if backend == route.backend else routing.replace(
+            route, backend=backend, model=model, adapter=adapter, env=dict(route.env), publish=dict(route.publish))
+
+    @staticmethod
+    def _harness_of(worker, route):
+        """The harness that really ran: that of the fallback model when the worker moved to one, else the route's."""
+        moved = getattr(worker, "moved_to", None)
+        return moved[2] if moved else getattr(route, "adapter", "cc")
+
+    def _fallback_route(self, worker, route, name):
+        """(route on the fallback model `name`, ""), or (None, why this worker can't go on with it). Everything but the
+        model and its harness stays as it is, so a fallback never may more than the model before it."""
+        hit = models.find(name)
+        why = models.not_ready(name)
+        if why:
+            return None, why
+        harness = routing._model_adapter(hit[0])
+        out = routing.replace(route, backend=hit[0], model=hit[1]["model"], adapter=harness, env=dict(route.env),
+                      publish=dict(route.publish))
+        capability = getattr(route, "capability", "read")
+        try:
+            routing._check_site_capability_adapter(out, harness, "fallback model")
+            if getattr(route, "browser_mcp_config", "") and harness != "cc":
+                raise ValueError("its browser needs Claude Code")
+            if capability == "code" and not models.may_change_code(hit[0], self._backend_first_party(hit[0])):
+                raise ValueError("it may not change code")
+            if getattr(worker, "write_grant_path", None) and harness != getattr(route, "adapter", "cc"):
+                raise ValueError("a run with a granted write stays in its harness")
+            if harness == "codex":
+                from .codex import codex_model, codex_sandbox
+                codex_sandbox(capability, hit[0])
+                codex_model(hit[0])
+            elif harness == "hermes":
+                from .hermes import hermes_provider, hermes_toolsets
+                hermes_toolsets(capability, hit[0])
+                hermes_provider(hit[0])
+            elif load_backend(hit[0])[0] is None:
+                raise ValueError("it can't be reached with what the host has")
+        except ValueError as e:
+            return None, str(e)
+        return out, ""
+
+    def _dispatch_on_models(self, worker, route, system_prompt, prompt_text, resume, run_id):
+        """_dispatch_with_fallback for a broker with a table of models: the model of the run first, then the fallback models
+        in their order, each at most once. Models on the same login run out together, so when one of them is refused, or the
+        broker reads that the login is at its limit, the others on it are skipped. A rung brings its own harness."""
+        fixed = bool(getattr(route, "repo_model_pin", ""))         # a repo with its own model never switches
+        names = [] if fixed else [n.strip() for n in (USAGE_CAP_FALLBACK_CHAIN or "").split(",") if n.strip()]
+        rungs, seen = [route], {route.backend}
+        for name in names:
+            hit = models.find(name)
+            if hit and hit[0] in seen:
+                continue
+            on, why = self._fallback_route(worker, route, name)
+            if on is None:
+                log.warning("fallback model %r skipped: key=%s: %s", name, worker.key, why)
+                continue
+            seen.add(on.backend)
+            rungs.append(on)
+        out_of = {login for login in models.LOGINS if models.login_used_up(login)}
+        if all(models.login_of(on.backend) in out_of for on in rungs):
+            out_of = set()                                         # nothing else to go to: try it, it may still work
+        tried, result = [], None
+        for on in rungs:
+            login = models.login_of(on.backend)
+            if login in out_of:
+                log.info("model %s skipped: key=%s, its %s login is used up", on.backend, worker.key, login)
+                continue
+            if tried:                                              # another model can't resume the session before it
+                worker.session_id, worker.context_tokens = None, None
+            keeps = resume and on is route
+            result = self._one_turn(worker, on, system_prompt, prompt_text, keeps)
+            tried.append(on.backend)
+            raw = getattr(worker, "last_output", None)
+            if result is not None or getattr(worker, "done", False) or not (models.used_up(raw) or _detect_usage_cap(raw)):
+                worker.last_backend = on.backend
+                if on is not route:
+                    worker.moved_to = (on.backend, on.model, on.adapter)
+                return result, False
+            log.warning("model %s is used up: key=%s run_id=%s -> next fallback model", on.backend, worker.key, run_id)
+            if login:
+                out_of.add(login)
+        self._loud_fail_all_backends(worker, route, run_id, tried)
+        return result, True
 
     def _loud_fail_all_backends(self, worker, route, run_id, tried):
         """LOUD failure when the whole chain is exhausted: escalate via the wired alert sinks (envelope_parser.
@@ -6687,6 +6820,12 @@ class CCAdapter(Adapter):
         # hands the harness step to adapters/hermes.py (same Worker fields, caps, envelope parser, sinks); any
         # other value raises, and _run_worker's except sends an alert (fail-closed; Route already rejects it at load).
         harness = getattr(route, "adapter", "cc")
+        if models.table() is not None:
+            used = getattr(route, "backend", "") if backend_override is _NO_OVERRIDE else backend_override
+            off = models.off_problem(used, getattr(route, "model", ""), harness)
+            if off:                                      # like model_denylist: never another model in its place
+                raise site_env.ModelDenied(off + "; no worker launched (fail-closed)")
+            routing._check_site_capability_adapter(route, harness, f"model {used!r}")
         # A bad Portcullis 0.3 setting refuses every code turn, also one that would not call the hook (hermes, a
         # non-native backend): it must never look like a quiet fallback to the legacy grant.
         portcullis_03 = routing.code_portcullis_03() if capability == "code" else None
@@ -6772,7 +6911,10 @@ class CCAdapter(Adapter):
         # except, which alerts; nothing spawned) so this can't be mistaken for a resolvable-but-skipped rung.
         # A first-party api.anthropic.com registry backend (claude-api) has native-Anthropic trust (real
         # classifier, no bypass) so it is not "non-native" for this refusal; deepseek & co. still are.
-        if capability == "code" and not self._backend_first_party(_backend) and not _env_flag("CODE_NONCLAUDE_OK"):
+        if capability == "code" and not models.may_change_code(_backend, self._backend_first_party(_backend), route.model):
+            named = models.running(_backend, route.model)
+            if named:
+                raise ValueError(f"the model {named[0]!r} may not change code (Settings, Models) (fail-closed)")
             raise ValueError(
                 f"code capability refuses non-native backend {_backend!r} (fail-closed): its test-runner "
                 f"grant is arbitrary exec as the broker UID, which a non-Anthropic backend's different trust "
@@ -6795,7 +6937,7 @@ class CCAdapter(Adapter):
                 # unresolvable rungs itself, so it never lands here.
                 raise ValueError(f"route backend {_backend!r} not resolvable in {SPAWN_MODELS_JSON} - "
                                  f"refusing to fall back to native Anthropic (fail-closed)")
-            else:
+            elif not (self._backend_native(_backend) and models.table() is not None):    # there it is the login itself
                 log.warning("route backend %r not resolvable in %s -> falling back to %s / default backend",
                             _backend, SPAWN_MODELS_JSON, route.model)
         if capability == "inbox":

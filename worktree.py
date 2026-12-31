@@ -389,6 +389,9 @@ def _push_url_rewritten(path, url):
 # recorded (so the rest of a planted gitdir config never loads either). RESIDUAL (repo-local config the worker
 # can still plant with exec, e.g. config.worktree filter.*.clean): docs/security-residual-same-uid.md.
 _NO_REPO_CODE = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")
+# A fetch or commit can start `git gc --auto`, which prunes worktree entries by itself: those older than three months
+# whose folder is not visible from here. That can be somebody's checkout on another machine (WorktreeManager._drop).
+KEEP_ENTRIES = ("-c", "gc.worktreePruneExpire=never")
 _NO_EXT_DIFF = ("--no-ext-diff", "--no-textconv")        # a planted diff.external / textconv never runs
 # Fix round 6 (M2): a committed .gitmodules `ignore = all` for a submodule (or a repo-local
 # `diff.ignoreSubmodules=all`) makes plain `git diff` drop that path's ENTIRE diff entry - not just its
@@ -508,8 +511,8 @@ def _wt_identity_args(env=None):
 
 def _wt_argv(path, *args):
     """Argv for a direct subprocess git call in a worker worktree (run it with env=_wt_env(path)):
-    scoped safe.directory (the global list is not loaded under _wt_env) + _NO_REPO_CODE."""
-    return ["git", "-c", f"safe.directory={path}", *_NO_REPO_CODE, "-C", path, *args]
+    scoped safe.directory (the global list is not loaded under _wt_env) + _NO_REPO_CODE + KEEP_ENTRIES."""
+    return ["git", "-c", f"safe.directory={path}", *_NO_REPO_CODE, *KEEP_ENTRIES, "-C", path, *args]
 
 
 def _git(repo, *args, check=True, env=None, timeout=None):
@@ -526,9 +529,9 @@ def _git(repo, *args, check=True, env=None, timeout=None):
     global list per task is worse than scoping the exception to the one path in hand. This grants the
     exception to a path the broker itself just created or resolved, no broader than the call it wraps.
 
-    Also carries _NO_REPO_CODE: the broker never runs repo hooks / an fsmonitor command. Callers in a
-    worker worktree pass env=_wt_env(path)."""
-    r = subprocess.run(["git", "-c", f"safe.directory={repo}", *_NO_REPO_CODE, "-C", repo, *args],
+    Also carries _NO_REPO_CODE: the broker never runs repo hooks / an fsmonitor command, and KEEP_ENTRIES.
+    Callers in a worker worktree pass env=_wt_env(path)."""
+    r = subprocess.run(["git", "-c", f"safe.directory={repo}", *_NO_REPO_CODE, *KEEP_ENTRIES, "-C", repo, *args],
                        check=check, capture_output=True, text=True, env=env, timeout=timeout)
     return r.stdout.strip()
 
@@ -770,21 +773,11 @@ class WorktreeManager:
         os.makedirs(root, exist_ok=True)
         path = self.path_for(key, root)
         sandbox.checkouts.add(os.path.realpath(path))    # before it exists: other launches must not search it
-        # Make setup IDEMPOTENT. A
-        # KILLED prior run can leave a stale worktree DIR and/or a stale `.git/worktrees` REGISTRATION for
-        # this path; the next `git worktree add` then dies exit-128 ("already exists" / "missing but
-        # registered"). Prune dead registrations on the base repo, then force-remove THIS specific worktree
-        # (registered -> `git worktree remove --force`), then rm any leftover dir. SCOPED to the one per-key
-        # path in hand, never another worktree, never the base checkout. check=False: nothing-to-prune /
-        # not-registered are normal (idempotent no-ops). Uses `repo` (the resolved base), so it is correct for
+        # Make setup IDEMPOTENT. A KILLED prior run can leave a stale worktree DIR and/or a stale
+        # `.git/worktrees` REGISTRATION for this path; the next `git worktree add` then dies exit-128
+        # ("already exists" / "missing but registered"). Uses `repo` (the resolved base), so it is correct for
         # a code/wiki route whose repo differs from self.base_repo.
-        subprocess.run(["git", "-c", f"safe.directory={repo}", "-C", repo, "worktree", "prune"],
-                       check=False, capture_output=True, text=True)
-        subprocess.run(["git", "-c", f"safe.directory={repo}", "-C", repo,
-                        "worktree", "remove", "--force", path],
-                       check=False, capture_output=True, text=True)
-        if os.path.exists(path):
-            shutil.rmtree(path, ignore_errors=True)
+        self._drop(repo, path)
         if os.path.lexists(path):
             raise LeftoverWorktree(path)
         self._made.pop(key, None)                # drop any stale in-process tracking for this key
@@ -840,6 +833,26 @@ class WorktreeManager:
         return path
 
     @staticmethod
+    def _drop(repo, path):
+        """Remove the worktree at exactly `path`: its folder and its entry in `repo`, whichever of them exist.
+
+        Never `git worktree prune`: the repo can be shared with another account or another machine, and prune drops
+        every entry whose folder is not visible from here, running or not.
+        """
+        # The form git records. Only the parent is resolved: a link at `path` itself could lead to another checkout,
+        # and git would remove that one.
+        parent, name = os.path.split(os.path.abspath(path))
+        exact = os.path.join(os.path.realpath(parent), name)
+        # Twice: git refuses a folder whose .git file is gone or changed, and takes the entry once the folder is gone.
+        for _ in range(2):
+            if repo and not os.path.islink(exact):
+                # --force: the tree is dirty, we stripped tracked charter files. check=False: often not registered.
+                _git(repo, "worktree", "remove", "--force", exact, check=False)
+            if not os.path.exists(path):
+                break
+            shutil.rmtree(path, ignore_errors=True)
+
+    @staticmethod
     def _add(repo, path, *ref):
         """`git worktree add`. The folder can also come back during the fetch, after the cleanup looked."""
         try:
@@ -857,11 +870,7 @@ class WorktreeManager:
         self._wip_skipped.pop(key, None)
         import repo_companions
         repo_companions.prepare_remove(path)
-        # `--force` because we stripped tracked charter files (dirty worktree).
-        subprocess.run(["git", "-C", repo, "worktree", "remove", "--force", path],
-                       capture_output=True, text=True)
-        if os.path.exists(path):
-            shutil.rmtree(path, ignore_errors=True)
+        self._drop(repo, path)
         sandbox.checkouts.discard(os.path.realpath(path))
 
     def _policy_repo(self, key, repo):

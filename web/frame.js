@@ -44,7 +44,7 @@ export function frame(host, {draw, acts, drawn = () => {}}){
   function menu(button, list, cur, then, search, make = ''){
     const find1 = make ? 'Find, or type a new one' : 'Find';
     top().append(pop); done = then; from = {a: button.dataset.a, v: button.dataset.v};
-    pop.innerHTML = (make || search || list.length > 12 ? '<input class="search" type="search" data-make="' + esc(make) + '" placeholder="' + find1 + '" aria-label="' + find1 + '" autocapitalize="off" spellcheck="false">' : '') + '<div role="listbox" tabindex="-1">' + list.map((o) => o.head ? '<div class="ph2">' + esc(o.head) + '</div>'
+    pop.innerHTML = (make || search || list.length > 12 ? '<input class="search" type="search" data-make="' + esc(make) + '" placeholder="' + find1 + '" aria-label="' + find1 + '" autocomplete="off" autocapitalize="off" spellcheck="false">' : '') + '<div role="listbox" tabindex="-1">' + list.map((o) => o.head ? '<div class="ph2">' + esc(o.head) + '</div>'
       : '<button type="button" role="option" aria-selected="' + (o.v === cur) + '" data-opt="' + esc(o.v) + '"' + (o.off ? ' disabled' : '') + '><span><b>' + esc(o.t) + '</b>' + (o.s ? '<small>' + esc(o.s) + '</small>' : '') + '</span></button>').join('') + '</div>';
     pop.hidden = false; pop.style.minWidth = Math.max(button.offsetWidth, 200) + 'px';
     const r = button.getBoundingClientRect(), h = pop.offsetHeight, w = pop.offsetWidth;

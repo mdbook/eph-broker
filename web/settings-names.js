@@ -229,12 +229,14 @@ pool-vikunja-ids || Which tracker user belongs to which agent.
 
 = Models
 - All models
+models || Every model workers may run on, how each is reached, and who may ask for it.
+MODEL_SECRETS || Names of the secrets that models may use, separated by commas. The broker’s own are never among them.
 FLEET_MODEL_SH || Script that names a model for each agent.
 NATIVE_FALLBACK_MODEL || The model for every kind of work without one of its own.
 SPAWN_MODELS_JSON || File with the list of models.
 VLLM_CC_ENV || File with the address of a model of your own.
 model_denylist || Models no worker may use.
-MODEL_LABEL_TRUSTED_CREATORS, trusted_creators || Whose tickets may ask for a model.
+MODEL_LABEL_TRUSTED_CREATORS, trusted_creators || Whose tickets may get rights to change things on the host, and may ask for a run in Hermes or Codex. Until a model is saved under Models, also whose may ask for one that isn’t from Claude.
 MODEL_LABEL_ALIASES || Short names of a model in tickets.
 MODEL_BARE_LABELS || Which labels pick a model without model: in front.
 CODE_NONCLAUDE_OK || Models that aren’t from Claude may change code too.
@@ -242,11 +244,13 @@ CC_PRELOAD_MCP_TOOLS_NONANTHROPIC || Claude Code loads all its tools at the star
 USAGE_CAP_FALLBACK_ENABLED || Goes on with another model when one is used up.
 USAGE_CAP_FALLBACK_CHAIN || The models to go on with, in order.
 FLEET_USAGE_FILE || File with how full your plans are. Something else on the host has to write it.
-USAGE_CAP_FIVE_HOUR_THRESHOLD | % | Switches before the 5-hour limit of a login is reached.
-USAGE_CAP_SEVEN_DAY_THRESHOLD | % | Switches before the weekly limit of a login is reached.
-CODE_CHANGE_ADAPTER || The program Code changes runs in.
-ISSUE_CODE_ADAPTER || The program Issue fixes runs in.
-GENERAL_ADAPTER || The program General runs in.
+USAGE_CAP_FIVE_HOUR_THRESHOLD | % | Switches before the 5-hour limit of the Claude login is reached.
+USAGE_CAP_SEVEN_DAY_THRESHOLD | % | Switches before the weekly limit of the Claude login is reached.
+CODEX_USAGE_CAP_FIVE_HOUR_THRESHOLD | % | Switches before the 5-hour limit of the Codex login is reached.
+CODEX_USAGE_CAP_SEVEN_DAY_THRESHOLD | % | Switches before the weekly limit of the Codex login is reached.
+CODE_CHANGE_ADAPTER || The program Code changes runs in, whatever its model. With cc it is the one that its model needs.
+ISSUE_CODE_ADAPTER || The program Issue fixes runs in, whatever its model. With cc it is the one that its model needs.
+GENERAL_ADAPTER || The program General runs in, whatever its model. With cc it is the one that its model needs.
 - Hermes
 HERMES_BIN || The Hermes program.
 HERMES_HOME_ROOT || Folder for the private settings of each Hermes worker.
@@ -269,7 +273,7 @@ EXEC_GATE_INHERIT_ENV || Environment variables that the judge gets.
 EXEC_GATE_PROTECTED_TERMS || Words that no command of General may have in it.
 - Codex
 CODEX_AUTH_FILE || File with the Codex login.
-CODEX_BACKEND || Model for a run in Codex when nothing else picks one.
+CODEX_BACKEND || Model for a run in Codex when its own model can’t run there.
 CODEX_BIN || The Codex program.
 CODEX_ALLOW_PRERELEASE || Allows test versions of the Codex program.
 CODEX_HOME_ROOT || Folder for the private settings of each Codex worker.

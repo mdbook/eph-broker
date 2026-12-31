@@ -527,6 +527,7 @@ CASES = (
     ("POST", "/actions/setup", {}, (401, 401, 403, 403, 403, 403, 409, 403)),
     ("POST", "/actions/setup-undo", {}, (401, 401, 403, 403, 403, 403, 409, 403)),
     ("POST", "/actions/setup-import", {}, (401, 401, 403, 403, 403, 403, 409, 403)),
+    ("POST", "/actions/setup-model-test", {}, (401, 401, 403, 403, 403, 403, 400, 403)),    # 400: it names no address
     ("POST", "/actions/setup-test", {"name": "nothing"}, (401, 401, 403, 403, 403, 403, 404, 403)),   # no such connection
     ("POST", "/actions/made-up", {}, (404,) * 8),
     ("POST", "/access/pane-pass", {"agent": "willow"}, (401, 401, 403, 403, 403, 200, 200, 404)),

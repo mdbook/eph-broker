@@ -1,6 +1,6 @@
 // settings-data.js: between the forms of the Settings page and the names in settings.json. read() makes the forms out of what
 // GET /actions/setup and /actions/setup-lists answer, write() says which settings a changed form sets or resets. No page here.
-
+import {LIMIT, NOTHING, find, readModels, writeModel, writePick} from './settings-models.js';
 import {readWork, writeWork, writePlaces, placesNow, reposOfRoute, routesOf, workKeys, workPlace} from './settings-work.js';
 
 export const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -18,7 +18,7 @@ const TICKET = 'vikunja:task', SEEDS = 'CODE_REPO_RUNNER_SEEDS';
 // of a form and its save both ask here, so they can't read the same text in two ways.
 export function number(typed){
   const t = String(typed ?? '').trim(); if(!t) return '';
-  return /^\d+(\.\d+)?$/.test(t) ? +t : /^[1-9]\d{0,2}([,\s])\d{3}(\1\d{3})*(\.\d+)?$/.test(t) ? +t.replace(/[,\s]/g, '') : null;
+  return /^(\d+(\.\d+)?|\.\d+)$/.test(t) ? +t : /^[1-9]\d{0,2}([,\s])\d{3}(\1\d{3})*(\.\d+)?$/.test(t) ? +t.replace(/[,\s]/g, '') : null;
 }
 // The seconds that count for tickets while the field for them is empty
 export const windowOf = (all, name, normal) => obj(all.get(name)?.value)[TICKET] ?? normal;
@@ -36,13 +36,18 @@ export const FIELDS = {
     merge: ['CD_ENABLED', 'CD_REPO_ALLOWLIST', 'AUTO_MERGE_REPOS'], pin: ['repo_model_pins'], rpin: ['repo_model_pins']},
   work: Object.fromEntries(['name', 'about', 'go', 'label', 'who', 'both', 'may', 'prompt', 'repos', 'model', 'ask', 'small', 'normal', 'big', 'smallMax', 'bigMin', 'care', 'skip', 'cap', 'time', 'turns', 'fixers', 'fixes', 'git', 'mail'].map((f) => [f, []])),      // workKeys() knows them, by kind
   display: {name: ['DASH_INSTANCE_NAME'], replies: ['AGENTDIR_QUICK_REPLIES'], think: ['CC_SHOW_THINKING_SUMMARIES']},
-  modules: {on: ['BROKER_MODULES'], name: ['_LABEL'], streams: ['_MAX_STREAMS']}};
+  modules: {on: ['BROKER_MODULES'], name: ['_LABEL'], streams: ['_MAX_STREAMS']},
+  models: Object.fromEntries(['nick', 'on', 'via', 'url', 'tool', 'secret', 'real', 'effort', 'code', 'slow', 'ctx', 'aka', 'by', 'who'].map((f) => [f, ['models']])),
+  pick: {dflt: ['NATIVE_FALLBACK_MODEL'], full: ['USAGE_CAP_FALLBACK_ENABLED'], chain: ['USAGE_CAP_FALLBACK_CHAIN'], ...Object.fromEntries(Object.entries(LIMIT).map(([f, n]) => [f, [n]]))}};
+// What said the same for all models before each model had it. A table of models has taken these over.
+const IN_THE_TABLE = {MODEL_LABEL_ALIASES: 'aka', CODE_NONCLAUDE_OK: 'code'};
 export {ISSUE, REVIEW, NEW as NEWWORK, tickOf, freeId, slug, dropWork} from './settings-work.js';
 const MODULE = /^BROKER_MODULE_([A-Z][A-Z0-9_]*?)_(CMD|UPSTREAM|LABEL|MAX_STREAMS)$/;
 export const envOf = (id) => 'BROKER_MODULE_' + id.toUpperCase();
 export const settingsOf = (k, f, v) => k === 'work' ? workKeys(f, v?.id) : k === 'links' ? linkSettings(v, f) : f.startsWith('from_') ? ['ISSUE_REPO_MAP'] : (FIELDS[k]?.[f.replace(/\..*/, '')] || []).map((n) => n[0] === '_' ? envOf(v?.id) + n : n);
 // The form and the field a setting is changed in, as 'form|which one|field'; '' when that is All settings itself.
 export function placeOf(name){
+  if(name === 'models') return 'models||'; if(IN_THE_TABLE[name]) return 'models||' + IN_THE_TABLE[name];
   if(name === LIST) return 'links||';
   const at = workPlace(name) || linkPlace(name); if(at) return at;
   const m = MODULE.exec(name); if(m) return m[2] === 'LABEL' ? 'modules|' + m[1].toLowerCase() + '|name' : m[2] === 'MAX_STREAMS' ? 'modules|' + m[1].toLowerCase() + '|streams' : '';
@@ -88,7 +93,7 @@ export const mapped = (all) => [...conn.providers.filter((p) => p.first && p.map
 const sourceOf = (id, get) => text(get({gitlab: 'GITLAB_ISSUE_SOURCE', github: 'GITHUB_ISSUE_SOURCE'}[id])) || id;
 
 /* ---- the forms */
-export function read(all, facts, modules, connections, kinds = []){
+export function read(all, facts, modules, connections, kinds = [], view = NOTHING){
   conn = connections || NOBODY;
   const get = (n) => all.get(n)?.value, from1 = mapped(all).map(([id]) => id);
   const code = paths(get('CODE_REPO_ALLOWLIST')).map(trim), general = paths(get('GENERAL_REPO_ALLOWLIST')).map(trim), issues = pairs(get('ISSUE_REPO_MAP')), runnersIn = (n) => pairs(get(n)).map(([a, b]) => [trim(a), b]), seeds = new Map(runnersIn(SEEDS)), runners = new Map([...seeds, ...runnersIn('CODE_REPO_RUNNERS')]);
@@ -109,7 +114,9 @@ export function read(all, facts, modules, connections, kinds = []){
   const on = words(get('BROKER_MODULES')), found = [...all.keys()].map((n) => MODULE.exec(n)).filter((m) => m && (m[2] === 'CMD' || m[2] === 'UPSTREAM') && all.get(m[0]).set).map((m) => m[1].toLowerCase());
   const replies = get('AGENTDIR_QUICK_REPLIES');
   const links = conn.links.filter((l) => provOf(l)).map((l) => formOf(provOf(l), l.id, l.name, entriesOf(all).find((e) => e.name === l.id), all, l.values));
-  return {repos, work: readWork(get, kinds), limits, links, any: {find: !!get('REPO_INFER_ENABLED'), home: trim(text(get('GENERAL_REPO'))), deny: words(get('REPO_DENY')).join(', '), named: words(get('REPO_TIER_B')).join(', ')},
+  // With a table of models, a review size that names none of them runs on the default model (routing.py).
+  const work = readWork(get, kinds), size = (n) => !n || n.startsWith('claude-') || !view.saved ? n : find(view.table, n); for(const w of work) if('small' in w) for(const f of ['small', 'normal', 'big']) w[f] = size(w[f]);
+  return {repos, work, limits, links, ...readModels(view, get), any: {find: !!get('REPO_INFER_ENABLED'), home: trim(text(get('GENERAL_REPO'))), deny: words(get('REPO_DENY')).join(', '), named: words(get('REPO_TIER_B')).join(', ')},
     modules: uniq([...on, ...modules.map((m) => m.name), ...found]).map((id) => ({id, on: on.includes(id), name: text(get(envOf(id) + '_LABEL')) || modules.find((m) => m.name === id)?.label || id, streams: text(get(envOf(id) + '_MAX_STREAMS')) || '8', child: !!all.get(envOf(id) + '_CMD')?.set || !!modules.find((m) => m.name === id)?.child})),
     display: {name: text(get('DASH_INSTANCE_NAME')), think: !!get('CC_SHOW_THINKING_SUMMARIES'), replies: Array.isArray(replies) ? replies.map((r) => typeof r === 'string' ? {b: r, t: r} : {b: text(r.label), t: text(r.text)}) : REPLIES.map((r) => ({...r}))}};
 }
@@ -119,7 +126,7 @@ export function globs(pattern, name){
 }
 
 /* ---- what a changed form sets. `was` is the form as it is saved, null for a repo that is new. */
-export function write(k, v, was, all, C){
+export function write(k, v, was, all, C, view = NOTHING){
   const set = {}, reset = [], get = (n) => n in set ? set[n] : all.get(n)?.value, on = (f) => !was || !same(v[f], was[f]);
   // An empty field puts the setting back to its default. A default that an older file overrules has to be written down.
   const plain = (n, x) => { if(x !== '' && x !== undefined) set[n] = x; else if(all.get(n)?.source === 'settings.json') reset.push(n); else if(all.get(n)?.source !== 'default') set[n] = all.get(n)?.default ?? ''; };
@@ -150,6 +157,7 @@ export function write(k, v, was, all, C){
     if(on('on')) set.BROKER_MODULES = (v.on ? [...list, v.id] : list.filter((x) => x !== v.id)).join(',');
     if(on('name')) plain(envOf(v.id) + '_LABEL', v.name.trim()); if(on('streams')) plain(envOf(v.id) + '_MAX_STREAMS', num(v.streams));
   }
+  if(k === 'models') Object.assign(set, writeModel(v, was, all, view, num)); if(k === 'pick') writePick(v, on, plain, set, view, num);
   if(k === 'links'){
     const entry = {}, gone = [], first = isFirst(v), p = provOf(v);
     if(jobOf(v).pick && on('p')) set[jobOf(v).pick] = v.p;

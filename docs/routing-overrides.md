@@ -39,8 +39,9 @@ The file accepts four optional top-level keys:
   resolved local backends. Use an explicit value when the backend's billing differs
   from that default. It does not disable wall-clock, turn or dollar limits. See
   [inbox run guardrails](settings.md#inbox-run-guardrails-claude-code).
-- `trusted_creators`: a list of ticket-creator usernames allowed to select non-Anthropic backends with
-  `model:` labels. It replaces `MODEL_LABEL_TRUSTED_CREATORS`; an empty list trusts nobody. Usernames are
+- `trusted_creators`: a list of ticket-creator usernames whose tickets may get a live-write grant, and whose `hermes` and
+  `codex` labels count. Until there is a [table of models](configuration.md#the-table-of-models), they may also select
+  non-Anthropic backends with `model:` labels. It replaces `MODEL_LABEL_TRUSTED_CREATORS`; an empty list trusts nobody. Usernames are
   matched case-insensitively.
 - `row_concurrency`: an object mapping lowercase row groups to nonnegative integer caps. Entries override
   the corresponding `ROW_CONCURRENCY` values; omitted groups keep their environment defaults. A group

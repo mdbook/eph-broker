@@ -16,6 +16,12 @@
 - With a cap for a row and one for the group above it, a run now needs a place under both. Before, only the one that came first
   counted, so with `ROW_CONCURRENCY=code/ui=1,code=3` a run of `code/ui` did not count for `code`.
 - `GET /actions/setup-lists` also has labels and people from Vikunja, the kinds of work, and the signed instructions.
+- Several brokers can share a base repo: a new worktree replaces only its own entry and no longer prunes those of other
+  accounts, machines or people. See [docs/operations.md](docs/operations.md).
+- The sandbox hides a folder that the broker's account can enter but not list, where it looks for secret files. Before, it
+  took the folder for empty and a worker could open a file in it by name. A launch that needs something in such a folder is
+  refused, with the folder's name; the bus identity file a row grants stays readable. See
+  [docs/security.md](docs/security.md#os-boundary-on-by-default).
 - **Settings > Connections**: what the broker talks to, with the state of each connection, when something last came or went out,
   which secrets are set, and **Test it**, which makes one real call. **Add a connection** takes tickets from more places, also from
   a second GitHub account beside the first, each with its own secrets, address (`POST /tracker/<name>`) and people. It is
@@ -31,12 +37,24 @@
 - A run opens in the same view as an agent, live and ended, with its message box, **Cancel run** and **Run again**. **Run
   details** links the merge request the worker opened and the other sessions of the ticket. A message you started stays with its
   run. When a transcript can't be shown, the page says why in plain words. The Agents module isn't needed for it.
-- A new **Settings** page replaces the old one: Repos, Work, Modules, Display, Access and All settings. Everything that
+- A new **Settings** page replaces the old one: Repos, Work, Models, Connections, Modules, Display, Access and All settings. Everything that
   `settings.json` can hold is changed there, with a search over every setting. A mistake is shown at its field, and what you
   typed stays when somebody else saved in the meantime. It says which changes wait for a restart and shows the command. On the
   first visit it offers to move the settings of the older files, or shows the four steps to a first run. The table of workers is
   under Work > Kinds and needs the same right as before; the other tabs except Access need `broker.setup`. See
   [docs/configuration.md](docs/configuration.md#the-settings-page-and-its-file).
+- **Settings > Models**: models from any provider in one list. A model uses the Claude or Codex login of the host, your own
+  server, or an API key, and any of them can be the default, a fallback, or the model of a kind of work or a repo. A broker
+  without a Claude login can be set up completely there. **Test it** shows whether an address answers, its models and which
+  tool fits. Each model says whether it may change code and whose tickets may ask for it, and one that is switched off does
+  not touch the others. Keys stay on the host: the page only names a variable, and `MODEL_SECRETS` lists the ones that models
+  may use. Until somebody saves there, everything works as before, and the first save changes no kind of work: each keeps its
+  harness and its model. `MODEL_LABEL_TRUSTED_CREATORS` still decides who may get live-write grants. See
+  [docs/configuration.md](docs/configuration.md#the-table-of-models).
+- With that list, a run on Codex or Hermes can go on with a fallback model too, in another harness if needed, and models on the
+  same login are skipped together. `CODEX_USAGE_CAP_FIVE_HOUR_THRESHOLD` and `CODEX_USAGE_CAP_SEVEN_DAY_THRESHOLD` leave the
+  Codex login before it runs out.
+- A number on the Settings page may start with a dot, like `.8`.
 - A repo can have one model for work and another one for reviews: `{"work": "sonnet", "review": "opus"}` in
   `repo_model_pins`. A plain name still counts for both.
 - `repo:garden-site` in a ticket finds the repo when only one is called that. When several are, the ticket gets a comment with

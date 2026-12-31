@@ -54,6 +54,7 @@ import forge
 import cd
 import stream
 import repo_catalog
+import models            # the table of models, checked before a broker starts
 import mention_handoff   # a human @dev mention assigns dev (MENTION_HANDOFF_ENABLED)
 import actions          # dashboard write path, POST /actions/<verb> (BROKER_ACTIONS_ENABLED)
 import access_file      # the rules file (BROKER_ACCESS_FILE)
@@ -3100,6 +3101,7 @@ def check_start():
     """What can stop a broker at its start, once all modules are imported, without starting one. settings_edit.py runs it
     in a child process before it saves anything."""
     C.reviews_first()
+    routing.check_default_model(routing._NATIVE_FALLBACK_MODEL, models.table() is not None)
     fleet_launcher.settings()
     identity.check_config()
     access_gate.access.emergency_admins(os.getenv("BROKER_ACCESS_ADMIN") or "")

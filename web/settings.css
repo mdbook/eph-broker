@@ -46,6 +46,9 @@
 :where(.fr) .t-repos th:nth-child(1){width:24%}
 :where(.fr) .t-repos th:nth-child(2){width:27%}
 :where(.fr) .t-repos th:nth-child(4){width:14%}
+:where(.fr) .t-models th:nth-child(1){width:27%}
+:where(.fr) .t-models th:nth-child(2){width:12%}
+:where(.fr) .t-models th:nth-child(4){width:21%}
 :where(.fr) .t-work th:nth-child(1){width:37%}
 :where(.fr) .t-work th:nth-child(2){width:19%}
 :where(.fr) .t-work th:nth-child(4){width:12%}
@@ -85,7 +88,7 @@
 :where(.fr) .fc .sh h3{margin:0;font-size:15px;font-weight:600}
 :where(.fr) .fc .sh .sub{margin:4px 0 0}
 :where(.fr) .stack:has(.whot) .fc section{grid-template-columns:180px minmax(0,1fr);gap:0 28px}
-:where(.fr) .stack:has(.whot) .ln{grid-template-columns:minmax(0,1fr) 260px;column-gap:20px}
+:where(.fr) .stack:has(.whot) .ln:not(.nolim){grid-template-columns:minmax(0,1fr) 260px;column-gap:20px}
 :where(.fr) .fc>.side{padding:0}
 :where(.fr) .fc .acts{margin:0;padding:14px 24px;border-top:1px solid var(--line)}
 :where(.fr) .fc .acts .btn{min-width:120px}
@@ -145,6 +148,14 @@
 :where(.fr) .miss b{font-weight:600;overflow-wrap:anywhere}
 :where(.fr) .miss>.st{margin-top:2px}
 :where(.fr) .miss>div>.btn{margin-top:10px}
+/* a test of a model, and its answer */
+:where(.fr) .tst{display:flex;align-items:center;gap:12px}
+:where(.fr) .tst .btn{flex:none}
+/* how full a login is, and where it switches */
+:where(.fr) .ln .meter{display:flex;flex-direction:row;align-items:center;gap:12px;margin-top:6px}
+:where(.fr) .ln .meter .track{width:180px}
+:where(.fr) .ln .meter .mval{flex:none;font-size:13px}
+:where(.fr) .ln.nolim{grid-template-columns:minmax(0,1fr)}
 :where(.fr) .stn{flex:none;display:inline-grid;place-items:center;width:20px;height:20px;border-radius:50%;background:var(--s3);font-size:12px;font-weight:600}
 
 /* the first four steps */
@@ -273,7 +284,7 @@
 }
 @media (max-width:720px){
   :where(.fr) .stack:has(.whot) .fc section{grid-template-columns:minmax(0,1fr);gap:12px}
-  :where(.fr) .stack:has(.whot) .ln{grid-template-columns:minmax(0,1fr)}
+  :where(.fr) .stack:has(.whot) .ln:not(.nolim){grid-template-columns:minmax(0,1fr)}
   :where(.fr) .stack:has(.whot) .ln:has(>.sw){grid-template-columns:minmax(0,1fr) auto}
   :where(.fr) .setm{margin-top:4px}
   :where(.fr) .inp{height:44px;font-size:16px}
@@ -326,6 +337,7 @@
   :where(.fr) .cmd .btn, :where(.fr) .note .cmd .btn{height:44px;min-height:44px}
   :where(.fr) .whot td[data-l]::before{content:attr(data-l)}
   :where(.fr) .whot td[data-l] .s2{display:inline}
+  :where(.fr) .t-models td .tg{margin-top:2px}
   :where(.fr) .fs ol{grid-template-columns:minmax(0,1fr);padding:8px}
   :where(.fr) .fsh{padding:14px 16px 0}
   :where(.fr) .fs li>button{min-height:52px}

@@ -13,8 +13,8 @@ FOLDER = os.path.join(HERE, "web")
 ORIGINALS = {"agent-view.js": os.path.join(HERE, "viewer", "ui.js")}
 KINDS = {"js": "text/javascript; charset=utf-8", "css": "text/css; charset=utf-8"}
 NAMES = ("frame.js", "frame.css", "access-rules.js", "access.js", "access.css", "access-file.js", "view-as.js",
-         "settings.js", "settings.css", "settings-data.js", "settings-names.js", "settings-work.js", "agent-view.js",
-         "vendor/access-editor-1.js")
+         "settings.js", "settings.css", "settings-data.js", "settings-models.js", "settings-names.js", "settings-work.js",
+         "agent-view.js", "vendor/access-editor-1.js")
 
 
 def path_of(name):

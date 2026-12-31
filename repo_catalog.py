@@ -641,7 +641,8 @@ def ensure_clone(cat, repo, timeout=300):
         fcntl.flock(lf, fcntl.LOCK_EX)
         cred = broad_cred_git_args(repo)                         # [] unless flag on + no per-repo cred
         if os.path.isdir(os.path.join(dest, ".git")):
-            verb, argv = "fetch", ["git", *cred, "-C", dest, "fetch", "--prune", "--quiet", "origin"]
+            from worktree import KEEP_ENTRIES
+            verb, argv = "fetch", ["git", *KEEP_ENTRIES, *cred, "-C", dest, "fetch", "--prune", "--quiet", "origin"]
         else:
             if os.path.exists(dest):
                 shutil.rmtree(dest, ignore_errors=True)          # a half-finished clone from a killed run

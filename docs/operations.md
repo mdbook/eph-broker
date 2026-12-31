@@ -95,6 +95,12 @@ unit uses `/var/lib/eph-broker/`). With neither path set there is no journal, an
 `~/.cache/eph-general-worktrees`, and are removed when the worker exits. So is each run's temp folder
 ([worker-runtime.md](worker-runtime.md)).
 
+Several brokers, also on other machines or under other accounts, can share a base repo. A broker removes only the
+worktree entry at its own subject's path and never runs `git worktree prune` there, because prune drops every entry
+whose folder isn't visible from that machine and account. Give each broker its own worktree roots, with paths that
+differ. If somebody deletes worktree folders by hand, their entries stay until that subject runs again or until you
+prune on a machine that can see all checkouts of the repo.
+
 ### Git ownership and legacy safe-directory cleanup
 
 Every harness receives `safe.directory=<worktree root>` through `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_N`

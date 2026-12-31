@@ -25,7 +25,8 @@ The table below is for that default. [The broker's own sign-in](#the-brokers-own
 Treat everyone in `BROKER_ACTIONS_GROUP` and anyone holding `BROKER_RERUN_TOKEN` as an operator. Both can
 route a ticket, including one a guest created, to a non-Anthropic backend: a rerun's `model` is applied as
 trusted, and **Worker settings** can put a whole row on any registry backend. `MODEL_LABEL_TRUSTED_CREATORS`
-does not limit them. The spawn-time floors (`CODE_NONCLAUDE_OK` and the classifier-bypass refusal) still apply.
+does not limit them, and neither does "whose tickets may ask for it" in the [table of models](configuration.md#the-table-of-models).
+The spawn-time floors (`CODE_NONCLAUDE_OK`, or "it may change code" in that table, and the classifier-bypass refusal) still apply.
 
 The `/event` header is `X-Broker-HMAC: <hex sha256 HMAC of the raw body>`, hex (either case), with an optional
 `sha256=` prefix (the form the outbound signatures use). To sign a body from a shell:
@@ -52,8 +53,10 @@ shape.
 Ticket text and comments are written by people, so they're handled as untrusted input. Comments forwarded to
 a running worker are wrapped and labelled as data. Authors listed in `untrusted_authors` in
 `config/provenance.json` are never trusted for write grants, even if they're also handoff doers. Only creators in
-`MODEL_LABEL_TRUSTED_CREATORS` can use a `model:` label to move a ticket to a non-Anthropic backend, or a
-`hermes` label to move it to the hermes harness.
+`MODEL_LABEL_TRUSTED_CREATORS` can get a live-write grant for a ticket, or use a `hermes` or `codex` label to move it to that
+harness. A `model:` label for a non-Anthropic backend needs the same list until there is a
+[table of models](configuration.md#the-table-of-models). With the table each model says whose tickets may ask for it, and the
+list keeps the other rights.
 
 Codex's per-exec sandbox cannot access the syslog socket required by the `mcp-rw` intent audit.
 By default, workers with a live-write grant (`worker.write_grant_path` set) are refused on Codex before
@@ -432,7 +435,8 @@ To route granted tickets from a Codex row to Claude Code automatically, set
 `EPH_WRITE_GRANT_CODEX_FALLBACK` to a JSON row spec, for example
 `{"adapter":"cc","backend":"claude","model_pin":"sonnet"}`. It uses the routing-overrides row field
 names: `adapter` must be `cc`; optional `backend` and `model_pin` accept the same backend/model names.
-Omitting `backend` selects native Claude; omitting `model_pin` keeps the resolved model. No other row
+Omitting `backend` selects native Claude; omitting `model_pin` keeps the resolved
+model when it is a Claude one, and otherwise takes the default Claude model, never the name of a Codex model. No other row
 fields are accepted, so the fallback cannot change the ticket's repo, capability or prompt.
 The broker decides the grant from fetched ticket provenance before model/harness selection and logs
 each reroute with the ticket key. Ticket model/harness labels and operator choices still win over this
@@ -535,6 +539,12 @@ workers' checkouts, the Claude login file for a Claude Code worker, and the bus 
 grants. The SSH files named above are put back one by one into the hidden `~/.ssh`, so list every file your SSH
 config includes. A link named like a secret that leads to a directory is left alone unless the list names it as a
 directory.
+
+A folder in the searched places that the broker's account can enter but not list (mode `0311`, or an ACL like it) is
+hidden whole: a file in it still opens by its name, and the search can't tell which are secret. The bus identity file
+the row grants is put back into it, unless its real file is under a path that is always hidden. If the folder holds
+something else the launch mounts, such as the worktree, its base repo or a `WORKER_SANDBOX_EXTRA_RO` path, the worker
+doesn't start, and the error names the folder. Give the account read permission on it then.
 
 #### MCP configs and the files a server needs
 

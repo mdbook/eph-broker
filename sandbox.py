@@ -377,13 +377,20 @@ def _read_directories(directories, match, deeper):
     """{directory: (deeper, [(path, match(path), is a directory)])}, only the entries a search has a use for.
 
     Without `deeper` nobody goes further down, and asking for the type can cost a request per file on a network disk.
+    None instead of the list: the directory can't be listed, but a file in it still opens by its name (mode 0311, or
+    an ACL like it). A directory that is not there, or that we can't enter either, has nothing a worker could read.
     """
     out = {}
     for directory in directories:
         try:
             with os.scandir(directory) as found:
                 entries = list(found)
-        except OSError:                         # what we cannot read, a worker of the same user cannot either
+        except PermissionError:
+            if os.access(directory, os.X_OK):
+                out[directory] = (deeper, None)
+                continue
+            entries = []
+        except OSError:
             entries = []
         useful = []
         for entry in entries:
@@ -412,7 +419,7 @@ def _read_level(directories, match, deeper, pool, waited):
     return out, waited
 
 
-def _secret_masks(worktree, common, own, writable, readonly, visible, relay=False, listings=None):
+def _secret_masks(worktree, common, own, writable, readonly, visible, relay=False, listings=None, unlisted=None):
     """Existing files and directories on the adapters' secret-file deny list, symlinks resolved.
 
     A `**` glob covers the whole disk, which nobody can search on every launch. Searched to _SECRET_DEPTH levels:
@@ -420,6 +427,10 @@ def _secret_masks(worktree, common, own, writable, readonly, visible, relay=Fals
     fixed directory (//srv/example-keys/**) is looked up there. Left alone: the worktree (its tracked files must
     stay as committed), other workers' checkouts, this launch's own mounted paths, and the `visible` files. The
     inside of a `readonly` directory is searched: ~/.claude/skills belongs to the user, not to this launch.
+
+    A directory we can enter but not list is masked whole, since nobody can tell what is in it. wrap() puts the
+    `visible` files in it back. With one of this launch's mounted paths in it, the launch is refused.
+    `unlisted`: a set that receives these directories, without those the secret-file list hides anyway.
 
     `listings`: a dict that keeps the directories read, for several searches in one go (launch_check.log_startup).
     Never pass one for a launch: a secret file created since would stay readable.
@@ -432,7 +443,7 @@ def _secret_masks(worktree, common, own, writable, readonly, visible, relay=Fals
     roots = [os.path.realpath(os.path.expanduser("~")), *_paths("WORKER_SANDBOX_SECRET_ROOTS", relay)]
     if common and os.path.basename(common) == ".git" and os.path.dirname(common) != worktree:
         roots.append(os.path.dirname(common))
-    masks = set()
+    masks, closed = set(), set()
 
     def handled(path, listed_directory):
         """Mask `path`, or leave it alone on purpose. False: search inside it instead."""
@@ -478,13 +489,42 @@ def _secret_masks(worktree, common, own, writable, readonly, visible, relay=Fals
             listings.update(read)
             below = []
             for directory in level:
-                for path, listed, is_dir in listings[directory][1]:
+                found = listings[directory][1]
+                if found is None:
+                    held = next((p for p in (*mounted, *_paths("WORKER_SANDBOX_EXTRA_RO"))
+                                 if _under(p, [directory])), None)
+                    if held:
+                        raise SandboxError(
+                            f"the broker's account can enter {directory} but not list it, so the sandbox can't find the "
+                            f"secret files in it, and can't hide it whole because this launch needs {held}. Let the "
+                            f"account list the folder (setfacl -m u:ACCOUNT:rx {directory}), or move one of the two")
+                    closed.add(directory)
+                    continue
+                for path, listed, is_dir in found:
                     if path in skip or (listed is not None and handled(path, listed)):
                         continue
                     if is_dir and directory != siblings:
                         below.append(path)
             level = below
-    return sorted(masks)
+    if unlisted is not None:
+        unlisted.update(d for d in closed if not _under(d, masks))
+    # Overlapping roots can find something below an unlisted directory: that one's mask covers it.
+    return sorted(p for p in masks | closed if not _under(os.path.dirname(p), closed))
+
+
+def _granted_binds(visible, unlisted):
+    """(source, target) binds for the `visible` files in the `unlisted` directories, which _secret_masks() hid whole.
+
+    Under each name the launch may use. No other mask is opened: a link in one that could be listed stays hidden.
+    """
+    for name in visible:
+        name = os.path.abspath(os.path.expanduser(name))
+        real = os.path.realpath(name)
+        if os.path.isfile(real):
+            linked = os.path.join(os.path.realpath(os.path.dirname(name)), os.path.basename(name))
+            for target in dict.fromkeys((real, linked, name)):
+                if _under(target, unlisted):
+                    yield real, target
 
 
 def hidden_paths(relay=False):
@@ -683,19 +723,22 @@ def wrap(argv, worktree, base_repo_gitdir, *, worktree_gitdir=None, writable_pat
     for path in [*readonly, *_paths("WORKER_SANDBOX_EXTRA_RO")]:
         out += ["--ro-bind", path, path]
     # After every bind above, before the individual SSH files below: those come back out of a hidden ~/.ssh.
-    secrets = _secret_masks(worktree, common, own, writable, readonly, visible, relay)
+    unlisted = set()
+    secrets = _secret_masks(worktree, common, own, writable, readonly, visible, relay, unlisted=unlisted)
     for path in secrets:
         if os.path.isdir(path):
             out += ["--tmpfs", path]
         elif os.path.exists(path):              # gone since the search: nothing to hide, and no mount point
             out += ["--ro-bind", "/dev/null", path]
-    mcp_binds = []
+    restored = list(_granted_binds(visible, unlisted))      # (source, target) of each file put back over a mask
+    for source, target in restored:
+        out += ["--ro-bind", source, target]
     if ssh_config:
         for source, target in _mcp_files(ssh_config, secrets, relay):
             if target.startswith("/tmp/"):
                 out += ["--dir", os.path.dirname(target)]
             out += ["--ro-bind", source, target]
-            mcp_binds.append((source, target))
+            restored.append((source, target))
     # Mount these AFTER any configured bind so EXTRA_RO cannot restore host /proc.
     out += ["--dev", "/dev", "--proc", "/proc"]
     if syslog:
@@ -721,9 +764,9 @@ def wrap(argv, worktree, base_repo_gitdir, *, worktree_gitdir=None, writable_pat
             covered.append(path)
         else:
             out += ["--ro-bind", "/dev/null", path]
-    # A restored /tmp name is now a separate bind, not a symlink to the source.
+    # A restored name (in /tmp or in a masked directory) is now a separate bind, not a symlink to the source.
     # Mask it too when the resolved source is hidden, including by a parent hide.
-    for source, target in mcp_binds:
+    for source, target in restored:
         if source != target and any(source == path or source.startswith(path + "/") for path in hidden):
             out += ["--ro-bind", "/dev/null", target]
     return [*out, "--", *argv]

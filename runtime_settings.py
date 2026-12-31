@@ -227,6 +227,8 @@ ENVIRONMENT.update({name: number for name in (
 ENVIRONMENT.update({name: positive for name in (
     "AUTO_MERGE_POLL_S", "ZULIP_WAKE_POLL", "ZULIP_AUTOREPLY_POLL", "BROKER_STREAM_MAX_S")})
 ENVIRONMENT.update({name: integer for name in ("AUTO_MERGE_POLLS", "EPH_WRITE_GRANT_TTL_S", "BROKER_STREAM_MAX")})
+ENVIRONMENT.update({name: bounded(100) for name in (
+    "CODEX_USAGE_CAP_FIVE_HOUR_THRESHOLD", "CODEX_USAGE_CAP_SEVEN_DAY_THRESHOLD")})
 ENVIRONMENT.update({"MR_ITERATION_MAX": lambda v: number(v, integral=True), "ROW_CONCURRENCY": row_caps,
     "WORKER_TRY_LIMIT": lambda v: number(v, integral=True),
     "DISPATCH_PRIORITY": choice("reviews-first", "fifo"), "BROKER_HMAC_MODE": choice("off", "log", "enforce")})

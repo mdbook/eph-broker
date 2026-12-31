@@ -20694,8 +20694,8 @@ def test_broad_push_cred_flag():
         pushes = [c for c in calls if "push" in c]
         assert len(pushes) == 2 and branch.startswith("eph/code-change/"), pushes
         for p in pushes:
-            # `-c safe.directory` + the 4 _NO_REPO_CODE args precede `-C <path>`
-            assert p[9:11] == ["-c", "credential.helper="] and p.index("push") == 13, p
+            # `-c safe.directory` + the 4 _NO_REPO_CODE and 2 KEEP_ENTRIES args precede `-C <path>`
+            assert p[11:13] == ["-c", "credential.helper="] and p.index("push") == 15, p
             assert "credential-store" not in " ".join(p), p
             assert tok not in " ".join(p) and p[-1].startswith("HEAD:refs/heads/eph/"), p
     finally:

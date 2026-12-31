@@ -384,6 +384,60 @@ class LeftoverTests(unittest.TestCase):
             self.trees.make("vikunja:task:9504", publish_ref="no-such-branch")
         self.assertNotIsInstance(caught.exception, worktree.LeftoverWorktree)
 
+    def entries(self):
+        """{checkout path: entry name} of everything registered in the shared repo."""
+        return {str(Path(p.read_text().strip()).parent): p.parent.name
+                for p in (self.repo / ".git" / "worktrees").glob("*/gitdir")}
+
+    def other_checkouts(self):
+        """Checkouts of others on the same repo: one in use, one we may not see, one on another machine."""
+        paths = [self.root / name / "checkout" for name in ("live", "closed", "elsewhere")]
+        for path in paths:
+            worktree._git(str(self.repo), "worktree", "add", "--detach", str(path))
+        shutil.rmtree(paths[2].parent)
+        paths[1].parent.chmod(0)
+        self.addCleanup(paths[1].parent.chmod, 0o700)
+        return {str(p) for p in paths}
+
+    def test_a_new_worktree_replaces_only_its_own_entry(self):
+        key = "vikunja:task:9504"
+        others = self.other_checkouts()
+        kept = {p: n for p, n in self.entries().items() if p in others}
+        self.assertEqual(set(kept), others)
+        for left in ("nothing", "a folder without its .git file"):
+            with self.subTest(left=left):
+                self.trees.make(key, publish_ref="main")  # gitleaks:allow (a ticket key, no secret)
+                if left == "nothing":
+                    shutil.rmtree(self.path)
+                else:
+                    (self.path / ".git").unlink()
+                self.trees = worktree.WorktreeManager(str(self.repo), str(self.root / "trees"))    # a restart
+                self.trees.make(key, publish_ref="main")  # gitleaks:allow (a ticket key, no secret)
+                self.assertEqual(worktree._git(str(self.path), "rev-parse", "--is-inside-work-tree"), "true")
+                found = self.entries()
+                self.assertEqual({p: found.get(p) for p in kept}, kept)
+                self.assertEqual(set(found), others | {str(self.path)})
+        # Nothing else cleans up later, so the entry has to go even when a worker changed the pointer.
+        (self.path / ".git").write_text("gitdir: /nowhere\n")
+        self.trees.remove(key)
+        self.assertEqual(self.entries(), kept)
+        self.assertFalse(self.path.exists())
+
+    def test_a_link_in_place_of_the_folder_does_not_remove_another_checkout(self):
+        others = self.other_checkouts()
+        self.path.parent.mkdir()
+        self.path.symlink_to(self.root / "live" / "checkout")
+        self.refused()
+        self.assertEqual(set(self.entries()), others)
+        self.assertTrue((self.root / "live" / "checkout" / ".git").exists())
+
+    def test_garbage_collection_by_the_broker_keeps_old_entries(self):
+        others = self.other_checkouts()
+        for path in (self.repo / ".git" / "worktrees").glob("*/*"):
+            os.utime(path, (1, 1))
+        worktree._git(str(self.repo), "gc", "--quiet")
+        self.assertEqual(set(self.entries()), others)
+
 
 if __name__ == "__main__":
     unittest.main()

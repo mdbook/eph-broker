@@ -52,7 +52,7 @@ def check_row(name, fields, route):
     route = with_fields(route or replace(routing._READ_ROW, row_id=name, from_config=True), fields)
     if route.default_model:
         RoutingOverrides._pin_name(route.default_model)
-        routing.on_model(route, route.default_model)          # a harness this row can't have is refused here
+        routing.on_row_model(route)          # a harness this row can't have is refused here
     return route
 
 
@@ -72,14 +72,19 @@ def backend_ok(name):
     entry = _backend_entry(name)
     return isinstance(entry, dict) and bool(
         isinstance(entry.get("codex"), dict) and entry["codex"].get("model") or
+        entry.get("kind") == "claude" or
         entry.get("kind") == "local" and entry.get("env") or
         entry.get("kind") == "cloud" and entry.get("model") and entry.get("base_url"))
 
 
 def model_choices():
-    """Names an operator may pick: the native aliases, then every usable spawn-registry backend (names only)."""
+    """Names an operator may pick: the models of the table that are on, or without one the native aliases, then every usable
+    spawn-registry backend (names only)."""
+    import models
     import routing
     from adapters import cc
+    if models.table() is not None:
+        return [name for name, entry in models.table().items() if models.is_on(entry)]
     try:
         with open(cc.SPAWN_MODELS_JSON) as f:
             names = sorted(n for n in json.load(f).get("backends", {}) if backend_ok(n))
@@ -114,17 +119,31 @@ def write_grant_codex_fallback(route):
     fields = parse_write_grant_codex_fallback(os.getenv("EPH_WRITE_GRANT_CODEX_FALLBACK", ""))
     if not fields:
         return route
-    backend, model = fields.get("backend", ""), fields.get("model_pin") or route.model
-    if fields.get("model_pin") and not backend and routing._is_registry_backend(model):
-        backend, model = model, routing._NATIVE_FALLBACK_MODEL
+    import models
+    backend, pin = fields.get("backend", ""), fields.get("model_pin", "")
+    if models.table() is not None:
+        # As without a table, a backend of its own wins over the pin. The route has the name of a Codex model.
+        name = backend if backend not in ("", "claude") else pin
+        if name or models.is_claude(route.model):
+            backend, model, _ = models.for_route(name or route.model)
+        else:
+            backend, model = models.native()
+    elif pin:
+        model = pin
+        if not backend and routing._is_registry_backend(pin):
+            backend, model = pin, routing._NATIVE_FALLBACK_MODEL
+    else:                       # what FLEET_MODEL_SH said stays when it is a Claude model, a Codex row may have any other name
+        native = route.model.startswith("claude-") or route.model.lower() in routing.NATIVE_MODEL_ALIASES
+        model = route.model if native and not routing._is_registry_backend(route.model) else routing._NATIVE_FALLBACK_MODEL
     return replace(route, adapter="cc", backend=backend, model=model,
                    model_pin=fields.get("model_pin", ""), backend_pinned=bool(fields.get("model_pin")))
 
 
-# The dashboard may change these and nothing else. adapter and repo_lock_scope change what a row's worker can
-# do or how it locks; trusted_creators widens who may pick a non-Anthropic backend. Those stay file-only.
-SAVED_KEYS = ("rows", "trusted_creators", "row_concurrency", "repo_model_pins")      # settings.json may have them too
+# What the overrides file may have. settings.json may have them too, and the Settings page changes them there.
+SAVED_KEYS = ("rows", "trusted_creators", "row_concurrency", "repo_model_pins", "models")
 PIN_JOBS = ("work", "review")           # a repo pin may name a model for each; a plain model name counts for both
+# The fields of a row that edit(), the table under Work > Kinds, may change. adapter and repo_lock_scope change what a row's
+# worker can do or how it locks, so they are not in that table.
 EDITABLE_ROW_FIELDS = ("backend", "model_pin", "pin")
 EXTRA_TEXT = {"name": 60, "about": 200}          # what the page calls the row and says about it, with the most characters
 EXTRA_FIELDS = ("paused", *EXTRA_TEXT)           # about the row, not about how its worker runs: never on the Route
@@ -181,8 +200,17 @@ class RoutingOverrides:
     def _validate(data, routes=None):
         """The overrides themselves, or ValueError. `routes`: the ids of all rows of the owner's after a save, when that
         save has `routes` too. A row that goes must take its overrides with it."""
-        if not isinstance(data, dict) or set(data) - {"rows", "trusted_creators", "row_concurrency", "repo_model_pins"}:
-            raise ValueError("expected rows, trusted_creators, row_concurrency and/or repo_model_pins")
+        import models
+        if not isinstance(data, dict) or set(data) - set(SAVED_KEYS):
+            raise ValueError("expected rows, trusted_creators, row_concurrency, repo_model_pins and/or models")
+        if "models" not in data:
+            return RoutingOverrides._validate_with_models(data, routes)
+        models.check(data["models"])
+        with models.trial(data["models"]):      # what the rest names has to be in this table, not in the one that counts now
+            return RoutingOverrides._validate_with_models(data, routes)
+
+    @staticmethod
+    def _validate_with_models(data, routes=None):
         pins = data.get("repo_model_pins", {})
         if not isinstance(pins, dict):
             raise ValueError("repo_model_pins must be an object")
@@ -238,6 +266,7 @@ class RoutingOverrides:
         return data
 
     def reload(self, force=False, blocking=True):
+        import models
         # A signal must not wait for a worker holding this lock; defer to the next spawn instead.
         if not self._lock.acquire(blocking=blocking):
             self._force = True
@@ -257,13 +286,20 @@ class RoutingOverrides:
             self._force = False
             self._stamp = seen
             try:
-                if stamp == ("missing",):
-                    candidate = self._with_saved({})
+                found = {}
+                if stamp != ("missing",):
+                    with open(self.path) as f:
+                        found = json.load(f)
+                    if not isinstance(found, dict):
+                        raise ValueError("expected an object")
+                candidate = self._with_saved(found)
+                # The table of models that will count also decides about the file below settings.json. Never ask for the
+                # current one here: that would wait for this lock.
+                with models.trial(candidate.get("models")):
+                    if stamp != ("missing",):
+                        self._validate(found)
                     if candidate:
                         self._validate(candidate)
-                else:
-                    with open(self.path) as f:
-                        candidate = self._validate(self._with_saved(self._validate(json.load(f))))
             except (OSError, ValueError, TypeError):
                 # Do not echo file contents or parser errors into logs/alerts.
                 log.error("routing overrides rejected; keeping last good config")
@@ -313,7 +349,13 @@ class RoutingOverrides:
         """The model_pin as with_model will read it, or ValueError. Exactly what the pin path interprets: a native
         alias (lowercased), a usable spawn-registry backend, or a full claude-* model id. `local`/`claude` are
         label shorthands the pin path does not map, so they are refused rather than passed to --model."""
+        import models
         import routing
+        if models.table() is not None:
+            hit = models.find(value, version=True)
+            if hit or _CLAUDE_ID.fullmatch(value):
+                return hit[0] if hit else value
+            raise ValueError("%s is not the name of a model" % value[:80])
         if value.lower() in routing.NATIVE_MODEL_ALIASES:
             return value.lower()
         if backend_ok(value) or _CLAUDE_ID.fullmatch(value):

@@ -203,6 +203,9 @@ The gear on the dashboard opens it. It has these tabs:
   that the broker can see and says what is still missing for one.
 - **Work:** **Kinds** has every [kind of work](#kinds-of-work), with what starts it, its repos, model and limits. **Limits for all** has the number of runs at the
   same time, time and turns of a run, the labels that hold a ticket back, and what happens after a failed run.
+- **Models:** what workers may run on, from any provider: a login, your own server or an API key. Each model has a form with a
+  test of its address. Below the list: the default model, the fallback models and when to leave a login. See
+  [the table of models](#the-table-of-models).
 - **Connections:** what the broker talks to: where tickets come from, the code, mailboxes, messages and run events. Each shows
   its state, when something last came or went out, and which secrets are set. **Test it** makes one real call. **Add a connection**
   lists the steps for the other side ([trackers.md](trackers.md#add-a-connection)).
@@ -231,8 +234,8 @@ SIGHUP:
 ```
 
 - The names are those of [settings.md](settings.md), and for the other files: `constraints.<key>`, `windows`, `model_denylist`,
-  `hold_labels`, `trackers`, `routes`, `rows`, `row_concurrency`, `repo_model_pins`, `trusted_creators`, `repo-aliases`, `cd-tier` and
-  `deploy-paths`. `settings_table.py` lists them all with type, range, default, and whether a restart is needed.
+  `hold_labels`, `trackers`, `routes`, `rows`, `row_concurrency`, `repo_model_pins`, `trusted_creators`, `models`, `repo-aliases`,
+  `cd-tier` and `deploy-paths`. `settings_table.py` lists them all with type, range, default, and whether a restart is needed.
 - What the service's own environment sets wins over the file. With `ROUTES_PATH` set, the routes come from there.
 - A setting in the file replaces the one of the older file as a whole, so `rows` there means that the `rows` of
   `routing-overrides.json` don't count. Settings > Work > Kinds saves in `settings.json` too.
@@ -303,6 +306,7 @@ gets in, such as `BROKER_ACTIONS_GROUP`, need `broker.roles` too.
 | `GET /actions/setup` | Every setting: `value`, `source`, `default`, `live`, `restart` (saved, but it waits for one), `host` (why it is changed only there), `service` (it is set there). Also `revision`, the state of the file and the saves that can be undone. Of a secret it has the name of the variable and whether it is set |
 | `POST /actions/setup` | `{"revision": "...", "set": {"CONCURRENCY": 4}, "reset": ["TICK"]}`. A reset takes the setting out of the file |
 | `POST /actions/setup-undo` | `{"revision": "..."}`. Back to what was there before the last save, up to 20 times. With a broken file, back to the last good one |
+| `POST /actions/setup-model-test` | `{"via": "own", "url": "http://den.example.com:8000", "secret": "DEN_LOCAL_TOKEN"}`, or only `via` for a login. The answer has `st` (`ok`, `ask` or `fail`), `text`, and for a server `models` and `speaks` (`cc`, `hermes`). It saves nothing, sends only a secret of `MODEL_SECRETS`, and follows no redirect |
 | `GET /actions/setup-import` | What the older files have, where they differ (`conflict`), and what can't be taken over and why |
 | `POST /actions/setup-import` | `{"revision": "...", "hash": "...", "choices": {"CONCURRENCY": "site.conf", "TICK": null}}`. Without a choice the value that counts today is taken, `null` leaves it out |
 | `GET /actions/setup-lists?lists=repos,account` | What the page offers to pick from: `repos`, `folder` (one, `&folder=/srv/repos/x`), `branches` (`&repo=owner/name`), `groups`, `account` (whose token the broker uses), `hosts`, `secrets` (names of the ones that are set), `labels` and `people` (from Vikunja, with `VIKUNJA_URL` and `VIKUNJA_TOKEN`), `kinds` (every kind of work and what counts for it now), `prompts` (which instructions are there and signed), `prompt` (the text of one, `&prompt=code/change-proposer`) and `files` (`&pattern=deploy/*`: how many files of each repo it hits). Each list has `items` or an `error` with the reason, so one that fails takes nothing else with it. A repo has `used`, the time of the last run in it, as long as `BROKER_STREAM_ENABLED` is on: only then the broker keeps that |
@@ -860,6 +864,82 @@ stops the worker from starting (logged and escalated). Empty output, an error, a
 `FLEET_MODEL_SH` gives `NATIVE_FALLBACK_MODEL`. A `model` pinned on a config row skips the script and goes to
 `--model` as it is, so an alias works there.
 
+### The table of models
+
+The easy way to set models up is Settings > Models. It works the same for every provider: a Claude or Codex login on the host,
+your own server, or a paid API with a key. Any model can be the default, a fallback, or the model of a kind of work or a repo.
+
+The page saves the setting `models`, in `settings.json`:
+
+```json
+{"version": 1, "settings": {
+  "models": {
+    "gpt": {"via": "codex", "model": "gpt-6.1", "effort": "high"},
+    "den-local": {"via": "own", "runs": "hermes", "url": "http://den.example.com:8000", "model": "qwen3-32b",
+                  "secret": "DEN_LOCAL_TOKEN", "slow": true, "names": ["local"], "who": ["kim"]}
+  },
+  "NATIVE_FALLBACK_MODEL": "gpt",
+  "USAGE_CAP_FALLBACK_ENABLED": true,
+  "USAGE_CAP_FALLBACK_CHAIN": "den-local"
+}}
+```
+
+| Key | Meaning |
+|---|---|
+| `via` | `claude` or `codex`: the login on the host. `own`: an address. `host`: the backend of `SPAWN_MODELS_JSON` that `model` names; how to reach it stays in that file |
+| `model` | The exact name of the model |
+| `runs` | Only `own`. `cc` when the server speaks the Anthropic Messages API, `hermes` when it speaks the OpenAI chat API. A Codex model runs in Codex |
+| `url` | Only `own`. The address without `/v1` |
+| `secret` | Only `own`. The name of the variable with the key. Leave it out when the server asks for none |
+| `slow`, `context` | Only `own`. `slow` gives its runs `LOCAL_WALL_CLOCK_MULT` times as long. `context` is the context size in tokens |
+| `effort` | `low`, `medium`, `high`, `xhigh` or `max` |
+| `code` | `false`: it may not change code. Without the key it may, see [below](#who-may-change-code) |
+| `on` | `false`: no worker starts on it. Another entry with the same model that is on keeps working |
+| `names` | Other names that a ticket may use, as `model:<name>` or just `<name>` |
+| `who` | Whose tickets may ask for it: `"all"` (also without the key), `"none"`, or a list of names. It counts who made the ticket |
+
+**Without the setting nothing changes.** The Claude names, `SPAWN_MODELS_JSON`, `MODEL_LABEL_ALIASES`,
+`MODEL_LABEL_TRUSTED_CREATORS` and `CODE_NONCLAUDE_OK` then count as the rest of this section says. The page shows them as a
+table, and the first save takes them over. From then on the table alone says which models there are, whose tickets may ask for
+one and whether it may change code. Only a model with `via` `host` is still looked up in `SPAWN_MODELS_JSON`.
+`MODEL_BARE_LABELS` still limits which names work without `model:`. The external launcher row keeps its own models.
+
+**The first save changes no row.** Each kind of work goes on with the model and the harness it had:
+
+- A harness of its own (`<ROW>_ADAPTER`, or `adapter` in its [overrides](routing-overrides.md)) still counts, for each model.
+  On `codex` with a model that Codex can't run, `CODEX_BACKEND` still names the one to use. On `hermes` with a model that
+  Hermes can't run, no worker starts, as before.
+- Without one (`cc`, the default), the model brings the harness that it needs. The exception is a model with `via` `host` that
+  the row, a review tier or `FLEET_MODEL_SH` names: it runs in Claude Code, as before, whatever `adapter` its entry has. As
+  the default model, or for a label on a ticket, it runs in the harness of its entry.
+- A `<ROW>_BACKEND` still wins over a `model_pin`.
+- `FLEET_MODEL_SH` still counts. A full `claude-*` id that is not in the table is used as it is. Any other name that is not in
+  the table means the default model, and the log names it once.
+
+**`MODEL_LABEL_TRUSTED_CREATORS` stays.** `trusted_creators` is the same list and wins when it is there. The table takes over
+what it says about models, but it still decides whose tickets may get a [live-write grant](#infrastructure-live-write-grants)
+and whose `hermes` and `codex` labels count. Change it under Settings > All settings, which offers the one of the two that
+counts. Taking somebody off a model there does not take these rights away.
+
+**The secret.** The page never sees a key. You put it in the environment file of the service and add its name to
+`MODEL_SECRETS`, then restart. The broker sends a key only to the address of the model that names it, and refuses the name of
+one of its own secrets. A server without a secret gets the word `none` as its key, never the login of the host.
+
+**Test it** asks the address for its list of models and which of the two APIs it speaks. No model runs. For a login it looks
+whether the host is signed in, not whether the login still works. After 12 seconds at most it gives up.
+
+**When a model is used up,** a run goes on with the first fallback model that is not. Models on the same login are skipped
+together. The next model starts the turn from the beginning, with the same rights as the one before, so one that may not
+change code is skipped for code work, and a run with a live-write grant only goes on in the same harness. A model on a server
+or key is used up when the other side says so. A login is also left before that, at the percentages on the page: the Claude
+login needs `FLEET_USAGE_FILE` for it, the Codex login says it in each run. A repo with its own model never switches. When no
+model is left, the run fails with a message.
+
+#### Who may change code
+
+`code` is about trust. A worker that changes code runs tests, and those run as the user of the broker. Allow it only for a
+model and a server that you trust with that. A model taken over from before keeps what `CODE_NONCLAUDE_OK` said.
+
 ### Row defaults and explicit pins
 
 A row's `backend` and `adapter` in `routing-overrides.json` (or its `<ROW>_BACKEND` and
@@ -1117,7 +1197,7 @@ Every tool call goes through eph-gate, the same rules a Claude Code worker of th
 so before each turn the broker records trust for exactly its own hook, asks Codex (`codex app-server`,
 `hooks/list`) to confirm the hook is loaded, enabled and trusted, and runs the hook once to see it deny. If any
 of that fails, the turn is refused and you get an alert. A Codex worker on a row with `USAGE_CAP_FALLBACK_ENABLED`
-never takes the Anthropic fallback chain.
+never takes the fallback chain, unless there is a [table of models](#the-table-of-models): then any model may have a fallback.
 
 ## Who counts as an agent
 
@@ -1455,8 +1535,8 @@ What each action does:
   Below the table is the `row_concurrency` cap per group. **Default** removes your change and puts
   back the environment value. New runs pick the change up; running ones keep what they started with. The
   broker needs write access to that file and its directory, otherwise the card says so and stays read-only.
-  The harness, the repository lock scope and `trusted_creators` can only be changed in the file itself,
-  since they change what a worker may do. A `model_pin` must be `opus`, `sonnet`, `haiku`, a full `claude-*`
+  The harness and the repository lock scope can only be changed in the file itself, since they change what a worker may do.
+  `trusted_creators` is under All settings, which needs `broker.setup`. A `model_pin` must be `opus`, `sonnet`, `haiku`, a full `claude-*`
   id or a registry backend; an empty value is refused (send `null` for the default). The audit line names
   what the file actually changed, for example `target=code.model_pin:opus,cap.code:1`; a save too big to fit
   that line is refused. The settings group can move any row onto a non-Anthropic backend, so only put

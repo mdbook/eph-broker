@@ -97,7 +97,7 @@ worker) runs as the broker's uid and can still write git config that the broker'
   `remote "<url>"` section would rewrite the resolved URL again. The broad-token helper answers only
   `https` + `host=<GITLAB_HOST>` (the netloc of `GITLAB_API`). A fetch is still not checked.
 - **`~/.gitconfig`** (and system config): no longer loaded by the broker's worker-worktree git calls, but still
-  loaded by the broker's base-repo calls (`fetch`, `worktree add/prune`) and by every other same-uid git user.
+  loaded by the broker's base-repo calls (`fetch`, `worktree add/remove`) and by every other same-uid git user.
 
 The real fix stays **item 1 above (separate-uid worker / sandbox)**: a worker that cannot write the broker
 uid's files cannot plant config the broker reads. The git flags are defence in depth, not a boundary.

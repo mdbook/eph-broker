@@ -79,6 +79,12 @@ def _server_problems(setting, config, row, cwd, gitdir, listings=None):
                 if sandbox._under(path, masks):
                     why = ("is on the secret-file list, so the sandbox hides it; add it to "
                            f"{sandbox.MCP_SERVER_PATHS} for this row")
+                    try:                            # would a launch with it added start?
+                        sandbox._secret_masks(cwd and os.path.realpath(cwd), gitdir, None, folders, [*files, path], (),
+                                              listings=listings)
+                    except sandbox.SandboxError as e:
+                        why = (f"is hidden: {e}. If it is on the secret-file list, then also add it to "
+                               f"{sandbox.MCP_SERVER_PATHS} for this row")
             if why:
                 problems.append((name, value, why))
     return problems

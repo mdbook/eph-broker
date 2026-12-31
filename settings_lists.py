@@ -317,6 +317,19 @@ def _starts(entry):
     return {"label": signal} if entry[0] == "vikunja:task" else {"event": signal}
 
 
+def _usual_model(row):
+    """What a run of a row without a model of its own gets, "" while the table of models has none."""
+    import models
+    import routing
+    if models.table() is None or row.domain == "tfa":
+        return routing.resolve_model(row.agent)
+    try:
+        ran = row._on_table_model()
+    except ValueError:
+        return ""
+    return ran.model if ran.backend in ("", "claude") else ran.backend
+
+
 @offer
 def kinds(query):
     """The rows that this broker has loaded, with what the settings alone don't say. `model`: what a run gets while nobody
@@ -331,7 +344,7 @@ def kinds(query):
             now = routing.replace(row, **routing._RUNTIME_ROWS.get(id(row), {}))
             model = now.model_pin or now.backend
             if not model:
-                model = models[now.agent] = models.get(now.agent) or routing.resolve_model(now.agent)
+                model = models[now.agent] = models.get(now.agent) or _usual_model(now)
             out[row.row_key] = {"id": row.row_key, "own": row.from_config, "may": row.capability, "starts": [], "model": model,
                                 "pinned": now.pin or bool(now.model_pin), "prompt": "%s/%s" % (row.domain, row.prompt_class),
                                 "queued": row.domain != "tfa", "browser": bool(row.browser_mcp_config)}

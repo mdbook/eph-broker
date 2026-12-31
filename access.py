@@ -426,6 +426,7 @@ ROUTES = (
     _route("POST", "/actions/setup", "setup_change", ("broker.setup",), today="setup", switch="actions"),
     _route("POST", "/actions/setup-undo", "setup_change", ("broker.setup",), today="setup", switch="actions"),
     _route("POST", "/actions/setup-import", "setup_change", ("broker.setup",), today="setup", switch="actions"),
+    _route("POST", "/actions/setup-model-test", "setup_change", ("broker.setup",), today="setup", switch="actions"),
     _route("POST", "/actions/setup-test", "setup_change", ("broker.setup",), today="setup", switch="actions"),
     _route("POST", "/actions/{rest}", "unknown_action", UNKNOWN, today="action", switch="actions"),
     _route("POST", "/access/pane-pass", "pane_pass", ("agents.pane", "agents.message"), "agent", "pane", switch="panes"),

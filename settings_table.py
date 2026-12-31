@@ -108,7 +108,7 @@ PARKED_LABEL_ID | int 1.. | - | restart | all
 MR_ROUTINE_OPS_DM | flag | off | live | links
 COMMENT_RESPAWN_ENABLED | flag | on | live | all
 RERUN_CALLER | text | operator | restart | all
-MODEL_LABEL_TRUSTED_CREATORS | text | - | live | models
+MODEL_LABEL_TRUSTED_CREATORS | text | - | live | all
 MODEL_LABEL_ALIASES | text | - | restart | models
 MODEL_BARE_LABELS | text | - | restart | all
 MENTION_HANDOFF_ENABLED | flag | off | live | all
@@ -185,6 +185,7 @@ WORKER_ANSIBLE_TEMP_PREFIX | text | ansible- | restart | all
 CODE_AGENT | text | code-worker | restart | all
 CODE_CHANGE_BACKEND | text | - | live | work
 CODE_NONCLAUDE_OK | flag | off | live | models
+MODEL_SECRETS | text | - | restart | guard
 CODE_BROWSER_MCP_CONFIG | text | - | restart | path
 CODE_JUDGED_BASH_ENABLED | flag | off | live | guard
 CODE_PORTCULLIS_HOOK, CODE_PORTCULLIS_GATE_DIR, CODE_PORTCULLIS_ADDRESS | text | - | restart | guard
@@ -248,6 +249,7 @@ USAGE_CAP_FALLBACK_ENABLED | flag | off | live | pick
 USAGE_CAP_FALLBACK_CHAIN | text | - | live | pick
 FLEET_USAGE_FILE | text | - | restart | path
 USAGE_CAP_FIVE_HOUR_THRESHOLD, USAGE_CAP_SEVEN_DAY_THRESHOLD | num 0..100 | 100 | live | pick
+CODEX_USAGE_CAP_FIVE_HOUR_THRESHOLD, CODEX_USAGE_CAP_SEVEN_DAY_THRESHOLD | num 0..100 | 100 | live | pick
 
 # Harnesses
 HERMES_BIN | text | ~/.local/share/eph-hermes/venv/bin/hermes | restart | run
@@ -546,10 +548,11 @@ constraints.inbox_max_cost_usd | num >0 | 2.0 | live | all
 constraints.inbox_suppress_progress_caps | flag | on | live | all
 constraints.model_prices | object | {} | live | all
 windows | object | {} | live | limits
+models | object | {} | live | models
 model_denylist | names | [] | live | models
 hold_labels | labels | ["blocked"] | restart | limits
 repo_model_pins | object | {} | live | repos
-trusted_creators | names | [] | live | models
+trusted_creators | names | ~ MODEL_LABEL_TRUSTED_CREATORS | live | all
 row_concurrency | object | {} | live | work
 rows | object | {} | live | work
 repo-aliases | object | {} | live | repos

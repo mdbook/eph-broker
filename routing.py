@@ -861,25 +861,60 @@ def comment_forward_admissible(key, evt, is_live):
     return bool(is_live(key))
 
 
-# The native model a worker gets when FLEET_MODEL_SH is unset or fails, and the `--model` a backend-named answer
-# falls back to. Must be a full claude-* id (with_model reads any other answer as a backend name).
+# The default model: what a worker gets when FLEET_MODEL_SH is unset or fails. With a table of models (models.py) it is the
+# name of any model in it, whoever makes it. Without one it must be a full claude-* id (with_model reads any other answer as
+# a backend name), and it is also the `--model` that a backend-named answer falls back to.
 _NATIVE_FALLBACK_MODEL = os.getenv("NATIVE_FALLBACK_MODEL", "claude-sonnet-5")
-if not _NATIVE_FALLBACK_MODEL.startswith("claude-"):
-    raise ValueError(f"NATIVE_FALLBACK_MODEL={_NATIVE_FALLBACK_MODEL!r} must be a claude-* model id")
+
+
+def check_default_model(name, tabled):
+    """ValueError unless this can be the default model. With a table of models (models.py) any model of it can be one, by
+    its name; without a table it is a claude-* model id."""
+    import models
+    if not tabled:
+        if not name.startswith("claude-"):
+            raise ValueError(f"NATIVE_FALLBACK_MODEL={name!r} must be a claude-* model id")
+        return
+    hit = models.find(name, version=True)
+    if hit is None and not name.startswith("claude-"):
+        raise ValueError(f"NATIVE_FALLBACK_MODEL={name!r} is not in the table of models")
+    if hit and not models.is_on(hit[1]):
+        raise ValueError(f"the default model {hit[0]} is switched off")
+
+
+def _table_at_start():
+    """Whether settings.json or the overrides file has a table of models. Only looked at here: the overrides themselves
+    can't be read before this module is complete. app.check_start checks the default against the table."""
+    import settings_file
+    if "models" in (settings_file.FILE.values or {}):
+        return True
+    path = os.getenv("ROUTING_OVERRIDES_FILE") or os.path.join(config_paths.config_dir(), "routing-overrides.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return "models" in json.load(f)
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+if not _table_at_start():
+    check_default_model(_NATIVE_FALLBACK_MODEL, False)
+
+
+def fleet_answer(agent):
+    """What FLEET_MODEL_SH says for this agent, "" when there is no script, no answer or an error."""
+    if not FLEET_MODEL_SH:
+        return ""
+    try:
+        out = subprocess.run(["bash", FLEET_MODEL_SH, agent], capture_output=True, text=True, timeout=15)
+        return (out.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        log.warning("fleet-model.sh %s failed (%s) -> falling back to %s", agent, e, _NATIVE_FALLBACK_MODEL)
+    return ""
 
 
 def resolve_model(agent):
     """Ask fleet-model.sh for the model this agent should launch with (mode-aware). Never hard-code."""
-    if not FLEET_MODEL_SH:
-        return _NATIVE_FALLBACK_MODEL
-    try:
-        out = subprocess.run(["bash", FLEET_MODEL_SH, agent], capture_output=True, text=True, timeout=15)
-        model = (out.stdout or "").strip()
-        if model:
-            return model
-    except (OSError, subprocess.SubprocessError) as e:
-        log.warning("fleet-model.sh %s failed (%s) -> falling back to %s", agent, e, _NATIVE_FALLBACK_MODEL)
-    return _NATIVE_FALLBACK_MODEL   # fail-safe cheap, same spirit as the launcher's default
+    return fleet_answer(agent) or _NATIVE_FALLBACK_MODEL   # fail-safe cheap, same spirit as the launcher's default
 
 
 # The worker harnesses a Route.adapter may name (adapters/cc.py, adapters/hermes.py, adapters/codex.py).
@@ -1014,6 +1049,24 @@ def _model_adapter(backend):
     if adapter not in ADAPTERS:
         raise ValueError(f"backend {backend!r} has an unknown adapter (fail-closed)")
     return adapter
+
+
+def row_harness(template, backend, chosen=True):
+    """The harness that a row runs a model of the table in. `template`: the row with its overrides, before with_model().
+    `chosen`: the row, a review tier or FLEET_MODEL_SH names this model, it is not just the default.
+
+    A harness that the row has of its own (<ROW>_ADAPTER, or `adapter` in its overrides) stays. Without one the model brings
+    it. A model of the spawn registry was there before the table, and Claude Code ran it on a row without a harness of its own
+    whatever its entry says, so it still does. An entry only for Codex never could run there."""
+    if template.adapter != "cc":
+        return template.adapter
+    import models
+    hit = models.find(backend, version=True)
+    if chosen and hit and hit[1]["via"] == "host":
+        entry = models.backend(backend) or {}
+        if entry.get("base_url") or entry.get("kind") == "local":
+            return "cc"
+    return _model_adapter(backend)
 
 
 def _is_registry_backend(name):
@@ -1249,8 +1302,28 @@ class Route:
         fields = _RUNTIME_ROWS.get(id(self), {})
         return OVERRIDES.apply(replace(self, **fields) if fields else self)
 
+    def _on_table_model(self):
+        """with_model() for a broker with a table of models: the row's own model, the pin, what FLEET_MODEL_SH says, or the
+        default. As without a table, a backend of its own wins over the pin, and the row keeps its harness (row_harness)."""
+        import models
+        if self.default_model and not self.model_pin:
+            return replace(on_row_model(self), backend_pinned=self.pin)
+        name = self.backend if self.backend not in ("", "claude") else self.model_pin or self.backend
+        said = fleet_answer(self.agent) if name in ("", "claude") else ""
+        if name == "claude":                 # any model on the Claude login, so an answer that names one counts
+            name = said if models.is_claude(said) else name
+        backend, model, _ = models.for_route(name or said, answer=not name)
+        adapter = row_harness(self, backend, chosen=bool(name or models.find(said, version=True)))
+        if adapter == "codex":               # a model that Codex can't run means the one of CODEX_BACKEND
+            backend, model = models.for_codex(backend) or (backend, model)
+        return replace(self, env=dict(self.env), publish=dict(self.publish), backend=backend, model=model,
+                       adapter=adapter, backend_pinned=self.pin or bool(self.model_pin))
+
     def with_model(self):
         self = self.effective_template()
+        import models
+        if self.domain != "tfa" and models.table() is not None:      # spawn.sh has its own registry for that row
+            return self._on_table_model()
         if self.model_pin:                   # pinned model, no mode lookup
             model, backend = self.model_pin, self.backend
             # a model_pin pins the MODEL only. If the pin NAMES a spawn-registry backend (e.g.
@@ -1290,7 +1363,7 @@ class Route:
                      tuple(self.network_probes), self.ssh_floored,
                      None if self.curl_probe_options is None else tuple(self.curl_probe_options),
                      self.repos, self.default_model, self.max_turns)
-        return route if self.model_pin or not self.default_model else on_model(route, self.default_model)
+        return route if self.model_pin or not self.default_model else on_row_model(route)
 
 
 # Per-ticket model selection via a `model:<name>` label. The name is either a native
@@ -1342,11 +1415,20 @@ MODEL_BARE_LABELS = (frozenset(s.strip().lower() for s in os.environ["MODEL_BARE
                      if "MODEL_BARE_LABELS" in os.environ else None)
 
 
+def _table_label(label):
+    """(name, entry) in the table of models for a label's name, or None: not there, or no table."""
+    import models
+    return models.find(label) if models.table() is not None else None
+
+
 def _is_bare_model_label(label):
     """True when a whole label with no `model:` prefix names a model: a native name always; then the names in
     MODEL_BARE_LABELS when set (case-insensitive), else every alias (case-insensitive) and every usable backend in
     the deployment's spawn registry (exact spelling). A harness label (`hermes`, `codex`) stays a harness label."""
     low = label.lower()
+    import models
+    if models.table() is not None:       # the table has all the names; MODEL_BARE_LABELS can still narrow the bare ones
+        return bool(_table_label(label)) and (MODEL_BARE_LABELS is None or low in MODEL_BARE_LABELS)
     if low in NATIVE_MODEL_ALIASES:
         return True
     if MODEL_BARE_LABELS is not None:
@@ -1361,12 +1443,14 @@ def _model_key(name):
     """Dedupe key: native names and aliases compare case-insensitively (model:OPUS == model:opus; an alias ==
     its target). Any other name is a case-sensitive registry backend, so it keeps its exact spelling."""
     low = name.lower()
+    if _table_label(name):
+        return _table_label(name)[0]
     if low in NATIVE_MODEL_ALIASES:
         return low
     return MODEL_LABEL_ALIASES.get(low, name)
 
 
-def _model_label_hits(labels, trusted=True):
+def _model_label_hits(labels, trusted=True, creator=None):
     """[(name, bare)] for the model labels on a ticket: `model:<name>` (case-insensitive prefix) or a bare
     model label (_is_bare_model_label). Duplicates collapse (see _model_key); the first spelling wins. A bare
     NON-Anthropic label on an UNTRUSTED ticket is IGNORED (log.info), dropped before the conflict check, so an
@@ -1382,7 +1466,12 @@ def _model_label_hits(labels, trusted=True):
                 raise ValueError(f"empty model label {s!r} (fail-closed)")
         elif _is_bare_model_label(s):
             name, bare = s, True
-            if not trusted and name.lower() not in NATIVE_MODEL_ALIASES:
+            if _table_label(name):
+                import models
+                if not trusted and not models.may_ask(name, creator):
+                    log.info("bare model label %r ignored: ticket creator %r may not ask for it", s, creator)
+                    continue
+            elif not trusted and name.lower() not in NATIVE_MODEL_ALIASES:
                 log.info("bare model label %r ignored: ticket creator is not trusted for a non-Anthropic model", s)
                 continue
         else:
@@ -1413,8 +1502,10 @@ def apply_model_label(route, labels, creator, backend_resolvable):
             log.info("model labels ignored: repo pin %r wins (backend=%r model=%r)",
                      route.repo_model_pin, route.backend, route.model)
         return route
-    trusted = str(creator or "").strip().lower() in model_label_trusted_creators()
-    hits = _model_label_hits(labels, trusted)
+    import models
+    # with a table each model says itself who may ask for it
+    trusted = models.table() is None and str(creator or "").strip().lower() in model_label_trusted_creators()
+    hits = _model_label_hits(labels, trusted, creator)
     if not hits:
         return route
     name = hits[0][0]
@@ -1429,6 +1520,20 @@ def apply_model_choice(route, name, trusted, backend_resolvable, creator=None):
     """`route` on model `name` (a native name, `claude`, a MODEL_LABEL_ALIASES label or a registry backend). The core of
     apply_model_label, also used for an operator's pick from the dashboard (trusted=True). Ignores the pin;
     callers check route.backend_pinned first. Raises ValueError (fail-closed) like apply_model_label."""
+    import models
+    if models.table() is not None:
+        hit = models.find(name)
+        if not hit:
+            raise ValueError(f"model label {name!r} is not the name of a model (Settings, Models) (fail-closed)")
+        if not trusted and not models.may_ask(name, creator):
+            raise ValueError(f"model label {name!r}: ticket creator {creator!r} may not ask for this model "
+                             "(Settings, Models) (fail-closed)")
+        if models.off_problem(hit[0]):
+            raise ValueError(f"model label {name!r}: {models.off_problem(hit[0])} (fail-closed)")
+        backend, model, adapter = models.for_route(hit[0])
+        _check_site_capability_adapter(route, adapter, "model label")
+        return replace(route, env=dict(route.env), publish=dict(route.publish),
+                       backend=backend, model=model, adapter=adapter)
     if name.lower() in MODEL_LABEL_ALIASES:      # an alias becomes its target before any branch below
         name = MODEL_LABEL_ALIASES[name.lower()]
     low = name.lower()
@@ -1469,6 +1574,17 @@ def on_model(route, name):
     return apply_model_choice(route, name, True, backend_ok)
 
 
+def on_row_model(route):
+    """`route` on its row's `model`, which a ticket may change. One that the table has switched off is not refused here, or it
+    would take every other override with it: no worker starts on it, and the page doesn't switch off a model in use."""
+    import models
+    if models.table() is None:
+        return on_model(route, route.default_model)
+    backend, model, adapter = models.for_route(route.default_model)
+    _check_site_capability_adapter(route, adapter, "model")
+    return replace(route, env=dict(route.env), publish=dict(route.publish), backend=backend, model=model, adapter=adapter)
+
+
 def _check_site_capability_adapter(route, adapter, source):
     """Refuse choices that would drop cc-only browser or site capability grants.
     Call before changing the route; the caller logs the refusal and aborts the spawn."""
@@ -1486,6 +1602,11 @@ def model_choice_error(name):
     if not isinstance(name, str) or not name.strip():
         return "model must be a non-empty string"
     low = name.strip().lower()
+    import models
+    if models.table() is not None:
+        if not models.find(name):
+            return "model is not one of the models of this broker"
+        return models.off_problem(models.find(name)[0]) or None
     if low in NATIVE_MODEL_ALIASES or low == "claude" or low in MODEL_LABEL_ALIASES or backend_ok(name.strip()):
         return None
     return "model is not a known model or spawn-registry backend"
@@ -1547,7 +1668,7 @@ def apply_adapter_label(route, labels, creator, capabilities=None):
         return route
     if isinstance(labels, str):
         labels = [labels]
-    names = {str(lab).strip().lower() for lab in labels or []}
+    names = {str(lab).strip().lower() for lab in labels or [] if not _table_label(str(lab))}   # a model may have that name
     hits = [h for h in (HERMES_LABEL, CODEX_LABEL) if h in names]
     if not hits:
         return route
@@ -1569,10 +1690,14 @@ def apply_adapter_label(route, labels, creator, capabilities=None):
         raise ValueError(f"{harness} label: capability {cap!r} is not enabled for the {harness} harness "
                          f"(enabled: {sorted(allowed) or 'none'}) (fail-closed)")
     backend = route.backend
-    if harness == HERMES_LABEL and (not backend or backend == "claude" or backend.startswith("claude-")):
+    import models
+    if harness == HERMES_LABEL and (not backend or backend == "claude" or backend.startswith("claude-")
+                                    or models.login_of(backend) == "claude"):
         raise ValueError(f"hermes label: backend {backend or 'native'!r} is Anthropic - hermes workers never run on "
                          f"Anthropic API credits; add a non-Anthropic model label, e.g. model:deepseek (fail-closed)")
     out = Route(**{**route.__dict__, "env": dict(route.env), "publish": dict(route.publish)})
+    if harness == CODEX_LABEL and models.table() is not None:      # what this model may do counts, not the one before it
+        backend, out.model = models.for_codex(backend) or (backend, out.model)
     out.adapter, out.backend = harness, backend
     return out
 
@@ -2342,7 +2467,14 @@ def resolve_mr_review_tier(route, diff_text, paths=None, repo=None, tier_cfg=Non
     if not (route.backend_pinned or template.model_pin or template.backend):
         mode_resolved = template.with_model()   # the FLEET_MODE lookup, same as the single-model path
         tier_model = _mr_review_tier_model(tier, route.adapter)
-        if tier_model and not mode_resolved.backend:
+        import models
+        by_mode = bool(mode_resolved.backend)
+        if models.table() is not None:
+            # A tier model that is not in the table (or off) means the default model, but a full Claude id stays one.
+            hit = models.find(tier_model, version=True)
+            tier_model = tier_model if (models.is_on(hit[1]) if hit else tier_model.startswith("claude-")) else ""
+            by_mode = bool(template.default_model) or bool(FLEET_MODEL_SH) and models.login_of(mode_resolved.backend) != "claude"
+        if tier_model and not by_mode:
             resolved = replace(template, model_pin=tier_model).with_model()
             model, backend, backend_pinned = resolved.model, resolved.backend, resolved.backend_pinned
     prompt_class = "quick" if tier == "quick" else _MR_REVIEW_ROW.prompt_class

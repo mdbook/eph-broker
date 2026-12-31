@@ -5,7 +5,11 @@ sends a signed beat every ttl/3. ``pre_llm_call`` marks the agent busy and ``pos
 each sending a beat at once. Unload removes the entry without revoking the key, so the next gateway
 start reuses ``$HERMES_HOME/agentdir.key``. The hooks only set a flag; every network call runs on the
 thread, and no error ever reaches the gateway: transient failures retry with backoff and are logged
-once per change, a refused key stops the thread with one clear error.
+once per change. A signed call refused with 401 is signed again once (its timestamp may have been
+stale); if that is refused too, the thread logs one error and keeps trying with a growing pause of up
+to 5 minutes, so the agent is listed again without a restart. The key may still be valid then: mint a
+new token only if it was revoked. A refused enrollment or any other refusal stops the thread with one
+clear error.
 
 Enable it in ``config.yaml`` (plugins are opt-in)::
 
@@ -40,6 +44,7 @@ logger = logging.getLogger(__name__)
 KEY_FILE = 'agentdir.key'
 DEFAULT_URL = 'http://127.0.0.1:8790'
 MAX_BACKOFF = 60
+MAX_REFUSED_BACKOFF = 300
 
 
 def signature(key, method, path, ts, body):
@@ -140,7 +145,7 @@ class Agent:
         self.status = 'idle'
         self.credentials = None
         self.registered = False
-        self.last_us = 0
+        self.last_us = self.accepted_us = 0
         self.wake, self.stopping = threading.Event(), threading.Event()
         self.thread = None
         self._logged = None
@@ -159,6 +164,23 @@ class Agent:
 
     # Protocol.
     def call(self, action, data):
+        try:
+            return self._send(action, data)
+        except Refused as exc:
+            # A stale timestamp and a revoked key get the same 401. Only the first is cured by signing
+            # again; run() paces the tries after a second 401. Enrollment is unsigned: its 401 is about the token.
+            if exc.status != 401 or action == 'enroll':
+                raise
+            logger.info('agentdir: %s got a 401, signing it once more with a new timestamp', action)
+            try:
+                return self._send(action, data)
+            except Refused as again:
+                if again.status == 401:
+                    # Timestamps from a clock that ran ahead must not hold back the next try once it is corrected.
+                    self.last_us = self.accepted_us
+                raise
+
+    def _send(self, action, data):
         path = '/v1/' + action
         body = json.dumps(data, separators=(',', ':')).encode()
         headers = {'Content-Type': 'application/json'}
@@ -168,7 +190,9 @@ class Agent:
             key = b64decode(self.credentials['key'])
             headers.update({'X-Agentdir-Kid': self.credentials['kid'], 'X-Agentdir-Ts': ts,
                             'X-Agentdir-Sig': signature(key, 'POST', path, ts, body)})
-        return self.post(self.config['url'] + path, body, headers)
+        reply = self.post(self.config['url'] + path, body, headers)
+        self.accepted_us = self.last_us
+        return reply
 
     def load_or_enroll(self):
         path = self.config['key_file']
@@ -227,9 +251,18 @@ class Agent:
             try:
                 self.step()
             except Refused as exc:
+                if exc.status == 401 and self.credentials is not None:
+                    self.note('refused', '%s; still trying, at most %d minutes apart, no restart needed (the key may '
+                              'still be valid: check this host\'s clock and that nothing else uses the key; only if '
+                              'the key was revoked, mint a new token, remove %s and restart to enroll again)'
+                              % (exc, MAX_REFUSED_BACKOFF // 60, self.config['key_file']), logging.ERROR)
+                    # Not wake: a busy/idle change must not cut this pause short. stop() still ends it at once.
+                    self.stopping.wait(delay)
+                    delay = min(delay * 2, MAX_REFUSED_BACKOFF)
+                    continue
                 hint = '' if exc.status == 0 else (
                     ' (mint a new token and remove %s to recover)' % self.config['key_file'])
-                self.note('refused', '%s; stopping%s' % (exc, hint), logging.ERROR)
+                self.note('stopped', '%s; stopping%s' % (exc, hint), logging.ERROR)
                 return
             except Exception as exc:  # OSError, timeouts, bad JSON: all transient for the gateway
                 self.note('down', 'directory unreachable, retrying with backoff: %s' % exc,

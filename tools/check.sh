@@ -102,10 +102,10 @@ run 1 python3 tests/test_settings_models_page.py
 run 2 python3 tests/test_quickstart.py
 run 2 python3 -m unittest discover -v -s tests -p 'test_viewer_*.py'
 run 2 python3 -m unittest discover -v -s tests -p 'test_run_view.py'
-# the one pytest suite; pytest is not a dependency, so a host without it skips the suite
+# the pytest suites; pytest is not a dependency, so a host without it skips the suite
 modhost_suite() {
-  if python3 -c 'import pytest' 2>/dev/null; then python3 -m pytest -q -rs -p no:cacheprovider tests/test_modhost.py
-  else echo "  SKIP  test_modhost.py: pytest unavailable"; fi
+  if python3 -c 'import pytest' 2>/dev/null; then python3 -m pytest -q -rs -p no:cacheprovider viewer/clients/hermes-plugin/test_agentdir_retry.py tests/test_modhost.py
+  else echo "  SKIP  test_modhost.py, test_agentdir_retry.py: pytest unavailable"; fi
 }
 run 2 modhost_suite
 run 2 python3 viewer/clients/hermes-plugin/test_agentdir_plugin.py

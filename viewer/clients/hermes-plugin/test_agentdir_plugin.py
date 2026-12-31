@@ -6,6 +6,7 @@ Run from the repository root: python3 viewer/clients/hermes-plugin/test_agentdir
 """
 import importlib.util
 import json
+import logging
 import os
 import stat
 import sys
@@ -150,16 +151,56 @@ def test_directory_down_never_raises_and_recovers(tmp):
     agent.stop()
 
 
-def test_refused_key_stops_with_one_error(tmp):
+def test_401_on_beats_keeps_the_thread_and_recovers(tmp):
+    directory = Directory(KEY, os.path.join(tmp, 'state'))
+    real = through(directory)
+    refused = []
+
+    def stale(url, body, headers):
+        if url.endswith('/v1/beat') and len(refused) < 2:
+            refused.append(headers['X-Agentdir-Ts'])
+            raise P.Refused(401, 'stale or replayed timestamp')
+        return real(url, body, headers)
+
+    agent = P.Agent(config(tmp, token=auth.mint(KEY, 'books')), post=stale)
+    agent.start()
+    assert until(lambda: agent._logged == 'up', 6), 'listed again after two refused beats in a row'
+    assert len(refused) == 2 and agent.thread.is_alive()
+    assert names(directory) == [('books', 'idle')]
+    agent.stop()
+
+
+def test_401_on_enroll_stops(tmp):
+    directory = Directory(KEY, os.path.join(tmp, 'state'))
+    log = []
+    agent = P.Agent(config(tmp, token='not-a-token'), post=through(directory, log))
+    agent.start()
+    assert until(lambda: not agent.thread.is_alive())
+    assert len(log) == 1 and agent._logged == 'stopped' and directory.snapshot() == []
+
+
+def test_revoked_key_retries_with_one_error(tmp):
     directory = Directory(KEY, os.path.join(tmp, 'state'))
     agent = P.Agent(config(tmp, token=auth.mint(KEY, 'books')), post=through(directory))
     agent.step()
     directory.request('/v1/deregister', *signed(agent))  # revoke it behind the agent's back
     agent.registered = False
-    agent.start()
-    assert until(lambda: not agent.thread.is_alive())
-    assert agent._logged == 'refused'
-    assert os.path.exists(agent.config['key_file']), 'never re-enrolls or deletes the key'
+    log, errors = [], []
+    agent.post = through(directory, log)
+    handler = logging.Handler(logging.ERROR)
+    handler.emit = errors.append
+    P.logger.addHandler(handler)
+    try:
+        agent.start()
+        assert until(lambda: len(log) >= 3, 6), 'a second 401 does not end the thread'
+        assert agent.thread.is_alive()
+        agent.stop()
+    finally:
+        P.logger.removeHandler(handler)
+    assert not agent.thread.is_alive(), 'stop still works while the key is refused'
+    assert len(errors) == 1, 'logged once, not once per retry'
+    assert {p for p, _ in log} == {'/v1/register'}, 'never re-enrolls'
+    assert os.path.exists(agent.config['key_file']), 'never deletes the key'
 
 
 def signed(agent):
@@ -175,7 +216,7 @@ def test_no_token_does_not_register(tmp):
     agent = P.Agent(config(tmp), post=lambda *a: log.append(a))
     agent.start()
     assert until(lambda: not agent.thread.is_alive())
-    assert log == [] and agent._logged == 'refused'
+    assert log == [] and agent._logged == 'stopped'
 
 
 def test_view_url_adds_view_cap_and_settings(tmp):
@@ -222,7 +263,9 @@ if __name__ == '__main__':
         for test in (test_enroll_once_beats_and_key_reused_across_restart,
                      test_shutdown_deregisters_without_revoking,
                      test_directory_down_never_raises_and_recovers,
-                     test_refused_key_stops_with_one_error,
+                     test_401_on_beats_keeps_the_thread_and_recovers,
+                     test_401_on_enroll_stops,
+                     test_revoked_key_retries_with_one_error,
                      test_no_token_does_not_register,
                      test_view_url_adds_view_cap_and_settings,
                      test_register_hooks):

@@ -726,8 +726,11 @@ Each setting can also come from the plugin's config block (`url`, `name`, `ttl`,
 and key in `$HERMES_HOME/agentdir.key` (0600); later starts reuse it, so the token can be deleted.
 `pre_llm_call` reports busy and `post_llm_call` idle, each with an immediate beat. Unload or exit
 sends `deregister {"revoke": false}`, so the entry leaves the list and the key stays valid.
-Network errors never reach the gateway: it retries with backoff and logs once per change. A refused
-key (revoked, wrong directory) logs one error and stops; remove the key file and give it a new token.
+Network errors never reach the gateway: it retries with backoff and logs once per change. A 401 on a
+signed call is signed again once, then retried with a pause that grows to 5 minutes, because a stale
+timestamp and a revoked key get the same answer: the agent is listed again without a restart. Only if
+the key really is revoked or belongs to another directory, remove the key file, give the plugin a new
+token and restart the gateway. Any other refusal, or a refused token, logs one error and stops the plugin.
 Check it without Hermes: `python3 viewer/clients/hermes-plugin/test_agentdir_plugin.py`.
 
 ## Live panes

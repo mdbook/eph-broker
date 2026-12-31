@@ -8,9 +8,10 @@ different path. Unlike `routes.json`, it changes existing rows only, not trigger
 The file accepts four optional top-level keys:
 
 - `repo_model_pins`: an operator-owned map from resolved local repo paths or forge `namespace/project`
-  names (case-sensitive globs allowed) to models. These floors beat row pins, ticket labels, one-run
-  picks and all MR review model tiers. See [repository model pins](configuration.md#repository-model-pins)
-  for matching, trust and conflict rules. This key is file-only and preserved by dashboard edits.
+  names (case-sensitive globs allowed) to models, or to `{"work": model, "review": model}`. These choices beat row pins,
+  ticket labels, one-run picks and all MR review model tiers. See
+  [repository model pins](configuration.md#repository-model-pins) for matching, trust and conflict rules. Settings > Repos
+  saves them in `settings.json`; an edit of the worker rows leaves them alone.
 - `rows`: an object keyed by an existing route's row key (`row_id` when set, otherwise its `domain`, such
   as `code`). Each entry accepts string fields `backend`, `adapter`, `model_pin` and `repo_lock_scope`,
   booleans `pin`, `cc_disable_thinking_local` and `cc_fail_fast`, and nullable boolean
@@ -60,7 +61,7 @@ avoid partial reads. `SIGHUP` forces a reread even when those attributes are unc
 busy, the signal defers that reread to the next access rather than waiting on its lock. New workers use
 the updated routing; already-running workers, including resumed turns, retain their launch route.
 
-With [dashboard actions](configuration.md#dashboard-actions) on, **Settings > Workers** edits
+With [dashboard actions](configuration.md#dashboard-actions) on, **Settings > Work > Kinds** edits
 `backend`, `model_pin`, `pin` and `row_concurrency` in this file for you. The worker table identifies defaults
 versus pins; `GET /actions/settings` reports `pin`, effective `pinned`, and environment `default_pin`.
 It validates the whole result the same way,

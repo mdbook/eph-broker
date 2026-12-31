@@ -2925,7 +2925,7 @@ class Handler(BaseHTTPRequestHandler):
     def _route_setup(self, asked):
         return settings_edit.show(self, BROKER, asked)
 
-    _route_setup_import = _route_setup
+    _route_setup_import = _route_setup_lists = _route_setup
 
     def _route_setup_change(self, asked):
         return settings_edit.change(self, BROKER, asked)

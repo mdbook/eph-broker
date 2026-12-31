@@ -38,14 +38,18 @@ HIDDEN = "(hidden)"
 
 # ---------------------------------------------------------------- secrets
 
-def _secret_values():
-    """The values in the environment that are secrets: those of a name that says so, and of a name that a setting such as
+def secret_names():
+    """The names in the environment that hold secrets: one that says so, and one that a setting such as
     GITLAB_PUSH_TOKEN_ENV points to."""
     names = {n for n in os.environ if _SECRET_NAME.search(n) and (table.find(n) is None or n == "VIKUNJA_TOKEN")}
     for name, setting in table.SETTINGS.items():
         if setting.where == "secret" and name != "VIKUNJA_TOKEN":
             names |= set(_VARIABLE.findall(os.environ.get(name) or setting.default or ""))
-    values = {os.environ.get(n, "") for n in names}
+    return names & set(os.environ)
+
+
+def _secret_values():
+    values = {os.environ[n] for n in secret_names()}
     return sorted((v for v in values if len(v) >= 8 and not v.startswith("/")), key=len, reverse=True)
 
 
@@ -409,10 +413,13 @@ def undo(broker, body, user, may_roles):
 # ---------------------------------------------------------------- the requests
 
 def show(handler, broker, asked):
-    """GET /actions/setup and /actions/setup-import."""
+    """GET /actions/setup, /actions/setup-lists and /actions/setup-import."""
     import settings_import
+    import settings_lists
     if asked.route.name == "setup":
         return handler._reply(200, view(broker))
+    if asked.route.name == "setup_lists":
+        return handler._reply(*settings_lists.answer(asked.sent))
     return handler._reply(*settings_import.preview(broker))
 
 

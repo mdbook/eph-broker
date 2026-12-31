@@ -196,7 +196,30 @@ from refusing to touch a file that holds none.
 
 ## The Settings page and its file
 
-`settings.json` in `CONFIG_DIR` holds everything that can be changed through the settings API. Without the file nothing
+The gear on the dashboard opens it. It has these tabs:
+
+- **Repos:** which kinds of work may use a repo, its other names, its issues, its test runner, how it merges, and one model for
+  work and one for reviews. Below the list: how a ticket finds its repo, and what stays out. **Add a repo** lists the repos
+  that the broker can see and says what is still missing for one.
+- **Work:** **Kinds** is the table of workers with their models and limits. **Limits for all** has the number of runs at the
+  same time, time and turns of a run, the labels that hold a ticket back, and what happens after a failed run.
+- **Modules:** the state of each [module](modules.md), its name in the menu, and on or off.
+- **Display:** the name next to the logo, quick replies, and what only this browser remembers.
+- **Access:** the [access rules](#the-access-page).
+- **All settings:** every setting, with a search and a filter. What has a place on another tab links there. What is only for
+  the host is listed with the reason.
+
+Kinds needs the right to change worker settings. The other tabs except Access need `broker.setup`, see
+[below](#the-settings-api).
+
+A clock beside a field means that it counts after a restart. After such a save a bar shows the command for it. Nothing
+restarts by itself.
+
+On the first visit without `settings.json` the page lists what the older files hold. **Move them into settings.json** takes
+over the values that count today and changes nothing in the old files. Until then nothing else can be changed there except
+under Kinds, Access and what Display keeps in the browser. The card links to those.
+
+`settings.json` in `CONFIG_DIR` holds everything that is changed on that page. Without the file nothing
 changes: the files above count as they always did. The broker makes it at the first save, or you write it by hand and send
 SIGHUP:
 
@@ -209,7 +232,7 @@ SIGHUP:
   `deploy-paths`. `settings_table.py` lists them all with type, range, default, and whether a restart is needed.
 - What the service's own environment sets wins over the file. With `ROUTES_PATH` set, the routes come from there.
 - A setting in the file replaces the one of the older file as a whole, so `rows` there means that the `rows` of
-  `routing-overrides.json` don't count. The Settings card then saves in `settings.json` too.
+  `routing-overrides.json` don't count. The table under Settings > Work > Kinds then saves in `settings.json` too.
 - Secrets, paths on the host, commands, ports, the sandbox, the command gate, signatures, sign-in and proxy trust
   can't be in it. They stay in the older files or the service.
 - A key that starts with `_` is a comment. A save keeps it.
@@ -237,6 +260,7 @@ gets in, such as `BROKER_ACTIONS_GROUP`, need `broker.roles` too.
 | `POST /actions/setup-undo` | `{"revision": "..."}`. Back to what was there before the last save, up to 20 times. With a broken file, back to the last good one |
 | `GET /actions/setup-import` | What the older files have, where they differ (`conflict`), and what can't be taken over and why |
 | `POST /actions/setup-import` | `{"revision": "...", "hash": "...", "choices": {"CONCURRENCY": "site.conf", "TICK": null}}`. Without a choice the value that counts today is taken, `null` leaves it out |
+| `GET /actions/setup-lists?lists=repos,account` | What the page offers to pick from: `repos`, `folder` (one, `&folder=/srv/repos/x`), `branches` (`&repo=owner/name`), `groups`, `account` (whose token the broker uses), `hosts`, `secrets` (names of the ones that are set) and `files` (`&pattern=deploy/*`: how many files of each repo it hits). Each list has `items` or an `error` with the reason, so one that fails takes nothing else with it. A repo has `used`, the time of the last run in it, as long as `BROKER_STREAM_ENABLED` is on: only then the broker keeps that |
 
 A `POST` checks everything first and then saves all of it or nothing. A 400 has `errors` with a reason for each setting. The
 last check starts a broker with the new settings in a separate process, up to where it would take work, so a save takes some
@@ -257,7 +281,7 @@ before and after. That line is written without access rules too.
 | `BROKER_MCP_SH` | Absolute path of the script you write for tracker ticket reads, comments and labels ([tracker-script.md](tracker-script.md)). | No tracker ticket can start a worker |
 | `GENERAL_REPO_ALLOWLIST` | Colon list of repo paths the general worker may cut worktrees from. | Admits nothing |
 | `GENERAL_REPO`, `GENERAL_REPO_PATH` | Default repo for the general worker and the checkout it is published from. | |
-| `CODE_REPO_ALLOWLIST` | Colon list of repo paths the code worker may use. A tracker code ticket names its repo with a `repo:/absolute/path` line, and that path has to be on this list. | Admits nothing |
+| `CODE_REPO_ALLOWLIST` | Colon list of repo paths the code worker may use. A tracker code ticket names its repo with a `repo:/absolute/path` line, and that path has to be on this list. The name of the folder is enough (`repo:app`) when no other repo on the list has it. | Admits nothing |
 | `CODE_REPO`, `CODE_REPO_PATH` | Row defaults the code worker no longer falls back to: a tracker code ticket without a `repo:` line is refused with a comment (unless repo inference is on). You can leave them unset. | |
 | `CODE_REPO_RUNNER_SEEDS` | Test runner per repo, `<path>=<runner>,...` (`pytest`, `npm`, `go`, `venv`, `bash-n`, `bash-n+unittest`, `ansible-syntax`, `repo-test`, `none`; `repo-test` runs the repo's own `./run-tests.sh` from the worktree; `bash-n+unittest` is `bash -n` plus `python3 -m unittest`). | Detected from the repo |
 | `CODE_TEST_DEPS_CONFIG` | Path to an operator-owned JSON object mapping absolute repo paths to package requirement lists. Mapped repos use `venv`, with broker-side setup, never worker-side installs. | Unset; no installs |
@@ -306,8 +330,9 @@ Process settings read by `app.py`: `PORT` (8787), `BIND_HOST` (127.0.0.1), `CONC
 example `REPO_CATALOG_NS=you,team`. Spaces, empty items and repeats are ignored. Unset or empty means there is no
 catalog.
 
-- The first group is the main one. A bare name (`repo: app`) means the first group in the list that has it. If
-  that repo is denied, the ticket parks instead of using another group's repo.
+- The first group is the main one. A bare name (`repo: app`) works when only one repo is called that. When several are, the
+  ticket parks with a comment that lists their full names. If the main group's repo is denied, it parks too, instead of
+  using another group's repo.
 - A full path (`repo: team/app`) always means that exact repo.
 - When two groups have a repo with the same name, the matchers see the later one by its full path.
 - Only whole group names match: `team` does not admit `team-other/app`. Subgroups of a listed group are included.
@@ -820,7 +845,7 @@ backend, model and adapter. Ignored model labels also log that the pin won.
 
 ### Repository model pins
 
-Set the file-only `repo_model_pins` map in `routing-overrides.json` to enforce a model across worker
+Set the models of a repo under Settings > Repos, or the `repo_model_pins` map in `routing-overrides.json`, to enforce a model across worker
 rows, fix rounds, reruns and all MR review tiers:
 
 ```json
@@ -840,7 +865,10 @@ there is no implicit basename, URL or catalog expansion. Trailing slashes on ide
 If multiple patterns match, they must name the same model; conflicting models refuse the spawn rather
 than depending on map order.
 
-Values accept `opus`, `sonnet`, `haiku`, a full `claude-*` model id, or a usable spawn-registry backend.
+A value can also name one model for work and one for reviews: `{"work": "sonnet", "review": "opus"}`. A plain name
+counts for both. Leave one out and the ordinary rules pick that model. Both are exact choices, never a minimum.
+
+Models accept `opus`, `sonnet`, `haiku`, a full `claude-*` model id, or a usable spawn-registry backend.
 Invalid values reject the entire reload, retaining the last good configuration. Config is operator-owned,
 so registry backend pins are trusted without a ticket creator allowlist. The chosen model determines the
 harness through registry metadata, including switching a Codex row to `cc` for `opus`. Capability and
@@ -850,7 +878,7 @@ cannot switch a pinned repository to another provider. A tier that skips review 
 
 The map reloads on the next spawn or SIGHUP like other routing overrides; running sessions retain their
 launch route. The dashboard run detail's **Model reason** and the `model selection` log name the matching
-repo pin. Edit this map by hand; the dashboard row editor preserves it but does not edit it.
+repo pin. The row editor under Settings > Work keeps the map as it is.
 
 `SPAWN_MODELS_JSON` names the registry file. Each backend is an entry under `backends`:
 
@@ -1368,9 +1396,9 @@ What each action does:
   `/reconcile`. The model menu next to **Run again** runs that one run on the model or backend you pick, ahead
   of any `model:` label on the ticket. A row that pins its model (`pin:true`, `<ROW>_PIN` or `model_pin`) refuses
   the pick; change the row instead.
-- **Settings > Workers** (header gear, on desktop and phone) edits the [routing overrides file](routing-overrides.md): each row's
+- **Settings > Work > Kinds** (header gear, on desktop and phone) edits the [routing overrides file](routing-overrides.md): each row's
   default `backend`, `model_pin` and explicit `pin` policy. It distinguishes **Overridable default** from **Pinned**.
-  **Settings > Groups** edits the `row_concurrency` cap per group. **Default** removes your change and puts
+  Below the table is the `row_concurrency` cap per group. **Default** removes your change and puts
   back the environment value. New runs pick the change up; running ones keep what they started with. The
   broker needs write access to that file and its directory, otherwise the card says so and stays read-only.
   The harness, the repository lock scope and `trusted_creators` can only be changed in the file itself,

@@ -43,14 +43,16 @@ run. The token's role must be allowed to push to the default branch.
 
 ## Repo inference (experimental)
 
-Without inference, a tracker code ticket must name its repo with a `repo:/absolute/path` line. With
-`REPO_INFER_ENABLED=1`, the code row can also pick the repo itself. The catalog is the list of repos in the
+Without inference, a tracker code ticket must name its repo with a `repo:/absolute/path` line, or with
+only the name of the folder (`repo:app`) when one repo on the allowlist is called that. When several are, no worker starts and
+the ticket gets a comment with their full names. With `REPO_INFER_ENABLED=1`, the code row can also pick the repo itself. The catalog is the list of repos in the
 GitLab groups in `REPO_CATALOG_NS` ([one or several](configuration.md#repo-catalog-groups)), read with
 `GITLAB_MR_TOKEN`. A picked repo uses an existing checkout found
 under `REPO_LOCAL_ROOTS` or `REPO_LOCAL_DIRS`, or is cloned into `REPO_CLONE_ROOT`. The pick walks a ladder of
 steps:
 
-1. an explicit `repo:` line, which may also name a catalog repo (`repo: group/app`);
+1. an explicit `repo:` line, which may also name a catalog repo (`repo: group/app`, or `repo: app` when only one is called
+   that; else the ticket parks with a comment that lists the full names);
 2. a strong match between the ticket text and a repo name. A title that starts with `name:` (`app: fix the
    login`), where `name` is exactly a catalog repo, wins first, even for a common word;
    - if that title prefix, or a `group/name` spelled out in the ticket, names a GitLab project that exists but

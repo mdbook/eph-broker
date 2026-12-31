@@ -565,7 +565,7 @@ def test_dashboard_module_shell_and_fleet_contract():
     assert "Agent viewer is down" in page and "Full view ›" in page
     assert "if(can && m.child)" in page and "module_reload" in page
     assert "new Date(s.since * 1000).toLocaleString()" in page
-    assert "function paintModuleSettings()" in page and "Disable or enable" in page
+    assert "modules: moduleList" in page and "act('module_reload'" in page
     assert ".tbl td [data-quick-module]{display:inline-flex}" in page
     assert ".ag .an [data-quick-module]{height:26px" in page
 

@@ -82,7 +82,7 @@ of a line and case-insensitively.
 |---|---|
 | `**id:**` | Must equal the id it asked for. A missing or different id means the answer is thrown away. |
 | `**title:**` | Must be there, or the answer is treated as "not a ticket" and the list fallback runs. Shown on the dashboard. |
-| `**description:**` | The ticket body, as HTML. A code ticket's `repo:/absolute/path` line is read from here, on a line or `<p>` of its own. |
+| `**description:**` | The ticket body, as HTML. A code ticket's `repo:/absolute/path` or `repo:name` line is read from here, on a line or `<p>` of its own. |
 | `**done:**` | `true` drops the spawn quietly (the ticket is already closed). Anything else means open. |
 | `**project_id:**` | Optional. Only the mention hand-off reads it. |
 | `**assignees:**`, `**labels:**`, `**created_by:**` | JSON after the label. The broker reads every `"username": "..."` and every label `"title": "..."`. They decide who may re-run a ticket by comment or `/rerun`, and whether a `model:` or `hermes` label is trusted. |

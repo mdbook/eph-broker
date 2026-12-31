@@ -345,6 +345,26 @@ def test_repo_pin_precedence_matching_and_reload():
     ok("repo pins beat codex/sol and row pins, ignore ticket choices with a log, match globs and hot-reload")
 
 
+def test_repo_pin_for_work_and_for_reviews():
+    with _Overrides() as (path, loader):
+        work, review = routing._CODE_ROW.with_model(), routing._MR_REVIEW_ROW.with_model()
+
+        def models(pin):
+            save(path, {"repo_model_pins": {"/srv/git/app": pin}})
+            return [routing.apply_repo_model_pin(r, repo="/srv/git/app") for r in (work, review)]
+
+        assert [r.model for r in models("opus")] == ["opus", "opus"], "a pin from before counts for both"
+        both = models({"work": "haiku", "review": "opus"})
+        assert [(r.model, r.backend_pinned) for r in both] == [("haiku", True), ("opus", True)]
+        assert routing.apply_model_label(both[0], ["model:opus"], "guest", lambda n: False) is both[0], "exact, never a minimum"
+        one = models({"review": "opus"})
+        assert one[0] is work and one[1].model == "opus", "without a model for work the ordinary rules count"
+        # two patterns only have to agree on what both of them say
+        save(path, {"repo_model_pins": {"/srv/git/app": {"work": "haiku"}, "/srv/git/*": {"review": "opus"}}})
+        assert [loader.repo_pin("/srv/git/app", job=j)[1] for j in ("work", "review")] == ["haiku", "opus"]
+    ok("a repo pin may name one model for work and one for reviews; a plain one counts for both")
+
+
 def test_repo_pin_backend_trust_capabilities_and_fallback():
     with _Overrides() as (path, _):
         route = routing._CODE_ROW.with_model()
@@ -457,6 +477,10 @@ def test_bad_file_is_atomic_and_alerted_once():
         {"repo_model_pins": {"/srv/git/app": "local"}},
         {"repo_model_pins": {"/srv/git/app": None}},
         {"repo_model_pins": {"/srv/git/app": ""}},
+        {"repo_model_pins": {"/srv/git/app": {}}},
+        {"repo_model_pins": {"/srv/git/app": {"work": "typo"}}},
+        {"repo_model_pins": {"/srv/git/app": {"work": None}}},
+        {"repo_model_pins": {"/srv/git/app": {"reviews": "opus"}}},
         [],
         "invalid json",
     )

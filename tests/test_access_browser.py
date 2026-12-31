@@ -196,6 +196,7 @@ class Page:
         self.test.assertEqual(wrong, [], name)
         folder = os.environ.get("ACCESS_SHOTS")
         if folder:
+            os.makedirs(folder, exist_ok=True)
             self.page.screenshot(path=os.path.join(folder, "build-%s-%s%dx%d.png" % (
                 name, "dark-" if self.scheme == "dark" else "", *self.size)), full_page=full)
 
@@ -239,6 +240,8 @@ class AccessPage(BrowserTest):
         p.do("newrole"); p.look("newrole-menu"); p.escape()
         p.page.evaluate("scrollTo(0, 0)")
         care = p.page.locator(".care").nth(2 if p.wide else 1)
+        care.scroll_into_view_if_needed()
+        p.page.wait_for_timeout(100)                                # a page that scrolls hides the tip
         care.hover() if p.wide else care.tap()
         p.page.locator(".tip:visible").wait_for()
         p.look("careful")
@@ -298,17 +301,17 @@ class AccessPage(BrowserTest):
             p = Page(self, world, who="robin", path="#settings/access")
             p.page.wait_for_function("lastState !== null")
             self.assertFalse(p.page.locator("#tab-settings-access").is_visible(), "only whoever may act today")
-            self.assertFalse([u for _, u in p.asked if "/web/" in u])
+            self.assertFalse([u for _, u in p.asked if "/web/access.js" in u])
             p.close()
 
     def test_turned_off(self):
         with World("", BROKER_ACCESS_FILE="off") as world:
             p = Page(self, world)
             p.page.wait_for_function("can && lastState !== null")
-            self.assertTrue(p.page.locator("#tab-settings-workers").is_visible())
+            p.page.locator("#tab-settings-work").wait_for()
             self.assertFalse(p.page.locator("#tab-settings-access").is_visible() or p.page.locator("#settings-access").is_visible())
             self.assertIn("logged with your name", p.page.locator("#foot").inner_text())
-            self.assertFalse([u for _, u in p.asked if "/web/" in u])
+            self.assertFalse([u for _, u in p.asked if "/web/access.js" in u])
             p.close()
 
     def test_a_second_try(self):
@@ -333,7 +336,7 @@ class AccessPage(BrowserTest):
                 world.save(world.first.replace('"operator"', '"opertor"', 1))
                 p = Page(self, world, size)
                 p.at("lastgood").wait_for()
-                self.assertIn("has a mistake on line", p.page.locator(".note").inner_text())
+                self.assertIn("has a mistake on line", p.page.locator("#settings-access .note").inner_text())
                 self.assertTrue(p.at("give").is_disabled())
                 p.look("broken")
                 self.assertFalse([u for _, u in p.asked if "vendor/" in u], "the editor is not loaded before it is opened")
@@ -347,7 +350,7 @@ class AccessPage(BrowserTest):
                 self.assertEqual(json.loads(open(world.rules).read()), json.loads(world.first))
                 p.do("edfind"); p.page.keyboard.type("willow"); p.look("file-find")
                 p.do("close")
-                self.assertEqual(p.page.locator(".note").count(), 0)
+                self.assertEqual(p.page.locator("#settings-access .note").count(), 0)
                 world.save("{broken")
                 p.page.reload(); p.at("lastgood").wait_for(); p.do("lastgood"); p.says("Back to the rules")
                 self.assertEqual(json.loads(open(world.rules).read()), json.loads(world.first))

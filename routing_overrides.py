@@ -80,6 +80,7 @@ def write_grant_codex_fallback(route):
 # The dashboard may change these and nothing else. adapter and repo_lock_scope change what a row's worker can
 # do or how it locks; trusted_creators widens who may pick a non-Anthropic backend. Those stay file-only.
 SAVED_KEYS = ("rows", "trusted_creators", "row_concurrency", "repo_model_pins")      # settings.json may have them too
+PIN_JOBS = ("work", "review")           # a repo pin may name a model for each; a plain model name counts for both
 EDITABLE_ROW_FIELDS = ("backend", "model_pin", "pin")
 CHANGE_AUDIT_MAX = 240                 # actions.audit's target width; a bigger change list is refused, not truncated
 _CLAUDE_ID = re.compile(r"claude-[a-z0-9][a-z0-9.\-\[\]]*")
@@ -137,10 +138,14 @@ class RoutingOverrides:
         for pattern, model in pins.items():
             if not isinstance(pattern, str) or not pattern or pattern != pattern.strip():
                 raise ValueError("repo_model_pins keys must be nonempty repo paths or globs without surrounding spaces")
-            if not isinstance(model, str):
-                raise ValueError("repo_model_pins values must be model names")
-            name = RoutingOverrides._pin_name(model)
-            routing._model_adapter(name if backend_ok(name) else "claude")
+            if isinstance(model, dict) and model and not set(model) - set(PIN_JOBS):
+                models = list(model.values())       # one model for work, one for reviews; without one the ordinary rules count
+            else:
+                models = [model]
+            if not all(isinstance(m, str) for m in models):
+                raise ValueError('repo_model_pins values must be model names, or {"work": model, "review": model}')
+            for name in map(RoutingOverrides._pin_name, models):
+                routing._model_adapter(name if backend_ok(name) else "claude")
         rows = data.get("rows", {})
         if not isinstance(rows, dict):
             raise ValueError("rows must be an object")
@@ -406,13 +411,14 @@ class RoutingOverrides:
         fields = self.reload().get("rows", {}).get(route.row_key, {})
         return replace(route, **fields) if fields else route
 
-    def repo_pin(self, repo=None, project=None):
-        """(pattern, model) matching a resolved checkout path or forge namespace/project. Conflicting
+    def repo_pin(self, repo=None, project=None, job="work"):
+        """(pattern, model) matching a resolved checkout path or forge namespace/project, for one of PIN_JOBS. Conflicting
         matches refuse the spawn rather than depending on JSON key order. No catalog/network lookup."""
         identities = [value.rstrip("/") for value in (repo, project) if value]
-        hits = [(pattern, self._pin_name(model))
-                for pattern, model in self.reload().get("repo_model_pins", {}).items()
-                if any(fnmatch.fnmatchcase(value, pattern) for value in identities)]
+        pins = {pattern: model.get(job) if isinstance(model, dict) else model
+                for pattern, model in self.reload().get("repo_model_pins", {}).items()}
+        hits = [(pattern, self._pin_name(model)) for pattern, model in pins.items()
+                if model and any(fnmatch.fnmatchcase(value, pattern) for value in identities)]
         if len({model for _, model in hits}) > 1:
             raise ValueError("repo_model_pins: conflicting matches (fail-closed)")
         return sorted(hits)[0] if hits else None

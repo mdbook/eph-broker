@@ -204,10 +204,8 @@ the selected sub-tab, then Left/Right or Home/End to change it.
   URL to get **Open ticket** links.
 - **Fleet** is optional and only useful if you also run long-lived agents with their own status file; see
   [configuration.md](configuration.md#the-dashboard). It contains the agent table, not worker settings.
-- **Settings** has Workers (`#settings/workers`) for harness/backend/model rows, Groups
-  (`#settings/groups`) for Max at once limits, and Modules (`#settings/modules`) for viewer state and
-  authorized child-module reloads. Worker and group editing still requires dashboard action access.
-  Module disable/enable uses the existing configured disabled-file marker, not a new browser action.
+- **Settings** has Repos, Work (kinds of work and limits), Modules, Display, Access and All settings, see
+  [configuration.md](configuration.md#the-settings-page-and-its-file).
 
 ## Finding the result of a GitLab issue
 

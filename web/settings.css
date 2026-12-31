@@ -1,0 +1,296 @@
+/* settings.css: the Settings page (settings.js), from its mockup. Inside .fr, on top of frame.css and access.css. */
+/* text boxes, like the dropdown buttons */
+:where(.fr) .inp{display:block;width:100%;min-width:0;height:var(--ctl);padding:0 12px;border:1px solid var(--line);border-radius:8px;background:var(--s1);color:var(--t1);font:inherit;font-size:14px;appearance:none}
+:where(.fr) textarea.inp{height:auto;padding:8px 12px;line-height:1.45;resize:vertical;font-family:inherit}
+:where(.fr) .inp::placeholder, :where(.fr) .search::placeholder{color:var(--t2);opacity:1}
+:where(.fr) .inp:hover{border-color:color-mix(in srgb,var(--t1) 28%,var(--line))}
+:where(.fr) :is(.inp,.dd,.sw,.ck):disabled{opacity:.6}
+:where(.fr) .unit{display:flex;align-items:center;gap:8px}
+:where(.fr) .unit>span{flex:none;font-size:13px;color:var(--t2)}
+:where(.fr) .unit>span:empty{display:none}
+:where(.fr) .hint{margin:6px 0 0}
+:where(.fr) :is(.hint,.ln .sub,.words,.ofr) .lnk{display:inline;min-height:0;font-size:inherit;text-align:left}
+:where(.fr) .warn{color:var(--wait)}
+:where(.fr) .ro{margin:0;font-size:14px}
+:where(.fr) code{font-size:12.5px;overflow-wrap:anywhere}
+:where(.fr) .dd.un span{color:var(--t2)}
+
+/* spacing inside a panel: one step between fields, a line between groups */
+:where(.fr) .rule>*{margin:0}
+:where(.fr) .rule>* + *, :where(.fr) .rule>.f + .ckl, :where(.fr) .rule>.ckl + .f{margin-top:16px}
+:where(.fr) .rule>* + .hint, :where(.fr) .rule>.f>.hint{margin-top:6px}
+:where(.fr) .rule>.ckl:first-child{margin-top:0}
+:where(.fr) .rule>.f>.ticks .ckl{margin:0}
+:where(.fr) .ac>.f{margin-top:16px}
+:where(.fr) .ac .via, :where(.fr) .ac .f .via{margin:0}
+:where(.fr).detail-sheet .ac>:is(.rule,.f):first-child, :where(.fr).detail-sheet .ac>h3 + .rule{margin-top:0;padding-top:0;border-top:0}
+
+/* top row and tables */
+:where(.fr) .cols.one{grid-template-columns:minmax(0,1fr)}
+:where(.fr) .via a.lnk{align-self:center;display:inline-flex;align-items:center}
+:where(.fr) .bar.at>.sub{margin:0;flex:1 1 200px}
+:where(.fr) .stack{display:grid;gap:20px;min-width:0}
+:where(.fr) .t-repos th:nth-child(1){width:24%}
+:where(.fr) .t-repos th:nth-child(2){width:27%}
+:where(.fr) .t-repos th:nth-child(4){width:14%}
+:where(.fr) .t-links th:nth-child(1){width:38%}
+:where(.fr) .t-links th:nth-child(2){width:26%}
+:where(.fr) .whot .stw{white-space:normal;align-items:flex-start}
+:where(.fr) .whot .stw .st{margin-top:2px}
+:where(.fr) .tg{display:inline-block;padding:0 6px;border:1px solid var(--line);border-radius:4px;background:var(--s2);font-size:12.5px;line-height:20px;overflow-wrap:anywhere}
+:where(.fr) .none{padding:36px 24px;text-align:center}
+:where(.fr) .none .sub{margin:4px 0 0}
+:where(.fr) .whot:has(tbody:empty){display:none}
+:where(.fr) .setm .dd{font-weight:600}
+:where(.fr) .fst .words code{white-space:normal}
+:where(.fr) .fst .side .hint{margin:14px 0 0}
+:where(.fr) .less{margin:20px 0 0}
+
+/* the panel is as long as it is, only Save stays in view */
+@media (min-width:1101px){ :where(.fr) #set-side{position:static;max-height:none;overflow:visible} }
+:where(.fr) .acc{margin-top:20px;padding-bottom:32px}
+:where(.fr) .ac>.acts:has(.pri:not(:disabled)){position:sticky;bottom:0;z-index:1}
+:where(.fr) .ac>.acts{margin:20px -24px -24px;padding:14px 24px;background:var(--s1);border-top:1px solid var(--line);border-radius:0 0 12px 12px}
+:where(.fr) .side .lt{display:flex;align-items:center;gap:8px;flex-basis:100%;margin:0}
+:where(.fr) .rm{margin-top:16px}
+
+/* counts after a restart: a clock */
+:where(.fr) .rst{position:relative;display:inline-block;flex:none;width:14px;height:14px;border:1.5px solid var(--t2);border-radius:50%}
+:where(.fr) .rst::after{content:"";position:absolute;left:4.5px;top:2px;width:3px;height:4.5px;border:solid var(--t2);border-width:0 0 1.5px 1.5px}
+:where(.fr) :is(.note,.lt) .rst, :where(.fr) :is(.note,.lt) .rst::after{border-color:var(--wait)}
+:where(.fr) .control-label:has(+ .rst){display:inline-block}
+:where(.fr) .control-label + .rst, :where(.fr) b>.rst, :where(.fr) .ckl .rst{margin:0 0 -2px 6px;cursor:help}
+:where(.fr) .control-label + .rst::before, :where(.fr) b>.rst::before, :where(.fr) .ckl .rst::before{content:"";position:absolute;inset:-6px}
+
+/* a card that is one form: what it is about on the left, one line for each setting on the right */
+:where(.fr) .fc section{display:grid;grid-template-columns:240px minmax(0,1fr);gap:0 40px;padding:20px 24px}
+:where(.fr) .fc section + section{border-top:1px solid var(--line)}
+:where(.fr) .fc .sh h3{margin:0;font-size:15px;font-weight:600}
+:where(.fr) .fc .sh .sub{margin:4px 0 0}
+:where(.fr) .stack:has(.whot) .fc section{grid-template-columns:180px minmax(0,1fr);gap:0 28px}
+:where(.fr) .stack:has(.whot) .ln{grid-template-columns:minmax(0,1fr) 260px;column-gap:20px}
+:where(.fr) .fc>.side{padding:0}
+:where(.fr) .fc .acts{margin:0;padding:14px 24px;border-top:1px solid var(--line)}
+:where(.fr) .fc .acts .btn{min-width:120px}
+:where(.fr) .ln{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,300px);gap:4px 32px;align-items:center;min-height:44px;padding:10px 0}
+:where(.fr) .ln + .ln{border-top:1px solid var(--line)}
+:where(.fr) .ln:first-child{padding-top:0}
+:where(.fr) .ln:last-child{padding-bottom:0}
+:where(.fr) :is(.ln.tall,.ln.reps){align-items:start}
+:where(.fr) .ln b{display:block;font-weight:500;font-size:14px}
+:where(.fr) .ln .sub{display:block}
+:where(.fr) .ln>:is(.sw,.seg){justify-self:start}
+:where(.fr) .ln .unit .inp{width:88px}
+:where(.fr) .ln .unit.wide .inp, :where(.fr) .ln>.unit.wide{width:100%}
+:where(.fr) .sw.go[aria-checked=true]{background:var(--brand)}
+:where(.fr) .trio{display:flex;align-items:center;gap:8px}
+:where(.fr) .ln .trio .unit .inp{width:56px;text-align:center;padding:0}
+:where(.fr) .ln.reps{grid-template-columns:minmax(0,1fr) minmax(0,520px)}
+:where(.fr) .rp{display:grid;grid-template-columns:minmax(0,140px) minmax(0,1fr) var(--ctl);gap:8px;margin-bottom:8px}
+:where(.fr) .rph{margin-bottom:4px;font-size:12px;color:var(--t2)}
+:where(.fr) .rp .err1{grid-column:1/-1;margin:0}
+:where(.fr) .rpx{position:relative;width:var(--ctl);height:var(--ctl);padding:0;border:0;border-radius:8px;background:none}
+:where(.fr) .rpx::before, :where(.fr) .rpx::after{content:"";position:absolute;left:50%;top:50%;width:12px;height:1.5px;margin:-.75px 0 0 -6px;background:var(--t2);rotate:45deg}
+:where(.fr) .rpx::after{rotate:-45deg}
+:where(.fr) .rpx:hover{background:var(--s2)}
+:where(.fr) .mks{display:grid;gap:8px;margin-top:12px;font-size:13px}
+:where(.fr) .mk1{padding:2px 0}
+:where(.fr) .mk1 b{font-size:12px;font-weight:600;color:var(--brand)}
+:where(.fr) .mk1 span{color:var(--t2)}
+:where(.fr) .mk1.rail{padding-left:10px;border-left:2px dashed var(--brand)}
+:where(.fr) .mk1.icon b::before{content:"\2709";margin-right:6px;font-weight:400}
+
+/* a mistake, at its own field */
+:where(.fr) .err{margin:6px 0 0;font-size:13px;color:var(--block)}
+:where(.fr) .bad1 :is(.inp,.dd,.tks,.ck){border-color:var(--block)}
+:where(.fr) .ckl .err{margin-top:2px}
+:where(.fr) .ln>.err{grid-column:1/-1}
+/* where a link landed */
+:where(.fr) .hit :is(.inp,.dd,.tks,.via,.ticks,.sw,.cmd){outline:2px solid var(--brand);outline-offset:2px}
+
+/* notes */
+:where(.fr) .note.wait{border-color:color-mix(in srgb,var(--wait) 45%,var(--line));background:color-mix(in srgb,var(--wait) 9%,var(--s1))}
+:where(.fr) .note.calm{border-color:var(--line);background:var(--s2)}
+:where(.fr) .side .note{margin:16px 0 0;padding:12px 14px;align-items:flex-start;flex-wrap:nowrap}
+:where(.fr) .note .btn{margin-top:10px;max-width:100%;white-space:normal}
+:where(.fr) .note .na .btn{margin:0}
+:where(.fr) .note>.rst{align-self:flex-start;margin-top:4px}
+:where(.fr) .spin{flex:none;display:inline-block;width:14px;height:14px;margin-right:8px;vertical-align:-2px;border:2px solid color-mix(in srgb,currentColor 30%,transparent);border-top-color:currentColor;border-radius:50%;animation:spin 1s linear infinite}
+@keyframes spin{to{rotate:360deg}}
+@media (prefers-reduced-motion:reduce){ :where(.fr) .spin{animation:none} }
+:where(.fr) .cmd{display:flex !important;align-items:center;gap:8px;margin-top:8px;padding:4px 4px 4px 12px;border-radius:8px;background:var(--s1);border:1px solid var(--line);cursor:auto;user-select:auto}
+:where(.fr) .cmd, :where(.fr) .cmd .btn{font-family:inherit}
+:where(.fr) .cmd code{flex:1;min-width:0;padding:4px 0;white-space:normal;line-height:1.45;color:var(--t1)}
+:where(.fr) .cmd .btn, :where(.fr) .note .cmd .btn{flex:none;min-width:0;height:30px;margin:0;padding:0 10px;font-size:13px}
+:where(.fr) .na.rcmd .cmd{margin:0}
+:where(.fr) .miss{display:flex;gap:10px;padding:12px 14px;border:1px solid color-mix(in srgb,var(--wait) 45%,var(--line));border-radius:10px;background:color-mix(in srgb,var(--wait) 9%,var(--s1));font-size:14px}
+:where(.fr) .miss>div{flex:1;min-width:0}
+:where(.fr) .miss b{font-weight:600;overflow-wrap:anywhere}
+:where(.fr) .miss>.st{margin-top:2px}
+:where(.fr) .miss>div>.btn{margin-top:10px}
+:where(.fr) .stn{flex:none;display:inline-grid;place-items:center;width:20px;height:20px;border-radius:50%;background:var(--s3);font-size:12px;font-weight:600}
+
+/* the first four steps */
+:where(.fr) .fs{margin-bottom:20px}
+:where(.fr) .fsh{display:flex;align-items:baseline;gap:12px;padding:16px 20px 0}
+:where(.fr) .fsh h3{margin:0;font-size:16px;font-weight:650}
+:where(.fr) .fsh .sub{margin:0}
+:where(.fr) .fs ol{list-style:none;margin:0;padding:12px;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px}
+:where(.fr) .fs li>button{display:flex;gap:10px;align-items:flex-start;width:100%;height:100%;padding:8px;border:0;border-radius:8px;background:none;text-align:left}
+:where(.fr) .fs li>button:hover{background:var(--s2)}
+:where(.fr) .fs li b{display:block;font-weight:600;font-size:14px}
+:where(.fr) .fs li .sub{display:block}
+:where(.fr) .fs .st{width:20px;height:20px}
+
+/* the page's own question */
+:where(.fr).askd{width:min(480px,calc(100vw - 32px));max-height:calc(100dvh - 32px);overflow:auto;padding:24px;border:1px solid var(--line);border-radius:14px;background:var(--s1);color:var(--t1);box-shadow:0 16px 48px rgba(0,0,0,.3)}
+:where(.fr).askd.text{width:min(640px,calc(100vw - 32px))}
+:where(.fr).askd::backdrop{background:color-mix(in srgb,black 45%,transparent)}
+:where(.fr).askd h2{margin:0 0 8px;font-size:18px;font-weight:650;overflow-wrap:anywhere;outline:0}
+:where(.fr).askd p{margin:0;color:var(--t2);font-size:14px}
+:where(.fr).askd .words{margin:0 0 14px}
+:where(.fr).askd .words b{font-weight:600}
+:where(.fr).askd .acts{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:20px}
+:where(.fr).askd .acts .btn{min-width:88px}
+
+/* picking from a list inside a form */
+:where(.fr) .pickl{padding:4px !important;max-height:320px;overflow-y:auto;overscroll-behavior:contain}
+:where(.fr) .f .inp + .pickl{margin-top:8px !important}
+:where(.fr) .pickl>button{display:block;width:100%;padding:8px 10px;border:0;border-radius:6px;background:none;text-align:left}
+:where(.fr) .pickl b{display:block;font-weight:600;overflow-wrap:anywhere}
+:where(.fr) .pickl .sub{display:block}
+:where(.fr) .pickl>p{margin:0;padding:8px 10px}
+:where(.fr) .pickl>button:hover{background:var(--s2)}
+:where(.fr) .pickl>button[aria-checked=true]{background:color-mix(in srgb,var(--brand) 12%,var(--s1))}
+:where(.fr) .pickl>[aria-checked=true] b{color:var(--brand)}
+
+/* every setting */
+:where(.fr) .bar.at .search{margin:0;width:340px}
+:where(.fr) .cnt1{margin:0 0 8px}
+:where(.fr) .evs section + section{border-top:1px solid var(--line)}
+:where(.fr) .evh{display:flex;align-items:center;gap:10px;width:100%;min-height:52px;padding:0 20px;border:0;background:none;text-align:left;font-weight:600;border-radius:12px}
+:where(.fr) .evh::before{content:"";flex:none;width:7px;height:7px;border:solid var(--t2);border-width:0 1.5px 1.5px 0;rotate:-45deg}
+:where(.fr) .evh[aria-expanded=true]::before{rotate:45deg}
+:where(.fr) .evh .sub{font-weight:400}
+:where(.fr) .evs1{margin:0;padding:16px 20px 8px 37px;font-size:12px;font-weight:600;color:var(--t2)}
+:where(.fr) .evn1{margin:0;padding:0 20px 8px 37px;max-width:720px}
+:where(.fr) .evr{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,260px) 190px;gap:2px 24px;padding:12px 20px 12px 37px;border-top:1px solid var(--line);font-size:14px}
+:where(.fr) .evr.on{background:var(--s2)}
+:where(.fr) .evn b{display:block;font-weight:500}
+:where(.fr) .evn code{color:var(--t2)}
+:where(.fr) .evv{overflow-wrap:anywhere}
+:where(.fr) .evv b{font-weight:600}
+:where(.fr) .evv .sub{display:block}
+:where(.fr) .evd, :where(.fr) .evd .lnk{text-align:right}
+:where(.fr) .evd .sub{display:block}
+:where(.fr) .why{margin:0}
+:where(.fr) .eve{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding-top:10px}
+:where(.fr) .eve .unit{flex:0 1 420px}
+:where(.fr) .eve .unit.big{flex:1 1 100%}
+:where(.fr) .eve .unit:has(.nr){flex:none}
+:where(.fr) .eve .nr{width:120px}
+:where(.fr) .evp{width:240px}
+:where(.fr) .eve :is(.err,.ofr){flex-basis:100%;margin:0}
+:where(.fr) .evr .btn{display:inline-flex !important}
+
+/* one box for a list: every entry a square chip */
+:where(.fr) .tks{display:flex;flex-wrap:wrap;gap:4px;min-height:var(--ctl);padding:3px;border:1px solid var(--line);border-radius:8px;background:var(--s1);cursor:text}
+:where(.fr) .tks:hover{border-color:color-mix(in srgb,var(--t1) 28%,var(--line))}
+:where(.fr) .tks:focus-within{border-color:var(--brand);box-shadow:0 0 0 1px var(--brand)}
+:where(.fr) .tk{display:inline-flex;align-items:center;max-width:100%;height:28px;padding-left:8px;border-radius:4px;background:var(--s3);border:1px solid var(--line);font-size:14px;cursor:default}
+:where(.fr) .tk>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+:where(.fr) .tk button{flex:none;width:26px;height:26px;margin-left:2px;padding:0;border:0;border-radius:3px;background:none;position:relative;cursor:pointer}
+:where(.fr) .tk button::before, :where(.fr) .tk button::after{content:"";position:absolute;left:8px;top:12px;width:10px;height:1.5px;background:var(--t2);rotate:45deg}
+:where(.fr) .tk button::after{rotate:-45deg}
+:where(.fr) .tk button:hover{background:color-mix(in srgb,var(--t1) 10%,transparent)}
+:where(.fr) .tk button:hover::before, :where(.fr) .tk button:hover::after{background:var(--t1)}
+:where(.fr) .tks input{flex:1 1 120px;min-width:0;height:28px;padding:0 8px;border:0;outline:0;box-shadow:none;background:none;color:var(--t1);font:inherit;font-size:14px}
+:where(.fr) .tks input::placeholder{color:var(--t2);opacity:1}
+:where(.fr)#sug{max-height:280px;overflow:auto}
+:where(.fr)#sug p{margin:0;padding:8px 10px;font-size:13px;color:var(--t2)}
+:where(.fr)#sug .at{background:var(--s3)}
+:where(.fr)#sug [aria-selected=true] b{color:inherit;font-weight:500}
+:where(.fr)#sug [aria-selected=true]::after{content:none}
+
+/* one solid button at a time: while something waits for Save, Add steps back */
+:where(.fr) .acc:has(.acts .btn.pri:not(:disabled)) .atr .btn.pri{background:var(--s1);border-color:var(--line);color:var(--t1)}
+
+@media (min-width:721px) and (max-width:1100px){
+  :where(.fr) .fc section, :where(.fr) .stack:has(.whot) .fc section{grid-template-columns:minmax(0,1fr);gap:12px}
+  :where(.fr) .fs ol{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media (max-width:1100px){
+  :where(.fr).detail-sheet .ac>.ref{display:none}
+  :where(.fr).detail-sheet .ac>h3 + .note{margin-top:0}
+}
+@media (max-width:720px){
+  :where(.fr) .stack:has(.whot) .fc section{grid-template-columns:minmax(0,1fr);gap:12px}
+  :where(.fr) .stack:has(.whot) .ln{grid-template-columns:minmax(0,1fr)}
+  :where(.fr) .stack:has(.whot) .ln:has(>.sw){grid-template-columns:minmax(0,1fr) auto}
+  :where(.fr) .setm{margin-top:4px}
+  :where(.fr) .inp{height:44px;font-size:16px}
+  :where(.fr) textarea.inp{height:auto}
+  :where(.fr) .acc{margin-top:16px;padding-bottom:24px}
+  :where(.fr) .bar.at.one{flex-wrap:nowrap}
+  :where(.fr) .bar.at.one .atr{width:auto;flex:none}
+  :where(.fr) .bar.at.one .atr .btn{padding:0 14px}
+  :where(.fr) .bar.at .search{width:100%}
+  :where(.fr) .atr:has(.search){flex-wrap:wrap}
+  :where(.fr) .atr:has(.search) .dd{flex:1 1 100%}
+  :where(.fr) .ac>.acts{margin:20px -16px -16px;padding:12px 16px}
+  :where(.fr) .fc section{grid-template-columns:minmax(0,1fr);gap:12px;padding:16px}
+  :where(.fr) .fc .acts{padding:12px 16px;display:flex;gap:8px}
+  :where(.fr) .fc .acts .btn{flex:1;height:44px}
+  :where(.fr) .ln, :where(.fr) .ln.reps{grid-template-columns:minmax(0,1fr);gap:8px;padding:12px 0}
+  :where(.fr) .ln:has(>.sw){grid-template-columns:minmax(0,1fr) auto}
+  :where(.fr) .ln .seg{width:100%;display:grid;grid-auto-flow:column;grid-auto-columns:1fr}
+  :where(.fr) .ln .unit .inp{width:104px}
+  :where(.fr) .ln .trio .unit .inp{width:64px}
+  :where(.fr) .ckl{min-height:44px;align-items:center !important}
+  :where(.fr) .rule .ckl{margin-top:8px}
+  :where(.fr) .side .note{padding:12px}
+  :where(.fr) .note.slim{gap:10px}
+  :where(.fr) .note.slim>div:not(.na){flex:1 1 calc(100% - 40px)}
+  :where(.fr) .na.rcmd .cmd{flex:1;min-width:0}
+  :where(.fr) .evr{grid-template-columns:minmax(0,1fr) auto;padding:12px 16px}
+  :where(.fr) .evn{grid-column:1/-1}
+  :where(.fr) .evh{padding:0 16px}
+  :where(.fr) :is(.evs1,.evn1){padding-left:16px;padding-right:16px}
+  :where(.fr) .evr:has(.why){grid-template-columns:minmax(0,1fr)}
+  :where(.fr) .evr .why{display:inline;margin-left:4px}
+  :where(.fr) .evr:has(.why) .evd{text-align:left}
+  :where(.fr) .evr:has(.why) .evd .sub{display:inline}
+  :where(.fr) .eve .unit{flex:1 1 100%}
+  :where(.fr) .evp{width:100%}
+  :where(.fr) .eve .btn{height:44px;flex:1}
+  :where(.fr) .eve .sub{flex-basis:100%}
+  :where(.fr) .eve .sw + .sub{flex-basis:auto;flex:1}
+  :where(.fr) .evd .lnk{min-height:32px}
+  :where(.fr) .tks{padding:5px;gap:6px}
+  :where(.fr) .tk{height:32px;font-size:16px}
+  :where(.fr) .tk button{width:32px;height:30px}
+  :where(.fr) .tk button::before, :where(.fr) .tk button::after{left:11px;top:14px}
+  :where(.fr) .tks input{height:32px;font-size:16px}
+  :where(.fr) .cmd .btn, :where(.fr) .note .cmd .btn{height:44px;min-height:44px}
+  :where(.fr) .whot td[data-l]::before{content:attr(data-l)}
+  :where(.fr) .whot td[data-l] .s2{display:inline}
+  :where(.fr) .fs ol{grid-template-columns:minmax(0,1fr);padding:8px}
+  :where(.fr) .fsh{padding:14px 16px 0}
+  :where(.fr) .fs li>button{min-height:52px}
+  :where(.fr).askd{padding:20px 16px}
+  :where(.fr).askd .acts .btn{flex:1 1 auto;min-width:0;padding:0 12px;min-height:44px}
+  :where(.fr) .rp{grid-template-columns:minmax(0,1fr) 44px}
+  :where(.fr) .rph{display:none}
+  :where(.fr) .rp .inp:nth-of-type(2){grid-column:1;grid-row:2}
+  :where(.fr) .rp .rpx{grid-column:2;grid-row:1;width:44px;height:44px}
+  :where(.fr) .rp + .rp{margin-top:12px}
+  :where(.fr) .cmd code{font-size:12px}
+  :where(.fr) .t-repos .m-end{max-width:170px}
+  :where(.fr) .whot tr.pick:hover td{background:none}
+}
+/* Work > Kinds and Access are drawn below this page's part */
+:where(.fr):has(+ #s-w:not([hidden])) #settings-panel, :where(.fr) #settings-panel:empty{padding-bottom:0}
+#s-w>.sec:first-child{margin-top:20px}
+@media (max-width:720px){ :where(.fr) .subtabs.d-only{display:none} }
+/* a switch with two words fills its column, no empty grey at the end */
+:where(.fr) .ln>.seg, :where(.fr) .ln>div>.seg{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;width:100%}

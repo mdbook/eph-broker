@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- A new **Settings** page replaces the old one: Repos, Work, Modules, Display, Access and All settings. Everything that
+  `settings.json` can hold is changed there, with a search over every setting. A mistake is shown at its field, and what you
+  typed stays when somebody else saved in the meantime. It says which changes wait for a restart and shows the command. On the
+  first visit it offers to move the settings of the older files, or shows the four steps to a first run. The table of workers is
+  under Work > Kinds and needs the same right as before; the other tabs except Access need `broker.setup`. See
+  [docs/configuration.md](docs/configuration.md#the-settings-page-and-its-file).
+- A repo can have one model for work and another one for reviews: `{"work": "sonnet", "review": "opus"}` in
+  `repo_model_pins`. A plain name still counts for both.
+- `repo:garden-site` in a ticket finds the repo when only one is called that. When several are, the ticket gets a comment with
+  their full names.
+- `GET /actions/setup-lists` answers with the repos, branches, groups, hosts and names of set secrets that a settings page can
+  offer. While `BROKER_STREAM_ENABLED` is on, a repo also has the time it was last used.
 - **Settings > Access**: a page for the access rules. It has the rules of every group, person and script, your own roles, who
   sees which agent, the access log, and an editor for the file itself. **Start** writes the first rules from today's group
   settings, and until somebody presses it nothing changes. **View as** shows the site as somebody else gets it, without

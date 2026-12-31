@@ -91,7 +91,8 @@ Each class picks its repo differently.
 
 - The code worker needs a `repo:/absolute/path` line in a tracker ticket (or repo inference, below). With
   neither, it refuses and comments on the ticket asking for one. The repo has to be in `CODE_REPO_ALLOWLIST`.
-  There's no fallback to `CODE_REPO`.
+  There's no fallback to `CODE_REPO`. The folder's name alone, `repo:app`, works too when only one repo has it. When
+  several do, the ticket gets a comment with their full names.
 - The general worker can only use repos in `GENERAL_REPO_ALLOWLIST`. On the Claude Code harness it also refuses
   to start without the MCP config file named by `GENERAL_MCP_CONFIG` (default `~/.config/eph-broker/general-mcp.json`),
   so it never picks up whatever MCP servers the broker user happens to have configured.

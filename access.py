@@ -421,6 +421,7 @@ ROUTES = (
     _route("POST", "/actions/settings", "action", ("broker.settings",), today="action", switch="actions"),
     _route("POST", "/actions/module_reload", "action", ("broker.modules",), today="action", switch="actions"),
     _route("GET", "/actions/setup", "setup", ("broker.setup",), today="setup", switch="actions"),
+    _route("GET", "/actions/setup-lists", "setup_lists", ("broker.setup",), today="setup", query=True, switch="actions"),
     _route("GET", "/actions/setup-import", "setup_import", ("broker.setup",), today="setup", switch="actions"),
     _route("POST", "/actions/setup", "setup_change", ("broker.setup",), today="setup", switch="actions"),
     _route("POST", "/actions/setup-undo", "setup_change", ("broker.setup",), today="setup", switch="actions"),

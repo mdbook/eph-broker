@@ -1267,8 +1267,6 @@ PAGE = r"""<!DOCTYPE html>
   body.detail-open{overflow:hidden}
   .nothing{max-width:440px;margin:96px auto;text-align:center}
   .nothing h1{font-size:22px;font-weight:650;margin:0 0 8px}
-  /* Access (web/access.js) is a page of its own among the settings. */
-  #v-settings:has(> #settings-access:not([hidden])) :is(#s-look,#s-unavailable,#s-w){display:none}
   #r-side{position:sticky;top:80px;max-height:calc(100dvh - 96px);overflow:auto}
   @media (max-width:720px){
     .detail-sheet{width:calc(100% - 16px);max-height:calc(100dvh - 16px - env(safe-area-inset-bottom))}
@@ -1412,6 +1410,7 @@ PAGE = r"""<!DOCTYPE html>
             border-top:1px solid var(--line);padding:2px 4px env(safe-area-inset-bottom)}
     .tabbar a{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;min-height:50px;
               text-decoration:none;color:var(--t3);font-size:10.5px;font-weight:600}
+    .tabbar a>span:not(.tb-n){max-width:22vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     .tabbar svg{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round;transition:transform .12s}
     .tabbar a:active svg{transform:scale(.9)}
     .tabbar a[aria-current=page]{color:var(--brand)}
@@ -1488,7 +1487,6 @@ PAGE = r"""<!DOCTYPE html>
     #v-run .cols{row-gap:12px}
     .pick-sel,.search{height:44px} .pick-sel,.search,.msg textarea{font-size:16px}   /* any smaller and iPhones zoom in on it */
     .sw::before{content:"";position:absolute;inset:-9px 0}
-    #s-look .qrow{padding:10px 16px}
     .sec h2 + .sub{margin-left:4px;margin-right:4px}
     .drawer > summary{list-style-position:inside}
     .btn,.lnk{min-height:44px}
@@ -1508,7 +1506,7 @@ PAGE = r"""<!DOCTYPE html>
     <a class="chip wait pause" id="paused" href="#queue" hidden><span class="d-only">New runs paused</span><span class="m-only">Paused</span></a>
     <span class="m-only live" id="live" title="Read-only, refreshes every 5 seconds"></span>
     <button class="btn" id="theme" title="Theme: auto" aria-label="Theme: auto">Theme: auto</button>
-    <a class="btn sq ghost" id="settings-gear" href="#settings/workers" data-view="settings" aria-label="Settings" title="Settings">⚙</a>
+    <a class="btn sq ghost" id="settings-gear" href="#settings" data-view="settings" aria-label="Settings" title="Settings">⚙</a>
   </div>
 </div>
 </header>
@@ -1588,37 +1586,20 @@ PAGE = r"""<!DOCTYPE html>
 
 <section id="v-settings" hidden>
   <div class="ph"><h1>Settings</h1></div>
-  <nav class="subtabs" role="tablist" aria-label="Settings sections">
-    <a id="tab-settings-workers" role="tab" href="#settings/workers" aria-controls="settings-workers">Workers</a>
-    <a id="tab-settings-groups" role="tab" href="#settings/groups" aria-controls="settings-groups">Groups</a>
-    <a id="tab-settings-modules" role="tab" href="#settings/modules" aria-controls="settings-modules">Modules</a>
-    <a id="tab-settings-display" role="tab" href="#settings/display" aria-controls="settings-display">Display</a>
-    <a id="tab-settings-access" role="tab" href="#settings/access" aria-controls="settings-access" hidden>Access</a>
-  </nav>
-  <div class="sec m-only" id="s-look"><h2>Appearance</h2><div class="card qrow"><span>Theme</span><span></span>
-    <div class="seg" id="s-theme" role="group" aria-label="Theme"></div></div></div>
-  <p class="sub" id="s-unavailable">Worker and group settings require dashboard action access.</p>
+  <div id="settings-page"></div>
   <div id="s-w" hidden>
-  <div class="sec" id="settings-workers" role="tabpanel" aria-labelledby="tab-settings-workers"><h2>Worker settings</h2>
+  <div class="sec"><h2>Worker settings</h2>
     <p class="sub" id="s-sub">Applies to new runs. Running work keeps the model it started with. Blue outline = changed here; Default puts it back.</p>
     <div class="card"><table class="tbl set-tbl"><thead><tr><th>Row</th><th class="m-hide">Harness</th><th>Default backend</th><th>Model pin</th><th>Policy</th></tr></thead>
       <tbody id="s-rows"></tbody></table></div>
   </div>
-  <div class="sec" id="settings-groups" role="tabpanel" aria-labelledby="tab-settings-groups" hidden><h2>Group limits</h2>
+  <div class="sec"><h2>Group limits</h2>
     <div class="card"><table class="tbl"><thead><tr><th>Group</th><th>Max at once</th></tr></thead>
       <tbody id="s-caps"></tbody></table>
       <div class="legend">A group covers its row and every row under it (code covers code/...). 0 holds new runs in the queue; running work is not stopped.</div></div>
   </div>
   </div>
-  <div class="sec" id="settings-modules" role="tabpanel" aria-labelledby="tab-settings-modules" hidden>
-    <h2>Modules</h2><div class="card rows" id="s-modules"><p class="empty">No viewer modules configured.</p></div>
-  </div>
-  <div class="sec" id="settings-display" role="tabpanel" aria-labelledby="tab-settings-display" hidden>
-    <h2>Display</h2><p class="sub">Saved in this browser only.</p>
-    <div class="card qrow"><span>Channel messages</span><span class="sub">How agent transcripts mark a message that arrived over a chat channel.</span>
-      <div class="seg" id="s-mark" role="group" aria-label="Channel message mark"></div></div>
-  </div>
-  <div class="acc" id="settings-access" role="tabpanel" aria-labelledby="tab-settings-access" hidden></div>
+  <div class="acc" id="settings-access" role="tabpanel" aria-label="Access" hidden></div>
 </section>
 
 <section id="v-nothing" class="nothing" hidden><h1>Nothing here for you yet</h1>
@@ -1682,23 +1663,27 @@ function applyTheme(t){
   $('theme').textContent = ic + ' Theme: ' + lb;
   $('theme').title = 'Theme: ' + lb;
   $('theme').setAttribute('aria-label', 'Theme: ' + lb + '. Click to change.');
-  $('s-theme').innerHTML = segHtml('theme', t, [['auto', 'Auto'], ['light', 'Light'], ['dark', 'Dark']]);
 }
 applyTheme(theme);
 // The agent viewer reads this key (viewer/ui.js channelMark); open views follow at once.
 const MARKS = ['rail', 'icon', 'none'];
+let channelMark = 'rail';
+try{ const v = localStorage.getItem('agentdir.channelMark'); if(MARKS.includes(v)) channelMark = v; }catch(e){}
 function applyMark(v){
-  if(!MARKS.includes(v)) v = 'rail';
-  $('s-mark').innerHTML = segHtml('mark', v, [['rail', 'Dashed rule'], ['icon', 'Icon'], ['none', 'None']]);
+  channelMark = v;
+  try{ localStorage.setItem('agentdir.channelMark', v); }catch(e){}
   for(const ov of document.querySelectorAll('.ov')){
     for(const m of MARKS) ov.classList.toggle('mark-' + m, m === v);
   }
 }
-try{ applyMark(localStorage.getItem('agentdir.channelMark')); }catch(e){ applyMark('rail'); }
-$('theme').onclick = () => {
-  theme = THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length];
+function setTheme(t){
+  theme = t;
   try{ localStorage.setItem('eph-theme', theme); }catch(e){}
   applyTheme(theme);
+}
+$('theme').onclick = () => {
+  setTheme(THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length]);
+  if(settingsView) settingsView.changed();
 };
 
 /* TRANSCRIPT_MARKDOWN */
@@ -2269,7 +2254,7 @@ function paintQueue(d, D){
 
 // ---- views. Hash routes include sub-tabs; old view-only bookmarks use their default tab.
 const VIEWS = {now: 'v-now', runs: 'v-runs', queue: 'v-queue', fleet: 'fleet-view', settings: 'v-settings', run: 'v-run', nothing: 'v-nothing'};
-const SUBTABS = {now: ['running', 'queue', 'recent'], queue: ['waiting', 'next', 'source'], settings: ['workers', 'groups', 'modules', 'display', 'access']};
+const SUBTABS = {now: ['running', 'queue', 'recent'], queue: ['waiting', 'next', 'source']};    // Settings has its own (showSettings)
 const NEEDS = {now: ['agents', 'work'], runs: ['work'], queue: ['work'], fleet: ['agents']};    // what a tab can show
 function showSubtab(view, tab){
   for(const name of SUBTABS[view] || []){
@@ -2312,7 +2297,7 @@ function route(){
   const parts = h.split('/'), v = opens(VIEWS[parts[0]] && !['run', 'nothing'].includes(parts[0]) ? parts[0] : 'now');
   showTab(v);
   if(SUBTABS[v]) showSubtab(v, SUBTABS[v].includes(parts[1]) && !$('tab-' + v + '-' + parts[1]).hidden ? parts[1] : SUBTABS[v][0]);
-  if(v === 'settings') showAccess();
+  if(v === 'settings') showSettings();
   if(v === 'runs') runsFilter = ['all', 'running', 'waiting', 'finished'].includes(parts[1]) ? parts[1] : 'all';
   if(v === 'fleet') fleetFilter = ['all', 'standing', 'tfa'].includes(parts[1]) ? parts[1] : 'all';
   if(lastState){ paintRuns(lastState, lastDerived); paintFleet(lastState.fleet); }
@@ -2416,7 +2401,7 @@ const rerunModel = {};       // subject key -> model picked for "Run again" (sur
 const rerunOptions = new Map(); // current ticket row, not the row/model of a historical session
 function paintTabs(){
   document.querySelectorAll('.nav a[data-view],#tabbar a[data-view]').forEach(a => { a.hidden = opens(a.dataset.view) !== a.dataset.view; });
-  $('tab-settings-access').hidden = !(brokerMay ? brokerMay.some(p => p === 'broker.roles' || p === 'broker.log') : can && accessOn);
+  if(settingsView) settingsView.changed();
 }
 async function loadCan(){
   try{ const r = await fetch('/actions', {cache:'no-store'}); const j = r.ok ? await r.json() : {};
@@ -2425,11 +2410,44 @@ async function loadCan(){
   paintTabs();
   if(allowedHere('broker.settings')) await loadSettings(); else paintSettings();
 }
-// Settings > Access. Its code comes from web/ when somebody opens it, and again after a failed try.
+// Settings. Its code comes from web/ when somebody opens it, and again after a failed try. It draws the tabs and says which
+// one is open. Work > Kinds (#s-w) and Access are not drawn by it, and open without it too.
+let settingsPage = null, settingsView = null, kindsOpen = false;
+const accessTab = () => brokerMay ? brokerMay.some(p => p === 'broker.roles' || p === 'broker.log') : can && accessOn;
+const kindsReady = () => !!settings && allowedHere('broker.settings');
+const moduleList = () => typeof viewerModules === 'undefined' ? [] : viewerModules.map(m => (
+  {name: m.name, label: m.label, child: m.child, state: (viewerStatus[m.name] || {}).state}));
+const SETTINGS_HOOKS = {
+  may: allowedHere, access: accessTab, kinds: kindsReady, modules: moduleList,
+  models: () => settings ? settings.models : [],
+  async reload(name){ await act('module_reload', {name}, 'Reload requested'); await pollViewers(); },
+  theme: t => { if(t) setTheme(t); return theme; },
+  mark: v => { if(v) applyMark(v); return channelMark; },
+  saved: () => { loadCan(); tick(); },
+  shown: settingsPart};
+function settingsPart(tab, kinds){
+  kindsOpen = kinds;
+  $('s-w').hidden = !(kinds && kindsReady());
+  $('settings-access').hidden = tab !== 'access';
+  if(tab === 'access') showAccess();
+}
+async function showSettings(){
+  const host = $('settings-page');
+  try{
+    settingsPage = settingsPage || pageCode('settings.js', ['frame.css', 'access.css', 'settings.css']).then(js => js.mount(host, SETTINGS_HOOKS));
+    settingsView = await settingsPage;
+    settingsView.show();
+  }catch(e){
+    settingsPage = settingsView = null;
+    const card = el('div', 'card'); card.appendChild(el('p', 'empty', 'This page did not load. Try again in a moment.'));
+    host.replaceChildren(card);
+    const access = location.hash === '#settings/access' && accessTab();
+    settingsPart(access ? 'access' : 'work', !access);
+  }
+}
 let accessPage = null;
 async function showAccess(){
   const host = $('settings-access');
-  if(host.hidden) return;
   try{
     accessPage = accessPage || pageCode('access.js', ['frame.css', 'access.css']).then(js => js.mount(host, {
       rights: again => again ? loadCan() : brokerMay || []}));
@@ -2440,12 +2458,13 @@ async function showAccess(){
     host.replaceChildren(card);
   }
 }
-let pageTry = 0;
+const pageTry = {};
 async function pageCode(name, styles){
   await Promise.all(styles.map(s => document.querySelector('link[href="/web/' + s + '"]') || new Promise((done, fail) => {
     const l = el('link'); l.rel = 'stylesheet'; l.href = '/web/' + s; l.onload = done; l.onerror = () => { l.remove(); fail(new Error(s)); };
     document.head.appendChild(l); })));
-  return import('/web/' + name + (pageTry++ ? '?try=' + pageTry : ''));    // browsers remember a failed import by its address
+  const n = pageTry[name] = (pageTry[name] || 0) + 1;
+  return import('/web/' + name + (n > 1 ? '?try=' + n : ''));  // browsers remember a failed import by its address
 }
 async function loadSettings(){
   try{ const r = await fetch('/actions/settings', {cache:'no-store'}); settings = r.ok ? await r.json() : null; }catch(e){ settings = null; }
@@ -2493,16 +2512,15 @@ function rerunHint(key){
   const o = rerunOptions.get(key);
   return '<p class="sub">' + (!o || o.loading ? 'Checking the current row before offering a model override.'
     : o.error ? esc(o.error) : o.pinned ? esc('This row (' + o.row + ') is pinned to ' + o.model + '; change it in ')
-      + '<a href="#settings/workers">Settings</a>.' : 'One-run override only. Row default follows current routing and ticket labels.')
+      + '<a href="#settings/work">Settings</a>.' : 'One-run override only. Row default follows current routing and ticket labels.')
     + (rerunBlocked(key) ? ' Selected override ' + esc(rerunModel[key]) + ' cannot be used until validated. '
       + '<button class="lnk" data-rerun-default="' + esc(key) + '">Use row default</button>' : '') + '</p>';
 }
 function paintSettings(){
-  const s = settings, open = allowedHere('broker.settings');
-  $('s-w').hidden = !(open && s);
-  $('s-unavailable').hidden = !!(open && s);
-  $('s-unavailable').textContent = open ? 'Worker and group settings could not be loaded.' : 'Worker and group settings require dashboard action access.';
-  if(!open || !s) return;
+  const s = settings;
+  $('s-w').hidden = !(kindsOpen && kindsReady());
+  if(settingsView) settingsView.changed();
+  if(!kindsReady()) return;
   const backends = ['claude'].concat(s.models.filter(m => !NATIVE.includes(m)));
   const off = s.writable ? '' : ' disabled';
   $('s-sub').textContent = !s.writable ? 'Read-only: the broker cannot write its routing overrides file, so changes here cannot be saved.'
@@ -2530,7 +2548,7 @@ async function saveSetting(body, done){
   const r = await fetch('/actions/settings', {method: 'POST', cache: 'no-store', body: JSON.stringify(body),
     headers: {'Content-Type': 'application/json', 'X-Broker-Action': '1'}}).catch(e => null);
   const j = r ? await r.json().catch(() => ({})) : {};
-  if(r && r.ok && j.settings){ settings = j.settings; rerunOptions.clear(); toast(done); }
+  if(r && r.ok && j.settings){ settings = j.settings; rerunOptions.clear(); toast(done); if(settingsView) settingsView.refresh(); }
   else {
     if(r && !brokerMay && (r.status === 403 || r.status === 404)) can = false;
     toast(j.error || 'Failed: ' + (r ? 'HTTP ' + r.status : 'network error'), true);
@@ -2638,15 +2656,6 @@ document.addEventListener('click', e => {
     return;
   }
   const s = e.target.closest('[data-seg]');
-  if(s && s.dataset.seg === 'mark'){
-    try{ localStorage.setItem('agentdir.channelMark', s.dataset.v); }catch(e){}
-    return applyMark(s.dataset.v);
-  }
-  if(s && s.dataset.seg === 'theme'){
-    theme = THEMES.includes(s.dataset.v) ? s.dataset.v : 'auto';
-    try{ localStorage.setItem('eph-theme', theme); }catch(e){}
-    return applyTheme(theme);
-  }
   if(s){
     if(s.dataset.seg === 'runs') runsFilter = s.dataset.v; else fleetFilter = s.dataset.v;
     location.hash = '#' + s.dataset.seg + '/' + s.dataset.v;
@@ -3090,7 +3099,7 @@ async function pollViewers(){
       if(status && typeof status === 'object') viewerStatus = status;
     }else if(r.status === 403 || r.status === 404) viewerStatus = {};   // refused, or no modules here any more
   }catch(e){}   // any other failure says nothing about the module: keep the view, and the message being typed in it
-  paintModuleSettings();
+  if(settingsView) settingsView.changed();
   if(quickName && quickStatus !== JSON.stringify(viewerStatus[quickName])) closeQuickViewer();
   await Promise.all(viewerModules.map(async m => {
     const runtime = viewerRuntime.get(m.name), s = viewerStatus[m.name] || {};
@@ -3112,22 +3121,6 @@ async function pollViewers(){
   }));
   if(lastState) paintFleet(lastState.fleet);
   viewerBusy = false;
-}
-function paintModuleSettings(){
-  const box = $('s-modules'); box.replaceChildren();
-  for(const m of viewerModules){
-    const row = el('div'), info = el('div'), s = viewerStatus[m.name] || {};
-    info.appendChild(el('b', null, m.label));
-    info.appendChild(el('p', 'sub', 'State: ' + (s.state || 'unknown') + '. Disable or enable via the configured disabled-file marker.'));
-    row.append(el('span'), info, el('span'));
-    if(can && m.child){
-      const reload = el('button', 'btn', 'Reload');
-      reload.hidden = !allowedHere('broker.modules');
-      reload.onclick = async () => { reload.disabled = true; await act('module_reload', {name: m.name}, 'Reload requested'); await pollViewers(); };
-      row.appendChild(reload);
-    }
-    box.appendChild(row);
-  }
 }
 window.addEventListener('hashchange', () => {
   closeQuickViewer();

@@ -1,4 +1,5 @@
 """The PermissionRequest hook that answers from the Agents tab (viewer/ask.py), run as the hook it is."""
+import contextlib
 import http.client
 import json
 import os
@@ -341,8 +342,9 @@ class Way(ViewerTest):
             conn = http.client.HTTPConnection('localhost', timeout=10)
             conn.sock = socket.socket(socket.AF_UNIX)
             conn.sock.connect(str(self.tmp_path / 'ui.sock'))
-            conn.request(method, path, body and json.dumps(body), {'X-Viewer-User': user, 'X-Viewer-Can-Act': act,
-                                                                   'Content-Type': 'application/json'})
+            with contextlib.suppress(BrokenPipeError):   # a refusal can come, and the socket close, before the body is sent
+                conn.request(method, path, body and json.dumps(body), {'X-Viewer-User': user, 'X-Viewer-Can-Act': act,
+                                                                       'Content-Type': 'application/json'})
             reply = conn.getresponse()
             data = json.loads(reply.read())
             conn.close()

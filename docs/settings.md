@@ -833,7 +833,7 @@ reads the registry until both `BROKER_HOST` and `FLEETCTL_REGISTRY_PATH` are set
 Edit `settings:` in `config/broker.yaml` (or `broker.json`, selected by `BROKER_CONFIG`), then send
 the broker **SIGHUP**. No restart or deployment tooling is needed. The existing example is
 [`config/broker.example.yaml`](../config/broker.example.yaml). `config/settings.json` works the same way and is read on
-SIGHUP too; a save through its API reloads by itself. Startup precedence is the real environment, then `settings.json` when
+SIGHUP too; a save on the Settings page or through its API reloads by itself. Startup precedence is the real environment, then `settings.json` when
 there is one, then broker config, then `site.conf`. What the real environment sets, `settings.json` never changes. After startup, the file's runtime settings win, including over
 environment defaults. Removing a runtime entry restores its startup value. `site.conf` itself is not re-read.
 An invalid settings block is rejected as a whole, logged by setting name without values, and the last

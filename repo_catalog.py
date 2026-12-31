@@ -176,7 +176,8 @@ class Catalog:
     def resolve_ref(self, ref):
         """An explicit `repo:` value -> Repo (or None). Accepts an absolute local path (a mapped checkout or
         a cache clone), a full `ns/name` path (always that exact repo), or a bare name (the first group that has
-        it; if that one is denied the answer is None, not a later group's repo). A denied repo is never returned."""
+        it; if that one is denied the answer is None, not a later group's repo). A denied repo is never returned.
+        For a `repo:` line in a ticket ask same_name() first: a name that several repos have picks none of them."""
         ref = (ref or "").strip().rstrip("/")
         if not ref:
             return None
@@ -190,6 +191,16 @@ class Catalog:
         listed = {r.path for r in self.all}
         first = next((p for p in (f"{g}/{ref}" for g in self.groups) if p in listed), None)
         return self.by_name.get(ref) or self.by_path.get(first)
+
+    def same_name(self, ref):
+        """The full names of all repos that an explicit bare name may mean, those right in a listed group before those in a
+        subgroup. More than one: the ticket has to say which."""
+        ref = (ref or "").strip()
+        ref = ref[:-4] if ref.endswith(".git") else ref
+        if not ref or "/" in ref:
+            return []
+        return sorted(r.path for r in self.repos if r.short == ref) or \
+            sorted(r.path for r in self.repos if r.path.rsplit("/", 1)[-1] == ref)
 
     def names_listed(self, ref):
         """True iff an explicit `repo:` value names ANY listed repo, denied/archived ones included

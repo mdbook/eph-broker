@@ -3209,8 +3209,12 @@ class CCAdapter(Adapter):
                 cat = repo_catalog.get_catalog()
                 match = cat.resolve_ref(routing.parse_repo_ref(text))
                 repo = cat.local_path(match) if match else None
-            elif not repo and (route.capability == "general" or route.domain == "infra"):
-                repo = pub.get("code_repo_path")
+            else:
+                if not repo and route.domain != "infra":
+                    repo, _ = routing.resolve_repo_name(text, routing.CODE_REPO_ALLOWLIST if route.capability == "code"
+                                                        else routing.GENERAL_REPO_ALLOWLIST)
+                if not repo and (route.capability == "general" or route.domain == "infra"):
+                    repo = pub.get("code_repo_path")
         return (os.path.realpath(repo) if repo else None), followup
 
     def _repo_lock(self, repo):
@@ -4386,6 +4390,26 @@ class CCAdapter(Adapter):
             "the remote or the clone is fixed.</p>"), run_id)
         self._alert_ops(f"code worker {key} rejected: {reason}", subject=f"reject:{key}")
 
+    @staticmethod
+    def _full_names_html(names):
+        return "<p>Name one of them in full:</p><ul>" + "".join(
+            f"<li><code>repo:{html.escape(n)}</code></li>" for n in names) + "</ul>"
+
+    def _short_repo_name(self, key, run_id, kind, ticket_text, allowlist):
+        """The repo of a ticket that has no `repo:<path>` line but a short name, None when it names none. When several
+        repos have the name the ticket gets a comment with their full names and the answer is False: no worker."""
+        path, several = routing.resolve_repo_name(ticket_text, allowlist)
+        if not several:
+            return path
+        name = routing.parse_repo_ref(ticket_text)
+        log.warning("%s spawn REJECTED key=%s: repo name %r is not unique (no worker cut)", kind, key, name)
+        self._post_ticket_note(key, (
+            f"<p><b>⏳ WAITING ON YOU:</b> more than one repo is called <code>{html.escape(name)}</code>, so no worker was "
+            f"spawned.</p>{self._full_names_html(several)}<p>Then re-trigger.</p>"), run_id, parked=True)
+        self._alert_ops(f"{kind} worker {key} rejected: repo name {name!r} is not unique ({', '.join(several)})",
+                        subject=f"reject:{key}")
+        return False
+
     def _refuse_declared_repo(self, key, run_id, kind, ticket_text, declared, reason, alert):
         """A `repo:` line whose first token does not resolve -> no worker (fail closed). Post one ticket comment
         naming the line it read and why it failed (instead of a journal-only reject), then send the same ops
@@ -4590,7 +4614,13 @@ class CCAdapter(Adapter):
                         "couldn't be resolved", "", f"repo catalog unavailable ({e})")
         decision = None
         if ref:
+            same = cat.same_name(ref)
+            if len(same) > 1:
+                return park(key, run_id, f"more than one repo is called <code>{html.escape(ref)}</code>",
+                            self._full_names_html(same), f"repo name {ref!r} is not unique; candidates {same}")
             repo = cat.resolve_ref(ref)
+            if repo is None and same and not cat.names_listed(ref):
+                repo = cat.by_path[same[0]]              # the only one of that name, in a subgroup
             if repo is not None:
                 decision = repo_infer.Decision("pick", repo, "token", "explicit repo: line")
         declared = ref or routing.declared_repo_token(ticket_text)
@@ -5270,6 +5300,11 @@ class CCAdapter(Adapter):
                             return
                         # Only this path admits catalog repos; the plain general gate stays the allowlist.
                         repo_allowed = routing.general_inferred_repo_allowed
+                    elif not declared and repo_allowed is routing.general_repo_allowed:
+                        declared = self._short_repo_name(key, run_id, "general", ticket_text,
+                                                         routing.GENERAL_REPO_ALLOWLIST)
+                        if declared is False:
+                            return
                     try:
                         target_repo = routing.resolve_target_repo(
                             declared, pub["code_repo_path"], repo_allowed)
@@ -5339,8 +5374,14 @@ class CCAdapter(Adapter):
                             declared, infer_note = self._ladder_spawn_repo(key, ticket_text, run_id, route)
                             if not declared:
                                 return
-                        elif routing.repo_infer_shadow():    # shadow mode: log the would-be pick, change nothing
-                            repo_infer.shadow_async(key, ticket_text, declared, repo_catalog.get_catalog)
+                        else:
+                            if not declared:                 # `repo:garden-site`, a name instead of a path
+                                declared = self._short_repo_name(key, run_id, "code", ticket_text,
+                                                                 routing.CODE_REPO_ALLOWLIST)
+                                if declared is False:
+                                    return
+                            if routing.repo_infer_shadow():  # shadow mode: log the would-be pick, change nothing
+                                repo_infer.shadow_async(key, ticket_text, declared, repo_catalog.get_catalog)
                         # A CODE ticket with NO `repo:` token
                         # must FAIL CLOSED, never silently default to the row repo (a ticket with no
                         # repo: line once ran in the wrong repo).

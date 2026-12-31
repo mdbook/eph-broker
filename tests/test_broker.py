@@ -16703,7 +16703,7 @@ def test_dash_rerun_options_use_current_ticket_row():
 
 def test_dash_rerun_model_controls():
     page = dash.PAGE
-    for text in ('Run again on:', 'This row (', '#settings/workers', 'class="rerun-controls"',
+    for text in ('Run again on:', 'This row (', '#settings/work"','class="rerun-controls"',
                  '<span class="control-label">Search runs</span>', '<span class="control-label">Message this run</span>',
                  '<span class="control-label">Max at once</span>'):
         assert text in page, text
@@ -16828,11 +16828,10 @@ def test_dash_navigation_settings_and_hash_tabs():
     parsed = Sections()
     parsed.feed(dash.PAGE)
     assert parsed.owners['f-rows'] == 'fleet-view'
-    for id_ in ('s-w', 's-rows', 's-caps', 's-modules'):
+    for id_ in ('settings-page', 's-w', 's-rows', 's-caps', 'settings-access'):
         assert parsed.owners[id_] == 'v-settings', id_
     for view, tabs in (('now', ('running', 'queue', 'recent')),
-                       ('queue', ('waiting', 'next', 'source')),
-                       ('settings', ('workers', 'groups', 'modules', 'display'))):
+                       ('queue', ('waiting', 'next', 'source'))):
         assert [dash.PAGE.index(f'id="tab-{view}-{tab}"') for tab in tabs] == sorted(
             dash.PAGE.index(f'id="tab-{view}-{tab}"') for tab in tabs)
         assert [dash.PAGE.index(f'id="{view}-{tab}"') for tab in tabs] == sorted(
@@ -16860,17 +16859,17 @@ const window = {addEventListener: (k,f) => { const p = listeners[k]; listeners[k
 const PHONE = {matches: false, addEventListener(){}};
 let selected = null, lastState = null, runsFilter, fleetFilter;
 const looksAs = null, brokerSees = null;    // the viewer's own page, without access rules
-function showAccess(){}      // The Access page is exercised in test_access_browser.
+let settingsShown = 0;
+function showSettings(){ settingsShown++; }      // The Settings page has its own tabs, see test_settings_page.
 function select(key,past){ selected = [key,past]; }
 function closeStream(){}
 function syncDetailRoute(){}  // Detail focus/scroll is exercised separately in test_dash_detail_surfaces.
 '''
     cases = r'''
-for(const view in SUBTABS) for(const t of SUBTABS[view]) $('tab-'+view+'-'+t).hidden = t === 'access';    // as the page starts
-for(const [hash, view, tab] of [['#settings/groups','settings','groups'], ['#now/queue','now','queue'],
+for(const view in SUBTABS) for(const t of SUBTABS[view]) $('tab-'+view+'-'+t).hidden = false;    // as the page starts
+for(const [hash, view, tab] of [['#now/queue','now','queue'],
   ['#queue','queue','waiting'], ['#queue/waiting','queue','waiting'], ['#queue/next','queue','next'],
   ['#queue/source','queue','source'], ['#now/recent','now','recent'],
-  ['#settings/modules','settings','modules'], ['#settings/display','settings','display'], ['#settings','settings','workers'],
   ['#queue/not-a-tab','queue','waiting'], ['#nonsense','now','running']]){
   location.hash = hash; route();
   assert.equal($(VIEWS[view]).hidden, false);
@@ -16881,8 +16880,11 @@ for(const [hash, view, tab] of [['#settings/groups','settings','groups'], ['#now
   }
 }
 // Re-entering the same hashes models reload, back and forward without a separate state store.
-location.hash = '#settings/groups'; listeners.hashchange();
-assert.equal($('settings-groups').hidden, false);
+location.hash = '#queue/next'; listeners.hashchange();
+assert.equal($('queue-next').hidden, false);
+assert.equal(settingsShown, 0);
+for(const hash of ['#settings', '#settings/groups', '#settings/work/limits']){ location.hash = hash; route(); assert.equal($('v-settings').hidden, false); }
+assert.equal(settingsShown, 3);
 location.hash = '#runs/finished'; route(); assert.equal(runsFilter, 'finished');
 location.hash = '#fleet/tfa'; route(); assert.equal(fleetFilter, 'tfa');
 const tabs = ['running','queue','recent'].map(t => ({hash:'#now/'+t, focus(){this.focused=true;}}));
@@ -16995,7 +16997,7 @@ def test_dash_mobile_layout():
         assert page.count('href="#%s" data-view="%s"' % (v, v)) == 2, v   # desktop + phone tab bar
     assert page.count('class="tabbar"') == 1 and '.m-only,.tabbar{display:none}' in page   # hidden on desktop
     assert 'menu-toggle' not in page and 'mobile-menu' not in page   # the tab bar replaced the hamburger
-    assert page.count('href="#settings/workers" data-view="settings"') == 1
+    assert page.count('href="#settings" data-view="settings"') == 1
     body = page[page.index("function agentRow(a)"):page.index("function fleetSort(")]
     for needle in ('class="an"', 'class="mdl-c"', 'class="led', 'class="lage', "ctxMeter(a)", 'class="m-sub"'):
         assert needle in body, needle
@@ -17078,10 +17080,10 @@ def test_fleet_row_of_an_agent_on_another_host():
     page, mod = dash.PAGE, dash.MODULE_JS
     js = page[page.index("function needWhy(a)"):page.index("function needCard(")]
     js += "let liveRow = a => a, lastState = null;\n" + mod[mod.index("liveRow = a => {"):mod.index("// What Fleet knows about")]
-    js += mod[mod.index("async function pollViewers(){"):mod.index("function paintModuleSettings(){")]
+    js += mod[mod.index("async function pollViewers(){"):mod.index("window.addEventListener('hashchange', () => {\n  closeQuickViewer")]
     script = r"""
 const assert = require('node:assert/strict');
-const ago = String, kTok = String, paintModuleSettings = () => {}, renderViewer = () => {}, paintFleet = () => {};
+const ago = String, kTok = String, settingsView = null, renderViewer = () => {}, paintFleet = () => {};
 const viewerModules = [{name: 'agents'}], runtime = {index: new Set(), live: new Map()}, viewerRuntime = new Map([['agents', runtime]]);
 let viewerStatus = {}, viewerBusy = false, quickName = null, quickStatus = null, up = true;
 const index = ['moved', 'gone', 'odd', {name: 'moved', status: 'busy'}, {name: 'odd', status: 'evil'}, null, 7];
@@ -17119,7 +17121,7 @@ def test_one_failed_viewer_status_check_keeps_the_agents_tab():
     mod = dash.MODULE_JS
     script = r"""
 const assert = require('node:assert/strict');
-const paintModuleSettings = () => { viewerStatus.agents; }, paintFleet = () => {}, lastState = null;
+const settingsView = {changed(){ viewerStatus.agents; }}, paintFleet = () => {}, lastState = null;
 const viewerModules = [{name: 'agents'}], viewerRuntime = new Map([['agents', {index: new Set(), live: new Map()}]]);
 let viewerStatus = {}, viewerBusy = false, quickName = null, quickStatus = null, shown = null, answer;
 const renderViewer = m => { shown = (viewerStatus[m.name] || {}).state || 'down'; };
@@ -17132,7 +17134,7 @@ global.fetch = async url => {
     return a.body;
   }};
 };
-""" + mod[mod.index("async function pollViewers(){"):mod.index("function paintModuleSettings(){")] + r"""
+""" + mod[mod.index("async function pollViewers(){"):mod.index("window.addEventListener('hashchange', () => {\n  closeQuickViewer")] + r"""
 (async () => {
   for(const failed of [null, ...[400, 401, 408, 429, 500, 502, 503].map(status => ({status})), {status: 200}, {status: 200, body: null}]){
     answer = up; await pollViewers(); assert.equal(shown, 'up');
@@ -31194,6 +31196,47 @@ def test_unknown_repo_token_comments_on_the_ticket():
     finally:
         routing.CODE_REPO_ALLOWLIST, routing.CODE_REPO_RUNNERS = o_allow, o_runners
     ok("an unknown repo: token gives one ticket comment naming the line read; trailing prose on a known repo cuts")
+
+
+def test_short_repo_name_in_a_ticket():
+    """`repo: garden-site` finds the repo when only one is called that. When several are, the ticket gets their full names.
+    A ticket with a path, or with a name nobody has, does what it always did."""
+    import repo_catalog
+    import routing
+    garden = "/srv/git/garden-site"
+    with tempfile.TemporaryDirectory() as clones:
+        def run(line, allow, catalog=None):
+            comments, labels, alerts, made = [], [], [], []
+            text = "**title:** x\n**done:** false\n**description:** <p>%s</p><p>fix it</p>" % line
+            try:
+                with patch.object(routing, "CODE_REPO_ALLOWLIST", set(allow)), patch.object(routing, "CODE_REPO_RUNNERS", {}), \
+                        patch.object(repo_catalog, "CATALOG_NS", "home,lab"), patch.object(repo_catalog, "CLONE_ROOT", clones), \
+                        patch.object(repo_catalog, "has_push_cred", return_value=True), \
+                        patch.object(repo_catalog, "ensure_clone", lambda cat, repo: cat.local_path(repo)), \
+                        patch.object(repo_catalog, "_OVERRIDE", None), _Env(REPO_INFER_ENABLED="1" if catalog else None,
+                                                                          REPO_INFER_SHADOW=None):
+                    if catalog:
+                        repo_catalog.set_catalog(repo_catalog.build([{"path": p} for p in catalog], aliases={}, tier_b=[], deny=[]))
+                    _triage_adapter(text, comments, labels, alerts, made)._run_worker(
+                        "vikunja:task:9451", {"task_id": 9451, "n_events": 1}, "run-9451")
+            except _StopTriageSpawn:
+                pass
+            return made, "".join(body for _, body in comments), alerts
+        assert run("repo: garden-site", [garden, "/srv/git/tool-shed"])[:2] == ([garden], "")
+        assert run("repo: " + garden, [garden])[0] == [garden]
+        made, comment, alerts = run("repo: garden-site", [garden, "/srv/old/garden-site"])
+        assert not made and "more than one repo is called <code>garden-site</code>" in comment, comment
+        assert all("<code>repo:%s</code>" % p in comment for p in (garden, "/srv/old/garden-site")) and len(alerts) == 1
+        made, comment, _ = run("repo: attic", [garden])
+        assert not made and "no target repo" in comment, "a name nobody has: the same comment as always"
+        # with the catalog the full names are those on GitLab
+        lists = ["home/garden-site", "lab/tool-shed", "lab/deep/sensor"]
+        assert run("repo: garden-site", [], lists)[0] == [os.path.join(clones, "home/garden-site")]
+        assert run("repo: sensor", [], lists)[0] == [os.path.join(clones, "lab/deep/sensor")]
+        made, comment, _ = run("repo: garden-site", [], lists + ["lab/garden-site"])
+        assert not made and "<code>repo:home/garden-site</code>" in comment and "<code>repo:lab/garden-site</code>" in comment
+        assert run("repo: lab/garden-site", [], lists + ["lab/garden-site"])[0] == [os.path.join(clones, "lab/garden-site")]
+    ok("a short repo name in a ticket finds the only repo of that name; several give a comment with their full names")
 
 
 def test_base_refusal_comment_names_the_line_read():

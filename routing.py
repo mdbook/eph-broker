@@ -451,15 +451,27 @@ def parse_repo_token(text):
 
 def parse_repo_ref(text):
     """Like parse_repo_token (same bare-line anchoring + HTML tolerance) but ALSO accepts a catalog
-    reference (`repo: owner/eph-broker` or `repo: eph-broker`) for the inference ladder's explicit step.
+    reference (`repo: owner/eph-broker` or `repo: eph-broker`).
     An absolute path is returned exactly as parse_repo_token would; anything else is its first word with
-    wrapping backticks/quotes/trailing punctuation stripped. FIRST well-formed token wins. Used ONLY when
-    REPO_INFER_ENABLED is on."""
+    wrapping backticks/quotes/trailing punctuation stripped. FIRST well-formed token wins. With
+    REPO_INFER_ENABLED off, resolve_repo_name reads a short name through it."""
     for val in _repo_token_values(text):
         ref = _repo_ref_value(val)
         if ref:
             return ref
     return None
+
+
+def resolve_repo_name(text, allowlist):
+    """The repo that a ticket without a `repo:<absolute-path>` line names by its short name, like `repo: garden-site`:
+    (path, None) when one folder of the allowlist is called that, (None, the paths) when several are, (None, None) else.
+    For the time without a repo catalog; the ladder in adapters/cc.py asks Catalog.same_name."""
+    ref = parse_repo_ref(text)
+    if not ref or "/" in ref:
+        return None, None
+    ref = ref[:-len(".git")] if ref.endswith(".git") else ref
+    found = sorted(p for p in allowlist if os.path.basename(p.rstrip("/")) == ref)
+    return (found[0], None) if len(found) == 1 else (None, found or None)
 
 
 def _repo_ref_value(val):
@@ -1411,10 +1423,11 @@ def apply_model_choice(route, name, trusted, backend_resolvable, creator=None):
 
 
 def apply_repo_model_pin(route, repo=None, project=None):
-    """Apply the operator's repo floor AFTER target resolution, BEFORE ticket or one-run choices.
+    """Apply the operator's model for this repo AFTER target resolution, BEFORE ticket or one-run choices. It is an
+    exact choice, one for reviews and one for all other work, never a minimum.
     Config is trusted, but registry resolution and capability/harness restrictions still fail closed."""
     from routing_overrides import OVERRIDES, backend_ok
-    hit = OVERRIDES.repo_pin(repo, project)
+    hit = OVERRIDES.repo_pin(repo, project, "review" if getattr(route, "capability", "") == "mr-review" else "work")
     if not hit:
         return route
     pattern, name = hit

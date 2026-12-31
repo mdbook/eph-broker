@@ -8,7 +8,7 @@ import hashlib, os
 FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 KINDS = {"js": "text/javascript; charset=utf-8", "css": "text/css; charset=utf-8"}
 NAMES = ("frame.js", "frame.css", "access-rules.js", "access.js", "access.css", "access-file.js", "view-as.js",
-         "vendor/access-editor-1.js")
+         "settings.js", "settings.css", "settings-data.js", "settings-names.js", "vendor/access-editor-1.js")
 
 
 def serve(handler, name):

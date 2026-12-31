@@ -244,7 +244,7 @@ a new route that somebody forgot can't leak. Tests walk the same table.
 | `POST /viewer/<module>/...` | see [Modules](#modules) | Browser protections as today |
 | `GET /actions` | any rule | Keeps `enabled` and `allowed`, adds `may` for the broker-wide permissions and `sees` for whether there are agents or work to see. The page leaves out tabs that would always be empty. With `BROKER_ACCESS_FILE=off` it says `access: false`, and there is no Access tab |
 | `GET /actions/settings` | `broker.settings` | |
-| `GET /actions/setup`, `/actions/setup-import` | `broker.setup` | The Settings page. Names of secrets, never a value |
+| `GET /actions/setup`, `/actions/setup-import`, `/actions/setup-lists` | `broker.setup` | The Settings page. Names of secrets, never a value |
 | `GET /actions/rerun/<id>` | `work.rerun` on it | The model is left out without `work.model` |
 | `POST /actions/cancel` | `work.cancel` on it | |
 | `POST /actions/message` | `work.message` on it | |

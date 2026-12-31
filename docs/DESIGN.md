@@ -151,7 +151,13 @@ status color for chips and pills, 8% `--block` for the error banner, 16% for sta
   `warn`/`pend`/`close`, `bad`.
 - **Meter** (`.meter`): 6px `--s3` track, `--brand` fill, `warm` (amber) past the floor tick, `hot` (red) past
   the ceiling, with a 12px value line underneath.
-- **Switch** (`.sw`): 44 by 26px, `--s3` off, `--wait` on (it is used for pause and drain, which hold work).
+- **Switch** (`.sw`): 44 by 26px, `--s3` off, `--wait` on (it is used for pause and drain, which hold work). `.sw.go` is
+  `--brand` when on: for a setting on the Settings page, where on is nothing to worry about.
+- **Chip box** (`.tks`, on the Settings page): one box for a field that holds a list. Every entry is a chip (`.tk`: 28px tall,
+  4px radius, `--s3` with a `--line` border) with a cross to remove it, and the text box behind the last one adds more:
+  Enter or a comma takes what is typed, Backspace in the empty box removes the last chip, and suggestions open below.
+  At least `--ctl` tall, 8px radius, `--line` border, `--brand` while the focus is in it. On phones the chips are 32px tall
+  with 16px text.
 - **Form fields** (`.search`, `.pick-sel`, `.msg textarea`): 36px tall, 8px radius, `--line` border, `--s1`.
   On phones 44px tall with 16px text, so iPhones don't zoom in on focus. Dropdowns draw their own arrow, and their
   own open list in browsers with `appearance: base-select`; the rest open the system list. No system steppers.

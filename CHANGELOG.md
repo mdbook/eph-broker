@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Changed default:** with `CD_ENABLED` on, a passed review merges a change whichever program the review ran in. Before, one in
+  Codex never did, and one in Hermes only with `CD_ACCEPT_HERMES=1`. The reviewed commit, the pipelines and the sensitive files
+  are checked the same way for all. `CD_ACCEPT_HERMES=0` keeps the old rule (Claude Code only), and the new
+  `CD_REVIEW_HARNESSES` picks the programs. `CD_ACCEPT_HERMES` set to nothing now means on, and `CD_ACCEPT_HERMES=1` also lets
+  Codex reviews count unless `CD_REVIEW_HARNESSES` leaves them out. See
+  [docs/cd-deploy-paths.md](docs/cd-deploy-paths.md#which-reviews-count).
+- A passed review counts as clear only when the reviewer's whole answer is the one JSON object. Otherwise the pass may be a
+  quote from the change: the reviewer is asked once more, and without a clear answer nothing merges and the merge request and
+  the ticket say `PASS (unclear, check by hand)`. This counts for reviews in Claude Code too.
+- Fixed: a Codex or Hermes answer that quotes one of the characters U+2028, U+2029 or U+0085 was dropped. In Codex the message
+  before it then counted as the result.
 - **Settings > Work > Kinds** shows every kind of work with what starts it, its repos, model and limits, and all of it can be
   changed there. **New kind of work** makes one of your own from the signed instructions that exist. See
   [docs/configuration.md](docs/configuration.md#kinds-of-work).

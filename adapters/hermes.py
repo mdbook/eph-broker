@@ -673,7 +673,7 @@ def capture_stdout(out):
     kept; tool output and non-JSON lines are replaced by a drop count (cc.capture_failed_turn then redacts
     secret-shaped text and caps the size)."""
     kept, dropped = [], 0
-    for line in (out or "").splitlines():
+    for line in (out or "").split("\n"):
         s = line.strip()
         try:
             obj = json.loads(s) if s.startswith("{") else None
@@ -690,9 +690,10 @@ def capture_stdout(out):
 
 def parse_stream(out):
     """Convert hermes stream-json stdout to the CC `--output-format json` wrapper shape, or None if no result record.
-    Only the LAST {"type":"result"} line counts; non-JSON lines are ignored."""
+    Only the LAST {"type":"result"} line counts; non-JSON lines are ignored. Only "\\n" ends a record: splitlines()
+    also cuts at U+2028, U+2029 and U+0085, which JSON allows raw inside a string."""
     res = None
-    for line in (out or "").splitlines():
+    for line in (out or "").split("\n"):
         line = line.strip()
         if not line.startswith("{"):
             continue
@@ -1009,7 +1010,7 @@ class HermesHarness:
         # are deltas, not messages. Assemble through the first tool-use boundary or successful result;
         # never commit an incomplete trailing delta on EOF/error. Result-only versions use the final text.
         reply_parts = []
-        for line in (out or "").splitlines():
+        for line in (out or "").split("\n"):
             try:
                 rec = json.loads(line)
             except ValueError:

@@ -255,7 +255,8 @@ GENERAL_ADAPTER || The program General runs in, whatever its model. With cc it i
 HERMES_BIN || The Hermes program.
 HERMES_HOME_ROOT || Folder for the private settings of each Hermes worker.
 EPH_GATE_NONSECRET_PATHS || Files that workers may read although the name looks like a secret.
-CD_ACCEPT_HERMES || A review done in Hermes counts for an automatic merge.
+CD_ACCEPT_HERMES || A review done outside Claude Code counts for an automatic merge. With the list below, only Hermes is meant.
+CD_REVIEW_HARNESSES || The programs whose reviews count for an automatic merge: cc, hermes, codex, or none.
 EXEC_GATE || Who judges the commands of General.
 EXEC_GATE_COMMAND || A program of your own that judges them.
 EXEC_GATE_PREPARE_COMMAND || The command that sets that up for a standing agent.

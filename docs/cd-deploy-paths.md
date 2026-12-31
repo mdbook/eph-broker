@@ -126,12 +126,8 @@ read on every MR, no restart needed).
   authored by it can auto-merge. There is no fallback to the token owner (`GET /user`): that account may also
   open `eph/` MRs by hand, and those must not count as the bot. Unset means nothing auto-merges, and the escalation target is
   DMed once per broker process.
-- `CD_ACCEPT_HERMES` (default **off**): `1`/`true` lets a reviewer PASS from the `hermes` harness auto-merge
-  the same way a `cc` PASS does. Off means only `cc` verdicts auto-merge. A missing or unknown harness
-  never auto-merges and returns `non-cc-harness`. The flag does not change the tier: CD still decides the
-  tier from the changed paths, and the reviewer can only raise it, so a Full-path diff stays `full` whatever
-  a hermes summary says. When a hermes PASS merges or arms merge-when-green, the ticket note and the escalation DM
-  are marked `(hermes verdict)`.
+- `CD_REVIEW_HARNESSES` (default `cc,hermes,codex`) and `CD_ACCEPT_HERMES` (default **on**): whose reviews count,
+  see [below](#which-reviews-count).
 - `CD_ANSIBLE_HANDLE` (site overlay; unset = hand-off DM fails and the escalation target is told) and `CD_WORKER_BRANCH_PREFIX` (default `eph/`).
 - `config/cd-tier.json` (example: `config/cd-tier.example.json`) adds tier patterns. It is hot-reloaded and can only **add** to the built-in lists in
   `cd.py`; it can never remove a Full glob or make a path Light. It also extends the reviewer's Quick allowlist.
@@ -145,3 +141,37 @@ read on every MR, no restart needed).
 
   Globs are case-insensitive and match both the full path and the basename.
 - The GitLab project webhook must send **Pipeline events** to `/webhooks/gitlab` with the same `X-Gitlab-Token`.
+
+## Which reviews count
+
+A reviewer PASS counts the same in every harness (`cc`, `hermes`, `codex`). The checks above are the same for all of
+them: the reviewed commit, the MR's identity, the pipelines and the Full paths. A reviewer can raise the tier, never
+lower it.
+
+The verdict comes only from the broker's own reviewer run. The broker takes the harness from its own route, not from
+what the model wrote, and never reads a verdict from a comment, a note or the change. A missing or unknown harness
+returns `harness-not-accepted` and merges nothing.
+
+A PASS must also be clear: the whole answer is the one JSON object, with at most one code fence around it, and no key
+in it stands there twice. Any other PASS could be a quote from the change, so the broker asks the reviewer once more,
+for only the object. If the second answer is a clear PASS, it counts. If it is a BLOCK, the change is blocked. Otherwise
+the broker returns `unclear-verdict` and leaves the merge to a person, and the notes on the merge request and the ticket
+say `PASS (unclear, check by hand)`, also with `CD_ENABLED` off. A prerequisite or a Full tier in the first answer still
+holds the merge after the second. A BLOCK counts however it is written, and is never asked again.
+
+A merge on a hermes or codex PASS also sends the escalation target a DM, and the ticket note says
+`(hermes verdict)` or `(codex verdict)`.
+
+To go back, set one of these. Both are read on every verdict:
+
+| Setting | Whose PASS auto-merges |
+|---|---|
+| nothing | `cc`, `hermes`, `codex` |
+| `CD_ACCEPT_HERMES=0` | only `cc`, the older rule |
+| `CD_REVIEW_HARNESSES=cc,hermes` | everyone's but `codex`; leave out any other harness the same way |
+| `CD_REVIEW_HARNESSES=none` | nobody's, a person merges |
+
+With both set, `CD_ACCEPT_HERMES=0` takes `hermes` off the list. An unknown name in the list counts for nothing.
+
+`CD_ACCEPT_HERMES` set to nothing (`CD_ACCEPT_HERMES=`) now means on; it used to mean off. `CD_ACCEPT_HERMES=1` also lets
+Codex reviews count, unless `CD_REVIEW_HARNESSES` leaves them out.

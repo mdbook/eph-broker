@@ -53,6 +53,7 @@ from worktree import KEEP_REPO_INSTRUCTIONS   # charters stay in the checkout: t
 from worktree import CutShaMismatch      # Review worktree could not be cut at the MR head
 from worktree import push_home_repo      # fast-forward push of the inbox workers' own repo
 from worktree import LeftoverWorktree    # an earlier run's folder is in the way: no fetch or branch problem
+import cd               # the tier a reviewer states
 import models           # the table of models: what a backend name means, who may use it, what is used up
 import inbox_accounts   # spawn-time fail-closed account gate (inbox_fact_block / UnknownInboxAccount)
 import places            # which kind and repo a run belongs to, for the access rules
@@ -2632,6 +2633,30 @@ def _review_killed(worker, route):
     return getattr(route, "capability", "") == "mr-review" and bool(getattr(worker, "hard_killed", False))
 
 
+UNCLEAR_PASS = "(unclear, check by hand)"    # next to the PASS on the merge request, the ticket and in the DM
+
+
+def _verdict_unclear(result):
+    """True for a review PASS that may be a quote from the change (envelope.verdict_stands_alone)."""
+    return isinstance(result, dict) and bool(result.get("verdict_unclear"))
+
+
+def _after_unclear(held, result):
+    """The result of a review whose first PASS was unclear (`held`) and that was asked once more. The second answer
+    counts, but it may be shorter: what the first one held a merge back with (a prereq, tier Full) stays."""
+    if result is None:
+        return held
+    out = dict(result)
+    if held.get("gate_denials"):                         # each turn has its own
+        out["gate_denials"] = held["gate_denials"] + (out.get("gate_denials") or [])
+    if out.get("status") == "pass":
+        if held.get("prereq") and not out.get("prereq"):
+            out["prereq"] = held["prereq"]
+        if cd.reviewer_tier(held) == "full":
+            out["tier"] = "full"
+    return out
+
+
 def _feed_prompt(proc, text):
     """Write the prompt to the process's stdin from a thread. Returns what communicate() still has to send.
 
@@ -3879,6 +3904,9 @@ class CCAdapter(Adapter):
         # <what>)" and is never a routine PASS (its ops DM is not suppressed; CD holds it).
         prereq = prereq_text(env.get("prereq")) if verdict == "PASS" else ""
         label = f"{verdict} (prereq: {prereq})" if prereq else verdict
+        unclear = _verdict_unclear(env)                    # never a routine PASS either: someone has to look
+        if unclear:
+            label += " " + UNCLEAR_PASS
         web_url = mr.get("web_url")
         note_url = f"{web_url}#note_{note_id}" if web_url and note_id is not None else web_url
         ref = tickets.vikunja_ref(task_id)
@@ -3892,14 +3920,18 @@ class CCAdapter(Adapter):
                 log.warning("mr-verdict ticket comment failed task_id=%s run_id=%s: %s", task_id, run_id, e)
         ticket_link = self._ticket_link(ref)
         full_tier = str(mr.get("tier") or "").lower() == "full"
-        if verdict == "PASS" and not prereq and not full_tier and commented and not _mr_routine_ops_dm("passed"):
+        if (verdict == "PASS" and not prereq and not unclear and not full_tier and commented
+                and not _mr_routine_ops_dm("passed")):
             log.info("mr-verdict PASS ops DM suppressed (ticket comment posted) task_id=%s run_id=%s", task_id, run_id)
         else:
             try:
                 # The DM names the prereq without its (model-written) text; the note and ticket carry it.
                 dm_label = f"{verdict} with prereq (held for its owner)" if prereq else verdict
+                if unclear:
+                    dm_label += " " + UNCLEAR_PASS
+                needs_hand = verdict == "FAIL" or prereq or unclear or full_tier
                 self._alert_ops(f"MR review {dm_label}{ticket_link} -> {note_url}",
-                                subject=notify.tag("merge" if verdict == "FAIL" or prereq or full_tier else "passed",
+                                subject=notify.tag("merge" if needs_hand else "passed",
                                                    f"mr-verdict:{task_id if task_id is not None else mr.get('mr_iid')}"))
             except Exception as e:                         # never let an alert failure wedge the worker
                 log.warning("mr-verdict ops DM failed task_id=%s run_id=%s: %s", task_id, run_id, e)
@@ -4086,6 +4118,9 @@ class CCAdapter(Adapter):
             # Lead with it so it is the first thing a human (and CD's hold) sees; text is model output, escaped.
             body = (f"<p><b>PASS (prereq: {html.escape(prereq_text(env.get('prereq')))})</b>: no auto-merge "
                     f"until that has run.</p>{body}")
+        if _verdict_unclear(env):                          # said here because CD may be off and say nothing
+            body = (f"<p><b>PASS {UNCLEAR_PASS}</b>: the reviewer's answer is not one clear verdict, it may quote one "
+                    f"from the change. No auto-merge.</p>{body}")
         tier = mr.get("tier")
         if tier:
             reason = str(mr.get("tier_reason") or "")
@@ -6371,7 +6406,10 @@ class CCAdapter(Adapter):
             return None
         if _review_killed(worker, route):
             return None
-        if result is not None:
+        # A review PASS that is not the bare object may be a quote from the change: ask once more, like a parse miss.
+        # `held` is that PASS. It stays marked, so it never merges, and is the result when no better answer comes.
+        held = result if _verdict_unclear(result) else None
+        if result is not None and held is None:
             return result
         # A turn killed by teardown() is a parse miss, but NEVER re-prompt it: the re-prompt
         # would launch a FRESH worker process after teardown's kill (unkilled until the wall clock, outliving
@@ -6379,7 +6417,7 @@ class CCAdapter(Adapter):
         # the close was deliberate, and a force-close already alerts from the LivenessDriver.
         if getattr(worker, "done", False):             # getattr: minimal Worker stand-ins (tests) lack it
             log.info("worker %s torn down mid-turn -> no warm re-prompt, no escalation", worker.key)
-            return None
+            return held
         # Resume guard: a retry/re-prompt --resumes the session the fallback just produced, so pin it to THAT
         # backend (sticky), not route.backend; else it re-runs on the capped native head and escalates.
         sticky = ({"backend_override": worker.last_backend}
@@ -6387,7 +6425,7 @@ class CCAdapter(Adapter):
         # A 429/529 API failure is transient, not a parse miss: back off and re-run the SAME turn; never
         # spend the warm re-prompt on it. If every retry is still overloaded, give up ONCE (comment and alert) and
         # flag the worker so _run_worker exits WITHOUT stamping the subject completed (re-armable).
-        if _detect_api_overload(getattr(worker, "last_output", None)):
+        if held is None and _detect_api_overload(getattr(worker, "last_output", None)):
             delays = API_OVERLOAD_RETRY_DELAYS_S if self._api_overload_delays_s is None else self._api_overload_delays_s
             for attempt, delay in enumerate(delays, 1):
                 log.warning("API overload (429/529) key=%s run_id=%s -> retry %d/%d in %ss", worker.key, run_id,
@@ -6403,6 +6441,9 @@ class CCAdapter(Adapter):
                 result = self._one_turn(worker, route, system_prompt, prompt_text, resume, **sticky)
                 if _review_killed(worker, route):
                     return None
+                if _verdict_unclear(result):
+                    held = result
+                    break                                # an answer, but not a clear one -> the re-prompt below
                 if result is not None:
                     return result
                 if not _detect_api_overload(getattr(worker, "last_output", None)):
@@ -6411,7 +6452,7 @@ class CCAdapter(Adapter):
                 self._api_overload_giveup(worker, run_id, len(delays), route)
                 return None
             if getattr(worker, "done", False):
-                return None
+                return held
         # Deepseek (and other models) read a bare `{status, summary, wake}` as an unfilled
         # TEMPLATE PLACEHOLDER and reply "No response requested.", so give a CONCRETE example object it can
         # copy verbatim. Single-quoted Python string so the inner double quotes stay literal; json.dumps then
@@ -6420,10 +6461,15 @@ class CCAdapter(Adapter):
         # the fail-safe `block`), never a hard-coded `done`; a `done` from an mr-review worker mislabelled a
         # verdict. try_parse rejects any out-of-set status, so the set is also stated explicitly.
         ex_status, allowed = reprompt_status_example(getattr(route, "capability", "read"))
+        problem, summary = "your last turn did not emit a parseable result envelope", "a short HTML summary of what you did"
+        if held is not None:                             # its summary is the note on the merge request
+            problem = ("your last answer was not one bare JSON object, so your verdict is not clear (keep a `prereq` "
+                       "field if your review has one)")
+            summary = "your full review as an HTML note body"
         reprompt = json.dumps({"_broker_reprompt":
-                               'your last turn did not emit a parseable result envelope; reply with ONLY '
+                               problem + '; reply with ONLY '
                                'a JSON object exactly like this, no other text: '
-                               '{"status":"' + ex_status + '","summary":"<a short HTML summary of what you did>",'
+                               '{"status":"' + ex_status + '","summary":"<' + summary + '>",'
                                '"wake":false} - "status" MUST be one of: ' + "|".join(allowed) +
                                ' (use the value that is actually true for your work, not just the example)'})
         # The turn that led here was wall-clock hard-killed, so bound THIS
@@ -6448,6 +6494,10 @@ class CCAdapter(Adapter):
         failure = self._inbox_failure(worker, route, run_id)
         if failure is not None:
             return failure
+        if held is not None:
+            if result is None:
+                log.warning("review key=%s run_id=%s: no second answer -> its unclear PASS is held", worker.key, run_id)
+            return _after_unclear(held, result)
         if _review_killed(worker, route):
             return None
         if result is None:

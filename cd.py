@@ -191,10 +191,22 @@ def enabled():
     return (os.getenv("CD_ENABLED") or "0").strip().lower() in ("1", "true", "yes", "on")
 
 
-def hermes_accepted():
-    """Opt-in (default OFF): a hermes-harness reviewer PASS may auto-merge like a cc one. The tier is
-    still decided from changed paths (a reviewer can only RAISE it), so this never widens what merges."""
-    return (os.getenv("CD_ACCEPT_HERMES") or "0").strip().lower() in ("1", "true", "yes", "on")
+# Every harness whose reviewer PASS may auto-merge (routing.ADAPTERS; a test holds the two together). A harness
+# added later merges nothing until it is named here.
+REVIEW_HARNESSES = ("cc", "hermes", "codex")
+
+
+def accepted_harnesses():
+    """The harnesses whose reviewer PASS may auto-merge, read at call time. Default: all of REVIEW_HARNESSES.
+    CD_REVIEW_HARNESSES (a list, same separators as CD_REPO_ALLOWLIST) narrows that; an unknown name counts for
+    nothing, so a list without a known one ("none") accepts no review. CD_ACCEPT_HERMES switched off is the older
+    knob: alone it means the older rule (cc only), beside a list it takes hermes off the list."""
+    names = {n.lower() for n in re.split(r"[,:\s]+", os.getenv("CD_REVIEW_HARNESSES") or "") if n}
+    hermes = (os.getenv("CD_ACCEPT_HERMES") or "").strip().lower()
+    hermes_off = bool(hermes) and hermes not in ("1", "true", "yes", "on")
+    if not names:
+        return ("cc",) if hermes_off else REVIEW_HARNESSES
+    return tuple(h for h in REVIEW_HARNESSES if h in names and not (h == "hermes" and hermes_off))
 
 
 def repo_allowed(project):
@@ -460,22 +472,28 @@ def _on_review_verdict(mr, env, run_id, comment, dm_ops, api, tier_cfg, redispat
             f"(<b>prereq: {html.escape(text)}</b>), so the broker will not auto-merge it. Merge by hand once "
             f"that has run.</p>")
         return "prereq-held"
-    # CD safety: only a verdict produced on the native "cc" harness auto-merges. envelope.EnvelopeParser
-    # stamps env["harness"] from the reviewer route's Route.adapter at parse time; hermes (or any other/
-    # unknown value, incl. a older envelope with no "harness" key at all - fail-open would be wrong there
-    # too) never auto-merges. Cheap and first: no GitLab API call spent on a verdict we're not going to act on.
-    # CD_ACCEPT_HERMES (default off) adds "hermes" to the trusted set; the tier gate below is unchanged.
+    # CD safety: the verdict must come from one of the broker's own reviewer runs. envelope.EnvelopeParser stamps
+    # env["harness"] from the reviewer route's Route.adapter at parse time, never from model output, so an
+    # unknown or missing value is not such a run and never merges. Which harness it was makes no difference to
+    # any check below. Cheap and first: no GitLab API call spent on a verdict we're not going to act on.
     harness = str((env or {}).get("harness") or "")
-    trusted = ("cc", "hermes") if hermes_accepted() else ("cc",)
+    trusted = accepted_harnesses()
     if harness not in trusted:
-        names = ", ".join(repr(h) for h in trusted)
+        names = ", ".join(repr(h) for h in trusted) or "none"
         say(f"not auto-merging {ref}: reviewer verdict came from harness {harness or 'unknown'!r} "
             f"(only {names} auto-merges), the operator should review it",
             f"<p>⚠️ <b>CD:</b> reviewer PASS on {link}, but the verdict came from the "
             f"<code>{html.escape(harness or 'unknown')}</code> harness (auto-merge only trusts "
-            f"{', '.join(f'<code>{h}</code>' for h in trusted)}); not merging, the operator was notified.</p>")
-        return "non-cc-harness"
-    via = " (hermes verdict)" if harness == "hermes" else ""
+            f"{', '.join(f'<code>{h}</code>' for h in trusted) or 'none'}); not merging, the operator was notified.</p>")
+        return "harness-not-accepted"
+    # The reviewer reads text it must not trust (the change, comments) and may quote it. The parser marks a
+    # verdict that could be such a quote (envelope.verdict_stands_alone): a person decides, whatever the harness.
+    if env.get("verdict_unclear"):
+        say(f"not auto-merging {ref}: the reviewer's answer is not one clear verdict, the operator should review it",
+            f"<p>⚠️ <b>CD:</b> reviewer PASS on {link}, but the reviewer's answer is not one clear verdict (it may "
+            f"quote one from the change); not merging, the operator was notified.</p>")
+        return "unclear-verdict"
+    via = f" ({harness} verdict)" if harness != "cc" else ""
     if not _expected_author():     # fail closed: no bot identity means no merge; DM the operator once, not per MR
         with _lock:
             first = not _NO_AUTHOR_WARNED
@@ -577,7 +595,7 @@ def _on_review_verdict(mr, env, run_id, comment, dm_ops, api, tier_cfg, redispat
     else:
         body_html = (f"<p>🔁 <b>CD: auto-merge armed</b> on {link} ({tier}-tier, reviewer PASS{via}) - it "
                      f"merges when its pipeline succeeds. Ticket stays open until live-verify.</p>")
-    if via:     # a hermes-driven merge is also DMed to the operator, so it never lands silently
+    if via:     # a merge on a hermes or codex verdict is also DMed to the operator, so it never lands silently
         say(f"{'merged' if merged else 'auto-merge armed on'} {ref} ({tier}-tier{via})", body_html, "passed")
     else:
         note(body_html)

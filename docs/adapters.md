@@ -89,7 +89,11 @@ The turn has to keep the `Worker` fields that the liveness layer and teardown re
 
 It returns the parsed envelope, or `None` for a parse miss. A miss gets one warm re-prompt (a resumed turn asking
 for a clean envelope), then an escalation. A review with no session to resume gets its full prompt again instead,
-because a reviewer without the diff would answer with a false BLOCK.
+because a reviewer without the diff would answer with a false BLOCK. A review PASS that is not the bare JSON object gets
+the same one re-prompt ([cd-deploy-paths.md](cd-deploy-paths.md#which-reviews-count)).
+
+Split a stream of JSON lines only at `"\n"`. `str.splitlines()` also cuts at U+2028, U+2029 and U+0085, which JSON
+allows inside a string, and a cut line loses its message.
 
 Before dispatch, `CCAdapter` re-seeds a forwarded turn that starts fresh: on rotation, a usage-cap fallback,
 or a forward with no learned session id. It merges the enriched seed brief and accumulated earlier forwarded
@@ -328,6 +332,8 @@ stream retry before the turn continues. A turn that really fails still ends with
 `turn.completed`. Failed-turn captures, and `last_output` when no events parsed, keep only thread, turn and error
 records, never tool output.
 
-**Not covered.** A Codex reviewer's verdict never auto-merges under CD (only `cc`, and hermes with
-`CD_ACCEPT_HERMES`). A Codex row never takes the Anthropic usage-cap fallback chain. The inbox capabilities and
+A Codex reviewer's PASS counts under CD like one from any harness, unless `CD_REVIEW_HARNESSES` leaves it out
+([cd-deploy-paths.md](cd-deploy-paths.md#which-reviews-count)).
+
+**Not covered.** A Codex row never takes the Anthropic usage-cap fallback chain. The inbox capabilities and
 site capabilities stay on `cc`.

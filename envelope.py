@@ -24,7 +24,7 @@ plugin's own record, never from worker text): list of {kind, tool, reason, sha?,
 
 Value-free: no secrets; the ticket-comment and wake sinks are injected callables.
 """
-import html, json, logging, threading
+import html, json, logging, re, threading
 from site_env import ticket_url
 
 log = logging.getLogger("eph-broker.envelope")
@@ -143,6 +143,30 @@ def _extract_inner(result_text):
     return env
 
 
+def _unique_keys(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate key")
+    return obj
+
+
+def verdict_stands_alone(result_text):
+    """True only when a reviewer's whole answer is the ONE verdict object, with at most one code fence around it.
+    _extract_inner is lenient: it also finds a {"status": "pass"} that the answer quotes from the reviewed change,
+    for example after a BLOCK in prose or inside a `block` whose own JSON is broken, and a second "status" key (text
+    that broke out of the summary) wins over the first. A PASS in such an answer gets one re-prompt
+    (adapters/cc._turn_with_envelope), and CD merges nothing on it (fail closed)."""
+    if isinstance(result_text, dict):
+        return True
+    s = str(result_text).strip()
+    fenced = re.fullmatch(r"```\w*\s(.*)```", s, re.S)
+    try:
+        obj = json.loads(fenced.group(1) if fenced else s, object_pairs_hook=_unique_keys)
+    except ValueError:                               # not one JSON value and nothing else, or a key twice
+        return False
+    return isinstance(obj, dict) and "status" in obj
+
+
 _PREREQ_FIELD_CAP = 300
 
 
@@ -225,9 +249,13 @@ class EnvelopeParser:
             env["session_id"] = session_id
             env["tokens"] = tokens
             env["run_id"] = run_id
-            # CD safety: stamp WHICH harness produced this envelope (routing.Route.adapter, "cc" or
-            # "hermes"), so a downstream consumer (cd.on_review_verdict) can tell a native cc verdict from a
-            # hermes one. Both harnesses funnel through this SAME try_parse call, so this is the one place
+            if cap == "mr-review" and env["status"] == "pass" and not verdict_stands_alone(result_text):
+                # Only set when true, and never on a block, which counts however it is written. The adapter asks once
+                # more, and cd.on_review_verdict never merges it.
+                env["verdict_unclear"] = True
+            # CD safety: stamp WHICH harness produced this envelope (routing.Route.adapter, never model output),
+            # so a downstream consumer (cd.on_review_verdict) knows the verdict is from one of the broker's own
+            # reviewer runs, and which. All harnesses funnel through this SAME try_parse call, so this is the one place
             # every envelope passes through regardless of adapter; no per-harness duplication needed.
             env["harness"] = getattr(route, "adapter", "cc") or "cc"
             return env

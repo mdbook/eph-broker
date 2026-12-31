@@ -467,7 +467,8 @@ CC local-thinking and upstream fail-fast switches are per-row booleans in `routi
 | `HERMES_BIN` | `~/.local/share/eph-hermes/venv/bin/hermes` | The broker's own hermes install ([hermes.md](hermes.md)). |
 | `HERMES_HOME_ROOT` | `~/.cache/eph-hermes-homes` | Where each hermes worker's private config home is created. |
 | `EPH_GATE_NONSECRET_PATHS` | `{}` | JSON object of exact catalog `namespace/repo` keys to repo-relative non-secret path globs that workers may read although the secret-file list matches their names. Works on every harness ([hermes.md](hermes.md#non-secret-filename-exceptions)). |
-| `CD_ACCEPT_HERMES` | off | Lets a hermes reviewer's PASS auto-merge under CD. |
+| `CD_ACCEPT_HERMES` | on | `0` goes back to the older CD rule: only a `cc` reviewer's PASS auto-merges. With `CD_REVIEW_HARNESSES` set it only takes `hermes` off that list. |
+| `CD_REVIEW_HARNESSES` | `cc,hermes,codex` | The harnesses whose reviewer PASS may auto-merge under CD, a comma list. `none` accepts no review ([cd-deploy-paths.md](cd-deploy-paths.md#which-reviews-count)). |
 | `EXEC_GATE` | `deny` | Who judges a general worker's shell and write calls: `deny`, `none`, `exec`, `portcullis` or `portcullis03` ([hermes.md](hermes.md#plugging-in-your-own-exec-gate-general-worker-only)). |
 | `EXEC_GATE_COMMAND` | unset | With `exec`: the program that gets each request as JSON on stdin. |
 | `EXEC_GATE_PREPARE_COMMAND` | unset (off) | With `exec`: command that sets the gate up for an agent before `fleetctl start` starts it ([contract](fleetctl.md#preparing-the-command-gate)). |
@@ -498,8 +499,7 @@ CC local-thinking and upstream fail-fast switches are per-row booleans in `routi
 | `CODEX_REASONING_SUMMARY` | empty | Codex `model_reasoning_summary` for every turn: `auto`, `concise`, `detailed` or `none`. Codex only reports a thought when the model returns a summary, so set this to put thoughts in the live transcript. Empty leaves the key out (Codex's default); any other value refuses every Codex turn with an error naming the knob. Check your model accepts it with one turn before rolling it out. |
 | `CODEX_SANDBOX_NETWORK` | off | `1` enables network inside Codex's workspace-write sandbox. An explicit MCP wrapper allow rule also enables it; auto grants and recall-only grants do not. |
 
-A Codex reviewer's PASS never auto-merges under CD: only `cc` verdicts (and hermes ones with `CD_ACCEPT_HERMES`)
-do.
+A Codex reviewer's PASS counts under CD like any other. `CD_REVIEW_HARNESSES=cc,hermes` leaves Codex out.
 
 ## Notifications
 
@@ -874,7 +874,7 @@ variable when it needs it; it says nothing about whether a file reload applies.
 | `MR_REVIEW_FULL_PATHS`, `MR_REVIEW_FULL_DIFF_LINES`, `MR_REVIEW_QUICK_MAX_DIFF_LINES`, `MR_REVIEW_QUICK_PATHS`, `MR_REVIEW_QUICK_EXCLUDE_PATHS`, `MR_REVIEW_SKIP_PATHS`, `MR_REVIEW_QUICK_MODEL`, `MR_REVIEW_QUICK_MODEL_CODEX`, `MR_REVIEW_STANDARD_MODEL`, `MR_REVIEW_FULL_MODEL` | Startup snapshots | **Hot**; built-in sensitive/skip/exclusion globs retained (the sensitive ones unless `MR_REVIEW_FULL_PATHS_REPLACE` is on) |
 | `TURN_CAPTURE_MAX_CHARS`, `TURN_CAPTURE_KEEP`, `TURN_CAPTURE_MAX_AGE_S`, `LOCAL_WALL_CLOCK_MULT`, `HARDKILL_REPROMPT_CAP_S`, `WORKER_SILENT_START_S`, `API_OVERLOAD_RETRY_DELAYS_S`, `TURN_CAP_PUBLISH_CLEAN_COMMIT`, `USAGE_CAP_FALLBACK_ENABLED`, `USAGE_CAP_FALLBACK_CHAIN`, `USAGE_CAP_SEVEN_DAY_THRESHOLD`, `USAGE_CAP_FIVE_HOUR_THRESHOLD`, `CODEX_USAGE_CAP_SEVEN_DAY_THRESHOLD`, `CODEX_USAGE_CAP_FIVE_HOUR_THRESHOLD`, `WORKER_ENV_PASSTHROUGH`, `MR_REVIEWER_OF_RECORD` (`cc`) | Startup snapshots | **Hot**; shared Hermes time multiplier updated too |
 | `CODEX_REASONING_SUMMARY`, `CODEX_BACKEND`, `CODEX_ALLOW_PRERELEASE`, `CODEX_SANDBOX_NETWORK`, `CC_SHOW_THINKING_SUMMARIES`, `CODE_NONCLAUDE_OK`, `EPH_WIKI_SKILLS_ENABLED`, `CODE_JUDGED_BASH_ENABLED` | Mixed startup/on-demand | **Hot** for future launches |
-| `CD_ENABLED`, `CD_ACCEPT_HERMES`, `CD_REPO_ALLOWLIST`, `CD_WORKER_BRANCH_PREFIX`, `CD_RETRY_MAX`, `AUTO_MERGE_REPOS`, `AUTO_MERGE_POLLS`, `AUTO_MERGE_POLL_S` | Mixed startup/on-demand; live cd-tier already wired to review depth | **Hot**; no change to merge authorization checks |
+| `CD_ENABLED`, `CD_ACCEPT_HERMES`, `CD_REVIEW_HARNESSES`, `CD_REPO_ALLOWLIST`, `CD_WORKER_BRANCH_PREFIX`, `CD_RETRY_MAX`, `AUTO_MERGE_REPOS`, `AUTO_MERGE_POLLS`, `AUTO_MERGE_POLL_S` | Mixed startup/on-demand; live cd-tier already wired to review depth | **Hot**; no change to merge authorization checks |
 | `WORKER_TRY_LIMIT`, `WORKER_SAVE_COMMITS_ON_FAILURE`, `WORKER_AUTO_CONTINUE_ON_WALL_CLOCK`, `WORKER_AUTO_SALVAGE_ON_WALL_CLOCK` | On demand | **Hot**: the next failed try, kill or cleanup |
 | `MR_ROUTINE_OPS_DM`, `COMMENT_RESPAWN_ENABLED`, `CONTINUE_MR_PREFIXES`, `MR_ITERATION_MAX`, `MR_NOTE_AUTHOR_ALLOWLIST`, `MODEL_LABEL_TRUSTED_CREATORS`, `REPO_INFER_RERUN_USERS` | On demand | **Hot** through settings |
 | `NOTIFY_BACKEND`, `NOTIFY_WHAT`, `NOTIFY_SMTP_STARTTLS`, `EVENTS_WEBHOOK_KINDS`, `GITLAB_MR_TIMEOUT` | Startup snapshots | **Hot** |

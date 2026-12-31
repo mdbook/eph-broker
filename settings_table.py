@@ -255,7 +255,8 @@ CODEX_USAGE_CAP_FIVE_HOUR_THRESHOLD, CODEX_USAGE_CAP_SEVEN_DAY_THRESHOLD | num 0
 HERMES_BIN | text | ~/.local/share/eph-hermes/venv/bin/hermes | restart | run
 HERMES_HOME_ROOT | text | ~/.cache/eph-hermes-homes | restart | path
 EPH_GATE_NONSECRET_PATHS | object | {} | live | guard
-CD_ACCEPT_HERMES | flag | off | live | all
+CD_ACCEPT_HERMES | flag | on | live | all
+CD_REVIEW_HARNESSES | text | cc,hermes,codex | live | all
 EXEC_GATE | text | deny | restart | guard
 EXEC_GATE_COMMAND, EXEC_GATE_PREPARE_COMMAND, EXEC_GATE_PREPARE_ENV, EXEC_GATE_CLEANUP_COMMAND | text | - | restart | guard
 EXEC_GATE_PORTCULLIS_WRAPPER, EXEC_GATE_PORTCULLIS_HOOK, EXEC_GATE_PORTCULLIS_PYTHON | text | - | restart | guard

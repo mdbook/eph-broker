@@ -399,7 +399,9 @@ def build_argv(codex_bin, model, sandbox, resume_session=None):
 
 
 def _events(out):
-    for line in (out or "").splitlines():
+    # Only "\n" ends an event. splitlines() also cuts at U+2028, U+2029 and U+0085, which JSON allows raw inside a
+    # string: the event of a last message (a BLOCK) was lost that way and the message before it became the verdict.
+    for line in (out or "").split("\n"):
         s = line.strip()
         if not s.startswith("{"):
             continue
@@ -450,7 +452,7 @@ def capture_stdout(out):
     """Postmortem-safe view of the event stream: thread/turn/error records only. item.* records (command output,
     file text) and non-JSON lines are dropped, counted only (cc.capture_failed_turn redacts and caps the rest)."""
     kept, dropped = [], 0
-    for line in (out or "").splitlines():
+    for line in (out or "").split("\n"):    # as in _events
         s = line.strip()
         try:
             obj = json.loads(s) if s.startswith("{") else None

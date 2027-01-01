@@ -156,6 +156,15 @@ CHECK = """() => { const out = [], de = document.documentElement;
   if (matchMedia('(pointer:coarse)').matches) for (const e of document.querySelectorAll('.fr .btn,.fr .dd,.fr.pop [data-opt],.fr .ticks .ckl')) { const h = e.getBoundingClientRect().height; if (e.offsetParent && h < 43) out.push('low ' + Math.round(h) + ' ' + e.textContent.slice(0, 20)); }
   return out; }"""
 
+# What a test waits for after a page load. Each is false, not an error, while the scripts of the page have not run yet:
+# wait_for_function gives up at the first error.
+READY = "typeof lastState !== 'undefined' && lastState !== null"
+READY_CAN = READY + " && can"
+
+
+def ready_as(who):
+    return READY + " && window.brokerLooksAs?.as === '%s'" % who
+
 
 class Page:
     """One browser page of somebody. A script error or a request to another address fails the test at the end."""
@@ -210,6 +219,12 @@ class Page:
 
 
 class AccessPage(BrowserTest):
+    def test_waits_on_a_page_that_is_not_loaded(self):
+        page = self.browser.new_page()
+        self.addCleanup(page.close)
+        for wait in (READY, READY_CAN, ready_as("group:staff")):
+            self.assertIs(page.evaluate(wait), False, wait)
+
     def test_every_menu(self):
         for size, scheme in ((WIDE, "light"), (NARROW, "light"), (WIDE, "dark"), (NARROW, "dark")):
             with self.subTest(size=size, scheme=scheme), World() as world:
@@ -301,7 +316,7 @@ class AccessPage(BrowserTest):
                 p.close()
         with World("") as world:
             p = Page(self, world, who="robin", path="#settings/access")
-            p.page.wait_for_function("lastState !== null")
+            p.page.wait_for_function(READY)
             self.assertFalse(p.page.locator("#tab-settings-access").is_visible(), "only whoever may act today")
             self.assertFalse([u for _, u in p.asked if "/web/access.js" in u])
             p.close()
@@ -309,7 +324,7 @@ class AccessPage(BrowserTest):
     def test_turned_off(self):
         with World("", BROKER_ACCESS_FILE="off") as world:
             p = Page(self, world)
-            p.page.wait_for_function("can && lastState !== null")
+            p.page.wait_for_function(READY_CAN)
             p.page.locator("#tab-settings-work").wait_for()
             self.assertFalse(p.page.locator("#tab-settings-access").is_visible() or p.page.locator("#settings-access").is_visible())
             self.assertIn("logged with your name", p.page.locator("#foot").inner_text())
@@ -319,7 +334,7 @@ class AccessPage(BrowserTest):
     def test_a_second_try(self):
         with World() as world:
             p = Page(self, world, path="#settings/display")
-            p.page.wait_for_function("can && lastState !== null")
+            p.page.wait_for_function(READY_CAN)
             p.page.route("**/web/access.js", lambda route: route.abort())
             p.page.evaluate("location.hash = '#settings/access'")
             p.page.get_by_text("This page did not load. Try again in a moment.").wait_for()
@@ -365,7 +380,7 @@ class AccessPage(BrowserTest):
                 page = p.page
                 p.at("asmenu").wait_for(); p.do("asmenu"); p.pick("group:friends")
                 page.locator("#asb").wait_for()
-                page.wait_for_function("lastState !== null")
+                page.wait_for_function(READY)
                 self.assertIn("Viewing as the group friends", page.locator("#asb").inner_text())
                 nav = page.locator("#tabbar" if size == NARROW else "nav.nav")
                 self.assertEqual(nav.inner_text().split(), ["Now", "Fleet"])
@@ -382,7 +397,7 @@ class AccessPage(BrowserTest):
                 page.evaluate("location.hash = '#settings/access'")
                 self.assertFalse(page.locator("#v-settings").is_visible())
                 p.do("asmenu"); p.look("as-switch"); p.pick("group:staff")
-                page.wait_for_function("window.brokerLooksAs.as === 'group:staff' && lastState !== null")
+                page.wait_for_function(ready_as("group:staff"))
                 nav.locator("[data-view=runs]").click(); page.locator("#r-rows tr").first.wait_for(); p.look("as-runs")
                 self.assertTrue(page.evaluate("can"), "staff may do something themselves")
                 self.assertEqual(page.locator("#foot").inner_text(), "Read-only, refreshes every 5 seconds")
@@ -397,7 +412,7 @@ class AccessPage(BrowserTest):
                 page.locator("#v-nothing").wait_for(); p.look("as-nobody")
                 self.assertEqual(nav.inner_text().strip(), "")
                 p.do("asmenu"); p.pick("person:alex")
-                page.wait_for_function("window.brokerLooksAs.as === 'person:alex' && lastState !== null")
+                page.wait_for_function(ready_as("person:alex"))
                 if size == WIDE:
                     self.assertIn("last here 2 hours ago", page.locator("#asb").inner_text())
                 self.assertEqual({m for m, u in p.asked}, {"GET"})
@@ -410,7 +425,7 @@ class AccessPage(BrowserTest):
     def test_tabs_of_limited_people(self):
         with World() as world:
             p = Page(self, world, who="jo", path="#runs")
-            p.page.wait_for_function("lastState !== null")
+            p.page.wait_for_function(READY)
             self.assertEqual(p.page.locator("nav.nav").inner_text().split(), ["Now", "Fleet"])
             self.assertTrue(p.page.locator("#v-now").is_visible())
             p.page.evaluate("location.hash = '#settings/access'")

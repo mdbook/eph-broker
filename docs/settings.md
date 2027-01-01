@@ -813,6 +813,14 @@ reads the registry until both `BROKER_HOST` and `FLEETCTL_REGISTRY_PATH` are set
 | `FLEETCTL_LEASE_POOL_PATH` | unset (off) | JSON file of bot identities that temporary agents can borrow ([format](fleetctl.md#identity-leases)). `fleetctl start` uses it. |
 | `FLEETCTL_LEASE_STATE_DIR` | unset (off) | Private folder (mode 0700) for the lease state. Needed with `FLEETCTL_LEASE_POOL_PATH`. |
 | `FLEETCTL_LEASE_TTL_S` | `3600` | Seconds until a lease that is not renewed expires (at least 1). An expired lease is lent again only when its owner is known to be gone. |
+| `FLEETCTL_LEASED_PATH` | unset (off) | Absolute path of another program's JSON file about a pool of bots. Each session on this host that it lends a bot to can ask for clears and is seen by the context watcher ([format](fleetctl.md#leased-agents)). Only read. Needs `BROKER_HOST` and `FLEETCTL_REGISTRY_PATH`. |
+| `FLEETCTL_LEASED_NAMES` | `*` | Shell pattern that such a session's name must match, for example `helper-*`. Any other lease is refused. |
+| `FLEETCTL_LEASED_TMUX_SOCKET` | `FLEETCTL_TMUX_SOCKET` | The tmux server of these sessions, as `tmux_socket` in a registry row. |
+| `FLEETCTL_LEASED_TMUX_CMD` | unset | Command run in place of `tmux` for them, as `tmux_cmd` in a registry row. Needs an absolute socket path. |
+| `FLEETCTL_LEASED_TREE_CMD`, `FLEETCTL_LEASED_INFLIGHT_CMD` | unset | As `tree_cmd` and `inflight_cmd` in a registry row. Each must contain `{cwd}`, which becomes the agent's folder. |
+| `FLEETCTL_LEASED_NUDGE` | `Your context was cleared. Read the brief in your working folder again, then carry on with your work.` | The fixed line typed after a clear of a leased agent. The rules of `FLEETCTL_CLEAR_NUDGE` apply. |
+| `FLEETCTL_LEASED_FLOOR`, `FLEETCTL_LEASED_CEILING` | `100000`, `150000` | Tokens. The one floor and ceiling of every leased agent; the floors file does not count for them. |
+| `FLEETCTL_LEASED_IDLE_S` | `600` | Seconds a leased agent must sit idle past its ceiling before the force-clear. |
 | `FLEETCTL_USAGE_MIN_PCT`, `FLEETCTL_USAGE_LEAN_PCT`, `FLEETCTL_USAGE_LEAN_PROJECTED_PCT` | `98`, `90`, `110` | Plan usage that calls for min; for lean; and the projected use at the reset that lean also needs ([fleetctl.md](fleetctl.md#plan-usage)). |
 | `FLEETCTL_USAGE_MAX_AGE_S` | `3600` | A usage reading older than this many seconds is not used. |
 | `FLEETCTL_USAGE_LOOSEN_AFTER_S`, `FLEETCTL_USAGE_LOOSEN_MARGIN_PCT` | `1800`, `5` | Seconds a mode set by usage stays at least, and how many points below its limit every window must be before it is loosened. |

@@ -576,6 +576,16 @@ FLEETCTL_CONTEXT_PANE_REGEX || How the size of the context is read from the term
 FLEETCTL_LEASE_POOL_PATH || File with the names that temporary agents can borrow.
 FLEETCTL_LEASE_STATE_DIR || Folder that says who borrowed which name.
 FLEETCTL_LEASE_TTL_S | seconds | How long a temporary agent keeps its name without a sign of life.
+FLEETCTL_LEASED_PATH || File of another program that says which helper has which bot. Empty: off.
+FLEETCTL_LEASED_NAMES || Pattern for the names of those helpers.
+FLEETCTL_LEASED_TMUX_SOCKET || The tmux server those helpers run on.
+FLEETCTL_LEASED_TMUX_CMD || Command that is run instead of tmux for those helpers.
+FLEETCTL_LEASED_TREE_CMD || Command that checks a helper’s folder for unsaved work.
+FLEETCTL_LEASED_INFLIGHT_CMD || Command that checks whether a helper still has something running.
+FLEETCTL_LEASED_NUDGE || What is typed to such a helper after a clear.
+FLEETCTL_LEASED_FLOOR | tokens | Below this size a helper’s context is left alone.
+FLEETCTL_LEASED_CEILING | tokens | From this size on a helper is told, and cleared when it sits idle.
+FLEETCTL_LEASED_IDLE_S | seconds | How long a helper over its limit has to be idle before it is cleared.
 FLEETCTL_USAGE_MIN_PCT | % | How full a plan has to be before only the most needed agents run.
 FLEETCTL_USAGE_LEAN_PCT | % | How full a plan has to be before agents switch to cheaper models.
 FLEETCTL_USAGE_LEAN_PROJECTED_PCT | % | How full the plan would be at its reset before that switch happens.

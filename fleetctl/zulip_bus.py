@@ -10,7 +10,8 @@ bus.from_env() logs and returns None).
 GUARDS on every received event, in order, each fail-closed:
   1. 1:1 DM only (kind == "dm" and no `recipients`; streams and group DMs are dropped).
   2. Sender identity from the listener's authenticated `sender` address only, through SenderMap. Not a known
-     registry name -> dropped. The message body is never parsed for a name.
+     registry name -> dropped. The message body is never parsed for a name. A bot the SenderMap has a refusal for goes
+     on without a name, so that its owner can be told (BusMessage.refusal).
   3. msg_id dedup (DEDUP_TTL_S) and max age (FLEETCTL_BUS_MAX_AGE_S, default 300; unparseable age = stale;
      a NaN, infinite or negative setting is logged and the default is used).
 Then on_message(BusMessage). A raising callback is logged and the listener keeps running.
@@ -198,10 +199,16 @@ class ZulipBus(Bus):
         if address is None:
             log.warning("fleetctl bus: send REFUSED to %r (not a registry name)", name)
             return False
+        return self._send(name, address, text)
+
+    def answer(self, msg, text):
+        return self._send(msg.address, msg.address, text)
+
+    def _send(self, who, address, text):
         try:
             return bool(self.transport.send(address, text))
         except Exception as e:
-            log.warning("fleetctl bus: send to %s failed: %s", name, e)
+            log.warning("fleetctl bus: send to %s failed: %s", who, e)
             return False
 
     def is_self(self, address):
@@ -282,7 +289,8 @@ class ZulipBus(Bus):
         if meta.get("kind") != "dm" or meta.get("recipients"):
             return self._drop("not_1to1", address, mid)
         name = self.sender_map.name_for(address)
-        if name is None:
+        refusal = self.sender_map.refusal_for(address) if name is None else ""
+        if name is None and not refusal:
             return self._drop("unknown_sender", address, mid)
         now = self.clock()
         with self._lock:
@@ -297,9 +305,9 @@ class ZulipBus(Bus):
         if cb is None:
             return self._drop("not_started", address, mid)
         try:
-            cb(BusMessage(name, address, str(params.get("content") or ""), mid))
+            cb(BusMessage(name, address, str(params.get("content") or ""), mid, refusal))
         except Exception as e:
-            log.warning("fleetctl bus: on_message failed sender=%s msg=%s: %s", name, mid, e)
+            log.warning("fleetctl bus: on_message failed sender=%s msg=%s: %s", name or address, mid, e)
             return self._drop("callback_failed", address, mid)
         self._count("delivered")
         return "delivered"

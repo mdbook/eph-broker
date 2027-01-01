@@ -7,7 +7,8 @@ the fleetctl bus; a `VerbRouter` maps each word to its handler.
   what to send instead. At most one such answer per sender every NEAR_MISS_S, so that two bots can't answer each other
   in a loop.
 - The sender is the registry name the bus derived from the authenticated address (fleetctl.bus), never read from the
-  text. A message without one is ignored.
+  text. A message without one is ignored. When the bus knows why that bot is nobody (BusMessage.refusal), an exact request
+  word without an argument goes to `refused`, which can tell it.
 - A handler never gets the message body: it is called with the sender's name. A word that takes one argument is
   registered with a fixed pattern; its handler also gets the argument, only when all of it matches the pattern. When the
   pattern has a group, the handler gets what the group matched and nothing else. `{sender}` in a pattern stands for the
@@ -41,12 +42,14 @@ def _for_sender(pattern, sender):
 class VerbRouter:
     """The table of request words. `run(fn)` runs one request (default: on the bus listener's own thread, so an owner
     with slow handlers passes one that starts a thread). `clock` drives the rate limits. `near_miss(msg, answer)`, when
-    given, is run for a near miss with the BusMessage and the text to send back; it decides whether the sender gets it."""
+    given, is run for a near miss with the BusMessage and the text to send back; it decides whether the sender gets it.
+    `refused(msg)`, when given, is run for a request from a bot that the bus refused with a reason."""
 
-    def __init__(self, run=None, clock=time.monotonic, near_miss=None):
+    def __init__(self, run=None, clock=time.monotonic, near_miss=None, refused=None):
         self.run = run or (lambda fn: fn())
         self.clock = clock
         self.near_miss = near_miss
+        self.refused = refused
         self._lock = threading.Lock()
         self._verbs = {}
         self._answered = {}         # sender -> clock() of the last answer to a near miss
@@ -80,10 +83,16 @@ class VerbRouter:
     def on_message(self, msg):
         """A BusMessage from the bus listener."""
         sender = msg.sender
-        if not sender:
-            log.warning("fleetctl verbs: ignored a DM without a known sender")
-            return
         text = str(msg.text or "").strip()
+        if not sender:
+            with self._lock:
+                asked = text.lower() in self._verbs
+            if asked and msg.refusal and self.refused is not None:
+                log.warning("fleetctl verbs: refused %s from %s: %s", text.lower(), msg.address, msg.refusal)
+                self.run(lambda: self._call(text.lower(), self.refused, (msg,)))
+            else:
+                log.warning("fleetctl verbs: ignored a DM without a known sender")
+            return
         word, _, arg = text.partition(" ")
         word, arg = word.lower(), arg.strip()
         loose = _LOOSE.fullmatch(text)

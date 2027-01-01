@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """fleetctl's temporary agents (FLEETCTL_SESSIONS_DIR): their rows in the registry loader, a borrowed bus name from the
-sender's address to the right session, and what the supervise loop does with them. The files are real, in a temp folder;
+sender's address to the right session, and what the supervise loop does with them. Also the agents that are only a
+lease on a pool bot (FLEETCTL_LEASED_PATH): who gets a clear, who a refusal. The files are real, in a temp folder;
 the bus transport, the panes and the session runtime are the fakes of the other fleetctl suites. No tmux, no network."""
 import contextlib
 import json
 import logging
 import os
 from pathlib import Path
+import shlex
 import sys
 import tempfile
 import time
@@ -23,6 +25,7 @@ import test_fleetctl_clear as clear_suite
 from fleetctl import bus as B
 from fleetctl import clear as C
 from fleetctl import context as X
+from fleetctl import leased as L
 from fleetctl import registry as R
 from fleetctl import supervise as S
 from fleetctl import zulip_bus as Z
@@ -211,7 +214,7 @@ class FolderTests(Case):
         self.assertEqual(json.loads(Path(path).read_text())["ended_at"], 5)
 
 
-class BorrowedNameTests(Case):
+class BusCase(Case):
     def driver(self, *names):
         self.panes, self.transport = Panes(*names), bus_suite.FakeTransport()
         clock = clear_suite.FakeClock()
@@ -229,6 +232,8 @@ class BorrowedNameTests(Case):
     def typed(self):
         return {name: pane.submitted for name, pane in self.panes.panes.items() if pane.submitted}
 
+
+class BorrowedNameTests(BusCase):
     def test_a_clear_by_borrowed_name_reaches_the_right_session(self):
         self.put("job-1", bus_name="spare-1")
         self.put("spare-2", bus_name="spare-3")
@@ -313,6 +318,233 @@ class BorrowedNameTests(Case):
         self.assertEqual(S._escalation_names("ops")["ops"], "ops")
         Path(self.registry).write_text("{")
         self.assertEqual(S._escalation_names("ops"), {"ops": "ops"})
+
+
+class LeasedTests(BusCase):
+    """Agents that are only a lease on a pool bot (FLEETCTL_LEASED_PATH)."""
+
+    def setUp(self):
+        super().setUp()
+        self.pool = os.path.join(os.path.dirname(self.registry), "pool.json")
+        env = patch.dict(os.environ, {"FLEETCTL_LEASED_PATH": self.pool, "FLEETCTL_LEASED_NAMES": "job-*",
+                                      "FLEETCTL_LEASED_TMUX_SOCKET": "helpers"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.lend(self.lease("loan-09", "job-1"), {"id": "loan-10", "state": "free"})
+
+    def lease(self, bot, owner, **kw):
+        return dict({"id": bot, "state": "leased", "leased_to": owner, "leased_at": 1796681399, "host": HOST,
+                     "zbus_env": "/path/never/opened"}, **kw)
+
+    def lend(self, *bots):
+        Path(self.pool).write_text(json.dumps({"bots": bots}))
+
+    def leased(self):
+        return [r["name"] for r in R.RegistryLoader(pool=L.from_env).load() if L.is_leased(r)]
+
+    def driver(self, *names):
+        self.panes, self.transport = Panes(*names), bus_suite.FakeTransport()
+        clock = clear_suite.FakeClock()
+        bus = Z.ZulipBus(B.SenderMap(S._all_registry_names, DOMAIN, refusals=R.lease_refusals), self.transport)
+        self.pager, self.mid = clear_suite.Pager(), 9000
+        drv = C.ClearDriver(R.RegistryLoader(pool=L.from_env), self.panes, ClaudeCodeClassifier(), bus, page=self.pager,
+                            host=HOST, run=lambda fn: fn(), clock=clock, sleep=clock.sleep, idle_wait_s=5, poll_s=1,
+                            leased_nudge=L.nudge_from_env())
+        drv.start()
+        return drv
+
+    def test_a_request_from_a_leased_bot_clears_its_session(self):
+        drv = self.driver("builder", "job-1")
+        self.dm("loan-09")
+        self.assertEqual(self.typed(), {"job-1": ["/clear", L.DEFAULT_NUDGE]})
+        self.assertEqual((self.transport.sent, drv._leases), ([], {}))
+        row = next(r for r in drv.loader.load() if r["name"] == "job-1")
+        self.assertEqual((row["tmux_socket"], row["bus_name"]), ("helpers", "loan-09"))
+        self.assertNotIn("/path/never/opened", repr(row))
+        self.dm("loan-09")                                            # the same cooldown and answer as for any agent
+        self.assertEqual([to for to, _ in self.transport.sent], ["loan-09-bot@" + DOMAIN])
+        self.assertIn("cooling down", self.transport.sent[0][1])
+        self.dm("builder")                                            # and the registry's agents keep their own line
+        self.assertEqual(self.typed()["builder"], ["/clear", C.DEFAULT_NUDGE])
+
+    def test_without_a_live_lease_here_the_bot_is_told_once_and_strangers_are_not(self):
+        self.driver("builder", "job-1")
+        self.lend(self.lease("loan-09", "job-1", state="free"), self.lease("loan-11", "job-1", host="box-b"),
+                  {"id": "loan-12", "state": "leased", "leased_to": "job-1"})
+        for bot in ("loan-09", "loan-11", "loan-12"):
+            self.transport.sent.clear()
+            self.dm(bot, "hello there")                               # not a request: no answer
+            self.assertEqual(self.transport.sent, [])
+            self.dm(bot)
+            self.assertEqual(self.transport.sent, [("%s-bot@%s" % (bot, DOMAIN), "Nothing done: the bot %s has no live "
+                                                    "lease on this host" % bot)])
+        self.transport.sent.clear()
+        self.dm("stranger")
+        self.assertEqual((self.typed(), self.transport.sent, self.leased()), ({}, [], []))
+
+    def test_a_lease_that_ends_during_a_clear_does_not_send_the_rest_elsewhere(self):
+        drv = self.driver("builder", "job-1")
+        pane = self.panes.panes["job-1"]
+        press = pane._enter
+
+        def enter():
+            press()
+            self.lend()
+        with patch.object(pane, "_enter", enter):
+            self.assertTrue(drv.handle("job-1").ok)
+        self.assertEqual(self.typed(), {"job-1": ["/clear", L.DEFAULT_NUDGE]})
+        self.assertEqual(drv._rows(), drv.loader.load())
+        self.assertFalse(drv.handle("job-1").ok)
+
+    def test_every_clash_is_refused(self):
+        self.standing(self.row("builder", bus_name="crew-1"), self.row("job-old", host="box-b", stood_down=True))
+        self.put("job-7", bus_name="spare-1")
+        self.driver("builder", "job-1")
+        with patch.dict(os.environ, {"FLEETCTL_LEASED_NAMES": "*"}):
+            for bot, owner in (("loan-09", "builder"), ("loan-09", "Builder"), ("builder", "job-1"), ("crew-1", "job-1"),
+                               ("loan-09", "job-old"), ("spare-1", "job-1"), ("loan-09", "job-7")):
+                self.lend(self.lease(bot, owner))
+                R._told.clear()
+                with self.subTest(bot=bot, owner=owner), self.logs("refusing the lease of %s to %s" % (bot, owner)):
+                    self.assertEqual(self.leased(), [])
+            self.assertEqual(R.bus_names(), {"crew-1": "builder", "job-old": "job-old", "spare-1": "job-7"})
+            self.lend(self.lease("loan-09", "builder"))
+            self.dm("loan-09")
+        self.assertEqual(self.typed(), {})
+        self.assertIn("another agent already has builder", self.transport.sent[-1][1])
+
+    def test_leases_that_are_no_single_usable_session_are_refused(self):
+        for rows in ([self.lease("loan-09", "other-1")], [self.lease("loan-09", "job-1:2")],
+                     [self.lease("loan-09", "job-1"), self.lease("loan-10", "job-1")],
+                     [self.lease("loan-09", "job-1"), self.lease("loan-09", "job-2", host="box-b")]):
+            self.lend(*rows)
+            R._told.clear()
+            with self.subTest(rows=rows), self.logs("refusing the lease of loan-09"):
+                self.assertEqual(self.leased(), [])
+        self.lend(self.lease("loan-09", "job-1"))
+        for key, value in (("TMUX_CMD", "sudo tmux"), ("TREE_CMD", "check /srv/one"), ("INFLIGHT_CMD", "check /srv/one")):
+            with self.subTest(key=key), patch.dict(os.environ, {"FLEETCTL_LEASED_" + key: value}):
+                self.assertEqual(self.leased(), [])
+        self.assertEqual(self.leased(), ["job-1"])
+
+    def test_a_broken_file_is_one_log_line_and_no_leased_agents(self):
+        self.driver("builder", "job-1")
+        for raw in ("{", "[]", '{"bots": {}}', '{"bots": [1]}', '{"bots": [{"id": "loan-09"}]}', "[" * 60000,
+                    json.dumps({"bots": [self.lease("loan-09", "job-1"), self.lease("loan-10", None)]}), None):
+            if raw is None:
+                os.unlink(self.pool)
+            else:
+                Path(self.pool).write_text(raw)
+            R._told.clear()
+            with self.subTest(raw=(raw or "")[:40]), \
+                    self.assertLogs("eph-broker.fleetctl.registry", logging.ERROR) as seen:
+                loader = R.RegistryLoader(pool=L.from_env)
+                self.assertEqual([r["name"] for r in loader.load()], ["builder"])
+                loader.load()
+                self.assertEqual(R.bus_names(), {"builder": "builder"})
+                self.assertEqual(loader.error, "")
+            self.assertEqual(len(seen.output), 1)
+        self.dm("loan-09")
+        self.assertEqual((self.typed(), self.transport.sent), ({}, []))
+        self.dm("builder")
+        self.assertEqual(self.typed(), {"builder": ["/clear", C.DEFAULT_NUDGE]})
+
+    def test_off_means_nothing_changes(self):
+        with patch.dict(os.environ, {"FLEETCTL_LEASED_PATH": ""}):
+            self.driver("builder", "job-1")
+            self.assertEqual((self.leased(), R.bus_names(), R.lease_refusals()), ([], {"builder": "builder"}, {}))
+            self.assertIsNone(L.nudge_from_env())
+            self.assertIsNone(X._leased_limits())
+            self.dm("loan-09")
+            self.assertEqual((self.typed(), self.transport.sent), ({}, []))
+
+    def test_no_file_can_make_its_row_a_leased_one(self):
+        self.standing(self.row("builder", pool_lease=True))
+        self.put("job-5", pool_lease=True)
+        with self.logs("pool_lease is not a key for a file"):
+            self.assertFalse(any(L.is_leased(r) for r in R.RegistryLoader().load()))
+
+    def test_the_supervise_loop_never_sees_one(self):
+        runtime, sink = sup_suite.FakeRuntime(alive={"builder"}), sup_suite.FakeSink()
+        with patch.dict(os.environ, {"FLEETCTL_SUPERVISE": "1", "FLEETCTL_WATCHDOG": ""}):
+            sup = S.from_env(runtime=runtime, escalation=sink)
+        for now in (1000, 5000):
+            self.assertEqual(list(sup.sweep(now=now)["sessions"]), ["builder"])
+        self.assertEqual((runtime.spawns, sink.sent), ([], []))
+
+    def watcher(self, tokens, **kw):
+        """A watcher next to a real clear driver, and the folders whose tree it checked."""
+        drv, folders = self.driver("builder", "job-1"), []
+
+        class Tokens:
+            def read(self, name):
+                return X.ContextReading(tokens[name], None)
+
+        def tree_clean(row):
+            folders.append(row["cwd"])
+            return True
+        kw = dict({"tree_clean": tree_clean, "folder": lambda row: X._pane_folder(self.panes, row)}, **kw)
+        return X.ContextWatcher(drv.loader, Tokens(), X.FloorsLoader(os.devnull), bus=drv.bus, clear=drv.force,
+                                observe=drv.observe, idle_s=5, urgent_tokens=1, churn_s=1,
+                                leased_limits=X._leased_limits(), **kw), folders
+
+    def test_idle_past_the_ceiling_is_cleared(self):
+        tokens = {"builder": 900000, "job-1": 149000}
+        watcher, folders = self.watcher(tokens)
+        with patch.object(X.inflight_check, "check", return_value={"state": "clear", "reason": ""}) as check:
+            for now in (1000, 2000):                                  # above the floor is not enough
+                self.assertEqual(watcher.sweep(now=now)["agents"]["job-1"]["state"], "above_floor")
+            tokens["job-1"] = 150000
+            self.assertEqual(watcher.sweep(now=3000)["agents"]["job-1"]["state"], "nudged")
+            watcher.sweep(now=3599)
+            self.assertEqual(self.typed(), {})
+            self.assertEqual(watcher.sweep(now=3600)["agents"]["job-1"]["state"], "force_cleared")
+        self.assertEqual(self.typed(), {"job-1": ["/clear", L.DEFAULT_NUDGE]})
+        self.assertEqual(folders, ["/srv/a"])                         # where its pane is
+        self.assertEqual(check.call_args[0][:2], ("/srv/a", 600.0))
+        self.assertEqual([to for to, _ in self.transport.sent], ["loan-09-bot@" + DOMAIN])
+        watcher.answer_check("job-1")
+        self.assertIn("Your floor is 100000 and your ceiling is 150000.", self.transport.sent[-1][1])
+
+    def test_a_check_that_fails_or_cannot_run_leaves_it_alone(self):
+        clear = {"state": "clear", "reason": ""}
+        for answer, kw in ((clear, {"tree_clean": lambda row: False}), (clear, {"folder": lambda row: None}),
+                           ({"state": "unknown", "reason": "no answer"}, {}),
+                           ({"state": "inflight", "reason": "a timer"}, {})):
+            watcher, _ = self.watcher({"builder": 0, "job-1": 200000}, **kw)
+            with self.subTest(answer=answer, kw=list(kw)), \
+                    patch.object(X.inflight_check, "check", return_value=answer):
+                for now in (1000, 1600, 9000):
+                    watcher.sweep(now=now)
+                self.assertEqual(self.typed(), {})
+
+    def test_the_folder_reaches_the_commands_as_one_argument(self):
+        with patch.dict(os.environ, {"FLEETCTL_LEASED_TREE_CMD": "sudo -n tree-check {cwd}"}):
+            row = L.with_folder(R.RegistryLoader(pool=L.from_env).load()[-1], "/srv/a b; c")
+        self.assertEqual(shlex.split(row["tree_cmd"]), ["sudo", "-n", "tree-check", "/srv/a b; c"])
+
+    def test_limits_from_the_settings(self):
+        self.assertEqual(X._leased_limits(), L.Limits(100000, 150000, 600.0))
+        with patch.dict(os.environ, {"FLEETCTL_LEASED_FLOOR": "5", "FLEETCTL_LEASED_CEILING": "9",
+                                     "FLEETCTL_LEASED_IDLE_S": "60"}):
+            self.assertEqual(X._leased_limits(), L.Limits(5, 9, 60.0))
+        with patch.dict(os.environ, {"FLEETCTL_LEASED_FLOOR": "900000"}), \
+                self.assertLogs("eph-broker.fleetctl.context", logging.ERROR):
+            self.assertEqual(X._leased_limits(), L.Limits(100000, 150000, 600.0))
+
+    def test_the_settings_reach_the_parts(self):
+        with patch.dict(os.environ, {"FLEETCTL_CLEAR": "1", "FLEETCTL_CONTEXT": "1", "FLEETCTL_BUS": "zulip",
+                                     "FLEETCTL_BUS_DOMAIN": DOMAIN, "FLEETCTL_BUS_BOT_ENV": "/nonexistent/control",
+                                     "FLEETCTL_LEASED_NUDGE": "Read the brief."}):
+            drv = C.from_env(runtime=Panes("builder", "job-1"))
+            watcher = X.from_env(drv)
+            self.assertEqual(drv.leased_nudge, "Read the brief.")
+            self.assertIn("no live lease", drv.bus.sender_map.refusal_for("loan-10-bot@" + DOMAIN))
+            self.assertEqual(watcher.leased_limits, L.Limits(100000, 150000, 600.0))
+            self.assertEqual(watcher.folder(watcher.loader.load()[-1]), "/srv/a")
+            drv.loader.pin()                                          # a reload under way changes nothing for the old part
+            os.environ["FLEETCTL_LEASED_PATH"] = ""
+            self.assertEqual([r["name"] for r in drv.loader.load()], ["builder", "job-1"])
 
 
 class SuperviseTests(Case):

@@ -496,6 +496,65 @@ There is one exception: the bus name in a file that has broken JSON, is too larg
 old row is still live then, a clear from the new agent reaches the old session. So write each file under another name and
 rename it into place, and end the old row first. Without the supervise loop nothing writes `ended_at`.
 
+### Leased agents
+
+Another program may start helpers on this host and lend each one a bot from a pool. With `FLEETCTL_LEASED_PATH` set to that
+program's pool file, such a helper can send `clear-request`, `compact-request` and `context-check`, and the context watcher
+looks after it. Claude Code sessions only. It is off by default and needs the registry settings and `FLEETCTL_CLEAR`.
+
+```json
+{"bots": [
+  {"id": "loan-1", "state": "leased", "leased_to": "helper-x", "host": "box-a"},
+  {"id": "loan-2", "state": "free"}
+]}
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | The bot's name on the bus: `loan-1` sends from `loan-1-bot@`, by `FLEETCTL_BUS_ADDRESS_PATTERN`. |
+| `state` | `leased` while the bot is lent. Any other text means that it is not. |
+| `leased_to` | The tmux session of the agent that has the bot. |
+| `host` | Must equal `BROKER_HOST`. A lease without it, or with another one, belongs to another box. |
+
+Other fields are ignored, and a path to a bot's env file is never used or opened. fleetctl only reads the file, again on
+every lookup, so an agent is known exactly as long as its lease. Have the other program rename a finished file into place.
+A file that can't be read or has a bad row means no leased agents and one log line; the registry's agents carry on. Whoever
+can write to the file decides which sessions can be cleared, so keep `FLEETCTL_LEASED_NAMES` narrow.
+
+- **Clears.** A request goes through the same checks, cooldown and pages as any other. The line typed afterwards is
+  `FLEETCTL_LEASED_NUDGE`. A clear that has begun is finished, even when the lease ends in the middle of it.
+- **Refusals.** A bot that is in the file but has no live lease on this host gets one DM with the reason for each request
+  word it sends. A bot that is in neither list is logged and gets nothing.
+- **Clashes.** The registry and the files in `FLEETCTL_SESSIONS_DIR` win. A lease whose bot or session has a name from
+  there, whatever its host and also when stood down, is refused with a log line. So are leases that share a bot or a session,
+  and a session that doesn't match `FLEETCTL_LEASED_NAMES`.
+- **The context watcher** uses one floor and ceiling for all of them, not the floors file. At the ceiling the agent gets the
+  usual DM. After `FLEETCTL_LEASED_IDLE_S` idle seconds past the ceiling it is force-cleared. The urgent and churn rules don't
+  apply. The tree check and the [in-flight check](#holding-back-while-something-is-running) must both pass, whether or not
+  `FLEETCTL_CONTEXT_INFLIGHT` is on. If one can't run, the agent is left alone.
+- **Its folder** is the one its tmux pane is in, which for Claude Code is the folder it was started in.
+- **The supervise loop** doesn't know these agents. They are never started, restarted or reported as missing, and a
+  `respawn-request` is refused.
+
+Helpers under an account of their own need `FLEETCTL_LEASED_TMUX_CMD` ([the wrapper contract](#the-wrapper-contract)) and,
+for force-clears, `FLEETCTL_LEASED_INFLIGHT_CMD` and usually `FLEETCTL_LEASED_TREE_CMD`. They work like the row keys
+[`tree_cmd`](#checking-a-tree-as-the-agents-own-account) and `inflight_cmd`, except that one command serves every helper:
+`{cwd}` in it becomes the agent's folder, as one argument. The wrapper should refuse folders outside the helpers' own.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FLEETCTL_LEASED_PATH` | unset (off) | The pool file, an absolute path. |
+| `FLEETCTL_LEASED_NAMES` | `*` | Shell pattern for the session names, such as `helper-*`. |
+| `FLEETCTL_LEASED_TMUX_SOCKET` | `FLEETCTL_TMUX_SOCKET` | Their tmux server, a socket name or an absolute path. |
+| `FLEETCTL_LEASED_TMUX_CMD` | unset | Run in place of `tmux`. Needs an absolute socket path. |
+| `FLEETCTL_LEASED_TREE_CMD`, `FLEETCTL_LEASED_INFLIGHT_CMD` | unset | The two checks as commands. Each must contain `{cwd}`. |
+| `FLEETCTL_LEASED_NUDGE` | `Your context was cleared. Read the brief in your working folder again, then carry on with your work.` | The line typed after a clear. One printable line, or the clear driver stays off. |
+| `FLEETCTL_LEASED_FLOOR`, `FLEETCTL_LEASED_CEILING` | `100000`, `150000` | Tokens. A floor above the ceiling is logged, and both defaults are used. |
+| `FLEETCTL_LEASED_IDLE_S` | `600` | Idle seconds past the ceiling before the force-clear. |
+
+`fleetctl/leased.py` reads the file through a small interface, `LeaseSource`, with one method that lists the bots and who
+has them. Another source is a subclass of it. fleetctl's own [identity leases](#identity-leases) are not one yet.
+
 ## Chat wake and hosts
 
 The chat wake auto-reply ([settings.md](settings.md#chat-wake)) reads the same kind of registry from
@@ -1447,7 +1506,7 @@ The agent that sent the `clear-request` also gets a DM with the reason, for both
 is logged. A force-clear from the context watcher has no requester, so it only pages. Its
 [retries](#retries-and-agents-that-never-sit-still) page less often.
 
-Only two strings are ever typed: `/clear` and the configured nudge, plus `/compact` and its fixed resume line while
+Only two strings are ever typed: `/clear` and the configured nudge ([leased agents](#leased-agents) have their own), plus `/compact` and its fixed resume line while
 [compacting](#compacting-instead-of-clearing) is on. Nothing from a message, a pane or the registry is. Each request runs
 on its own thread, so a slow pane does not hold up the bus listener.
 
@@ -2378,7 +2437,8 @@ FLEETCTL_TMUX_TIMEOUT_S=10
 `tests/test_fleetctl.py` covers the registry: host match, rows with no host, a bad file, the last-good copy and
 standing an agent down by mode.
 `tests/test_fleetctl_temporary.py` covers temporary agents: the folder's checks, bad files, name clashes, expiry, a clear
-by borrowed bus name, a bus name passed on to the next agent, and that none is ever restarted.
+by borrowed bus name, a bus name passed on to the next agent, and that none is ever restarted. It also covers leased agents:
+a clear, each refusal and who is told, clashes, a broken pool file, the watcher's limits and checks, and the feature off.
 `tests/test_fleetctl_runtime.py` covers command building, the slice refusal, timeout-as-alive and a real tmux
 server on a throwaway socket in a temp directory. The tmux cases skip on a host without tmux and never touch the
 default tmux server.

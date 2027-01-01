@@ -64,12 +64,17 @@ it. A bad file is logged and skipped, and so is a row that reuses a name, bus na
 file. Of two rows with one name or control socket both are skipped. A row past its `expires_at`, or with an `ended_at`
 (end() writes it once the session is gone), does not count any more. In the registry file itself `temporary` means nothing.
 
+LEASED AGENTS: with `FLEETCTL_LEASED_PATH` set, a loader made with pool=leased.from_env adds one temporary row for each pool
+bot that is lent to a session on this host (fleetctl/leased.py). bus_names() knows them too. A lease that reuses a name,
+bus name or control socket of any row above is refused and logged, and so are two that share a bot or a session.
+lease_refusals() says why a bot of the pool is nobody. These rows have no `cwd` and no `launch_cmd`.
+
 The host predicates (host_matches, live_elsewhere) are shared with zulip_wake.py so the chat auto-reply and
 the supervisor agree on who owns a session.
 """
 import collections, contextlib, json, logging, os, re, shlex, stat, threading, time, urllib.parse
 
-from fleetctl import mode as fleet_mode
+from fleetctl import leased, mode as fleet_mode
 from fleetctl.bus import NAME_RE
 
 log = logging.getLogger("eph-broker.fleetctl.registry")
@@ -355,6 +360,8 @@ def _temporary_rows(folder, standing):
                     validate([row])
                     if row.get("temporary") is not True:
                         raise RegistryError("temporary must be true")
+                    if leased.KEY in row:
+                        raise RegistryError("%s is not a key for a file" % leased.KEY)
                     if "expires_at" in row and not _is_time(row["expires_at"]):
                         raise RegistryError("expires_at must be a time in Unix seconds")
                     if _claims(row) & taken:
@@ -382,19 +389,66 @@ def _temporary_rows(folder, standing):
     return rows, blocked - taken
 
 
+def _leased_rows(agents, host, standing, temporary, blocked):
+    """(rows, refused) of a LeasedAgents (None: off) next to the other rows: a row for each bot lent to a session on this
+    host, and {bus name: why} for every other bot of the pool."""
+    if agents is None or not host:
+        return [], {}
+    about = ("leased", agents.source.about)
+    try:
+        bots = agents.source.bots()
+    except (OSError, ValueError) as e:
+        _tell(about, ["no leased agents, can't use FLEETCTL_LEASED_PATH=%s: %s" % (agents.source.about, e)])
+        return [], {}
+    taken = blocked.union(*(_claims(r) for r in standing + temporary))
+    lent = [bot for bot in bots if bot.owner and bot.host == host]
+    times = collections.Counter(bot.name for bot in bots)
+    sessions = collections.Counter(bot.owner.lower() for bot in lent)
+    refused = {bot.name: "the bot %s has no live lease on this host" % bot.name for bot in bots}
+    rows, problems = [], []
+    for bot in lent:
+        try:
+            row = agents.row(bot)
+            validate([dict(row, cwd="/", watch_only=True)])     # the keys from the settings and the bus name
+            if _claims(row) & taken:
+                raise RegistryError("another agent already has %s" % ", ".join(sorted(_claims(row) & taken)))
+            if times[bot.name] > 1 or sessions[bot.owner.lower()] > 1:
+                raise RegistryError("the bot or the session is in more than one lease")
+        except ValueError as e:
+            problems.append("refusing the lease of %s to %s: %s" % (bot.name, bot.owner, e))
+            refused[bot.name] = "the lease of %s was refused: %s" % (bot.name, e)
+        else:
+            rows.append(row)
+            del refused[bot.name]
+    _tell(about, problems)
+    return rows, refused
+
+
+def _bus_rows():
+    """(standing, temporary, blocked) for the names on the bus, any host. Raises when the registry file can't be read."""
+    with open(registry_path()) as f:
+        standing = [r for r in session_rows(json.load(f))
+                    if isinstance(r, dict) and isinstance(r.get("name"), str) and r["name"].strip()]
+    return (standing,) + _temporary_rows(sessions_dir(), standing)
+
+
+def lease_refusals():
+    """{bus name: why} for the bots of the pool that are no agent's of this host right now. Raises as bus_names() does."""
+    agents = leased.from_env()
+    if agents is None or not registry_path():
+        return {}
+    return _leased_rows(agents, broker_host(), *_bus_rows())[1]
+
+
 def bus_names():
     """{bus name: registry name} for every row, any host: who may send, and as which row. SenderMap maps each message
     through it, whatever the request word. A name that two live rows claim belongs to neither; a retired row only has
     its name while no live row uses it. Raises when the registry file can't be read."""
-    path = registry_path()
-    if not path:
+    if not registry_path():
         return {}
-    with open(path) as f:
-        standing = [r for r in session_rows(json.load(f))
-                    if isinstance(r, dict) and isinstance(r.get("name"), str) and r["name"].strip()]
-    temporary, blocked = _temporary_rows(sessions_dir(), standing)
+    standing, temporary, blocked = _bus_rows()
     claimed = {}
-    for row in standing + temporary:
+    for row in standing + temporary + _leased_rows(leased.from_env(), broker_host(), standing, temporary, blocked)[0]:
         claimed.setdefault(_bus_name(row), []).append(row)
     out, problems = {}, []
     for bus_name, rows in claimed.items():
@@ -437,12 +491,14 @@ def named_row(name):
 class RegistryLoader:
     """Reads, checks and host-filters the registry on every load(). path/host default to the config read at
     call time; tests pass both. load() never raises: on any failure it logs and returns the last good set, with the
-    current mode applied either way. The rows of temporary agents are read anew each time and have no last good copy."""
+    current mode applied either way. The rows of temporary agents are read anew each time and have no last good copy.
+    `pool`, a callable like leased.from_env, adds the leased agents; without it there are none."""
 
-    def __init__(self, path=None, host=None, folder=None):
+    def __init__(self, path=None, host=None, folder=None, pool=None):
         self._path = path
         self._host = host
         self._folder = folder       # of the temporary agents
+        self._pool = pool or (lambda: None)
         self._standing = []         # every host's rows, from the read that gave self._good
         self._good = None           # last good host-filtered rows, None before the first good read
         self._good_key = None       # the (path, host) self._good was loaded under
@@ -463,6 +519,8 @@ class RegistryLoader:
     def pin(self):
         """Stay with the paths and host of now, whatever the settings say later."""
         self._path, self._host, self._folder = self.path, self.host, self.folder
+        pool = self._pool()
+        self._pool = lambda: pool
 
     def end(self, row, now):
         """Mark a temporary agent as ended: write `ended_at` into its file, if that still holds exactly `row`. It is
@@ -505,14 +563,16 @@ class RegistryLoader:
             if self._good_key != (path, host):
                 return []           # the last good set belongs to another path or host: fail closed
             return self._with_mode(self._with_temporary(host), path, host)
-        self._good = [{k: v for k, v in r.items() if k != "temporary"} for r in ours(rows, host)]
+        self._good = [{k: v for k, v in r.items() if k not in ("temporary", leased.KEY)} for r in ours(rows, host)]
         self._standing = rows
         self._good_key = (path, host)
         self.error = ""
         return self._with_mode(self._with_temporary(host), path, host)
 
     def _with_temporary(self, host):
-        return (self._good or []) + ours(_temporary_rows(self.folder, self._standing)[0], host)
+        temporary, blocked = _temporary_rows(self.folder, self._standing)
+        lent = _leased_rows(self._pool(), host, self._standing, temporary, blocked)[0]
+        return (self._good or []) + ours(temporary, host) + lent
 
     def _with_mode(self, rows, path, host):
         """Copies of `rows`, with stood_down true on those whose stand_down_modes lists the current mode."""

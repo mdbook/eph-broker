@@ -41,6 +41,10 @@ Settings that are off by default add to that:
 - FLEETCTL_CONTEXT_RENUDGE_TOKENS: the nudge is repeated each time the context grew by this much.
 - FLEETCTL_CONTEXT_DRY_RUN: the sweep only logs which rule would clear or nudge whom. No clear, DM or page.
 
+Leased agents (fleetctl/leased.py) share one floor, ceiling and idle time from the settings instead of the floors file.
+They are force-cleared only past that ceiling, never by the urgent or churn rule, and always need the in-flight check's
+`clear`. Their row has no folder, so the one their pane is in is checked; without it they are left alone.
+
 An agent that stays unreadable for UNREADABLE_LOG_S while its session is alive is logged once, and once more when it
 reads again: its name and how long, never pane text.
 
@@ -67,7 +71,7 @@ import time
 from fleetctl.panes import IDLE
 from fleetctl.registry import RegistryLoader
 from fleetctl.runtime import runtime_for
-from fleetctl import codex, drivers, hermes, inflight_check
+from fleetctl import codex, drivers, hermes, inflight_check, leased
 import worktree
 
 log = logging.getLogger("eph-broker.fleetctl.context")
@@ -605,12 +609,15 @@ class ContextWatcher:
     `ignore_files`. A row with `tree_cmd` is asked through that command instead. With `inflight` on, a force-clear also
     needs the answer that nothing is in flight, and `page(text, subject)` reports a long hold (True when delivered; None: only logged).
     `alive(row, now)` is True, False or None (cannot tell) for the agent's session; without it an unreadable agent
-    is never logged. `verbs` (the clear driver's VerbRouter) gets the `context-check` word while the watcher runs."""
+    is never logged. `verbs` (the clear driver's VerbRouter) gets the `context-check` word while the watcher runs.
+    `leased_limits` (leased.Limits) are the limits of every leased agent, and `folder(row)` is the folder one works in, or
+    None when that can't be told."""
 
     def __init__(self, loader, source, floors, bus=None, clear=None, observe=None, tree_clean=None,
                  nudge=DEFAULT_NUDGE, idle_s=DEFAULT_IDLE_S, period=DEFAULT_PERIOD_S, host="", clock=time.time,
                  untracked_s=DEFAULT_UNTRACKED_S, alive=None, ignore_files=(), inflight=False, page=None,
-                 verbs=None, retry_s=0, urgent_tokens=0, churn_s=0, renudge_tokens=0, dry_run=False):
+                 verbs=None, retry_s=0, urgent_tokens=0, churn_s=0, renudge_tokens=0, dry_run=False,
+                 leased_limits=None, folder=None):
         self.loader = loader
         self.source = source
         self.floors = floors
@@ -630,6 +637,8 @@ class ContextWatcher:
         self.churn_s = float(churn_s)
         self.renudge_tokens = renudge_tokens
         self.dry_run = dry_run
+        self.leased_limits = leased_limits
+        self.folder = folder or (lambda row: None)
         self.nudge = nudge
         self.idle_s = float(idle_s)
         self.period = float(period)
@@ -671,13 +680,25 @@ class ContextWatcher:
     # ---- the context-check request ----
     def answer_check(self, name):
         """DM the agent its own context size, read now, with its floor and ceiling. It changes nothing the sweep uses."""
-        reading, limits = self.source.read(name), self.floors.for_name(name)
+        row = {"name": name}
+        if self.leased_limits is not None:
+            row = next((r for r in self.loader.load() if r["name"] == name), row)
+        reading, limits = self.source.read(name), self._limits(row)
         text = ("Your context size can't be read right now." if reading is None
                 else "Your context is at %d tokens." % reading.tokens)
         text += (" No floor or ceiling is set for you." if limits is None
                  else " Your floor is %d and your ceiling is %d." % limits)
         if self.bus.send_dm(name, text) is not True:
             log.warning("fleetctl context: the context-check answer to %s was not delivered", name)
+
+    def _limits(self, row, table=None):
+        """The row's Floors, or None: the agent is not watched."""
+        if not leased.is_leased(row):
+            return self.floors.for_name(row["name"], table)
+        return self.leased_limits and Floors(self.leased_limits.floor, self.leased_limits.ceiling)
+
+    def _idle_s(self, row):
+        return self.leased_limits.idle_s if leased.is_leased(row) else self.idle_s
 
     # ---- the sweep ----
     def sweep(self, now=None):
@@ -711,7 +732,7 @@ class ContextWatcher:
             self._state.pop(name, None)
             self._unread.pop(name, None)
             return {"state": "stood_down"}
-        limits = self.floors.for_name(name, table)
+        limits = self._limits(row, table)
         if limits is None:
             self._state.pop(name, None)
             self._unread.pop(name, None)
@@ -789,10 +810,12 @@ class ContextWatcher:
             st["refused_at"] = now
         return True
 
-    def _rule(self, st, limits, now):
+    def _rule(self, row, st, limits, now):
         """The rule that allows a force-clear of an agent that is idle now, or None: it has to sit idle longer."""
-        if now - st["idle_since"] >= self.idle_s:
+        if now - st["idle_since"] >= self._idle_s(row):
             return "idle"
+        if leased.is_leased(row):
+            return None
         if self.urgent_tokens > 0 and st["tokens"] >= limits.ceiling + self.urgent_tokens:
             return "urgent"
         if self.churn_s > 0 and st["ceiling_since"] is not None and now - st["ceiling_since"] >= self.churn_s:
@@ -802,6 +825,9 @@ class ContextWatcher:
     def _force_clear(self, name, row, st, changed, limits, now):
         """True when this sweep started a force-clear: one per climb, and one more after each refusal with retry_s."""
         if self.clear is None or self.observe is None or (st["cleared"] and not self._refused(st, now)):
+            return False
+        if leased.is_leased(row) and st["tokens"] < limits.ceiling:
+            st["idle_since"] = None                     # its idle time only counts past the ceiling
             return False
         pane = self.observe(name)
         if pane.state != IDLE:
@@ -813,16 +839,22 @@ class ContextWatcher:
             st["idle_since"] = now                      # idle now, or it did something since the last sweep
         if st["cleared"] and now - st["refused_at"] < self.retry_s:
             return False
-        rule = self._rule(st, limits, now)
+        rule = self._rule(row, st, limits, now)
         if rule is None:
             return False
+        if leased.is_leased(row):
+            cwd = self.folder(row)
+            if not cwd or not os.path.isabs(cwd):
+                self._note_held(name, st, "its working folder can't be told", now)
+                return False
+            row = leased.with_folder(row, cwd)
         tree = self._command_tree(row) if "tree_cmd" in row else self.tree_clean(row)
         if tree is None:
             return False                                # the command has not answered yet: the next sweep asks again
         if not tree:
             self._note_held(name, st, getattr(tree, "reason", "") or "its tree is not clean", now)
             return False
-        if self.inflight:
+        if self.inflight or leased.is_leased(row):
             flight = self._inflight(row, now)
             if flight is None:
                 return False                            # as above
@@ -867,14 +899,14 @@ class ContextWatcher:
 
     def _inflight(self, row, now):
         """Whether nothing is in flight for the row's agent, as a TreeCheck, or None when there is no answer yet."""
-        harness = drivers.harness_of(row)
+        harness, idle_s = drivers.harness_of(row), self._idle_s(row)
         if "inflight_cmd" in row:
-            argv = shlex.split(row["inflight_cmd"]) + ["--idle-s=%r" % self.idle_s, "--harness=" + harness]
+            argv = shlex.split(row["inflight_cmd"]) + ["--idle-s=%r" % idle_s, "--harness=" + harness]
             return self._ask(self._inflight_checks, row["name"], argv, "in-flight", _inflight_verdict)
         if harness == inflight_check.CLAUDE_CODE and ("run_as" in row or "tmux_cmd" in row):
             # This account's own session files could answer for the wrong agent.
             return TreeCheck(False, "it runs under its own account and its row has no inflight_cmd")
-        return _inflight_verdict(inflight_check.check(row["cwd"], self.idle_s, harness,
+        return _inflight_verdict(inflight_check.check(row["cwd"], idle_s, harness,
                                                       (row.get("env") or {}).get("CLAUDE_CONFIG_DIR"), now))
 
     def _command_tree(self, row):
@@ -944,6 +976,24 @@ def _num(key, default, minimum):
     return value
 
 
+def _leased_limits():
+    """The leased.Limits from the settings, or None when leased agents are off."""
+    if leased.from_env() is None:
+        return None
+    floor = int(_num("FLEETCTL_LEASED_FLOOR", leased.DEFAULT_FLOOR, 0))
+    ceiling = int(_num("FLEETCTL_LEASED_CEILING", leased.DEFAULT_CEILING, 0))
+    if floor > ceiling:
+        log.error("fleetctl config: FLEETCTL_LEASED_FLOOR=%d is above FLEETCTL_LEASED_CEILING=%d, using %d and %d", floor,
+                  ceiling, leased.DEFAULT_FLOOR, leased.DEFAULT_CEILING)
+        floor, ceiling = leased.DEFAULT_FLOOR, leased.DEFAULT_CEILING
+    return leased.Limits(floor, ceiling, _num("FLEETCTL_LEASED_IDLE_S", leased.DEFAULT_IDLE_S, 0))
+
+
+def _pane_folder(runtime, row):
+    facts = runtime_for(runtime, row).pane_facts(row["name"])
+    return None if facts is None else facts.path
+
+
 def _ignore_files():
     """FLEETCTL_CONTEXT_IGNORE_FILES: comma-separated file names relative to the repo's top folder."""
     names = []
@@ -975,7 +1025,7 @@ def from_env(clear_driver=None, runtime=None, bus_factory=None):
         return None
     import fleetctl
     from fleetctl import supervise
-    loader = RegistryLoader()
+    loader = RegistryLoader(pool=leased.from_env)
     try:
         if runtime is None:
             runtime = clear_driver.runtime if clear_driver is not None else fleetctl.session_runtime_from_env()
@@ -1012,7 +1062,8 @@ def from_env(clear_driver=None, runtime=None, bus_factory=None):
                           urgent_tokens=_num("FLEETCTL_CONTEXT_URGENT_TOKENS", 0, 0),
                           churn_s=_num("FLEETCTL_CONTEXT_CHURN_S", 0, 0),
                           renudge_tokens=_num("FLEETCTL_CONTEXT_RENUDGE_TOKENS", 0, 0),
-                          dry_run=enabled("FLEETCTL_CONTEXT_DRY_RUN"))
+                          dry_run=enabled("FLEETCTL_CONTEXT_DRY_RUN"), leased_limits=_leased_limits(),
+                          folder=lambda row: _pane_folder(runtime, row))
 
 
 def start_from_env(clear_driver=None):

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- fleetctl can clear helpers that another program starts and lends a bot from a pool. `FLEETCTL_LEASED_PATH` (unset: off) names
+  that program's pool file, which is only read. Such a helper can send `clear-request`, is cleared when it sits idle past one
+  common ceiling, and is never started or restarted. A bot of the pool without a live lease on this host is told why its
+  request did nothing. Claude Code only. See [docs/fleetctl.md](docs/fleetctl.md#leased-agents).
 - **Restart from the Settings page.** The bar about waiting changes has a button now. The broker takes no new work, waits for the
   running work, saves the queue and lets the service manager start it again. It shows how many runs are left and can be
   cancelled. Without a saved queue it says how many tickets would be lost. The button needs a systemd unit that restarts, or

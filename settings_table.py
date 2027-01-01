@@ -512,6 +512,14 @@ FLEETCTL_CONTEXT_NUDGE | text | Your context is at {tokens} tokens, past your ce
 FLEETCTL_CONTEXT_PANE_REGEX | regex | ~ the claude-hud status line | restart | all
 FLEETCTL_LEASE_POOL_PATH, FLEETCTL_LEASE_STATE_DIR | text | - | restart | path
 FLEETCTL_LEASE_TTL_S | num >0 | 3600 | restart | all
+FLEETCTL_LEASED_PATH | text | - | restart | path
+FLEETCTL_LEASED_NAMES | text | * | restart | guard
+FLEETCTL_LEASED_TMUX_SOCKET | text | ~ FLEETCTL_TMUX_SOCKET | restart | net
+FLEETCTL_LEASED_TMUX_CMD, FLEETCTL_LEASED_TREE_CMD, FLEETCTL_LEASED_INFLIGHT_CMD | text | - | restart | run
+FLEETCTL_LEASED_NUDGE | text | Your context was cleared. Read the brief in your working folder again, then carry on with your work. | restart | all
+FLEETCTL_LEASED_FLOOR | int 0.. | 100000 | restart | all
+FLEETCTL_LEASED_CEILING | int 0.. | 150000 | restart | all
+FLEETCTL_LEASED_IDLE_S | num 0.. | 600 | restart | all
 FLEETCTL_USAGE_MIN_PCT | num 0.. | 98 | restart | all
 FLEETCTL_USAGE_LEAN_PCT | num 0.. | 90 | restart | all
 FLEETCTL_USAGE_LEAN_PROJECTED_PCT | num 0.. | 110 | restart | all

@@ -16,6 +16,7 @@ const TESTS = [['pytest', 'pytest', 'Python'], ['venv', 'pytest in .venv', 'Pyth
   ['bash-n+unittest', 'Shell check and unittest', 'Scripts, plus Python unittest'], ['ansible-syntax', 'Ansible syntax check', 'Every playbook'], ['none', 'Nothing', 'Workers can’t check their work']];
 const MAY = [['read', 'Read only', 'Answers in a comment and changes nothing'], ['code', 'Change code', 'Commits to a branch and opens a merge request'], ['general', 'General work', 'Commands, web and files, behind the command check']];
 const TEXTS = {'code/change-proposer': 'Code changes', 'general/agent': 'General', 'mr-review/agent': 'Reviews', 'mr-review/quick': 'Small reviews'};      // names of the instructions the broker comes with
+const UNSURE = 'It may have been saved, reload to check.', silent = (code) => !code || [502, 503, 504].includes(code);      // no answer, or a proxy says it like that
 const GONE_MS = 60000;                  // a restart takes seconds, so after this long without an answer the page shows the command
 const RESTART_COMMAND = 'sudo systemctl restart eph-broker', SECRETS_COMMAND = 'sudoedit /etc/eph-broker/eph-broker.env';     // the usual names, docs/configuration.md
 const WHY = {secret: 'A secret', path: 'A file or folder on the host', run: 'A program the broker starts', net: 'How the broker itself is started', guard: 'Limits what a worker or a caller can do', sign: 'Who may sign in and do what', auto: 'Not a setting of the broker itself'};
@@ -92,11 +93,11 @@ export function mount(host, hooks){
     clearTimeout(next); if(S.restart && (S.restart.going || waiting().length)) next = setTimeout(async () => { const before = JSON.stringify(S.restart); await askRestart(); if(JSON.stringify(S.restart) !== before) render(); }, S.restart.going ? 2000 : 10000);
     if(code === 200 && was && was.boot !== data.boot){ await start(); if(was.going) F.toast('Restarted. All changes count now.'); }
   }
-  // Without an answer the lists from before stay: a kind of work can be in no other place, and its draft would go with it. Not
-  // with `more`, which asks about one thing: the answer about another one would be wrong there.
+  // A list that can't be read, alone or with all others, stays as it was before: a kind of work can be in no other place, and
+  // its draft would go with it. Not with `more`, which asks about one thing: the answer about another one would be wrong there.
   async function lists(names, more = ''){
     const {code, data} = await post('/actions/setup-lists?lists=' + names + more);
-    for(const n of names.split(',')){ const l = code === 200 ? data.lists[n] : {items: more ? undefined : S.lists[n], error: data.error.replace(/\.$/, '')}; S.lists[n] = l.items; S.noList[n] = l.error || ''; }
+    for(const n of names.split(',')){ const l = code === 200 ? data.lists[n] : {error: data.error.replace(/\.$/, '')}; S.lists[n] = l.items || (more ? undefined : S.lists[n]); S.noList[n] = l.error || ''; }
     take(); render();
   }
   async function start(){ await load(); if(S.full) for(const l of ['kinds,prompts', 'repos', 'groups,account', 'hosts', 'labels,people']) lists(l); }
@@ -108,7 +109,7 @@ export function mount(host, hooks){
     if(code === 200){ await load(); then(data); render(); return; }
     if(code === 400 && data.errors) return refused(data.errors, busy);
     if(code === 409 && 'revision' in data){ await load(); F.toast((data.last ? data.last.who + ' saved' : 'Somebody changed the file') + ' in the meantime. Your changes are still here, look at them and save again.'); return; }
-    S.fault = data.error.replace(/^./, (c) => c.toUpperCase()).replace(/\.?$/, '.'); render(); $('set-fault')?.scrollIntoView({block: 'center'});
+    S.fault = silent(code) ? UNSURE : data.error.replace(/^./, (c) => c.toUpperCase()).replace(/\.?$/, '.'); render(); $('set-fault')?.scrollIntoView({block: 'center'});
   }
   const sentence = (why) => (/^(must|has|is|can|needs|decides)/.test(why) ? 'This ' + why : why.replace(/^./, (c) => c.toUpperCase())).replace(/\.?$/, '.');
   // The broker names settings, the page shows the mistake at the field that changes it.
@@ -125,8 +126,8 @@ export function mount(host, hooks){
   // The broker can leave right after a start, even before its answer is out. So the page keeps what it knows before it asks again.
   // `was` is what the button showed. Its boot stays, so askRestart sees that the broker came back.
   async function setRestart(what, was){
-    const {code, data} = await post('/actions/setup-restart', {do: what}), silent = !code || [502, 503, 504].includes(code);      // a proxy says it like that
-    if(what === 'start' && (code === 200 || silent)){ was = S.restart || was; S.restart = silent ? {...was, going: true, leaving: true, quiet: Date.now()} : {...data, boot: was.boot}; }
+    const {code, data} = await post('/actions/setup-restart', {do: what});
+    if(what === 'start' && (code === 200 || silent(code))){ was = S.restart || was; S.restart = silent(code) ? {...was, going: true, leaving: true, quiet: Date.now()} : {...data, boot: was.boot}; }
     else if(code !== 200) F.toast('That did not work: ' + String(data.error || 'the broker does not answer') + '.');
     await askRestart(); render(); find1(S.restart?.going ? 'nogo' : 'restart', '')?.focus({preventScroll: true});
   }
@@ -180,7 +181,7 @@ export function mount(host, hooks){
   const actsIn = (k) => (willWait(k) ? '<p class="sub lt">' + st('ask') + 'From this save on it waits, and starts again once you signed the text. New tickets stay in the queue.</p>' : late(k) ? '<p class="sub lt">' + clock + 'This counts after a restart.</p>' : '') + saver(k, 'Save', mine(k)) + actsX[k] + (mine(k) && S.busy !== k ? btn('setback', 'Undo changes', '', k) : '');
   const note = (k, head, body, x = '') => '<div class="note ' + {fail: 'bad', ask: 'wait', wait: 'wait', off: 'calm'}[k] + '">' + (k === 'wait' ? '<span class="rst"></span>' : st(k)) + '<div><b>' + head + '</b><span>' + body + '</span>' + x + '</div></div>';
   const inSheet = () => S.open === 'add' || S.open === 'check' || S.open === 'set' && !wide.matches, sheetNote = () => S.fault ? '<div class="side">' + badNote() + '</div>' : '';
-  const badNote = () => S.fault ? '<div id="set-fault" role="alert">' + note('fail', S.full === null ? 'The settings did not load' : 'That did not work', esc(S.fault), S.full === null ? btn('again', 'Try again') : '') + '</div>' : '';
+  const badNote = () => S.fault ? '<div id="set-fault" role="alert">' + note('fail', S.full === null ? 'The settings did not load' : S.fault === UNSURE ? 'No answer came back' : 'That did not work', esc(S.fault), S.full === null ? btn('again', 'Try again') : '') + '</div>' : '';
 
   /* ---- what the dropdowns offer. A list that isn't there leaves what can be typed. */
   const models = (first) => { const l = S.view.saved ? C.models.filter((m) => m.on).map((m) => m.id) : hooks.models(), have = [...new Set([...l, ...C.repos.flatMap((r) => [r.pin, r.rpin]), ...C.work.flatMap((w) => [w.model, w.small, w.normal, w.big])].filter(Boolean))]; return [first, ...have.map((m) => [m, m, l.includes(m) ? '' : 'Not in the list of models'])]; };
@@ -317,7 +318,7 @@ export function mount(host, hooks){
     return code || (own ? f === 'time' ? String(+(own / 60).toFixed(3)) : String(own) : C.limits[f]);
   }
   function startFields(k){
-    const w = val(k), no = S.noList.labels || S.noList.people;
+    const w = val(k), no = ['labels', 'people'].map((n) => !items(n).length && S.noList[n]).find(Boolean);
     return '<div class="two even start">' + combo(k, 'label', 'Label') + combo(k, 'who', w.both ? 'And assigned to' : 'Or assigned to') + '</div>' + (w.both ? flip(k, 'both', 'Only when a ticket has both') : '') + (w.at ? '<p class="sub hint">Only tickets in ' + esc(atName(w)) + ' count. Change that in <code>routes</code> in settings.json.</p>' : no ? '<p class="sub hint">No names to pick from: ' + esc(no) + '. You can still type them.</p>' : '');
   }
   const builtList = (f) => { const l = val('work').always[f] || []; return l.length ? '<div class="blt">' + lnk('blt', S.seen[f] ? 'Hide the built-in ones' : 'Always in the list: ' + l.length + ' more', f, '', 'aria-expanded="' + !!S.seen[f] + '"') + (S.seen[f] ? '<ul>' + l.map((x) => '<li>' + esc(x) + '</li>').join('') + '</ul>' : '') + '</div>' : ''; };
@@ -430,7 +431,7 @@ export function mount(host, hooks){
   const ownRepos = (l) => C.repos.filter((r) => r['from_' + l.id]), unfinished = (l) => missing(l).length > 0 || jobOf(l).id === 'tickets' && (nobody(l) || !!provOf(l).maps && !ownRepos(l).length || (provOf(l).fields || []).some((d) => d.need && !l[d.f]));
   function stateOfLink(l){
     const p = provOf(l), i = infoOf(l), last = (w) => ['ok', 'Last ' + w + ' ' + ago(i.last).replace('Just', 'just')];
-    if(p.job === 'code') return S.lists.account?.length ? ['ok', 'Connected'] : unfinished(l) || !l.url ? ['off', 'Not finished'] : S.noList.account ? ['fail', 'Not answering'] : ['off', 'Asking it…'];
+    if(p.job === 'code') return S.lists.account?.length && !S.noList.account ? ['ok', 'Connected'] : unfinished(l) || !l.url ? ['off', 'Not finished'] : S.noList.account ? ['fail', 'Not answering'] : ['off', 'Asking it…'];
     if(p.host) return i.last ? last('mail') : ['off', 'No mail yet'];
     if(p.silent) return ['off', p.silent]; if(p.sends && !l[p.sends]) return ['off', 'Off'];
     if(unfinished(l)) return ['off', 'Not finished']; if(i.waits) return ['off', 'Counts after a restart']; if(i.failed) return ['fail', p.sends ? 'Not delivered' : 'Test failed'];

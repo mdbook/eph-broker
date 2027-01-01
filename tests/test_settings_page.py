@@ -1391,9 +1391,12 @@ class SettingsPage(BrowserTest):
             p.close()
 
     def test_a_list_that_does_not_arrive(self):
-        """The lists are asked for again while somebody types, and the broker leaves before or in the middle of its answer.
-        The kind here is in no setting, only in the list `kinds`, so without that list there is no form for its draft."""
-        for name, lost in (("cut off", {"status": 200, "body": '{"ok": true, "lists": {"kinds"'}), ("no broker", {"status": 503, "body": "gone"})):
+        """The lists are asked for again while somebody types, and the broker leaves before or in the middle of its answer, or
+        it answers and can't read them. The kind here is in no setting, only in the list `kinds`, so without that list there
+        is no form for its draft."""
+        unread = {"ok": True, "lists": {n: {"error": "it could not be read"} for n in ("kinds", "prompts")}}
+        for name, lost in (("cut off", {"status": 200, "body": '{"ok": true, "lists": {"kinds"'}), ("no broker", {"status": 503, "body": "gone"}),
+                           ("lists with an error", {"status": 200, "body": json.dumps(unread)})):
             with self.subTest(name), Site(**TICKETS) as site:
                 p, now = Page(self, site, path="#now"), {}
 
@@ -1413,6 +1416,67 @@ class SettingsPage(BrowserTest):
                 now.clear(); p.do("signed", "night/watch"); p.says("Not signed yet")
                 self.assertEqual(p.value("work", "about"), "Half a sentence")
                 p.close()
+
+    def test_lists_that_fail_later(self):
+        """Names from before can still be picked, so nothing says there are none. Whether GitLab answers is asked anew."""
+        with Site(GITLAB_WEBHOOK_TOKEN="synthetic-hook", GITLAB_MERGE_TOKEN="synthetic-merge", **TICKETS) as site:
+            p, now = Page(self, site, path="#now"), {"boot": "a", "fails": False}
+            names = {"labels": "garden", "people": "robin", "account": "eph-bot"}
+
+            def answer(route):
+                said = route.fetch().json()
+                for name in names.keys() & said["lists"].keys():
+                    said["lists"][name] = {"error": "it does not answer"} if now["fails"] else {"items": [{"name": names[name]}]}
+                route.fulfill(json=said)
+            p.page.route("**/actions/setup-lists**", answer)
+            p.page.route("**/actions/setup-restart", lambda route: route.fulfill(json={
+                "ok": True, "possible": False, "saved": True, "going": False, "leaving": False, "runs": 0, "minutes": None, "waiting": 0, "boot": now["boot"]}))
+            side, gitlab = p.page.locator("#set-side"), p.page.locator("#settings-page tr", has_text="GitLab")
+            # both lists this test looks at again have to arrive once before they fail
+            with p.page.expect_response(lambda r: "lists=labels,people" in urllib.parse.unquote(r.url), timeout=ANSWER):
+                p.page.evaluate("location.hash = '#settings/links'")
+            p.ready(); gitlab.get_by_text("Connected").wait_for()
+            # another start of the broker makes the page ask for every list again
+            now.update(boot="b", fails=True)
+            p.page.evaluate("location.hash = '#settings/work/limits'"); p.at("setflip").wait_for()
+            p.fill("limits", "all", "4")
+            with p.page.expect_response(lambda r: "lists=labels,people" in urllib.parse.unquote(r.url), timeout=ANSWER):
+                p.do("setsave", "limits")
+            p.page.evaluate("location.hash = '#settings/links'"); gitlab.get_by_text("Not answering").wait_for()
+            p.page.evaluate("location.hash = '#settings/work'"); p.do("setsel", "code")
+            self.assertNotIn("No names to pick from", side.inner_text())
+            p.do("combo", "work|label")
+            p.page.locator(".pop [data-opt]", has_text="garden").wait_for(); p.escape()
+            # never there at all
+            p.again(); p.ready(); p.do("setsel", "code"); side.get_by_text("No names to pick from: it does not answer").wait_for()
+            p.close()
+
+    def test_a_save_without_an_answer(self):
+        """The broker wrote it, and the page can't know."""
+        unsure = "It may have been saved, reload to check."
+        with Site() as site:
+            p = Page(self, site, path="#settings/work/limits").ready("setflip")
+            fault, now = p.page.locator("#set-fault"), {}
+
+            def answer(route):
+                if route.request.method == now.get("method"):
+                    route.fetch()
+                    return now["lost"](route)
+                route.continue_()
+            p.page.route("**/actions/setup", answer)
+            cut = lambda route: route.fulfill(status=200, body='{"ok": true, "rev')
+            for number, (name, lost) in enumerate((("cut off", cut), ("gone", lambda route: route.abort()),
+                                                   ("a proxy answers", lambda route: route.fulfill(status=502, body="Bad gateway"))), 4):
+                with self.subTest(name):
+                    now.update(method="POST", lost=lost); p.fill("limits", "all", str(number)); p.do("setsave", "limits"); fault.wait_for(timeout=ANSWER)
+                    self.assertIn("No answer came back", fault.inner_text()); self.assertIn(unsure, fault.inner_text())
+                    self.assertNotIn("did not work", fault.inner_text())
+                    self.assertEqual(p.value("limits", "all"), str(number), "what is typed stays")
+                    now.clear(); p.again(); p.ready("setflip")
+                    self.assertEqual((site.saved()["CONCURRENCY"], p.value("limits", "all")), (number, str(number)))
+            now.update(method="GET", lost=cut); p.again(); fault.wait_for(timeout=ANSWER)
+            self.assertIn("The settings did not load", fault.inner_text()); self.assertNotIn("saved", fault.inner_text())
+            p.close()
 
     def test_the_kinds_and_the_connections_together(self):
         """Whose issues count is on each connection, and a kind that starts in one of them stays there when its label changes."""

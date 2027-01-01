@@ -24,6 +24,7 @@
 - Fixed: under Settings > All settings, the kind of work typed for a setting was lost when the page drew itself again, so saving
   asked for it once more. A save without a kind also turned the switch off. A name typed into a list of names is no longer lost
   when the window gets wider or narrower.
+- Fixed: text typed on the Settings page was lost when a list, such as the kinds of work, could not be loaded again.
 - **Changed default:** with `CD_ENABLED` on, a passed review merges a change whichever program the review ran in. Before, one in
   Codex never did, and one in Hermes only with `CD_ACCEPT_HERMES=1`. The reviewed commit, the pipelines and the sensitive files
   are checked the same way for all. `CD_ACCEPT_HERMES=0` keeps the old rule (Claude Code only), and the new

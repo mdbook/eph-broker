@@ -162,8 +162,13 @@ READY = "typeof lastState !== 'undefined' && lastState !== null"
 READY_CAN = READY + " && can"
 
 
+def bar_as(who):
+    """The bar of View as is there for `who` and its script has run, which adds the menu. A click before that does nothing."""
+    return "window.brokerLooksAs?.as === '%s' && !!document.querySelector('.pop')" % who
+
+
 def ready_as(who):
-    return READY + " && window.brokerLooksAs?.as === '%s'" % who
+    return READY + " && " + bar_as(who)
 
 
 class Page:
@@ -222,7 +227,7 @@ class AccessPage(BrowserTest):
     def test_waits_on_a_page_that_is_not_loaded(self):
         page = self.browser.new_page()
         self.addCleanup(page.close)
-        for wait in (READY, READY_CAN, ready_as("group:staff")):
+        for wait in (READY, READY_CAN, bar_as("anyone"), ready_as("group:staff")):
             self.assertIs(page.evaluate(wait), False, wait)
 
     def test_every_menu(self):
@@ -377,10 +382,11 @@ class AccessPage(BrowserTest):
         for size in (WIDE, NARROW):
             with self.subTest(size=size), World() as world:
                 p = Page(self, world, size)
-                page = p.page
-                p.at("asmenu").wait_for(); p.do("asmenu"); p.pick("group:friends")
-                page.locator("#asb").wait_for()
-                page.wait_for_function(READY)
+                page, loads = p.page, []
+                p.at("asmenu").wait_for(timeout=ANSWER)
+                page.on("framenavigated", lambda frame: loads.append(len(p.asked)))     # how much was asked before each page
+                p.do("asmenu"); p.pick("group:friends")
+                page.wait_for_function(ready_as("group:friends"), timeout=ANSWER)
                 self.assertIn("Viewing as the group friends", page.locator("#asb").inner_text())
                 nav = page.locator("#tabbar" if size == NARROW else "nav.nav")
                 self.assertEqual(nav.inner_text().split(), ["Now", "Fleet"])
@@ -396,8 +402,8 @@ class AccessPage(BrowserTest):
                                  sorted(page.evaluate("lastState.fleet.agents.map(a => a.name)")))
                 page.evaluate("location.hash = '#settings/access'")
                 self.assertFalse(page.locator("#v-settings").is_visible())
-                p.do("asmenu"); p.look("as-switch"); p.pick("group:staff")
-                page.wait_for_function(ready_as("group:staff"))
+                p.do("asmenu"); page.locator('.pop [data-opt="group:staff"]').wait_for(); p.look("as-switch"); p.pick("group:staff")
+                page.wait_for_function(ready_as("group:staff"), timeout=ANSWER)
                 nav.locator("[data-view=runs]").click(); page.locator("#r-rows tr").first.wait_for(); p.look("as-runs")
                 self.assertTrue(page.evaluate("can"), "staff may do something themselves")
                 self.assertEqual(page.locator("#foot").inner_text(), "Read-only, refreshes every 5 seconds")
@@ -409,17 +415,17 @@ class AccessPage(BrowserTest):
                     self.assertEqual(page.evaluate(tried + ".then(r => r.status)"), 403, tried)
                 self.assertEqual(page.evaluate("(() => { try { new WebSocket('ws://192.0.2.1/'); return 1; } catch(e){ return 0; } })()"), 0)
                 p.do("asmenu"); p.pick("anyone")
-                page.locator("#v-nothing").wait_for(); p.look("as-nobody")
+                page.wait_for_function(bar_as("anyone"), timeout=ANSWER); page.locator("#v-nothing").wait_for(); p.look("as-nobody")
                 self.assertEqual(nav.inner_text().strip(), "")
                 p.do("asmenu"); p.pick("person:alex")
-                page.wait_for_function(ready_as("person:alex"))
+                page.wait_for_function(ready_as("person:alex"), timeout=ANSWER)
                 if size == WIDE:
                     self.assertIn("last here 2 hours ago", page.locator("#asb").inner_text())
                 self.assertEqual({m for m, u in p.asked}, {"GET"})
-                without = [u for _, u in p.asked if "/state" in u and "as=" not in u]
-                p.do("asstop"); p.at("sel", "g:friends").wait_for()
+                without = [u for _, u in p.asked[loads[0]:] if "/state" in u and "as=" not in u]
+                p.do("asstop"); p.at("sel", "g:friends").wait_for(timeout=ANSWER)
                 self.assertFalse(page.locator("#asb").count())
-                self.assertLessEqual(len(without), 2, "only from before View as")
+                self.assertEqual(without, [], "only from before View as")
                 p.close()
 
     def test_tabs_of_limited_people(self):

@@ -18,6 +18,7 @@ import access_gate
 import access_page
 import access_people
 import oidc
+import stream
 
 ADMIN, OPS = person("keepers"), person("ops", "kim")
 STAFF = {"group": "staff", "role": "operator"}
@@ -377,6 +378,14 @@ def test_view_as_is_what_they_get():
             body = b.open(as_(path, "group:elsewhere"), ADMIN)[1].decode().lower()
             assert not [s for s in lists.SECRETS if s.lower() in body and s not in path], path
     ok("view as: every GET is byte for byte what a person, a group or a token gets themselves")
+
+
+def test_a_stream_that_is_late_from_the_start():
+    with lists.Broker() as b, patch.object(stream, "max_s", lambda: 0):     # a busy host: its time is over before the first look
+        for path in ("/stream/" + KEY, as_("/stream/" + KEY, "token:wall")):
+            code, body, _ = b.open(path, ADMIN)
+            assert code == 200 and b'data: {"type": "user"}' in body, (path, code, body)
+    ok("stream: one whose time is over at once still sends what is there")
 
 
 def test_view_as_in_the_module():

@@ -62,12 +62,13 @@ def _ask(url, headers, until, body=None):
         log.info("model test: %s (%s)", at.hostname, type(e).__name__)
         return 0, b""
     asking.join(left)
+    said = got[0] if got else (0, b"")      # before the line is cut: to the other thread that looks like the end of an answer
     if asking.is_alive():
         late.set()
         with contextlib.suppress(OSError):
             for sock in held:
                 sock.shutdown(socket.SHUT_RDWR)         # ends a read that would go on for as long as bytes trickle in
-    return got[0] if got else (0, b"")
+    return said
 
 
 def _listed(raw):

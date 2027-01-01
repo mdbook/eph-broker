@@ -614,14 +614,16 @@ def test_a_broker_with_only_its_own_server():
 
 @contextlib.contextmanager
 def _server(answers, wait=0):
-    """A model server: {path: (status, body, headers)}, 404 for anything else. Yields (its address, what it was asked)."""
-    asked = []
+    """A model server: {path: (status, body, headers)}, 404 for anything else. Yields (its address, what it was asked). `wait`:
+    seconds before each answer, and none comes any more once the test is done with it."""
+    asked, done = [], threading.Event()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def _any(self):
             body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
             asked.append((self.command, self.path, dict(self.headers), body))
-            time.sleep(wait)
+            if wait and done.wait(wait):
+                return
             status, out, headers = (answers.get(self.path) or (404, "nope", {}))
             self.send_response(status)
             for k, v in headers.items():
@@ -638,13 +640,15 @@ def _server(answers, wait=0):
     try:
         yield "http://127.0.0.1:%d" % server.server_port, asked
     finally:
+        done.set()
         server.shutdown()
         server.server_close()
 
 
 @contextlib.contextmanager
 def _trickles(start):
-    """A server that sends `start`, then one byte after the other and never ends. Yields (its address, set when it is hung up on)."""
+    """A server that sends `start`, then one byte after the other for 20 seconds. Yields (its address, set when it is hung up
+    on before that)."""
     ended = threading.Event()
 
     def serve():
@@ -652,9 +656,11 @@ def _trickles(start):
             line, _ = server.accept()
             with line:
                 line.sendall(start)
-                while not ended.is_set():
+                for _ in range(400):
                     line.sendall(b"x")
-                    time.sleep(0.05)
+                    if ended.wait(0.05):
+                        return
+            return                      # it came to its own end, nobody hung up
         ended.set()
     with socket.create_server(("127.0.0.1", 0)) as server:
         threading.Thread(target=serve, daemon=True).start()
@@ -702,15 +708,26 @@ def test_test_it():
             moved = {p: (307, "", {"Location": other + p}) for p in echo}
             with _server(moved) as (url, _):
                 assert "another address" in test(url, "DEN_LOCAL_TOKEN")["text"] and not reached, "no redirect is followed"
-        with _server({"/v1/models": LISTED}, wait=1) as (url, _), patch.object(model_test, "STEP_S", 0.2):
-            before = time.monotonic()
-            assert "Nobody answers" in test(url)["text"] and time.monotonic() - before < 0.9
+        # Each limit by itself: the other one is longer than the server needs, so without the first its answer would arrive.
+        with _server({"/v1/models": LISTED}, wait=20) as (url, _), patch.multiple(model_test, STEP_S=0.2, ALL_S=60):
+            got = test(url)
+            assert "Nobody answers" in got["text"], got
         # one that sends a byte now and then keeps no test waiting: not in the head, not in the body
+        cut = socket.socket.shutdown
+
+        def cut_and_wait(sock, how):
+            cut(sock, how)
+            for t in threading.enumerate():
+                if t.name == "model-test":
+                    t.join(10)
         for start in (b"", b"HTTP/1.0 200 OK\r\n\r\n"):
-            with _trickles(start) as (url, ended), patch.object(model_test, "ALL_S", 0.6):
-                before = time.monotonic()
-                assert "Nobody answers" in test(url)["text"] and time.monotonic() - before < 1.5
-                assert ended.wait(3), "and the connection is closed"
+            # the second time the thread that asks is done with the cut line first, and what it got by then is no answer
+            for shutdown in (cut, cut_and_wait):
+                with _trickles(start) as (url, ended), patch.multiple(model_test, STEP_S=60, ALL_S=0.6), \
+                        patch.object(socket.socket, "shutdown", shutdown):
+                    got = test(url)
+                    assert "Nobody answers" in got["text"], (start, got)
+                    assert ended.wait(10), "the limit closes the connection, long before the server would"
         assert "Nobody answers" in test("http://127.0.0.1:1")["text"]
         assert test("")["st"] == "ask" and test("den.example.com")["st"] == "ask" and "/v1" in test("http://den.example.com/v1")["text"]
         assert test("", via="codex")["st"] == "ok" and test("", via="claude")["text"] == "The host is not signed in to Claude."

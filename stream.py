@@ -470,14 +470,13 @@ def serve_past(handler, raw, broker=None):
 
 def pump(wfile, broker, key, sid, may_go_on=lambda: True):
     """Backfill + tail loop. Returns why it stopped: 'max-duration' | 'no-access' | 'worker-ended'. Follows a session
-    rotation (worker got a fresh uuid) by switching files. Client disconnects raise out of wfile.write."""
+    rotation (worker got a fresh uuid) by switching files. Client disconnects raise out of wfile.write. The time limit
+    counts at the end of a round, so a stream that is late from the start still sends what is there."""
     start = time.monotonic()
     deadline, last_ping = start + max_s(), start
     path, offset, moff = None, 0, 0
     while True:
         now = time.monotonic()
-        if now >= deadline:
-            return "max-duration"                # plain close -> EventSource reconnects -> forward_auth again
         if not may_go_on():
             return "no-access"             # signed out, or the rules changed
         cur = lookup(broker, key)
@@ -507,4 +506,6 @@ def pump(wfile, broker, key, sid, may_go_on=lambda: True):
         if out:
             wfile.write(out)
             wfile.flush()
+        if now >= deadline:
+            return "max-duration"                # plain close -> EventSource reconnects -> forward_auth again
         time.sleep(POLL_S)

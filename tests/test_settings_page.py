@@ -352,6 +352,11 @@ class Page(access_page.Page):
         self.at(a).wait_for()
         return self
 
+    def listed(self):
+        """The kinds and their instructions come after the settings. Until then the table of the kinds has a … in it."""
+        self.page.wait_for_function("!document.querySelector('#settings-page').innerText.includes('…')", timeout=ANSWER)
+        return self
+
     def tab(self, name):
         if self.size[0] <= 720:
             self.do("settabs")
@@ -1070,7 +1075,7 @@ class SettingsPage(BrowserTest):
                 site.prompts(PROMPTS); site.restart()
                 p = Page(self, site, size, scheme=scheme, path="#settings/work").ready()
                 close = lambda: None if p.wide else p.do("close")
-                p.page.wait_for_function("!document.querySelector('#settings-page').innerText.includes('…')")
+                p.listed()
                 p.look("work", full=True)
                 p.do("setsel", "code"); p.look("work-code", full=True); p.do("kindrepo", "code"); p.look("work-add-repo"); p.escape(); close()
                 p.do("setsel", "mr-review"); p.look("work-review", full=True); close()
@@ -1157,7 +1162,7 @@ class SettingsPage(BrowserTest):
                 {"id": "research", "match": {"label": "eph:research"}, "prompt": "research/read-only", "capability": "read", "repos": []}])}))
             site.prompts(PROMPTS); site.restart()
             p = Page(self, site, path="#settings/work").ready()
-            p.page.wait_for_function("!document.querySelector('#settings-page').innerText.includes('…')")
+            p.listed()
             p.do("add", "kind"); p.fill("add", "name", "Weekly report"); p.choose("add", "prompt", "new")
             self.assertIn("after a restart, once you signed its instructions", p.page.locator("dialog.fr[open]").inner_text())
             p.do("setsave", "add"); self.assertIn("Write what the worker should do.", p.page.locator(".err1").all_inner_texts())
@@ -1210,7 +1215,7 @@ class SettingsPage(BrowserTest):
             with self.subTest(size=size, scheme=scheme), Site() as site:
                 site.prompts(PROMPTS); site.restart()
                 p = Page(self, site, size, path="#settings/work", scheme=scheme).ready()
-                p.page.wait_for_function("!document.querySelector('#settings-page').innerText.includes('…')")
+                p.listed()
                 p.do("add", "kind"); p.fill("add", "name", "Weekly report"); p.do("setpick", "add|prompt"); p.look("new-kind-picker")
                 p.pick("new"); p.fill("add", "text", "Write a short report of the week."); p.look("new-kind", full=True)
                 p.save("add", "It waits for your signature")
@@ -1243,7 +1248,7 @@ class SettingsPage(BrowserTest):
             for size, scheme in ((WIDE, "light"), (NARROW, "light"), (WIDE, "dark"), (NARROW, "dark")):
                 with self.subTest(size=size, scheme=scheme):
                     p = Page(self, site, size, path="#settings/work", scheme=scheme).ready()
-                    p.page.wait_for_function("!document.querySelector('#settings-page').innerText.includes('…')")
+                    p.listed()
                     p.do("check"); sheet = p.page.locator("dialog.fr[open]"); p.at("chk", "9104").wait_for()
                     p.page.wait_for_timeout(300); p.look("check-list")
                     self.assertEqual(sheet.locator("[data-a=chk]").count(), 7, "the open ones"); said = lambda: sheet.locator(".ans p").inner_text()
@@ -1301,7 +1306,7 @@ class SettingsPage(BrowserTest):
                     self.assertEqual(asked.returncode, 0, asked.stderr[-3000:])
                     broker = json.loads(asked.stdout.splitlines()[-1])
                     p = Page(self, site, path="#settings/work").ready()
-                    p.page.wait_for_function("!document.querySelector('#settings-page').innerText.includes('…')")
+                    p.listed()
                     kinds = p.page.evaluate("[...document.querySelectorAll('#settings-page [data-a=setsel]')].map(e => e.dataset.v)")
                     self.assertLessEqual({"code", "code/issue", "general", "mr-review", "research", "docs"}, set(kinds))
                     for kind in kinds:
@@ -1339,7 +1344,7 @@ class SettingsPage(BrowserTest):
             garden, docs, shed = (str(site.git / n) for n in ("garden-site", "house-docs", "tool-shed"))
             first = site.saved()
             p = Page(self, site, path="#settings/work").ready()
-            p.page.wait_for_function("document.querySelector('#settings-page').innerText.includes('eph:code-change')")
+            p.listed()
             p.do("add", "kind"); p.do("setsave", "add")
             self.assertIn("It needs a name.", p.page.locator("dialog.detail-sheet").inner_text())
             self.assertIn("Pick a label or a person.", p.page.locator("dialog.detail-sheet").inner_text())
@@ -1361,7 +1366,7 @@ class SettingsPage(BrowserTest):
             for restarted in (False, True):
                 if restarted:
                     site.restart()
-                p.again(); p.ready(); p.do("setsel", "code-ui-2")
+                p.again(); p.ready().listed(); p.do("setsel", "code-ui-2")
                 side = p.page.locator("#set-side").inner_text()
                 for words in ("Yours", "weekly", "eph-docs", "house-docs", "tool-shed", "Signed", "Delete this kind of work"):
                     self.assertIn(words, side)

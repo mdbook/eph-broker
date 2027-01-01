@@ -1379,7 +1379,13 @@ def test_real_tmux_session_state():
         rt.spawn("keeper-9002", "sleep 60")
         assert rt.session_state("keeper-9002") is True and rt.session_state("agent-9001") is False
         rt._safe("kill-server", ["kill-server"])
-        assert rt.session_state("keeper-9002") is False     # server gone
+        # The server can still be on its way out. Until it is gone tmux names no absent session, so the state is unknown.
+        end = time.monotonic() + 10
+        state = rt.session_state("keeper-9002")
+        while state is None and time.monotonic() < end:
+            time.sleep(0.05)
+            state = rt.session_state("keeper-9002")
+        assert state is False, state                        # server gone; True at any time fails at once
     finally:
         rt._safe("kill-server", ["kill-server"])
         shutil.rmtree(d, ignore_errors=True)

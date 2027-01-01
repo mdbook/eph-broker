@@ -62,6 +62,9 @@ Run one suite while you iterate:
 python3 tests/test_routes.py
 ```
 
+A ticket worker runs only the test files that cover its change, one file per command. The whole suite takes over an
+hour in one piece, and a worker is stopped after 90 minutes. CI runs all of it on the merge request.
+
 Each test file is a plain script with stdlib `assert`s and a `__main__` runner, not a pytest suite. Run as a
 script, `tests/test_broker.py` forces its own fixture overlays (`tests/fixtures/site.test.conf`,
 `provenance.test.json` and the rest) so the run never reads the deployment's `config/site.conf` or

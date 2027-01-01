@@ -73,7 +73,9 @@ class Bench:
                     time.sleep(0.02)
                 while key not in self.hold and t.is_alive() and time.time() < end:
                     if (b.coalescer.live.get(key) or {}).get("state") == "open_idle":
-                        b.adapter._workers[key].done = True  # nobody writes a follow-up here, so it need not wait for one
+                        worker = b.adapter._workers.get(key)     # None: it ended since the line above
+                        if worker:
+                            worker.done = True       # nobody writes a follow-up here, so it need not wait for one
                     t.join(0.02)
 
     def past(self, b):
@@ -99,7 +101,7 @@ class UsedUpLoginTests(Bench, unittest.TestCase):
         assert sorted(waiting) == ["vikunja:task:%d" % t for t in (9001, 9002, 9003)] and not b.coalescer.live
         assert all(p["waits_for"] == "claude" and p["wait_known"] for p in waiting.values())
         assert all(abs(p["spawn_at"] - time.time() - 3 * 3600 - 300 - models.RESET_MARGIN_S) < 30 for p in waiting.values())
-        assert len(self.started) <= 3 and "9001" in self.keys()
+        assert 1 <= len(self.started) <= 3, "whichever of them is refused first"
         assert not b.coalescer.tries and not b.coalescer.completed and not self.said, "nothing failed, nothing was said on a ticket"
         assert len(self.alerts) == 1 and "Claude login is used up" in self.alerts[0], self.alerts
         n = len(self.started)

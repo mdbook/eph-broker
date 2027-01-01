@@ -4,7 +4,7 @@
 stdlib assert only, same runner shape as test_events.py. The broker side is the real app.Handler on a loopback port.
 The cases for the check itself are in access-vectors.json, so another version of the check can run them too.
 """
-import http.client, http.server, json, os, stat, sys, tempfile, threading, time
+import http.client, http.server, json, os, socket, stat, sys, tempfile, threading, time
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -67,6 +67,31 @@ CALLERS = {"nobody": {"X-Forwarded-For": "192.0.2.7"}, "local": {}, "token": {"A
 
 def text(doc=None, *rules):
     return json.dumps({**(doc or {"version": 1}), "rules": list(rules)} if rules else doc or FILE)
+
+
+class Server(http.server.ThreadingHTTPServer):
+    """Knows the requests it is still at, and hangs up on them when it closes."""
+    daemon_threads = True
+
+    def __init__(self, *a):
+        self.running = {}                       # thread -> its connection
+        super().__init__(*a)
+
+    def process_request_thread(self, request, address):
+        me = threading.current_thread()
+        self.running[me] = request
+        try:
+            super().process_request_thread(request, address)
+        finally:
+            del self.running[me]
+
+    def server_close(self):
+        super().server_close()
+        for connection in list(self.running.values()):
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:                     # it ended by itself
+                pass
 
 
 class Broker:
@@ -135,15 +160,17 @@ class Broker:
 
     def __exit__(self, *a):
         self.web.shutdown()
-        self.web.server_close()
+        with patch.object(access_gate.Request, "still_valid", lambda asked: False):     # ends the open streams
+            self.web.server_close()
+            for t in list(self.web.running):    # each may still write into the folder that goes away below
+                t.join(10)
         for p in reversed(self.patches):
             p.stop()
         self.tmp.cleanup()
 
     @staticmethod
     def listen(handler):
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        srv.daemon_threads = True
+        srv = Server(("127.0.0.1", 0), handler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         return srv
 

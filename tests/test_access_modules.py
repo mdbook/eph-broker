@@ -288,7 +288,7 @@ def test_a_hidden_agent_answers_like_a_made_up_one():
 
 
 def test_no_trace_in_the_module():
-    still = lambda body: re.sub(rb'"(age|last_beat|at)": [\d.]+', b"", re.sub(rb"id: \S+", b"id", body))
+    still = lambda body: re.sub(rb'"(age|last_beat|at)": [\d.e+-]+', b"", re.sub(rb"id: \S+", b"id", body))
     found = []
     for full in (True, False):
         with Broker(full=full) as b:
@@ -317,7 +317,8 @@ def test_rows():
         code, raw, _ = b.open("/viewer/agents/api/agents", CALLERS["status"])
         row = {a["name"]: a for a in json.loads(raw)["agents"]}[TAIL]
         assert row["may"] == ["agents.see"] and row["status"] == "busy" and row["context"]["model"] == "opus"
-        for gone in (QUESTION, NOTE, "1234"):
+        assert row["context"] == dict(model="opus", used=None, window=None, age=None), row["context"]
+        for gone in (QUESTION, NOTE):
             assert gone not in raw.decode(), gone
         assert not any(row[flag] for flag in ("can_tail", "can_view", "can_detail", "can_show", "can_list", "can_attach",
                                               "can_stop", "can_command", "pane_url", "steer_messages"))

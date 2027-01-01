@@ -92,9 +92,11 @@ export function mount(host, hooks){
     clearTimeout(next); if(S.restart && (S.restart.going || waiting().length)) next = setTimeout(async () => { const before = JSON.stringify(S.restart); await askRestart(); if(JSON.stringify(S.restart) !== before) render(); }, S.restart.going ? 2000 : 10000);
     if(code === 200 && was && was.boot !== data.boot){ await start(); if(was.going) F.toast('Restarted. All changes count now.'); }
   }
+  // Without an answer the lists from before stay: a kind of work can be in no other place, and its draft would go with it. Not
+  // with `more`, which asks about one thing: the answer about another one would be wrong there.
   async function lists(names, more = ''){
     const {code, data} = await post('/actions/setup-lists?lists=' + names + more);
-    for(const n of names.split(',')){ const l = code === 200 ? data.lists[n] : {error: data.error}; S.lists[n] = l.items; S.noList[n] = l.error || ''; }
+    for(const n of names.split(',')){ const l = code === 200 ? data.lists[n] : {items: more ? undefined : S.lists[n], error: data.error.replace(/\.$/, '')}; S.lists[n] = l.items; S.noList[n] = l.error || ''; }
     take(); render();
   }
   async function start(){ await load(); if(S.full) for(const l of ['kinds,prompts', 'repos', 'groups,account', 'hosts', 'labels,people']) lists(l); }

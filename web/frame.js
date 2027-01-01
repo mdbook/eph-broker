@@ -16,14 +16,16 @@ export const seg = (a, list, cur, label) => '<div class="seg" role="group" aria-
 export const drop = (a, label, v, name, cls = '') => '<button type="button" class="dd ' + cls + '" aria-haspopup="listbox" aria-label="' + esc(name + ': ' + label) + '" data-a="' + a + '" data-v="' + esc(v) + '"><span>' + esc(label) + '</span></button>';
 export const check = (a, v, on, label, off) => '<button type="button" class="ck" role="checkbox" aria-checked="' + !!on + '" aria-label="' + esc(label) + '" data-a="' + a + '" data-v="' + esc(v) + '"' + (off ? ' disabled' : '') + '></button>';
 
-// One request to the broker, as {code, data}. A POST has the marks of the dashboard's own page.
+// One request to the broker, as {code, data}. A POST has the marks of the dashboard's own page. An answer that stops halfway,
+// because the broker or the page leaves, still has its 200 but nothing to read. That counts as no answer, never as a good one.
 export async function ask(path, body){
   try {
     const r = await fetch(path, {cache: 'no-store', redirect: 'manual', ...(body && {method: 'POST', body: JSON.stringify(body),
       headers: {'Content-Type': 'application/json', 'X-Broker-Action': '1'}})});
     if(r.type === 'opaqueredirect') return {code: 401, data: {error: 'You are signed out, reload the page.'}};
-    const data = await r.json().catch(() => ({}));
-    return {code: r.status, data: r.ok || data.error ? data : {error: 'The broker answered with HTTP ' + r.status + '.'}};
+    const data = await r.json().catch(() => null);
+    if(r.ok && !data) return {code: 0, data: {error: 'The answer of the broker was cut off.'}};
+    return {code: r.status, data: r.ok || data?.error ? data : {error: 'The broker answered with HTTP ' + r.status + '.'}};
   } catch(e){ return {code: 0, data: {error: 'The broker does not answer.'}}; }
 }
 

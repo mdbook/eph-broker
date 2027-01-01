@@ -1390,6 +1390,30 @@ class SettingsPage(BrowserTest):
             self.assertEqual({k: v for k, v in now.items() if v}, {k: v for k, v in first.items() if v})
             p.close()
 
+    def test_a_list_that_does_not_arrive(self):
+        """The lists are asked for again while somebody types, and the broker leaves before or in the middle of its answer.
+        The kind here is in no setting, only in the list `kinds`, so without that list there is no form for its draft."""
+        for name, lost in (("cut off", {"status": 200, "body": '{"ok": true, "lists": {"kinds"'}), ("no broker", {"status": 503, "body": "gone"})):
+            with self.subTest(name), Site(**TICKETS) as site:
+                p, now = Page(self, site, path="#now"), {}
+
+                def answer(route):
+                    if now:
+                        return route.fulfill(content_type="application/json", **now)
+                    said = route.fetch().json()
+                    if "kinds" in said["lists"]:
+                        said["lists"]["kinds"]["items"].append({"id": "night-watch", "may": "read", "prompt": "night/watch", "starts": [{"label": "night"}]})
+                        said["lists"]["prompts"]["items"].append({"name": "night/watch", "may": "read", "state": "new", "own": True})
+                    route.fulfill(json=said)
+                p.page.route("**/actions/setup-lists**", answer)
+                p.page.evaluate("location.hash = '#settings/work'"); p.ready(); p.do("setsel", "night-watch")
+                p.fill("work", "about", "Half a sentence")
+                now.update(lost); p.do("signed", "night/watch"); p.says("That did not work")
+                self.assertEqual(p.value("work", "about"), "Half a sentence", "what is typed stays")
+                now.clear(); p.do("signed", "night/watch"); p.says("Not signed yet")
+                self.assertEqual(p.value("work", "about"), "Half a sentence")
+                p.close()
+
     def test_the_kinds_and_the_connections_together(self):
         """Whose issues count is on each connection, and a kind that starts in one of them stays there when its label changes."""
         with bugs_site(TRACKER_BUGS_TOKEN=TOKEN, TRACKER_BUGS_WEBHOOK_SECRET="synthetic-bugs-secret", **TICKETS) as site:
